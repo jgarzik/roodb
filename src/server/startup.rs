@@ -215,19 +215,31 @@ pub async fn run(
     let raft_port = raft_port(&settings)?;
 
     // Client connections: TLS without client certificates. Raft: mutual TLS.
+    let tls_error = |what: String| {
+        move |e: crate::tls::TlsError| {
+            RunError::new(
+                RunErrorKind::Tls,
+                format!("{what}: {e} (roodb_init --generate-tls makes a set)"),
+            )
+        }
+    };
     let tls = TlsConfig::from_files(&settings.cert_path, &settings.key_path)
         .await
-        .map_err(fail(
-            RunErrorKind::Tls,
-            "cannot load the server certificate",
-        ))?;
+        .map_err(tls_error(format!(
+            "cannot load the server certificate {} or key {}",
+            settings.cert_path.display(),
+            settings.key_path.display()
+        )))?;
     let raft_tls = RaftTlsConfig::from_files_with_ca(
         &settings.cert_path,
         &settings.key_path,
         &settings.raft_ca_cert_path,
     )
     .await
-    .map_err(fail(RunErrorKind::Tls, "cannot load the Raft certificates"))?;
+    .map_err(tls_error(format!(
+        "cannot load the CA certificate {}",
+        settings.raft_ca_cert_path.display()
+    )))?;
 
     let io = IoEngine::new(settings.io_backend)
         .map_err(fail(RunErrorKind::Storage, "cannot start the I/O engine"))?;

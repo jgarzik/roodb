@@ -40,6 +40,8 @@ tracing-appender = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
+# Certificates for roodb_init --generate-tls
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # Bytes handling
 bytes = "1"

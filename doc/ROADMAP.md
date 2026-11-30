@@ -60,9 +60,6 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-4. `roodb_init --generate-tls`: a CA, a server certificate (localhost,
-   127.0.0.1, ::1 and any `--tls-san`) and its key, at the configured
-   paths, never over existing files.
 5. `roodb --service --config <file>` under the service control manager
    (`src/service/`, `cfg(windows)`, `windows-service` crate): start
    pending with checkpoints, running once ready, stop pending, stopped

@@ -3,18 +3,14 @@
 ## Quick Start (Single Node)
 
 ```bash
-# 1. Generate self-signed TLS certificate
-mkdir -p certs
-openssl req -x509 -newkey rsa:4096 -keyout certs/server.key -out certs/server.crt \
-    -days 365 -nodes -subj "/CN=localhost"
+# 1. Initialize the database and generate TLS certificates in ./certs
+#    (first time only)
+ROODB_ROOT_PASSWORD=changeme ./roodb_init --data-dir ./data --generate-tls
 
-# 2. Initialize database (first time only)
-ROODB_ROOT_PASSWORD=changeme ./roodb_init --data-dir ./data
-
-# 3. Start server
+# 2. Start server (it reads ./certs/server.crt, server.key and ca.crt)
 ./roodb
 
-# 4. Connect via MySQL client, and create a database to work in
+# 3. Connect via MySQL client, and create a database to work in
 mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED -e "CREATE DATABASE app"
 mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 ```
@@ -79,15 +75,19 @@ With `--log-file` the log goes to that file instead, rotated at midnight UTC: `-
 
 RooDB requires TLS for all connections. There is no plaintext mode. The server performs a STARTTLS handshake: initial connection is plaintext only long enough to negotiate TLS upgrade.
 
-**Self-signed certificate generation:**
-```bash
-openssl req -x509 -newkey rsa:4096 \
-    -keyout server.key -out server.crt \
-    -days 365 -nodes \
-    -subj "/CN=roodb.local"
-```
+The server reads three PEM files: its certificate (`--cert-path`), its private key (`--key-path`) and the CA certificate the nodes of a cluster trust (`--raft-ca-cert-path`). All three must exist, even for a single node.
 
-For production, use certificates from a trusted CA or your organization's PKI.
+**Generated certificates:** `roodb_init --generate-tls` writes the three at the configured paths (by default `./certs/ca.crt`, `server.crt`, `server.key`):
+
+- a CA certificate ("RooDB generated CA"), and a server certificate signed by it for `localhost`, `127.0.0.1` and `::1`, plus every `--tls-san` name or address (repeat the flag, or separate with commas): give the names clients use to reach the server remotely;
+- ECDSA P-256 keys; both certificates are valid for 10 years;
+- the CA's private key is not kept, so nothing on disk can issue further certificates. A cluster, whose nodes need certificates from one CA, uses its own CA (see Raft mTLS below);
+- the key file is readable by its owner only (mode 600 on Unix; on Windows it takes its directory's permissions);
+- existing files are never replaced: if all three exist nothing is done; if only some exist, nothing is written and `roodb_init` exits with code 5.
+
+Clients that verify the server (`--ssl-mode=VERIFY_CA` or `VERIFY_IDENTITY` with `--ssl-ca=certs/ca.crt`) trust the CA certificate.
+
+**Your own certificates:** any PEM certificate and key work. For production, use certificates from a trusted CA or your organization's PKI.
 
 ### Raft mTLS (Inter-Node Authentication)
 
@@ -416,7 +416,7 @@ Database initialization is handled by the separate `roodb_init` binary. The serv
 ### roodb_init Usage
 
 ```
-roodb_init [--config FILE] [--data-dir PATH]
+roodb_init [--config FILE] [--data-dir PATH] [--generate-tls [--tls-san NAME]...]
 ```
 
 | Argument | Environment | Default | Description |
@@ -424,12 +424,15 @@ roodb_init [--config FILE] [--data-dir PATH]
 | `--data-dir` | `ROODB_DATA_DIR` | ./data | Data directory path |
 | `--io-backend` | `ROODB_IO_BACKEND` | auto | File I/O backend |
 | `--config` | `ROODB_CONFIG` | (none) | Config file shared with `roodb` (see Config File) |
+| `--generate-tls` | | off | Also write the TLS files at the configured `--cert-path`, `--key-path` and `--raft-ca-cert-path`, unless they exist (see TLS Requirements) |
+| `--tls-san` | | (none) | A further host name or address for the generated server certificate |
 
 **Exit codes:**
 - `0` - Success (initialized or already initialized - idempotent)
 - `2` - No password configured
 - `3` - Storage error
 - `4` - Configuration error (the config file cannot be read, or has an unknown key or a bad value)
+- `5` - TLS files could not be generated (some exist and some do not, a bad `--tls-san`, or a file cannot be written)
 
 ### Password Configuration
 
@@ -446,8 +449,8 @@ Priority: `ROODB_ROOT_PASSWORD` takes precedence over `ROODB_ROOT_PASSWORD_FILE`
 
 **Bare metal:**
 ```bash
-ROODB_ROOT_PASSWORD=mysecretpassword ./roodb_init --data-dir ./data
-./roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key
+ROODB_ROOT_PASSWORD=mysecretpassword ./roodb_init --data-dir ./data --generate-tls
+./roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key --raft-ca-cert-path ./certs/ca.crt
 ```
 
 **Container deployment:**

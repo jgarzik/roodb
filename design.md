@@ -268,6 +268,7 @@ Initialization module (`roodb_init` binary). Run before first server startup.
 - Writes schema version marker to storage
 - Direct storage writes (bypasses Raft — pre-cluster bootstrap)
 - Password via env: `ROODB_ROOT_PASSWORD` (direct) or `ROODB_ROOT_PASSWORD_FILE` (Docker secrets)
+- `tls_files.rs` (`--generate-tls`): rcgen makes a CA (its key kept only in memory) and a server certificate it signs (ECDSA P-256, 10 years, serverAuth and clientAuth, so the same certificate serves Raft mTLS), written with `create_new`, the key first and mode 600 on Unix; a partial set already on disk is refused, and a failed write removes what that run wrote
 
 ### `planner/`
 

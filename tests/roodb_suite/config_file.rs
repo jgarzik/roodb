@@ -168,3 +168,112 @@ fn the_server_logs_to_its_log_file() {
         "standard output got the log too"
     );
 }
+
+/// `roodb_init --generate-tls` makes certificates the server runs with
+/// and a client can verify the server against, writes them only once, and
+/// refuses a partial set.
+#[tokio::test]
+async fn generated_certificates_serve_and_verify() {
+    let dir = TempDir::new().expect("config dir");
+    let port = free_port();
+    let config = dir.path().join("roodb.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = \"data\"\n\
+             bind = \"127.0.0.1\"\n\
+             port = {port}\n\
+             cert_path = \"certs/server.crt\"\n\
+             key_path = \"certs/server.key\"\n\
+             raft_ca_cert_path = \"certs/ca.crt\"\n\
+             connection_threads = 2\n"
+        ),
+    )
+    .expect("write config");
+    let init = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+            .arg("--config")
+            .arg(&config)
+            .args(extra)
+            .env("ROODB_ROOT_PASSWORD", "")
+            .output()
+            .expect("run roodb_init")
+    };
+
+    let output = init(&["--generate-tls", "--tls-san", "db.example"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let key_path = dir.path().join("certs").join("server.key");
+    let key = std::fs::read(&key_path).expect("key written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the key is readable by others");
+    }
+
+    // Again: nothing is replaced.
+    let output = init(&["--generate-tls"]);
+    assert!(output.status.success());
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        key,
+        "the key was replaced"
+    );
+
+    let log = dir.path().join("server.log");
+    let log_file = std::fs::File::create(&log).expect("server log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roodb"))
+        .arg("--config")
+        .arg(&config)
+        .stdout(log_file.try_clone().expect("log handle"))
+        .stderr(log_file)
+        .spawn()
+        .expect("spawn roodb");
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(status) = child.try_wait().expect("poll roodb") {
+            panic!(
+                "roodb exited with {status}:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "roodb did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Verified against the generated CA: no "accept invalid certificates".
+    let ca = dir.path().join("certs").join("ca.crt");
+    let opts: mysql_async::Opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some("root"))
+        .ssl_opts(mysql_async::SslOpts::default().with_root_certs(vec![ca.into()]))
+        .into();
+    let result = async {
+        let mut conn = mysql_async::Conn::new(opts).await?;
+        let one: Option<i64> = conn.query_first("SELECT 1").await?;
+        conn.disconnect().await?;
+        mysql_async::Result::Ok(one)
+    }
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(result.expect("verified TLS login"), Some(1));
+
+    // A partial set is refused, and left as it is.
+    std::fs::remove_file(dir.path().join("certs").join("ca.crt")).unwrap();
+    let output = init(&["--generate-tls"]);
+    assert_eq!(output.status.code(), Some(5));
+    assert!(!dir.path().join("certs").join("ca.crt").exists());
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        key,
+        "the key was replaced"
+    );
+}

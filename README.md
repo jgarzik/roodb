@@ -42,16 +42,12 @@ cargo build --release
 ### Initialize and Run
 
 ```bash
-# Generate TLS certificate
-mkdir -p certs
-openssl req -x509 -newkey rsa:4096 -keyout certs/server.key -out certs/server.crt \
-    -days 365 -nodes -subj "/CN=localhost"
-
-# Initialize database (first time only, idempotent)
-ROODB_ROOT_PASSWORD=secret ./target/release/roodb_init --data-dir ./data
+# Initialize the database and generate TLS certificates in ./certs
+# (first time only, idempotent)
+ROODB_ROOT_PASSWORD=secret ./target/release/roodb_init --data-dir ./data --generate-tls
 
 # Start server
-./target/release/roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key
+./target/release/roodb --port 3307 --data-dir ./data
 ```
 
 ### Connect with Client
