@@ -92,6 +92,10 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 tiberius = { version = "0.13", default-features = false, features = ["rustls", "tds73", "tds80"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
+# Windows-only test dependencies: Ctrl-Break to a server under test
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [lib]
 name = "roodb"
 path = "src/lib.rs"

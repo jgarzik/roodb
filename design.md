@@ -427,25 +427,10 @@ pub struct RowChange {
 
 TCP server and connection management.
 
-**RooDbServer** (`listener.rs`):
-```rust
-pub struct RooDbServer {
-    addr: SocketAddr,
-    tls_acceptor: TlsAcceptor,
-    storage: Arc<dyn StorageEngine>,
-    catalog: Arc<RwLock<Catalog>>,
-    txn_manager: Arc<TransactionManager>,
-    raft_node: Arc<RaftNode>,
-    next_conn_id: AtomicU32,
-}
-```
+**RooDbServer** (`listener.rs`): the client address, the TLS acceptors for both protocols, the optional TDS address, the number of connection threads, and the `ServerContext` every connection shares.
 
-**`run()` Loop**:
-1. Bind `TcpListener`
-2. Accept connection
-3. Assign connection ID (atomic increment)
-4. Clone shared state
-5. Hand the connection to a connection thread (`ConnectionThreads::serve`), which runs `handle_connection(...)`
+- `bind()` binds the client listener (and the TDS listener, if enabled) and starts the connection threads, returning a `BoundServer`; once it returns, nothing that can fail in starting to serve is left.
+- `BoundServer::serve_until(shutdown)` follows leadership (rolling transactions back when the node stops leading), then accepts on both listeners and hands each connection to a connection thread (`ConnectionThreads::serve`), which runs `handle_connection(...)` or `tds::connection::serve(...)`. When `shutdown` completes it returns; dropping the threads closes the connections still open.
 
 **`handle_connection()`** (`handler.rs`):
 1. STARTTLS handshake (plaintext → TLS)
@@ -455,7 +440,7 @@ pub struct RooDbServer {
 
 **Session storage** (`temp_store.rs`): `SessionStorage` wraps the shared storage engine for one session. Keys of the session's temporary tables are served from an in-memory map (at most 256 MiB per session); every other key goes to the shared engine. The map is dropped when the session ends.
 
-**Shutdown** (`main.rs`): on SIGTERM or SIGINT the server stops accepting connections, shuts Raft down (closing the log), flushes and closes storage, and exits. A second signal exits at once.
+**Start-up and shutdown** (`startup.rs`): `run(settings, stop, status)` runs a whole server: it loads the certificates, opens storage, works out the node's identity, opens the log, starts Raft, binds the listeners (`RooDbServer::bind`), serves until `stop` completes or the node is removed from its cluster, then stops accepting, closes the sessions, shuts Raft down (closing the log), and flushes and closes storage. It reports `Lifecycle::Starting`, `Ready` (every listener bound, the node in its cluster), `Stopping` and `Stopped` (storage closed) to `status`, in that order. A start that fails part way shuts down what it started and returns a `RunError` whose kind (configuration, not initialised, TLS, storage, network, cluster) gives the exit code. `main.rs` passes SIGTERM and SIGINT (on Windows: Ctrl-C, Ctrl-Break, console close, system shutdown) as `stop` and logs the states; a second signal while stopping exits at once.
 
 **Session** (`session.rs`):
 - `current_txn`: Active transaction ID (None = autocommit)

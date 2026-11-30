@@ -146,6 +146,23 @@ Every commit is appended to the Raft log before it is acknowledged. `--durabilit
 
 With `os`, a power failure can lose the last commits that were still in the drive's volatile cache. With `fsync`, commits that arrive together share one flush, so the cost per commit falls as load rises. Raft votes are flushed in both modes.
 
+### Stopping and Exit Codes
+
+SIGTERM or SIGINT (Ctrl-C) stops the server in order: it stops accepting connections, closes the open sessions (their uncommitted transactions are rolled back), shuts Raft down, writes memory out to table files and closes storage. On Windows, Ctrl-C, Ctrl-Break, closing the console window and the system shutting down do the same. A second request while it is stopping exits at once; nothing acknowledged is lost, since every commit is in the log, but the next start replays it.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Stopped in order |
+| `1` | Stopped by a second stop request, or failed in some other way |
+| `2` | Configuration error (conflicting ports, `--join` on a directory that already holds a database, ...) |
+| `3` | The data directory holds no database: run `roodb_init` first |
+| `4` | A certificate or key could not be loaded |
+| `5` | The data directory or log could not be opened, read or closed |
+| `6` | A port could not be bound (in use, or not permitted) |
+| `7` | The node could not form, join or rejoin its cluster |
+
+The reason is logged and printed to standard error.
+
 ## SQL Server Protocol (TDS)
 
 RooDB can accept clients that speak TDS, the SQL Server wire protocol, on
@@ -618,7 +635,7 @@ Query system tables for metadata (read-only, managed by SQL commands):
 RooDB uses filesystem-level backups. The data directory contains all state:
 
 ```bash
-# Stop the server: SIGTERM shuts it down in order (stop accepting, flush, close)
+# Stop the server: SIGTERM shuts it down in order (see Stopping and Exit Codes)
 pkill -TERM roodb
 
 # Copy entire data directory

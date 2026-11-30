@@ -37,7 +37,7 @@ goes stale.
 
 ```
 src/
-├── main.rs        # roodb server binary: flags, startup
+├── main.rs        # roodb server binary: flags, signals; runs server::startup
 ├── bin/roodb_init.rs  # roodb_init: first-time initialisation of a data directory
 ├── catalog/       # Schema catalog (tables, columns, system tables)
 ├── executor/      # Volcano-style query executor
@@ -59,7 +59,8 @@ src/
 
 | Item | File | Role |
 |------|------|------|
-| `RooDbServer` | `src/server/listener.rs` | Server entry point; accept loop for both listeners |
+| `startup::run()` | `src/server/startup.rs` | A whole server from start to clean stop, with its lifecycle states |
+| `RooDbServer` | `src/server/listener.rs` | Bind the listeners, accept loop for both |
 | `ServerContext` | `src/server/context.rs` | Shared state handed to every connection |
 | `handle_connection()` | `src/server/handler.rs` | A RooDB (MySQL-compatible) protocol connection |
 | `tds::connection::serve()` | `src/protocol/tds/connection.rs` | A TDS connection |
