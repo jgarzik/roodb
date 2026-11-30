@@ -6,6 +6,7 @@
 //! - io_uring on Linux, POSIX fallback elsewhere
 
 pub mod catalog;
+pub mod config;
 pub mod executor;
 pub mod init;
 pub mod io;

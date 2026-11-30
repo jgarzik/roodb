@@ -44,6 +44,27 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--connection-threads` | `ROODB_CONNECTION_THREADS` | 0 | Threads that serve client connections; 0 means one per core. Each connection is served on one of them, the least busy when it connects |
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
+| `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
+
+### Config File
+
+Every setting above can also be given in a TOML file named by `--config` (or `ROODB_CONFIG`). The key is the flag's name with `_` for `-`: `--data-dir` is `data_dir`. A flag beats its environment variable, which beats the file, which beats the default. Both `roodb` and `roodb_init` read the same file; `roodb_init` uses the keys it needs and accepts the rest.
+
+```toml
+# /etc/roodb/roodb.toml
+bind = "127.0.0.1"
+port = 3307
+data_dir = "data"                 # relative to this file: /etc/roodb/data
+cert_path = "certs/server.crt"
+key_path = "certs/server.key"
+raft_ca_cert_path = "certs/ca.crt"
+durability = "fsync"
+# join = ["node1.example:4307"]   # a list, not a comma-separated string
+```
+
+- Relative paths in the file are relative to the file's directory, so a server started from any working directory finds them. Relative paths in flags and environment variables are relative to the working directory, as always.
+- An unknown key, or a value of the wrong type, is an error: the program exits with its configuration-error code (`roodb` 2, `roodb_init` 4) and names the key.
+- Without `--config` nothing changes: flags, environment and defaults decide.
 
 ### TLS Requirements
 
@@ -118,6 +139,7 @@ A node with a certificate signed by a different CA will be rejected by the clust
 | `ROODB_TDS_PORT` | Enable the TDS listener on this port (same as `--tds-port`) |
 | `ROODB_IO_BACKEND` | File I/O backend: `auto` (default), `uring` or `posix` (same as `--io-backend`) |
 | `ROODB_DURABILITY` | When a commit is acknowledged: `os` (default) or `fsync` (same as `--durability`) |
+| `ROODB_CONFIG` | Config file (same as `--config`) |
 
 Priority: `ROODB_ROOT_PASSWORD` takes precedence over `ROODB_ROOT_PASSWORD_FILE`.
 
@@ -385,17 +407,20 @@ Database initialization is handled by the separate `roodb_init` binary. The serv
 ### roodb_init Usage
 
 ```
-roodb_init --data-dir PATH
+roodb_init [--config FILE] [--data-dir PATH]
 ```
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| data_dir | ./data | Data directory path |
+| Argument | Environment | Default | Description |
+|----------|-------------|---------|-------------|
+| `--data-dir` | `ROODB_DATA_DIR` | ./data | Data directory path |
+| `--io-backend` | `ROODB_IO_BACKEND` | auto | File I/O backend |
+| `--config` | `ROODB_CONFIG` | (none) | Config file shared with `roodb` (see Config File) |
 
 **Exit codes:**
 - `0` - Success (initialized or already initialized - idempotent)
 - `2` - No password configured
 - `3` - Storage error
+- `4` - Configuration error (the config file cannot be read, or has an unknown key or a bad value)
 
 ### Password Configuration
 

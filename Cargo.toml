@@ -74,6 +74,9 @@ base64 = "0.22"
 flate2 = "1"
 aes = "0.8"
 
+# Config file
+toml = "1"
+
 # Linux-only dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"

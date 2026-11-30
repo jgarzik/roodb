@@ -60,16 +60,6 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-1. Server start-up as a library function (`src/server/startup.rs`) taking
-   the settings, a stop request and a lifecycle sink (starting, ready,
-   stopping, stopped); a typed start error whose kind becomes the exit
-   code. Ctrl-Break, console close and shutdown stop the foreground server
-   on Windows as Ctrl-C does; `ServerProcess::stop()` and
-   `a_stop_request_shuts_down_cleanly` run on Windows too.
-2. Config file: `--config` / `ROODB_CONFIG`, TOML, for `roodb` and
-   `roodb_init`; one settings struct in `src/config.rs`. Precedence: flag,
-   environment, file, default. Unknown keys are errors. Relative paths in
-   the file are relative to the file. Defaults do not change.
 3. Log file: `--log-file`, rotated daily, a bounded number kept; without
    it, the console as today.
 4. `roodb_init --generate-tls`: a CA, a server certificate (localhost,

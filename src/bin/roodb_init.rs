@@ -1,19 +1,20 @@
 //! RooDB database initialization binary
 //!
-//! Usage: roodb_init [data_dir]
+//! Usage: roodb_init [--config FILE] [--data-dir DIR]
 //!
 //! Exit codes:
 //!   0 - Success (initialized or already initialized)
 //!   2 - No password configured
 //!   3 - Storage error
+//!   4 - Configuration error (config file)
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
 
+use roodb::config::{CommonArgs, CommonSettings};
 use roodb::init::{initialize_database, InitConfig, InitError};
-use roodb::io::{IoBackend, IoEngine};
+use roodb::io::IoEngine;
 use roodb::storage::schema_version::is_initialized;
 use roodb::storage::{LsmConfig, LsmEngine, StorageEngine};
 
@@ -21,20 +22,24 @@ use roodb::storage::{LsmConfig, LsmEngine, StorageEngine};
 #[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "Initialize RooDB database")]
 struct Cli {
-    #[arg(long, default_value = "./data", env = "ROODB_DATA_DIR")]
-    data_dir: PathBuf,
-    /// File I/O backend: auto (io_uring where available), uring, or posix
-    #[arg(long, default_value = "auto", env = "ROODB_IO_BACKEND")]
-    io_backend: IoBackend,
+    #[command(flatten)]
+    common: CommonArgs,
 }
 
 #[tokio::main]
 async fn main() {
     // Parse CLI args
-    let Cli {
+    let CommonSettings {
         data_dir,
         io_backend,
-    } = Cli::parse();
+        ..
+    } = match CommonSettings::from_args(Cli::parse().common) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            std::process::exit(4);
+        }
+    };
 
     eprintln!("RooDB initialization");
     eprintln!("Data directory: {}", data_dir.display());
