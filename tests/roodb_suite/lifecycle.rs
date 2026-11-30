@@ -55,7 +55,8 @@ fn accepts(port: u16) -> bool {
 }
 
 /// Each state is reported once, in order; the port accepts connections
-/// from "ready" until "stopping", and not before or after.
+/// once "ready" is reported, not while starting, and stops accepting by
+/// the time the server has stopped.
 #[tokio::test]
 async fn lifecycle_is_reported_in_order() {
     let data_dir = TempDir::new().expect("data dir");
@@ -63,7 +64,10 @@ async fn lifecycle_is_reported_in_order() {
     let certs = write_raft_cluster_certs();
     let port = free_port();
 
-    // Each state, and whether the client port accepted when it came.
+    // Each state, and whether the client port accepted when it came. (Only
+    // Starting and Ready are judged by that: a listener closed while this
+    // test process spawns a child for another test lives on in the child
+    // until it execs, so "refused at once after close" cannot be asserted.)
     let seen: Arc<Mutex<Vec<(Lifecycle, bool)>>> = Arc::default();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = {
@@ -112,15 +116,35 @@ async fn lifecycle_is_reported_in_order() {
         .await
         .expect("server task")
         .expect("the server stopped cleanly");
+    let seen = seen.lock().unwrap().clone();
+    let states: Vec<Lifecycle> = seen.iter().map(|(state, _)| *state).collect();
     assert_eq!(
-        *seen.lock().unwrap(),
+        states,
         vec![
-            (Lifecycle::Starting, false),
-            (Lifecycle::Ready, true),
-            (Lifecycle::Stopping, false),
-            (Lifecycle::Stopped, false),
+            Lifecycle::Starting,
+            Lifecycle::Ready,
+            Lifecycle::Stopping,
+            Lifecycle::Stopped,
         ]
     );
+    assert_eq!(
+        seen[0],
+        (Lifecycle::Starting, false),
+        "accepted while starting"
+    );
+    assert_eq!(
+        seen[1],
+        (Lifecycle::Ready, true),
+        "not accepting when ready"
+    );
+    let stopped = Instant::now();
+    while accepts(port) {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(30),
+            "still accepting 30 s after stopping"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Run a server that is expected to fail to start; return the kind of
