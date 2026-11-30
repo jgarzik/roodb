@@ -135,3 +135,36 @@ fn an_unknown_key_is_refused() {
         );
     }
 }
+
+/// With a log file, the server logs there, not to standard output, and
+/// the file holds the whole run down to the clean stop.
+#[test]
+fn the_server_logs_to_its_log_file() {
+    let logs = TempDir::new().expect("log dir");
+    let log_file = logs.path().join("roodb.log");
+    let log_file = log_file.to_str().expect("UTF-8 path");
+    let mut server = crate::test_utils::process::ServerProcess::init(&[
+        ("ROODB_LOG_FILE", log_file),
+        ("RUST_LOG", "info"),
+    ]);
+    server.start();
+    assert!(server.stop().success(), "{}", server.log_tail());
+
+    let files: Vec<_> = std::fs::read_dir(logs.path())
+        .expect("read log dir")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(files.len(), 1, "one day's file: {files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("roodb.") && name.ends_with(".log"),
+        "{name}"
+    );
+    let text = std::fs::read_to_string(&files[0]).expect("read log");
+    assert!(text.contains("Starting RooDB"), "{text}");
+    assert!(text.contains("Shutdown complete"), "{text}");
+    assert!(
+        !server.log_tail().contains("Starting RooDB"),
+        "standard output got the log too"
+    );
+}

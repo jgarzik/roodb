@@ -34,6 +34,7 @@ async-trait = "0.1"
 # Logging/tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 
 # TLS (required - no plaintext networking)
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

@@ -10,6 +10,7 @@ pub mod config;
 pub mod executor;
 pub mod init;
 pub mod io;
+pub mod logging;
 pub mod planner;
 pub mod protocol;
 pub mod raft;

@@ -45,6 +45,9 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
 | `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
+| `--log-file` | `ROODB_LOG_FILE` | (standard output) | Log to this file, rotated daily (see Logging) |
+| `--log-keep-days` | `ROODB_LOG_KEEP_DAYS` | 14 | How many daily log files to keep |
+| `--log-level` | `RUST_LOG` | error | What to log: `error`, `warn`, `info`, `debug`, `trace`, or per-module directives such as `roodb=debug,info` |
 
 ### Config File
 
@@ -65,6 +68,12 @@ durability = "fsync"
 - Relative paths in the file are relative to the file's directory, so a server started from any working directory finds them. Relative paths in flags and environment variables are relative to the working directory, as always.
 - An unknown key, or a value of the wrong type, is an error: the program exits with its configuration-error code (`roodb` 2, `roodb_init` 4) and names the key.
 - Without `--config` nothing changes: flags, environment and defaults decide.
+
+### Logging
+
+By default the server logs errors to standard output. `--log-level` (or `RUST_LOG`, or `log_level` in the config file) chooses what is logged; `info` reports start-up, each lifecycle state and shutdown.
+
+With `--log-file` the log goes to that file instead, rotated at midnight UTC: `--log-file /var/log/roodb/roodb.log` writes `/var/log/roodb/roodb.2026-11-30.log`, then the next day's file, and deletes the oldest beyond `--log-keep-days`. The directory is created if missing. A panic is logged to the file as well as to standard error. A log file that cannot be opened, or a level that cannot be parsed, stops the server with the configuration-error exit code (2).
 
 ### TLS Requirements
 

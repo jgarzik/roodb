@@ -44,6 +44,7 @@ src/
 ├── executor/      # Volcano-style query executor
 ├── init/          # Initialisation logic used by roodb_init
 ├── io/            # Direct file I/O: io_uring and posix backends, AlignedBuffer
+├── logging.rs     # The log: standard output, or a file rotated daily
 ├── planner/       # Logical plan, optimizer, physical plan, EXPLAIN
 ├── protocol/      # Wire protocols: roodb/ (MySQL-compatible) and tds/ (SQL Server)
 ├── raft/          # Raft consensus (OpenRaft), on-disk log, apply to storage
@@ -176,8 +177,8 @@ ROODB_IO_BACKEND=posix cargo test --release
 
 ## Debugging
 
-- Logging uses `tracing`; the server reads the filter from `RUST_LOG`, for
-  example `RUST_LOG=roodb=debug`.
+- Logging uses `tracing`; the server reads the filter from `--log-level` or
+  `RUST_LOG`, for example `RUST_LOG=roodb=debug` (`src/logging.rs`).
 - `scripts/perf-profile.sh` runs the integration tests under `samply` and
   writes a profile to `profiles/`; `scripts/analyze-profile.sh` extracts the
   hot spots from one (`scripts/analyze-profile.sh [profile.json.gz]`).

@@ -3,9 +3,8 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
-
-use roodb::config::ServerArgs;
+use roodb::config::{ServerArgs, Settings};
+use roodb::logging;
 use roodb::server::startup::{self, Lifecycle, RunErrorKind};
 
 #[derive(Parser)]
@@ -21,18 +20,18 @@ async fn main() -> ExitCode {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
-    let settings = match Cli::parse().server.resolve() {
+    let Settings { server, log } = match Cli::parse().server.resolve() {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("ERROR: {e}");
             return ExitCode::from(RunErrorKind::Config.exit_code());
         }
     };
-    let result = startup::run(settings, shutdown_signal(), |state| {
+    if let Err(e) = logging::init(&log) {
+        eprintln!("ERROR: {e}");
+        return ExitCode::from(RunErrorKind::Config.exit_code());
+    }
+    let result = startup::run(server, shutdown_signal(), |state| {
         tracing::info!(?state, "Server lifecycle");
         if state == Lifecycle::Stopping {
             // Flushing can take a while. A second request means "now":

@@ -19,6 +19,7 @@ use clap::Args;
 use serde::{Deserialize, Deserializer};
 
 use crate::io::IoBackend;
+use crate::logging::LogSettings;
 use crate::raft::Durability;
 use crate::server::startup::ServerSettings;
 
@@ -92,6 +93,24 @@ pub struct ServerArgs {
     /// connection is served on one of them. [default: 0]
     #[arg(long, env = "ROODB_CONNECTION_THREADS")]
     pub connection_threads: Option<usize>,
+    /// Log to this file, rotated daily (the date goes between its name and
+    /// extension), instead of standard output
+    #[arg(long, env = "ROODB_LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+    /// How many daily log files to keep [default: 14]
+    #[arg(long, env = "ROODB_LOG_KEEP_DAYS")]
+    pub log_keep_days: Option<usize>,
+    /// What to log: a level (error, warn, info, debug, trace) or per-module
+    /// directives such as roodb=debug,info [default: error]
+    #[arg(long, env = "RUST_LOG")]
+    pub log_level: Option<String>,
+}
+
+/// Everything the server program resolves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub server: ServerSettings,
+    pub log: LogSettings,
 }
 
 /// The config file. Every key is optional.
@@ -115,6 +134,9 @@ pub struct ConfigFile {
     pub log_budget_mb: Option<u64>,
     pub log_segment_mb: Option<u64>,
     pub connection_threads: Option<usize>,
+    pub log_file: Option<PathBuf>,
+    pub log_keep_days: Option<usize>,
+    pub log_level: Option<String>,
 }
 
 /// Deserialize a value through its `FromStr`, as its flag is parsed.
@@ -169,6 +191,7 @@ impl ConfigFile {
             &mut self.cert_path,
             &mut self.key_path,
             &mut self.raft_ca_cert_path,
+            &mut self.log_file,
         ]
         .into_iter()
         .flatten()
@@ -234,14 +257,22 @@ impl CommonSettings {
 impl ServerArgs {
     /// The server's settings: each from its flag, else its environment
     /// variable, else the config file, else the default.
-    pub fn resolve(self) -> Result<ServerSettings, ConfigError> {
+    pub fn resolve(self) -> Result<Settings, ConfigError> {
         let file = ConfigFile::for_args(&self.common)?;
         Ok(self.resolve_with(&file))
     }
 
-    fn resolve_with(self, file: &ConfigFile) -> ServerSettings {
+    fn resolve_with(self, file: &ConfigFile) -> Settings {
+        let log = LogSettings {
+            file: self.log_file.or_else(|| file.log_file.clone()),
+            keep_days: self.log_keep_days.or(file.log_keep_days).unwrap_or(14),
+            level: self
+                .log_level
+                .or_else(|| file.log_level.clone())
+                .unwrap_or_else(|| "error".to_string()),
+        };
         let common = CommonSettings::resolve(self.common, file);
-        ServerSettings {
+        let server = ServerSettings {
             bind: self
                 .bind
                 .or(file.bind)
@@ -266,7 +297,8 @@ impl ServerArgs {
                 .connection_threads
                 .or(file.connection_threads)
                 .unwrap_or(0),
-        }
+        };
+        Settings { server, log }
     }
 }
 
@@ -276,7 +308,12 @@ mod tests {
 
     #[test]
     fn defaults_are_unchanged_without_a_file() {
-        let settings = ServerArgs::default().resolve().unwrap();
+        let Settings {
+            server: settings,
+            log,
+        } = ServerArgs::default().resolve().unwrap();
+        assert_eq!(log.file, None);
+        assert_eq!(log.level, "error");
         assert_eq!(settings.bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(settings.port, 3307);
         assert_eq!(settings.data_dir, PathBuf::from("./data"));
@@ -296,7 +333,7 @@ mod tests {
             port: Some(5000),
             ..Default::default()
         };
-        let settings = args.resolve_with(&file);
+        let settings = args.resolve_with(&file).server;
         assert_eq!(settings.port, 5000);
         assert_eq!(settings.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(settings.durability, Durability::Fsync);
@@ -322,7 +359,8 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "data_dir = \"data\"\ncert_path = \"certs/server.crt\"\nkey_path = {:?}\n",
+                "data_dir = \"data\"\ncert_path = \"certs/server.crt\"\nkey_path = {:?}\n\
+                 log_file = \"logs/roodb.log\"\nlog_level = \"info\"\n",
                 absolute.to_str().unwrap()
             ),
         )
@@ -334,6 +372,11 @@ mod tests {
             Some(dir.path().join("certs").join("server.crt"))
         );
         assert_eq!(file.key_path, Some(absolute));
+        assert_eq!(
+            file.log_file,
+            Some(dir.path().join("logs").join("roodb.log"))
+        );
+        assert_eq!(file.log_level.as_deref(), Some("info"));
     }
 
     #[test]

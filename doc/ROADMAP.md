@@ -60,8 +60,6 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-3. Log file: `--log-file`, rotated daily, a bounded number kept; without
-   it, the console as today.
 4. `roodb_init --generate-tls`: a CA, a server certificate (localhost,
    127.0.0.1, ::1 and any `--tls-san`) and its key, at the configured
    paths, never over existing files.
