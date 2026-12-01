@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::catalog::TableName;
-use crate::planner::key_span::KeySchema;
+use crate::planner::key_span::{KeyColumnSpec, KeySchema};
 use crate::server::session::UserVariables;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
@@ -32,11 +32,18 @@ use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 /// round-trip so memory stays strictly bounded and cooperative yields fire.
 const SECONDARY_FETCH_BATCH: usize = 512;
 
-/// Batched secondary-index-to-clustered-row reader.
+/// Batched secondary-index-to-clustered-row reader (with optional covering
+/// index-only fast path and automatic row fallback).
 pub struct SecondaryIndexScanner {
     table: TableName,
     layout: TableLayout,
     key_schema: KeySchema,
+    /// Primary key column specs (used to decode PK columns from the clustered
+    /// key suffix during covering index-only scans; empty for keyless tables).
+    pk_parts: Vec<KeyColumnSpec>,
+    /// True when all required and residual-filter columns can be decoded
+    /// directly from the secondary index key (index parts + PK suffix).
+    covering: bool,
     remaining_filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
@@ -58,6 +65,8 @@ impl SecondaryIndexScanner {
         table: TableName,
         layout: TableLayout,
         key_schema: KeySchema,
+        pk_parts: Vec<KeyColumnSpec>,
+        covering: bool,
         remaining_filter: Option<Arc<ExecExpr>>,
         params: Arc<[Datum]>,
         mvcc: Arc<MvccStorage>,
@@ -91,6 +100,8 @@ impl SecondaryIndexScanner {
             table,
             layout,
             key_schema,
+            pk_parts,
+            covering,
             remaining_filter,
             params,
             mvcc,
@@ -104,6 +115,51 @@ impl SecondaryIndexScanner {
             prefix_buf: Vec::with_capacity(64),
             stream_done: false,
         })
+    }
+
+    /// Decode a covering row directly from a secondary index key
+    /// `[b't'][tid][idx_id][index_parts...][clustered_suffix]`.
+    /// Returns `Some((row, row_key))` on success, or `None` if any part cannot
+    /// be decoded losslessly (triggering automatic clustered-row fallback).
+    fn decode_covering_row(&self, idx_key: &[u8]) -> Option<(Row, Vec<u8>)> {
+        if idx_key.len() < INDEX_KEY_PREFIX_LEN {
+            return None;
+        }
+        let mut values = vec![Datum::Null; self.layout.shape.len()];
+        let mut pos = INDEX_KEY_PREFIX_LEN;
+        for part in &self.key_schema.parts {
+            if !part.is_prefix_truncated()
+                && part.collation.name() == "utf8mb4_bin"
+                && key::is_decodable(&part.data_type)
+            {
+                let (datum, consumed) =
+                    key::decode_part(&idx_key[pos..], &part.data_type, part.descending)?;
+                if part.col_index < values.len() {
+                    values[part.col_index] = datum;
+                }
+                pos += consumed;
+            } else {
+                let (consumed, _) =
+                    key::skip_part(&idx_key[pos..], &part.data_type, part.descending)?;
+                pos += consumed;
+            }
+        }
+        let suffix = &idx_key[pos..];
+        let row_key = row_key_from_suffix(self.layout.id, suffix);
+        if !self.pk_parts.is_empty() {
+            let mut spos = 0;
+            for pk in &self.pk_parts {
+                let (datum, consumed) = key::decode_part(&suffix[spos..], &pk.data_type, false)?;
+                if pk.col_index < values.len() {
+                    values[pk.col_index] = datum;
+                }
+                spos += consumed;
+            }
+            if spos != suffix.len() {
+                return None;
+            }
+        }
+        Some((Row::new(values), row_key))
     }
 
     /// Split a secondary index key `[b't'][tid][idx_id][parts...][clustered_suffix]`
@@ -153,6 +209,97 @@ impl SecondaryIndexScanner {
         }
 
         let take_n = self.pending_entries.len().min(SECONDARY_FETCH_BATCH);
+        let strict = if self.remaining_filter.is_some() {
+            StrictFlags::from_vars(&self.user_variables)
+        } else {
+            StrictFlags::default()
+        };
+
+        // Covering index-only fast path: disabled for locking reads (which must
+        // lock clustered rows too), and falls back per-entry if the row has an
+        // uncommitted write in this transaction's buffer or cannot be decoded
+        // losslessly from the index key.
+        let can_cover = self.covering
+            && !self
+                .txn_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.read_locks(&self.table));
+
+        if can_cover {
+            enum CoverItem {
+                Decoded(Row),
+                Fallback(Vec<u8>, usize, Vec<u8>),
+            }
+            let mut items: Vec<CoverItem> = Vec::with_capacity(take_n);
+            let mut fallback_keys: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..take_n {
+                let idx_key = self.pending_entries.pop_front().unwrap();
+                if let Some((row, row_key)) = self.decode_covering_row(&idx_key) {
+                    let buffered_row = self
+                        .txn_context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.get_buffered(&row_key).is_some());
+                    if !buffered_row {
+                        items.push(CoverItem::Decoded(row));
+                        continue;
+                    }
+                }
+                if let Some((prefix_len, suffix)) = self.split_key(&idx_key) {
+                    let row_key = row_key_from_suffix(self.layout.id, suffix);
+                    fallback_keys.push(row_key.clone());
+                    items.push(CoverItem::Fallback(idx_key, prefix_len, row_key));
+                }
+            }
+
+            let mut row_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+            if !fallback_keys.is_empty() {
+                if let Some(ref ctx) = self.txn_context {
+                    for (k, v) in ctx.multi_get_visible(&self.mvcc, &fallback_keys).await? {
+                        row_map.insert(k, v);
+                    }
+                } else {
+                    fallback_keys.sort();
+                    fallback_keys.dedup();
+                    let fetched = self.mvcc.inner().multi_get(&fallback_keys).await?;
+                    for (k, v_opt) in fallback_keys.into_iter().zip(fetched) {
+                        if let Some(v) = v_opt {
+                            row_map.insert(k, v);
+                        }
+                    }
+                }
+            }
+
+            for item in items {
+                match item {
+                    CoverItem::Decoded(row) => {
+                        if let Some(ref filter) = self.remaining_filter {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        self.ready_rows.push_back(row);
+                    }
+                    CoverItem::Fallback(idx_key, prefix_len, row_key) => {
+                        let Some(raw) = row_map.get(&row_key) else {
+                            continue;
+                        };
+                        if let Some(row) =
+                            self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)?
+                        {
+                            self.ready_rows.push_back(row);
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
         let mut batch_entries: Vec<(Vec<u8>, usize, Vec<u8>)> = Vec::with_capacity(take_n);
         let mut unique_keys: Vec<Vec<u8>> = Vec::with_capacity(take_n);
 
@@ -201,71 +348,75 @@ impl SecondaryIndexScanner {
             }
         }
 
-        let strict = if self.remaining_filter.is_some() {
-            StrictFlags::from_vars(&self.user_variables)
-        } else {
-            StrictFlags::default()
-        };
-
         for (idx_key, prefix_len, row_key) in batch_entries {
             let Some(raw) = row_map.get(&row_key) else {
                 continue;
             };
-
-            let row = match self.decoder.mode() {
-                DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
-                    decode_into(
-                        &self.layout.shape,
-                        raw,
-                        filter_proj,
-                        self.scratch.values_mut(),
-                    )?;
-                    // Re-check index prefix against decoded row columns.
-                    // Clone scratch values reference via borrow split:
-                    self.prefix_buf.clear();
-                    let header = index_key_prefix(self.layout.id, self.key_schema.index_id);
-                    self.prefix_buf.extend_from_slice(&header);
-                    for spec in &self.key_schema.parts {
-                        let datum = self.scratch.get(spec.col_index).unwrap_or(&Datum::Null);
-                        key::encode_part(&mut self.prefix_buf, datum, &spec.to_key_part());
-                    }
-                    if self.prefix_buf.as_slice() != &idx_key[..prefix_len] {
-                        continue;
-                    }
-                    if let Some(ref filter) = self.remaining_filter {
-                        let ctx = EvalCtx::with_strict(
-                            &self.scratch,
-                            &self.params,
-                            &self.user_variables,
-                            strict,
-                        );
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
-                            continue;
-                        }
-                    }
-                    self.decoder
-                        .materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
-                }
-                _ => {
-                    let row = self.decoder.decode_direct(&self.layout.shape, raw, &[])?;
-                    if !self.prefix_matches(&row, &idx_key, prefix_len) {
-                        continue;
-                    }
-                    if let Some(ref filter) = self.remaining_filter {
-                        let ctx =
-                            EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
-                            continue;
-                        }
-                    }
-                    row
-                }
-            };
-
-            self.ready_rows.push_back(row);
+            if let Some(row) =
+                self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)?
+            {
+                self.ready_rows.push_back(row);
+            }
         }
 
         Ok(true)
+    }
+
+    fn decode_and_verify_clustered(
+        &mut self,
+        raw: &[u8],
+        idx_key: &[u8],
+        prefix_len: usize,
+        strict: StrictFlags,
+    ) -> ExecutorResult<Option<Row>> {
+        let row = match self.decoder.mode() {
+            DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
+                decode_into(
+                    &self.layout.shape,
+                    raw,
+                    filter_proj,
+                    self.scratch.values_mut(),
+                )?;
+                self.prefix_buf.clear();
+                let header = index_key_prefix(self.layout.id, self.key_schema.index_id);
+                self.prefix_buf.extend_from_slice(&header);
+                for spec in &self.key_schema.parts {
+                    let datum = self.scratch.get(spec.col_index).unwrap_or(&Datum::Null);
+                    key::encode_part(&mut self.prefix_buf, datum, &spec.to_key_part());
+                }
+                if self.prefix_buf.as_slice() != &idx_key[..prefix_len] {
+                    return Ok(None);
+                }
+                if let Some(ref filter) = self.remaining_filter {
+                    let ctx = EvalCtx::with_strict(
+                        &self.scratch,
+                        &self.params,
+                        &self.user_variables,
+                        strict,
+                    );
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                }
+                self.decoder
+                    .materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
+            }
+            _ => {
+                let row = self.decoder.decode_direct(&self.layout.shape, raw, &[])?;
+                if !self.prefix_matches(&row, idx_key, prefix_len) {
+                    return Ok(None);
+                }
+                if let Some(ref filter) = self.remaining_filter {
+                    let ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                }
+                row
+            }
+        };
+        Ok(Some(row))
     }
 
     /// Emit up to `DEFAULT_BATCH_SIZE` visible, verified rows in index order.

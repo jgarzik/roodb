@@ -31,6 +31,8 @@ pub struct MultiRange {
     layout: TableLayout,
     range_source: CompiledRangeSource,
     key_schema: KeySchema,
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    covering: bool,
     remaining_filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
@@ -64,6 +66,8 @@ impl MultiRange {
             layout,
             range_source,
             key_schema,
+            pk_parts: Vec::new(),
+            covering: false,
             remaining_filter,
             params,
             mvcc,
@@ -77,6 +81,18 @@ impl MultiRange {
             decoder: None,
             scratch: Row::empty(),
         }
+    }
+
+    /// Configure covering index-only decoding metadata for secondary index scans.
+    #[must_use]
+    pub fn with_covering(
+        mut self,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
+        self.pk_parts = pk_parts;
+        self.covering = covering;
+        self
     }
 }
 
@@ -117,6 +133,8 @@ impl Executor for MultiRange {
                 self.table.clone(),
                 self.layout.clone(),
                 self.key_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
                 self.remaining_filter.clone(),
                 Arc::clone(&self.params),
                 Arc::clone(&self.mvcc),

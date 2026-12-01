@@ -181,6 +181,16 @@ pub struct PreparedInSet {
     /// Lazy float projection of `exact` — populated ONLY if a runtime
     /// `Datum::Float` probes an exact non-float `IN` set.
     lazy_float_view: OnceLock<InLookup>,
+    /// String items from the list, kept only when strings are present so a
+    /// numeric probe (`WHERE int_col IN ('1', '2')`) can match lazily via
+    /// MySQL string-to-number coercion.
+    string_items: Vec<String>,
+    /// Lazy numeric projection of `string_items`, built only if a numeric
+    /// value probes a list containing strings.
+    lazy_string_num_view: OnceLock<InLookup>,
+    /// True when the list contained any numeric/bool item (so a string probe
+    /// can match via MySQL string-to-number coercion).
+    has_numerics: bool,
     /// Whether any item in the `IN` list was `NULL`.
     has_null: bool,
     /// When true, `exact` already holds `KeyDomain::Float` keys (LHS is `Float`/`Double`
@@ -219,6 +229,9 @@ impl PreparedInSet {
                 exact: InLookup::from_keys_with_limits(fkeys, max_hash_entries, max_hash_bytes),
                 floats: None,
                 lazy_float_view: OnceLock::new(),
+                string_items: Vec::new(),
+                lazy_string_num_view: OnceLock::new(),
+                has_numerics: true,
                 has_null,
                 float_only: true,
             };
@@ -226,13 +239,28 @@ impl PreparedInSet {
 
         let mut exact_keys = Vec::with_capacity(datums.len());
         let mut float_keys = Vec::new();
+        let mut string_items = Vec::new();
+        let mut has_numerics = false;
         for d in datums {
             match d {
                 Datum::Null => has_null = true,
                 Datum::Float(_) => {
+                    has_numerics = true;
                     if let Some(k) = float_domain_key(d) {
                         float_keys.push(k);
                     }
+                }
+                Datum::Int(_)
+                | Datum::UnsignedInt(_)
+                | Datum::Bit { .. }
+                | Datum::Decimal { .. }
+                | Datum::Bool(_) => {
+                    has_numerics = true;
+                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
+                }
+                Datum::String(s) => {
+                    string_items.push(s.clone());
+                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
                 }
                 _ => exact_keys.push(CanonicalKey::from_datum(d, &Binary)),
             }
@@ -251,6 +279,9 @@ impl PreparedInSet {
             exact,
             floats,
             lazy_float_view: OnceLock::new(),
+            string_items,
+            lazy_string_num_view: OnceLock::new(),
+            has_numerics,
             has_null,
             float_only: false,
         }
@@ -281,7 +312,14 @@ impl PreparedInSet {
 
     fn contains_non_null(&self, val: &Datum) -> bool {
         if self.float_only {
-            return float_domain_key(val).is_some_and(|k| self.exact.contains(&k));
+            if let Some(k) = float_domain_key(val) {
+                return self.exact.contains(&k);
+            }
+            if let Datum::String(s) = val {
+                let num = super::key::string_as_sql_datum(s);
+                return float_domain_key(&num).is_some_and(|k| self.exact.contains(&k));
+            }
+            return false;
         }
         if matches!(val, Datum::Float(_)) {
             let Some(fk) = float_domain_key(val) else {
@@ -294,6 +332,19 @@ impl PreparedInSet {
                 let view = self
                     .lazy_float_view
                     .get_or_init(|| self.exact.to_float_lookup());
+                if view.contains(&fk) {
+                    return true;
+                }
+            }
+            if !self.string_items.is_empty() {
+                let view = self.lazy_string_num_view.get_or_init(|| {
+                    let keys: Vec<CanonicalKey> = self
+                        .string_items
+                        .iter()
+                        .filter_map(|s| float_domain_key(&super::key::string_as_sql_datum(s)))
+                        .collect();
+                    InLookup::from_keys(keys)
+                });
                 return view.contains(&fk);
             }
             return false;
@@ -304,8 +355,53 @@ impl PreparedInSet {
         }
         if let Some(ref fl) = self.floats {
             if let Some(fk) = float_domain_key(val) {
-                return fl.contains(&fk);
+                if fl.contains(&fk) {
+                    return true;
+                }
             }
+        }
+        // Cross-type MySQL string <-> number matching.
+        match val {
+            Datum::Int(_)
+            | Datum::UnsignedInt(_)
+            | Datum::Bit { .. }
+            | Datum::Decimal { .. }
+            | Datum::Bool(_)
+                if !self.string_items.is_empty() =>
+            {
+                let view = self.lazy_string_num_view.get_or_init(|| {
+                    let keys: Vec<CanonicalKey> = self
+                        .string_items
+                        .iter()
+                        .map(|s| {
+                            CanonicalKey::from_datum(&super::key::string_as_sql_datum(s), &Binary)
+                        })
+                        .collect();
+                    InLookup::from_keys(keys)
+                });
+                let probe = match val {
+                    Datum::Bool(b) => CanonicalKey::from_datum(&Datum::Int(i64::from(*b)), &Binary),
+                    _ => key,
+                };
+                if view.contains(&probe) {
+                    return true;
+                }
+            }
+            Datum::String(s) if self.has_numerics => {
+                let num = super::key::string_as_sql_datum(s);
+                let num_key = CanonicalKey::from_datum(&num, &Binary);
+                if self.exact.contains(&num_key) {
+                    return true;
+                }
+                if let Some(ref fl) = self.floats {
+                    if let Some(fk) = float_domain_key(&num) {
+                        if fl.contains(&fk) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         false
     }

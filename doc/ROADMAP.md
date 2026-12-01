@@ -249,8 +249,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Wrong results**
 - `JOIN ... USING` and `NATURAL JOIN` return a cross join.
 - `UNION DISTINCT` drops its right-hand side.
-- `WHERE int_col = '1'` matches nothing where the column is not the
-  primary key.
 - A decimal inserted into an integer column is stored as 0.
 - No range or length checks on any type, strict mode or not.
 - Any statement containing `@@` is answered as a system-variable query.

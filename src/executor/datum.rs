@@ -872,6 +872,29 @@ impl Datum {
                 return a.total_cmp(&b);
             }
         }
+        // MySQL implicit string-to-number comparison when one operand is numeric
+        // (or boolean) and the other is a string, matching `key::for_lookup`.
+        match (self, other) {
+            (
+                Datum::Int(_)
+                | Datum::UnsignedInt(_)
+                | Datum::Bit { .. }
+                | Datum::Float(_)
+                | Datum::Decimal { .. }
+                | Datum::Bool(_),
+                Datum::String(text),
+            ) => return super::key::compare_numeric_and_string(self, text),
+            (
+                Datum::String(text),
+                Datum::Int(_)
+                | Datum::UnsignedInt(_)
+                | Datum::Bit { .. }
+                | Datum::Float(_)
+                | Datum::Decimal { .. }
+                | Datum::Bool(_),
+            ) => return super::key::compare_numeric_and_string(other, text).reverse(),
+            _ => {}
+        }
         self.cmp(other)
     }
 

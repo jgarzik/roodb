@@ -791,9 +791,10 @@ fn collect_equi_keys(
     }
 }
 
-/// Rule-based ranking key for candidate index access paths (lower is better).
+/// Rule-based ranking key for candidate index access paths (lower is better):
+/// `(tier, selectivity_key, bias, residual_len, non_covering, index_id)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CandidateRank(u8, usize, u8, usize, IndexId);
+struct CandidateRank(u8, usize, u8, usize, u8, IndexId);
 
 /// Physical planner - converts logical plans to physical plans
 pub struct PhysicalPlanner;
@@ -943,8 +944,9 @@ impl PhysicalPlanner {
     /// - 3: Multi-point lookup on a `UNIQUE` secondary index
     /// - 4: Non-unique equality prefix (`ref`, including `IS NULL`), more bound cols first
     /// - 5: Range scan, more prefix-eq cols first, bounded both ends over half-open
-    fn rank_candidate(schema: &KeySchema, ext: &AccessExtraction) -> CandidateRank {
+    fn rank_candidate(schema: &KeySchema, ext: &AccessExtraction, covering: bool) -> CandidateRank {
         let primary_bias: u8 = u8::from(!schema.is_primary());
+        let non_covering: u8 = u8::from(!covering);
         let residual_len = ext.residual.len();
 
         match &ext.source {
@@ -958,6 +960,7 @@ impl PhysicalPlanner {
                                 1,
                                 0,
                                 residual_len,
+                                non_covering,
                                 schema.index_id,
                             );
                         }
@@ -966,6 +969,7 @@ impl PhysicalPlanner {
                             points.len(),
                             0,
                             residual_len,
+                            non_covering,
                             schema.index_id,
                         );
                     }
@@ -986,6 +990,7 @@ impl PhysicalPlanner {
                         usize::MAX - min_prefix,
                         primary_bias,
                         residual_len,
+                        non_covering,
                         schema.index_id,
                     );
                 }
@@ -1007,12 +1012,20 @@ impl PhysicalPlanner {
                     usize::MAX - min_prefix,
                     bound_rank * 2 + primary_bias,
                     residual_len,
+                    non_covering,
                     schema.index_id,
                 )
             }
             RangeSource::Dynamic(dyn_expr) => {
                 if dyn_expr.as_single_point(schema).is_some() {
-                    return CandidateRank(primary_bias, 1, 0, residual_len, schema.index_id);
+                    return CandidateRank(
+                        primary_bias,
+                        1,
+                        0,
+                        residual_len,
+                        non_covering,
+                        schema.index_id,
+                    );
                 }
                 if let Some(pts) = dyn_expr.as_multi_points(schema) {
                     if schema.unique {
@@ -1021,6 +1034,7 @@ impl PhysicalPlanner {
                             pts.len(),
                             0,
                             residual_len,
+                            non_covering,
                             schema.index_id,
                         );
                     }
@@ -1029,25 +1043,88 @@ impl PhysicalPlanner {
                         usize::MAX - schema.len(),
                         primary_bias,
                         residual_len,
+                        non_covering,
                         schema.index_id,
                     );
                 }
-                CandidateRank(5, usize::MAX, primary_bias, residual_len, schema.index_id)
+                CandidateRank(
+                    5,
+                    usize::MAX,
+                    primary_bias,
+                    residual_len,
+                    non_covering,
+                    schema.index_id,
+                )
             }
         }
     }
 
+    /// Return `true` if a secondary index scan over `schema` can satisfy all
+    /// `required_cols` and `residual` filter columns directly from the index
+    /// key (non-prefixed binary-collation index parts + primary key suffix)
+    /// without fetching clustered rows.
+    fn is_index_covering(
+        table_name: &TableName,
+        schema: &KeySchema,
+        residual: &[ResolvedExpr],
+        required_cols: Option<&[usize]>,
+        catalog: SchemaView<'_>,
+    ) -> bool {
+        if schema.is_primary() {
+            return false;
+        }
+        let Some(table_def) = catalog.get_table(table_name) else {
+            return false;
+        };
+        let mut needed = std::collections::BTreeSet::new();
+        match required_cols {
+            Some(cols) => {
+                for &c in cols {
+                    needed.insert(c);
+                }
+            }
+            None => {
+                for c in 0..table_def.columns.len() {
+                    needed.insert(c);
+                }
+            }
+        }
+        for expr in residual {
+            crate::executor::exec_expr::collect_resolved_expr_columns(expr, &mut needed);
+        }
+
+        let mut covered = std::collections::BTreeSet::new();
+        for part in &schema.parts {
+            if !part.is_prefix_truncated()
+                && part.collation.name() == "utf8mb4_bin"
+                && crate::executor::key::is_decodable(&part.data_type)
+            {
+                covered.insert(part.col_index);
+            }
+        }
+        if let Some(pk_cols) = table_def.primary_key() {
+            for pk_name in &pk_cols {
+                if let Some(idx) = table_def.get_column_index(pk_name) {
+                    if crate::executor::key::is_decodable(&table_def.columns[idx].data_type) {
+                        covered.insert(idx);
+                    }
+                }
+            }
+        }
+        needed.is_subset(&covered)
+    }
+
     /// Select the best index access path across `PRIMARY` and all `Public`
     /// visible secondary indexes using rule-based ranking.
-    /// Returns `Ok(None)` if no index narrows the scan, `Ok(Some(Empty))` on a
-    /// proven contradiction on any index, or `Ok(Some(plan))` for the winning index.
+    /// Returns `None` if no index narrows the scan, or `Some((schema, ext, covering))`.
     fn select_best_access(
         table: &TableName,
         filter: &ResolvedExpr,
+        required_cols: Option<&[usize]>,
         catalog: SchemaView<'_>,
-    ) -> Option<(KeySchema, AccessExtraction)> {
+    ) -> Option<(KeySchema, AccessExtraction, bool)> {
         let candidates = Self::candidate_key_schemas(table, catalog);
-        let mut best: Option<(CandidateRank, KeySchema, AccessExtraction)> = None;
+        let mut best: Option<(CandidateRank, KeySchema, AccessExtraction, bool)> = None;
 
         for schema in candidates {
             let ext = extract_access_path(filter, &schema);
@@ -1056,22 +1133,24 @@ impl PhysicalPlanner {
             }
             // Any proven contradiction proves the entire WHERE clause is false.
             if ext.as_static().is_some_and(|rs| rs.is_empty()) {
-                return Some((schema, ext));
+                return Some((schema, ext, false));
             }
+            let covering =
+                Self::is_index_covering(table, &schema, &ext.residual, required_cols, catalog);
             // Avoid full non-NULL scan over a non-covering secondary index.
-            if !schema.is_primary() && Self::is_not_null_only(&ext) {
+            if !schema.is_primary() && !covering && Self::is_not_null_only(&ext) {
                 continue;
             }
-            let rank = Self::rank_candidate(&schema, &ext);
+            let rank = Self::rank_candidate(&schema, &ext, covering);
             if best
                 .as_ref()
-                .is_none_or(|(best_rank, _, _)| rank < *best_rank)
+                .is_none_or(|(best_rank, _, _, _)| rank < *best_rank)
             {
-                best = Some((rank, schema, ext));
+                best = Some((rank, schema, ext, covering));
             }
         }
 
-        best.map(|(_, schema, ext)| (schema, ext))
+        best.map(|(_, schema, ext, covering)| (schema, ext, covering))
     }
 
     /// Lower a narrowed [`AccessExtraction`] over `schema` into a physical scan
@@ -1081,12 +1160,12 @@ impl PhysicalPlanner {
         columns: Vec<OutputColumn>,
         schema: KeySchema,
         ext: AccessExtraction,
+        covering: bool,
         required_cols: Option<Vec<usize>>,
     ) -> PhysicalPlan {
         let remaining_filter = Self::combine_and(ext.residual);
         let index = schema.index_id;
         let index_name = schema.index_name.clone();
-        let covering = false;
         let plain_parts = schema
             .parts
             .iter()
@@ -1393,12 +1472,15 @@ impl PhysicalPlanner {
 
                     // Unified KeySpan extraction across PRIMARY and every public
                     // visible secondary index (rule-based selection until I3).
-                    if let Some((schema, ext)) = Self::select_best_access(&table, f, catalog) {
+                    if let Some((schema, ext, covering)) =
+                        Self::select_best_access(&table, f, required_cols.as_deref(), catalog)
+                    {
                         return Ok(Self::lower_access_path(
                             table,
                             columns,
                             schema,
                             ext,
+                            covering,
                             required_cols,
                         ));
                     }

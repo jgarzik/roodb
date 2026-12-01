@@ -50,6 +50,10 @@ pub struct RangeScan {
     key_type: Option<crate::catalog::DataType>,
     /// Secondary index schema when `index != ROWS` (`None` for PRIMARY key).
     secondary_schema: Option<KeySchema>,
+    /// Primary key column specs for covering index-only decoding.
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    /// Whether this secondary scan can be served index-only.
+    covering: bool,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context
@@ -142,6 +146,8 @@ impl RangeScan {
             params,
             key_type: bounds.key_type,
             secondary_schema: None,
+            pk_parts: Vec::new(),
+            covering: false,
             mvcc,
             txn_context,
             stream: None,
@@ -157,8 +163,15 @@ impl RangeScan {
 
     /// Execute this range scan against a secondary index instead of `PRIMARY`.
     #[must_use]
-    pub fn with_secondary_schema(mut self, schema: Option<KeySchema>) -> Self {
+    pub fn with_secondary_schema(
+        mut self,
+        schema: Option<KeySchema>,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
         self.secondary_schema = schema;
+        self.pk_parts = pk_parts;
+        self.covering = covering;
         self
     }
 
@@ -294,6 +307,8 @@ impl Executor for RangeScan {
                 self.table.clone(),
                 self.layout.clone(),
                 sec_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
                 self.remaining_filter.clone(),
                 Arc::clone(&self.params),
                 Arc::clone(&self.mvcc),

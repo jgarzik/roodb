@@ -44,6 +44,10 @@ pub struct MultiGet {
     key_types: Vec<DataType>,
     /// Secondary index schema when `index != ROWS` (`None` for PRIMARY key).
     secondary_schema: Option<KeySchema>,
+    /// Primary key column specs for covering index-only decoding.
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    /// Whether this secondary lookup can be served index-only.
+    covering: bool,
     /// Optional residual filter expression.
     remaining_filter: Option<Arc<ExecExpr>>,
     /// Bound prepared-statement parameters.
@@ -89,6 +93,8 @@ impl MultiGet {
             key_exprs,
             key_types,
             secondary_schema: None,
+            pk_parts: Vec::new(),
+            covering: false,
             remaining_filter,
             params,
             mvcc,
@@ -107,8 +113,15 @@ impl MultiGet {
 
     /// Execute this multi-point lookup against a unique secondary index instead of `PRIMARY`.
     #[must_use]
-    pub fn with_secondary_schema(mut self, schema: Option<KeySchema>) -> Self {
+    pub fn with_secondary_schema(
+        mut self,
+        schema: Option<KeySchema>,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
         self.secondary_schema = schema;
+        self.pk_parts = pk_parts;
+        self.covering = covering;
         self
     }
 }
@@ -183,6 +196,8 @@ impl Executor for MultiGet {
                 self.table.clone(),
                 self.layout.clone(),
                 sec_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
                 self.remaining_filter.clone(),
                 Arc::clone(&self.params),
                 Arc::clone(&self.mvcc),

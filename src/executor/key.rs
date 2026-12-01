@@ -213,6 +213,196 @@ fn encode_decimal(key: &mut Vec<u8>, value: i128, scale: u8) {
     }
 }
 
+/// Reverse of [`float_bits`]: reconstruct the `f64` encoded by `float_bits`.
+fn unfloat_bits(bits: u64) -> f64 {
+    if bits == 0 {
+        return f64::NAN;
+    }
+    if bits >> 63 == 1 {
+        f64::from_bits(bits & !(1 << 63))
+    } else {
+        f64::from_bits(!bits)
+    }
+}
+
+/// Whether values of `data_type` can be losslessly decoded back from an index
+/// key part (for covering index-only scans).
+pub fn is_decodable(data_type: &DataType) -> bool {
+    !matches!(data_type, DataType::Json)
+}
+
+/// Decode one key part encoded with [`encode_part`], returning `(datum, bytes_consumed)`.
+/// Reverses `DESC` byte inversion when `descending` is `true`. Returns `None` if
+/// `bytes` is truncated/malformed or the type cannot be decoded losslessly.
+pub fn decode_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option<(Datum, usize)> {
+    let norm = |b: u8| if descending { !b } else { b };
+    let presence = norm(*bytes.first()?);
+    if presence == ABSENT {
+        return Some((Datum::Null, 1));
+    }
+    if presence != PRESENT {
+        return None;
+    }
+    let read_u64 = || -> Option<u64> {
+        if bytes.len() < 9 {
+            return None;
+        }
+        let mut arr = [0u8; 8];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = norm(bytes[1 + i]);
+        }
+        Some(u64::from_be_bytes(arr))
+    };
+    match data_type {
+        DataType::Boolean => Some((Datum::Bool(norm(*bytes.get(1)?) != 0), 2)),
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
+            let v = (read_u64()? ^ (1 << 63)) as i64;
+            Some((Datum::Int(v), 9))
+        }
+        DataType::BigIntUnsigned => Some((Datum::UnsignedInt(read_u64()?), 9)),
+        DataType::Timestamp => {
+            let v = (read_u64()? ^ (1 << 63)) as i64;
+            Some((Datum::Timestamp(v), 9))
+        }
+        DataType::Bit(width) => Some((
+            Datum::Bit {
+                value: read_u64()?,
+                width: *width,
+            },
+            9,
+        )),
+        DataType::Float | DataType::Double => Some((Datum::Float(unfloat_bits(read_u64()?)), 9)),
+        DataType::Decimal { scale, .. } => {
+            let sign = norm(*bytes.get(1)?);
+            match sign {
+                0x01 => Some((
+                    Datum::Decimal {
+                        value: 0,
+                        scale: *scale,
+                    },
+                    2,
+                )),
+                0x00 | 0x02 => {
+                    if bytes.len() < 7 {
+                        return None;
+                    }
+                    let neg = sign == 0x00;
+                    let dbyte = |idx: usize| -> Option<u8> {
+                        let b = norm(*bytes.get(idx)?);
+                        Some(if neg { !b } else { b })
+                    };
+                    let exp_arr = [dbyte(2)?, dbyte(3)?, dbyte(4)?, dbyte(5)?];
+                    let before_point = (u32::from_be_bytes(exp_arr) ^ (1 << 31)) as i32;
+                    let mut digits = Vec::new();
+                    let mut i = 6;
+                    loop {
+                        let b = dbyte(i)?;
+                        i += 1;
+                        if b == 0x00 {
+                            break;
+                        }
+                        let digit = b.checked_sub(1)?;
+                        if digit > 9 {
+                            return None;
+                        }
+                        digits.push(digit);
+                    }
+                    let target_len = before_point.checked_add(i32::from(*scale))?;
+                    if target_len < digits.len() as i32 {
+                        return None;
+                    }
+                    let mut value: i128 = 0;
+                    for d in &digits {
+                        value = value.checked_mul(10)?.checked_add(i128::from(*d))?;
+                    }
+                    let trailing_zeros = (target_len as usize).saturating_sub(digits.len());
+                    for _ in 0..trailing_zeros {
+                        value = value.checked_mul(10)?;
+                    }
+                    if neg {
+                        value = value.checked_neg()?;
+                    }
+                    Some((
+                        Datum::Decimal {
+                            value,
+                            scale: *scale,
+                        },
+                        i,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        DataType::Varchar(_) | DataType::Text | DataType::Blob | DataType::Geometry => {
+            let mut out = Vec::new();
+            let mut i = 1;
+            loop {
+                let b = norm(*bytes.get(i)?);
+                i += 1;
+                if b != 0x00 {
+                    out.push(b);
+                    continue;
+                }
+                let next = norm(*bytes.get(i)?);
+                i += 1;
+                match next {
+                    0x01 => break,
+                    0xFF => out.push(0x00),
+                    _ => return None,
+                }
+            }
+            match data_type {
+                DataType::Varchar(_) | DataType::Text => {
+                    String::from_utf8(out).ok().map(|s| (Datum::String(s), i))
+                }
+                DataType::Blob => Some((Datum::Bytes(out), i)),
+                DataType::Geometry => Some((Datum::Geometry(out), i)),
+                _ => unreachable!(),
+            }
+        }
+        DataType::Json => None,
+    }
+}
+
+/// Convert a SQL string into its numeric [`Datum`] representation under MySQL
+/// implicit string-to-number comparison rules (exact `Decimal` when representable,
+/// else `Float`).
+pub(crate) fn string_as_sql_datum(text: &str) -> Datum {
+    let s_datum = Datum::String(text.to_string());
+    match exact_decimal(&s_datum) {
+        Some(Ok(dec)) => dec,
+        _ => Datum::Float(number_in(text).parse::<f64>().unwrap_or(0.0)),
+    }
+}
+
+/// Compare a numeric (or boolean) [`Datum`] against a SQL string under MySQL's
+/// implicit string-to-number comparison rules, matching [`for_lookup`].
+pub(crate) fn compare_numeric_and_string(num: &Datum, text: &str) -> Ordering {
+    if let Datum::Float(f) = num {
+        let a = if *f == 0.0 { 0.0 } else { *f };
+        let parsed = number_in(text).parse::<f64>().unwrap_or(0.0);
+        let b = if parsed == 0.0 { 0.0 } else { parsed };
+        return a.total_cmp(&b);
+    }
+    let coerced_num = match num {
+        Datum::Bool(b) => Datum::Int(i64::from(*b)),
+        other => other.clone(),
+    };
+    let s_datum = Datum::String(text.to_string());
+    match exact_decimal(&s_datum) {
+        Some(Ok(dec)) => coerced_num.cmp(&dec),
+        // String's numeric value overflows i128 on `side`, so `num` lies on the opposite side.
+        Some(Err(side)) => side.reverse(),
+        None => {
+            let a = coerced_num.numeric_as_f64().unwrap_or(0.0);
+            let parsed = number_in(text).parse::<f64>().unwrap_or(0.0);
+            let a = if a == 0.0 { 0.0 } else { a };
+            let b = if parsed == 0.0 { 0.0 } else { parsed };
+            a.total_cmp(&b)
+        }
+    }
+}
+
 /// Advance past one key part encoded with `encode_part`, returning
 /// `(bytes_consumed, is_null)`. Returns `None` if `bytes` is truncated or
 /// malformed for `(data_type, descending)`.
@@ -1283,5 +1473,97 @@ mod tests {
         assert_eq!(skip_part(&[], &DataType::Int, false), None);
         assert_eq!(skip_part(&[0x01, 0x00], &DataType::Int, false), None);
         assert_eq!(skip_part(&[0x01, b'a', b'b'], &DataType::Text, false), None);
+    }
+
+    #[test]
+    fn decode_part_roundtrips_every_decodable_type_asc_desc_and_null() {
+        let cases: Vec<(DataType, Datum)> = vec![
+            (DataType::Boolean, Datum::Bool(false)),
+            (DataType::Boolean, Datum::Bool(true)),
+            (DataType::TinyInt, Datum::Int(-128)),
+            (DataType::SmallInt, Datum::Int(32767)),
+            (DataType::Int, Datum::Int(-42)),
+            (DataType::BigInt, Datum::Int(i64::MIN)),
+            (DataType::BigInt, Datum::Int(i64::MAX)),
+            (DataType::BigIntUnsigned, Datum::UnsignedInt(0)),
+            (DataType::BigIntUnsigned, Datum::UnsignedInt(u64::MAX)),
+            (DataType::Float, Datum::Float(0.0)),
+            (DataType::Double, Datum::Float(-3.25)),
+            (DataType::Double, Datum::Float(f64::INFINITY)),
+            (DataType::Double, Datum::Float(f64::NEG_INFINITY)),
+            (DataType::Timestamp, Datum::Timestamp(-1_000_000)),
+            (DataType::Timestamp, Datum::Timestamp(1_700_000_000_000)),
+            (
+                DataType::Bit(8),
+                Datum::Bit {
+                    value: 0x5A,
+                    width: 8,
+                },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Datum::Decimal { value: 0, scale: 2 },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Datum::Decimal {
+                    value: 150,
+                    scale: 2,
+                },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 3,
+                },
+                Datum::Decimal {
+                    value: -98760,
+                    scale: 3,
+                },
+            ),
+            (DataType::Varchar(32), Datum::String(String::new())),
+            (DataType::Varchar(32), Datum::String("hello".to_string())),
+            (DataType::Text, Datum::String("a\0b\0\0c".to_string())),
+            (DataType::Blob, Datum::Bytes(vec![0x00, 0x01, 0xFF, 0x00])),
+            (DataType::Geometry, Datum::Geometry(vec![1, 0, 2, 0, 3])),
+        ];
+
+        let trailing = b"CLUSTERED_PK_SUFFIX";
+        for descending in [false, true] {
+            for (dt, datum) in &cases {
+                assert!(is_decodable(dt));
+                let kp = KeyPart {
+                    descending,
+                    prefix: None,
+                    collation: &Binary,
+                };
+                let mut buf = Vec::new();
+                encode_part(&mut buf, datum, &kp);
+                let part_len = buf.len();
+                buf.extend_from_slice(trailing);
+                let (decoded, consumed) = decode_part(&buf, dt, descending).unwrap_or_else(|| {
+                    panic!("decode failed for {dt:?} ({datum:?}) desc={descending}")
+                });
+                assert_eq!(consumed, part_len);
+                assert_eq!(&decoded, datum, "mismatch for {dt:?} desc={descending}");
+                assert_eq!(&buf[consumed..], trailing);
+
+                // NULL round-trip
+                let mut null_buf = Vec::new();
+                encode_part(&mut null_buf, &Datum::Null, &kp);
+                null_buf.extend_from_slice(trailing);
+                assert_eq!(
+                    decode_part(&null_buf, dt, descending),
+                    Some((Datum::Null, 1))
+                );
+            }
+        }
+        assert!(!is_decodable(&DataType::Json));
     }
 }

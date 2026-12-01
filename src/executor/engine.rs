@@ -673,6 +673,37 @@ impl ExecutorEngine {
             .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))
     }
 
+    /// Primary key column specs for `table` (used by covering secondary index
+    /// scans to decode PK columns from the clustered key suffix). Empty for
+    /// keyless tables.
+    fn pk_key_parts(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> Vec<crate::planner::key_span::KeyColumnSpec> {
+        let def_opt = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(table))
+            .or_else(|| self.catalog.read().get_table(table).cloned());
+        let Some(def) = def_opt else {
+            return Vec::new();
+        };
+        let Some(pk_cols) = def.primary_key() else {
+            return Vec::new();
+        };
+        pk_cols
+            .iter()
+            .filter_map(|name| {
+                let idx = def.get_column_index(name)?;
+                let col = &def.columns[idx];
+                Some(crate::planner::key_span::KeyColumnSpec::plain(
+                    idx,
+                    col.data_type.clone(),
+                ))
+            })
+            .collect()
+    }
+
     fn table_indexes(
         &self,
         table: &crate::catalog::TableName,
@@ -733,7 +764,7 @@ impl ExecutorEngine {
                 columns: _,
                 index,
                 index_name,
-                covering: _,
+                covering,
                 key_col_index,
                 key_value: _,
                 key_type,
@@ -755,6 +786,11 @@ impl ExecutorEngine {
                         true,
                     )
                 });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
                 Ok(Box::new(
                     PointGet::from_compiled(
                         table.clone(),
@@ -768,7 +804,7 @@ impl ExecutorEngine {
                         rem_filter,
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering),
                 ))
             }
 
@@ -777,7 +813,7 @@ impl ExecutorEngine {
                 columns: _,
                 index,
                 index_name,
-                covering: _,
+                covering,
                 key_col_indices,
                 keys,
                 key_types,
@@ -810,6 +846,11 @@ impl ExecutorEngine {
                         true,
                     )
                 });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
                 Ok(Box::new(
                     MultiGet::from_compiled(
                         table.clone(),
@@ -823,7 +864,7 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering),
                 ))
             }
 
@@ -832,7 +873,7 @@ impl ExecutorEngine {
                 columns: _,
                 index,
                 index_name,
-                covering: _,
+                covering,
                 key_col_index,
                 start_key,
                 end_key,
@@ -858,6 +899,11 @@ impl ExecutorEngine {
                         false,
                     )
                 });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
                 Ok(Box::new(
                     RangeScan::from_compiled(
                         table.clone(),
@@ -876,7 +922,7 @@ impl ExecutorEngine {
                         self.txn_context.clone(),
                         self.user_variables.clone(),
                     )
-                    .with_secondary_schema(sec_schema),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering),
                 ))
             }
 
@@ -884,7 +930,7 @@ impl ExecutorEngine {
                 table,
                 columns: _,
                 index: _,
-                covering: _,
+                covering,
                 range_source,
                 key_schema,
                 remaining_filter,
@@ -895,18 +941,26 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(MultiRange::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    compiled_source,
-                    key_schema.clone(),
-                    rem_filter,
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    required_cols.clone(),
-                )))
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    MultiRange::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        compiled_source,
+                        key_schema.clone(),
+                        rem_filter,
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        required_cols.clone(),
+                    )
+                    .with_covering(pk_parts, *covering),
+                ))
             }
 
             PhysicalPlan::Filter {
