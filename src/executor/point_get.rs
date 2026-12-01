@@ -262,8 +262,11 @@ impl Executor for PointGet {
                 // would be in (REPEATABLE READ), so that it stays missing.
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
-                    LockedRow::Row { data, .. } => {
+                    LockedRow::Row { data, new_lock } => {
                         self.result = self.decode_and_filter(&data)?;
+                        if self.result.is_none() && new_lock && !ctx.locks_gaps() {
+                            ctx.unlock_record(&storage_key);
+                        }
                     }
                     LockedRow::Skipped => {}
                     LockedRow::Missing { new_lock } => {

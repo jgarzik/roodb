@@ -468,6 +468,9 @@ impl Executor for Insert {
                 }
                 // Fallback: insert normally if we couldn't read existing row
             } else if is_duplicate {
+                if pk_new_lock {
+                    ctx.unlock_record(&key);
+                }
                 if self.ignore {
                     continue 'row_loop;
                 }

@@ -1437,3 +1437,113 @@ async fn dml_via_secondary_index_locks_only_index_gap_and_entries() {
     assert_eq!(rows, vec![(13, 20)]);
     assert_eq!(waiting(&mut watcher).await, 0);
 }
+
+/// `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` through a secondary index must
+/// lock only the 1 returned row so concurrent workers immediately claim the
+/// next pending rows rather than starving on over-locked batches.
+#[tokio::test]
+async fn secondary_index_skip_locked_limit_one_does_not_overlock() {
+    let (server, mut a, mut b) = start().await;
+    let mut c = connect(&server).await;
+
+    a.query_drop(
+        "CREATE TABLE jobs (
+            id INT PRIMARY KEY,
+            status VARCHAR(16),
+            KEY idx_status (status)
+        )",
+    )
+    .await
+    .unwrap();
+    a.query_drop(
+        "INSERT INTO jobs VALUES
+         (1, 'pending'), (2, 'pending'), (3, 'pending'), (4, 'pending'), (5, 'pending')",
+    )
+    .await
+    .unwrap();
+
+    a.query_drop("BEGIN").await.unwrap();
+    let ra: Vec<(i32,)> = a
+        .query("SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED")
+        .await
+        .unwrap();
+    assert_eq!(ra, vec![(1,)]);
+
+    b.query_drop("BEGIN").await.unwrap();
+    let rb: Vec<(i32,)> = b
+        .query("SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED")
+        .await
+        .unwrap();
+    assert_eq!(rb, vec![(2,)]);
+
+    c.query_drop("BEGIN").await.unwrap();
+    let rc: Vec<(i32,)> = c
+        .query("SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED")
+        .await
+        .unwrap();
+    assert_eq!(rc, vec![(3,)]);
+
+    a.query_drop("COMMIT").await.unwrap();
+    b.query_drop("COMMIT").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+}
+
+/// Failed `MultiGet FOR UPDATE NOWAIT` and `READ COMMITTED` point-get filter
+/// misses must release freshly acquired record locks rather than leaking them.
+#[tokio::test]
+async fn nowait_multiget_and_read_committed_point_get_release_locks() {
+    let (server, mut a, mut b) = start().await;
+    let mut c = connect(&server).await;
+
+    a.query_drop("CREATE TABLE lk_clean (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO lk_clean VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+
+    // A holds exclusive lock on id=2
+    a.query_drop("BEGIN").await.unwrap();
+    let _: Vec<(i32,)> = a
+        .query("SELECT id FROM lk_clean WHERE id = 2 FOR UPDATE")
+        .await
+        .unwrap();
+
+    // B attempts MultiGet NOWAIT on IN (1, 2): locks 1, fails 3572 on 2 -> must release 1!
+    b.query_drop("BEGIN").await.unwrap();
+    let err = b
+        .query_drop("SELECT id FROM lk_clean WHERE id IN (1, 2) FOR UPDATE NOWAIT")
+        .await
+        .expect_err("NOWAIT must fail on locked id=2");
+    assert_eq!(error_code(&err), 3572, "{err}");
+
+    // C immediately locks id=1 NOWAIT -> succeeds (proves B did not leak id=1)
+    c.query_drop("BEGIN").await.unwrap();
+    let rc: Vec<(i32,)> = c
+        .query("SELECT id FROM lk_clean WHERE id = 1 FOR UPDATE NOWAIT")
+        .await
+        .unwrap();
+    assert_eq!(rc, vec![(1,)]);
+
+    c.query_drop("COMMIT").await.unwrap();
+    b.query_drop("COMMIT").await.unwrap();
+    a.query_drop("COMMIT").await.unwrap();
+
+    // READ COMMITTED point-get with failing residual filter must release its lock
+    b.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .unwrap();
+    b.query_drop("BEGIN").await.unwrap();
+    let miss: Vec<(i32,)> = b
+        .query("SELECT id FROM lk_clean WHERE id = 1 AND v = 999 FOR UPDATE")
+        .await
+        .unwrap();
+    assert!(miss.is_empty());
+
+    let rc2: Vec<(i32,)> = c
+        .query("SELECT id FROM lk_clean WHERE id = 1 FOR UPDATE NOWAIT")
+        .await
+        .unwrap();
+    assert_eq!(rc2, vec![(1,)]);
+    b.query_drop("COMMIT").await.unwrap();
+}

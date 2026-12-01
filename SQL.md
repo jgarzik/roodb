@@ -233,11 +233,12 @@ DROP INDEX name [ON table] [ALGORITHM=...] [LOCK=...]
 Secondary indexes are scoped per table and stored with the table definition
 (shown by `SHOW INDEX` and `SHOW CREATE TABLE`), and are maintained on every
 row insert, update, and delete (`INSERT`, `INSERT ... SELECT`, `CREATE TABLE ...
-SELECT`, `UPDATE`, `ON DUPLICATE KEY UPDATE`, `DELETE`, multi-table DML, and
-triggers). Prefix lengths (`col(10)`), `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`,
-`COMMENT`, and `ALGORITHM`/`LOCK` are parsed and validated; `FULLTEXT` and
-`SPATIAL` indexes are refused with error 1235. Creating or adding an index on a
-non-empty table is refused with error 1235 until online backfill lands.
+SELECT`, `UPDATE`, `ON DUPLICATE KEY UPDATE`, `DELETE`, and triggers). Prefix
+lengths (`col(10)`), `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and
+`ALGORITHM`/`LOCK` are parsed and validated (`PRIMARY KEY` prefix lengths and
+`DESC`, `FULLTEXT`, and `SPATIAL` indexes are refused with error 1235). Creating
+or adding an index on a non-empty table is refused with error 1235 until online
+backfill lands.
 Creating a duplicate index name on the same table fails with error 1061;
 dropping an index that does not exist fails with error 1091 (or 1146 if the
 target table in `ON table` does not exist). A table's indexes stay with it
@@ -483,7 +484,8 @@ INSERT [IGNORE] [INTO] table [(column, ...)] SELECT ...
 ```
 
 - A multi-row `INSERT` is all-or-nothing.
-- `INSERT IGNORE` skips rows whose primary key already exists.
+- `INSERT IGNORE` skips rows that conflict on the primary key or any `UNIQUE`
+  secondary index.
 - `ON DUPLICATE KEY UPDATE` applies to primary-key conflicts on
   `INSERT ... VALUES`. The update expressions may refer to the existing
   row's columns; the `VALUES(col)` function is not supported. It is not
@@ -1123,9 +1125,12 @@ unknown function, duplicate view or procedure) are reported as 1105.
   `DECIMAL` scale); `ENUM` and `SET` are plain text; `sql_mode` strictness
   does not change this.
 - Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
-  enforce `UNIQUE` constraints, and accelerate `SELECT` point, `IN`, range,
-  composite, `DESC`, prefix, `LIKE 'prefix%'`, and `IS NULL` queries.
-- `ALTER TABLE` cannot yet change the primary key, or a column's type to one its values do not already fit (see [ALTER TABLE](#alter-table)).
+  enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
+  point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and
+  `IS [NOT] NULL` predicates (including covering index-only `SELECT` scans).
+- `ALTER TABLE` cannot yet change the primary key, drop a column from a
+  composite secondary index on a non-empty table, or change a column's type to
+  one its values do not already fit (see [ALTER TABLE](#alter-table)).
 - `REPLACE` does not replace existing rows.
 - A row whose encoded primary key is larger than 65,535 bytes is refused
   (MySQL limits key length per index instead).
@@ -1134,12 +1139,9 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 - Reads are READ COMMITTED in effect (a snapshot per statement) although
   `REPEATABLE-READ` is reported; `SERIALIZABLE` is refused.
-- Row and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`
-  (and so by `REPLACE` and `LOAD DATA`, which insert that way) and by
-  locking reads. `LOCK TABLES` and `GET_LOCK` lock nothing, and
-  `INSERT ... SELECT` neither takes locks nor waits for them (a conflict
-  is found at `COMMIT`).
-- `UPDATE` and `DELETE` do not find rows the same transaction inserted.
+- Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
+  `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
+  way) and by locking reads. `LOCK TABLES` and `GET_LOCK` lock nothing.
 - No savepoints, no `XA`, no `COMMIT WORK` / `AND CHAIN`.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
@@ -1148,12 +1150,13 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 - String comparison is case-sensitive and byte-wise; there are no
   collations.
-- Numbers and strings are not converted when compared (`1 = '1'` is false).
 - `JOIN ... USING` and `NATURAL JOIN` lose their join condition.
 - No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
   `ANY` / `ALL`, row constructors, window frames or named windows.
-- `GROUP_CONCAT(... ORDER BY ...)`, `NULLS FIRST/LAST` and index hints are
-  parsed and ignored. `ONLY_FULL_GROUP_BY` is not enforced.
+- `GROUP_CONCAT(... ORDER BY ...)` and `NULLS FIRST/LAST` are parsed and
+  ignored. `ONLY_FULL_GROUP_BY` is not enforced. Optimizer comment hints
+  (`/*+ ... */`) are not yet supported; table index hints
+  (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
 - `UPDATE` and `DELETE` are single-table, without aliases; `UPDATE` has no
   `ORDER BY`.
 - `/` is floating-point; division by zero gives `NULL`.

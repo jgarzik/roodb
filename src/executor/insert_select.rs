@@ -298,6 +298,9 @@ impl Executor for InsertSelect {
                     false
                 };
                 if is_duplicate {
+                    if pk_new_lock {
+                        ctx.unlock_record(&key);
+                    }
                     if self.ignore {
                         continue;
                     }

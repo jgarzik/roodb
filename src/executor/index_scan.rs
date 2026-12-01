@@ -201,13 +201,25 @@ impl SecondaryIndexScanner {
     }
 
     /// Fetch the next batch of clustered rows for up to `SECONDARY_FETCH_BATCH`
-    /// secondary index entries, restoring index order and filtering.
+    /// secondary index entries (or 1 entry at a time under `SKIP LOCKED` so
+    /// `LIMIT` queries never over-lock extra rows), restoring index order and
+    /// filtering.
     async fn fill_batch(&mut self) -> ExecutorResult<bool> {
         let locking_read = self
             .txn_context
             .as_ref()
             .is_some_and(|ctx| ctx.read_locks(&self.table));
-        while self.pending_entries.len() < SECONDARY_FETCH_BATCH && !self.stream_done {
+        let skip_locked = locking_read
+            && self
+                .txn_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_skip_locked());
+        let batch_cap = if skip_locked {
+            1
+        } else {
+            SECONDARY_FETCH_BATCH
+        };
+        while self.pending_entries.len() < batch_cap && !self.stream_done {
             let chunk = self
                 .stream
                 .next_chunk_with_lock_flags(DEFAULT_SCAN_CHUNK_BYTES)
@@ -224,7 +236,7 @@ impl SecondaryIndexScanner {
             return Ok(false);
         }
 
-        let take_n = self.pending_entries.len().min(SECONDARY_FETCH_BATCH);
+        let take_n = self.pending_entries.len().min(batch_cap);
         let strict = if self.remaining_filter.is_some() {
             StrictFlags::from_vars(&self.user_variables)
         } else {
@@ -391,6 +403,14 @@ impl SecondaryIndexScanner {
                 .as_ref()
                 .is_some_and(|ctx| !ctx.locks_gaps());
 
+        // Defer clustered-row unlocks until after processing every entry in
+        // `batch_entries`: if a concurrent update moved an indexed column so
+        // both a stale entry and the live entry for the same `row_key` appear
+        // in the same batch, the stale entry must NOT unlock `row_key` while
+        // the live entry emits it.
+        let mut matched_row_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut unlock_row_candidates: Vec<Vec<u8>> = Vec::new();
+
         for (idx_key, idx_new_lock, prefix_len, row_key) in batch_entries {
             let Some((raw, rk_new_lock)) = row_map.get(&row_key) else {
                 // Clustered row was Missing or Skipped (SKIP LOCKED): release
@@ -406,18 +426,22 @@ impl SecondaryIndexScanner {
             let rk_new_lock = *rk_new_lock;
             match self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)? {
                 VerifyOutcome::Matched(row) => {
+                    if locking_read {
+                        matched_row_keys.insert(row_key);
+                    }
                     self.ready_rows.push_back(row);
                 }
                 VerifyOutcome::StalePrefix => {
                     // Index entry no longer matches the committed clustered row
-                    // (concurrent update moved it): unlock freshly acquired locks.
+                    // (concurrent update moved it): unlock freshly acquired index
+                    // lock now, and defer clustered row unlock until batch end.
                     if locking_read {
                         if let Some(ref ctx) = self.txn_context {
-                            if rk_new_lock {
-                                ctx.unlock_record(&row_key);
-                            }
                             if idx_new_lock {
                                 ctx.unlock_record(&idx_key);
+                            }
+                            if rk_new_lock {
+                                unlock_row_candidates.push(row_key);
                             }
                         }
                     }
@@ -427,13 +451,23 @@ impl SecondaryIndexScanner {
                     // residual predicate.
                     if unlock_on_filter_miss {
                         if let Some(ref ctx) = self.txn_context {
-                            if rk_new_lock {
-                                ctx.unlock_record(&row_key);
-                            }
                             if idx_new_lock {
                                 ctx.unlock_record(&idx_key);
                             }
+                            if rk_new_lock {
+                                unlock_row_candidates.push(row_key);
+                            }
                         }
+                    }
+                }
+            }
+        }
+
+        if locking_read && !unlock_row_candidates.is_empty() {
+            if let Some(ref ctx) = self.txn_context {
+                for rk in unlock_row_candidates {
+                    if !matched_row_keys.contains(&rk) {
+                        ctx.unlock_record(&rk);
                     }
                 }
             }
@@ -499,13 +533,24 @@ impl SecondaryIndexScanner {
         Ok(VerifyOutcome::Matched(row))
     }
 
-    /// Emit up to `DEFAULT_BATCH_SIZE` visible, verified rows in index order.
+    /// Emit up to `DEFAULT_BATCH_SIZE` visible, verified rows in index order
+    /// (or 1 row at a time under `SKIP LOCKED` so `LIMIT` stops immediately
+    /// without over-locking additional rows).
     pub async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let emit_cap = if self
+            .txn_context
+            .as_ref()
+            .is_some_and(|c| c.is_skip_locked())
+        {
+            1
+        } else {
+            super::DEFAULT_BATCH_SIZE
+        };
         let mut batches = 0usize;
         loop {
             while let Some(row) = self.ready_rows.pop_front() {
                 out.push(row);
-                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                if out.len() >= emit_cap {
                     return Ok(());
                 }
             }
@@ -789,6 +834,11 @@ pub async fn scan_index_for_dml(
                 };
                 let row_key = row_key_from_suffix(layout.id, suffix);
                 if !seen_row_keys.insert(row_key.clone()) {
+                    if idx_new_lock {
+                        if let Some(ctx) = txn_context {
+                            ctx.unlock_record(&cand_key);
+                        }
+                    }
                     continue;
                 }
 

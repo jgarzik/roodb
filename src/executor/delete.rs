@@ -176,8 +176,9 @@ impl Delete {
         // With row locking the row is locked first and then read as it
         // stands now. If the key is only in this transaction's write buffer,
         // keep the record lock rather than downgrading to a gap lock.
+        let mut new_lock = false;
         let result = if ctx.locks_rows() {
-            let new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
+            new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
             let current = self.mvcc.get_current(&storage_key).await?;
             if current.is_none() && !ctx.has_buffered_key(&storage_key) {
                 // No such row. What is locked instead is its absence: the
@@ -196,6 +197,7 @@ impl Delete {
                 }
                 if new_lock {
                     ctx.unlock_record(&storage_key);
+                    new_lock = false;
                 }
             }
             current
@@ -217,6 +219,9 @@ impl Delete {
                     EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
                 let result = evaluate(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
+                    if new_lock && !ctx.locks_gaps() {
+                        ctx.unlock_record(&storage_key);
+                    }
                     return Ok(());
                 }
             }

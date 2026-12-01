@@ -284,7 +284,7 @@ locking read outside a transaction runs in an implicit one that ends,
 releasing its locks, when the result has been sent.
 
 **Secondary index locking.** Gap locks are indexed in `LockManager` by
-`(table_id, index_id)` in a per-index augmented interval tree (`src/txn/lock.rs`),
+`(table_id, index_id)` in a per-index augmented interval tree (`src/txn/gap_tree.rs`),
 so each index's gap range is isolated to its own key space.
 - *Locking reads through a secondary index* (`SecondaryIndexScanner`,
   `src/executor/index_scan.rs`) follow InnoDB's lock order: **secondary index

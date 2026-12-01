@@ -23,10 +23,9 @@ multi-core machines.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
-`CREATE INDEX` records metadata only; a `UNIQUE` constraint other than the
-primary key is not enforced; `ALTER TABLE` corrupts rows; a database is
-only a label. Old data directories are re-initialised: every stored format
-below changes.
+Remaining work to finish Phase IDX (Sub-phases A–F are complete: table/index
+identity, `ForgetRange`, secondary index maintenance/UNIQUE/reading/hints, and
+secondary index/DML locking are shipped).
 
 **Design**
 
@@ -35,12 +34,11 @@ below changes.
   the system's). Columns and indexes are numbered within their table.
   Every table has a schema version, raised by every change to it.
 - *Keys.* `[t][table_id][index_id][columns...]`, no names. Index 0 is the
-  row itself, keyed by the primary key (or, lacking one, by the first
-  `UNIQUE NOT NULL` index, or a hidden row ID). Every other index entry is
-  `[columns][primary key]` with nothing stored under it, unique or not.
-  All types are encoded so that bytes sort as values do, descending columns
-  inverted, strings through their column's collation (binary only, until
-  COL).
+  row itself, keyed by the explicit primary key (or a hidden row ID when no
+  primary key is defined). Every other index entry is `[columns][clustered key]`
+  with nothing stored under it, unique or not. All types are encoded so that
+  bytes sort as values do, descending columns inverted, strings through their
+  column's collation (binary only, until COL).
 - *Uniqueness.* The index columns' prefix is locked, then read as it stands
   now for a live entry; `NULL`s never conflict. Checked by the statement
   under its lock and again when the change is applied.
@@ -115,7 +113,6 @@ below changes.
   and removed likewise.
 - `REPEATABLE READ`: one snapshot for the whole transaction. Today every
   statement takes a new one.
-- `INSERT ... SELECT` takes locks and waits for them.
 - Savepoints; `COMMIT WORK`, `AND CHAIN`.
 - `SERIALIZABLE`.
 - `LOCK TABLES`, `GET_LOCK`.
