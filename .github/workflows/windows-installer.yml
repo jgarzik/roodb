@@ -41,6 +41,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The release build takes over half an hour cold: keep it even
+          # when a later step (WiX, the MSI) fails.
+          cache-on-failure: true
 
       - name: Product version, and a lower one for the upgrade scenarios
         id: version
@@ -75,10 +79,10 @@ jobs:
         run: |
           dotnet tool install --global wix --version $env:WIX_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          wix extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
+          wix extension add -acceptEula wix7 -g "WixToolset.Util.wixext/$env:WIX_VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix --version
-          wix extension list -g
+          wix extension list -acceptEula wix7 -g
 
       - name: Build the MSIs
         run: |
