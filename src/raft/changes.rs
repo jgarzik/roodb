@@ -14,6 +14,11 @@ pub enum ChangeOp {
     Update,
     /// Delete a row
     Delete,
+    /// Replace a table record while switching its TableId from `old_id` to
+    /// the new record's `def.id` (used by TRUNCATE and table rebuilds).
+    SwitchTable {
+        old_id: crate::executor::encoding::TableId,
+    },
 }
 
 /// A single row change to be replicated
@@ -120,6 +125,22 @@ impl RowChange {
             key,
             value: Some(value),
             op: ChangeOp::Delete,
+            expected_version: None,
+            auto_inc: None,
+        }
+    }
+
+    /// Create a table-record change that switches a table's ID from `old_id`
+    /// to the ID inside `value` while advancing its schema version by 1.
+    pub fn switch_table(
+        key: Vec<u8>,
+        value: Vec<u8>,
+        old_id: crate::executor::encoding::TableId,
+    ) -> Self {
+        Self {
+            key,
+            value: Some(value),
+            op: ChangeOp::SwitchTable { old_id },
             expected_version: None,
             auto_inc: None,
         }

@@ -75,6 +75,15 @@ pub fn replace_table(record: &TableRecord) -> RowChange {
     RowChange::update(table_key(&next.def.name), table_row(&next))
 }
 
+/// The change that switches a table's record from `old_id` to `record`'s new
+/// `TableId` (used by `TRUNCATE TABLE` and table rebuilds). The stored record
+/// must still have ID `old_id` and `record.def.version` is incremented by 1.
+pub fn switch_table(old_id: crate::executor::encoding::TableId, record: &TableRecord) -> RowChange {
+    let mut next = record.clone();
+    next.def.version += 1;
+    RowChange::switch_table(table_key(&next.def.name), table_row(&next), old_id)
+}
+
 /// The change that removes a table's record. It means the table with this
 /// ID: if the name has come to mean another table by the time the change
 /// is applied, or none, it is refused.

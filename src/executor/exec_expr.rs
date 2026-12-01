@@ -1774,6 +1774,7 @@ fn compile_plan_exprs(
         | PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::DropTable { .. }
         | PhysicalPlan::DropMultipleTables { .. }
+        | PhysicalPlan::TruncateTable { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }

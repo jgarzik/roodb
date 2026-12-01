@@ -262,6 +262,9 @@ pub enum PhysicalPlan {
         if_exists: bool,
     },
 
+    /// TRUNCATE TABLE
+    TruncateTable { table: TableName },
+
     /// Materialized derived table (subquery in FROM)
     Materialize { input: Box<PhysicalPlan> },
 
@@ -432,6 +435,7 @@ impl PhysicalPlan {
             | PhysicalPlan::DropView { .. }
             | PhysicalPlan::DropTable { .. }
             | PhysicalPlan::DropMultipleTables { .. }
+            | PhysicalPlan::TruncateTable { .. }
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::DropIndex { .. }
             | PhysicalPlan::CreateDatabase { .. }
@@ -511,6 +515,7 @@ impl PhysicalPlan {
             PhysicalPlan::CreateTable { .. }
                 | PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::TruncateTable { .. }
                 | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::DropIndex { .. }
                 | PhysicalPlan::CreateDatabase { .. }
@@ -1851,6 +1856,8 @@ impl PhysicalPlanner {
             LogicalPlan::DropMultipleTables { names, if_exists } => {
                 Ok(PhysicalPlan::DropMultipleTables { names, if_exists })
             }
+
+            LogicalPlan::TruncateTable { table } => Ok(PhysicalPlan::TruncateTable { table }),
 
             LogicalPlan::CreateIndex {
                 name,

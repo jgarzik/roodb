@@ -21,6 +21,7 @@ impl TypeChecker {
         match stmt {
             ResolvedStatement::CreateTable { .. } => Ok(()),
             ResolvedStatement::DropTable { .. } => Ok(()),
+            ResolvedStatement::TruncateTable { .. } => Ok(()),
             ResolvedStatement::CreateIndex { .. } => Ok(()),
             ResolvedStatement::DropIndex { .. } => Ok(()),
             ResolvedStatement::Insert {

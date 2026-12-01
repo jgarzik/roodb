@@ -431,6 +431,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         | PhysicalPlan::DropView { .. }
         | PhysicalPlan::DropTable { .. }
         | PhysicalPlan::DropMultipleTables { .. }
+        | PhysicalPlan::TruncateTable { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }

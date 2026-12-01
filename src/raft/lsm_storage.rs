@@ -160,6 +160,11 @@ struct ChangesetPlan {
 enum CatalogOp {
     /// The table is now this.
     Set(Box<TableRecord>),
+    /// The table switched from `old_id` to `record.def.id` (TRUNCATE / rebuild).
+    Switch {
+        old_id: TableId,
+        record: Box<TableRecord>,
+    },
     /// The table is gone.
     Unset(TableName),
 }
@@ -629,6 +634,44 @@ impl LsmRaftStorage {
                 }
                 // An insert or update with no value changes nothing.
                 (ChangeOp::Insert | ChangeOp::Update, None) => {}
+                (ChangeOp::SwitchTable { old_id }, Some(value)) => {
+                    if change.table() != Some(system_table_id(SYSTEM_TABLES)) {
+                        return Ok(Err(
+                            "SwitchTable change is only valid for a table record".to_string()
+                        ));
+                    }
+                    let meant = decode_table(value);
+                    let there = self.stored_table(&change.key).await?;
+                    let valid = match (&meant, &there) {
+                        (Some(meant), Some(there)) => {
+                            !meant.def.is_temporary
+                                && there.def.id == *old_id
+                                && meant.def.id != *old_id
+                                && meant.def.version == there.def.version + 1
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Ok(Err(format!(
+                            "Table '{}' was changed, dropped or replaced by another statement",
+                            record_label(&change.key)
+                        )));
+                    }
+                    let record = meant.expect("validated above");
+                    plan.dropped_tables.push(*old_id);
+                    plan.catalog.push(CatalogOp::Switch {
+                        old_id: *old_id,
+                        record: Box::new(record),
+                    });
+                    plan.writes.push(WriteOp::Put(
+                        change.key.clone(),
+                        encode_mvcc_row(changeset.txn_id, false, value),
+                    ));
+                    live.insert(change.key.as_slice(), true);
+                }
+                (ChangeOp::SwitchTable { .. }, None) => {
+                    return Ok(Err("SwitchTable change requires a table record".to_string()));
+                }
                 (ChangeOp::Delete, value) => {
                     plan.writes.push(WriteOp::Put(
                         change.key.clone(),
@@ -672,8 +715,11 @@ impl LsmRaftStorage {
         // record moves; the table stays).
         let mut kept: Vec<TableId> = Vec::new();
         for op in &plan.catalog {
-            if let CatalogOp::Set(record) = op {
-                kept.push(record.def.id);
+            match op {
+                CatalogOp::Set(record) | CatalogOp::Switch { record, .. } => {
+                    kept.push(record.def.id);
+                }
+                CatalogOp::Unset(_) => {}
             }
         }
         for id in std::mem::take(&mut plan.unset_ids) {
@@ -1019,15 +1065,24 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                         versions.remove(table);
                     }
                     for op in &catalog_ops {
-                        if let CatalogOp::Set(record) = op {
-                            versions.insert(record.def.id, record.def.version);
+                        match op {
+                            CatalogOp::Set(record) => {
+                                versions.insert(record.def.id, record.def.version);
+                            }
+                            CatalogOp::Switch { old_id, record } => {
+                                versions.remove(old_id);
+                                versions.insert(record.def.id, record.def.version);
+                            }
+                            CatalogOp::Unset(_) => {}
                         }
                     }
                 }
                 let mut catalog = self.catalog.write();
                 for op in catalog_ops {
                     match op {
-                        CatalogOp::Set(record) => catalog.set_table(record.def, record.indexes),
+                        CatalogOp::Set(record) | CatalogOp::Switch { record, .. } => {
+                            catalog.set_table(record.def, record.indexes);
+                        }
                         CatalogOp::Unset(name) => catalog.unset_table(&name),
                     }
                 }
@@ -1256,6 +1311,52 @@ mod tests {
             ),
             "planned writes must include WriteOp::ForgetRange for dropped table"
         );
+        sm.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_switch_table_forgets_old_id_and_rejects_stale_version() {
+        let (sm, _dir) = test_state_machine().await;
+        let old_id = TableId(5010);
+        let new_id = TableId(5011);
+        let rec = sample_record("t_trunc", old_id);
+
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(create_plan.writes).await.unwrap();
+
+        // Refused: switching with wrong old_id.
+        let mut wrong_new = rec.clone();
+        wrong_new.def.id = new_id;
+        let mut bad_cs = ChangeSet::new_with_changes(
+            2,
+            vec![crate::catalog::store::switch_table(
+                TableId(9999),
+                &wrong_new,
+            )],
+        );
+        bad_cs.forget_table(TableId(9999));
+        assert!(sm.plan_changeset(&bad_cs).await.unwrap().is_err());
+
+        // Refused: switching to same ID.
+        let same_id_cs =
+            ChangeSet::new_with_changes(3, vec![crate::catalog::store::switch_table(old_id, &rec)]);
+        assert!(sm.plan_changeset(&same_id_cs).await.unwrap().is_err());
+
+        // Accepted: switch old_id -> new_id and forget old_id range.
+        let mut switched = rec.clone();
+        switched.def.id = new_id;
+        let mut ok_cs = ChangeSet::new_with_changes(
+            4,
+            vec![crate::catalog::store::switch_table(old_id, &switched)],
+        );
+        ok_cs.forget_table(old_id);
+        let plan = sm.plan_changeset(&ok_cs).await.unwrap().unwrap();
+        assert!(plan.dropped_tables.contains(&old_id));
+        let (start, end) = table_range(old_id);
+        assert!(plan.writes.iter().any(
+            |w| matches!(w, WriteOp::ForgetRange { start: s, end: e } if *s == start && *e == end)
+        ));
         sm.storage.close().await.unwrap();
     }
 }

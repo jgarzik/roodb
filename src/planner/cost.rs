@@ -231,6 +231,7 @@ impl CostEstimator {
             | PhysicalPlan::CreateView { .. }
             | PhysicalPlan::DropView { .. }
             | PhysicalPlan::DropTable { .. }
+            | PhysicalPlan::TruncateTable { .. }
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::DropIndex { .. }
             | PhysicalPlan::CreateDatabase { .. }

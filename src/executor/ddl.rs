@@ -326,6 +326,122 @@ impl DropTable {
 
 impl_one_shot_ddl!(DropTable);
 
+/// TRUNCATE TABLE executor — schema change that switches the table to a fresh
+/// `TableId`, forgets the old table's entire key range, and drops the old
+/// `AUTO_INCREMENT` counter in one Raft log entry.
+pub struct TruncateTable {
+    /// Table name
+    table: crate::catalog::TableName,
+    /// Catalog reference
+    catalog: Arc<RwLock<Catalog>>,
+    /// Optional Raft node for replication
+    raft_node: Option<Arc<RaftNode>>,
+    /// Optional MVCC storage (for non-Raft test mode)
+    mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    /// Whether execution is complete
+    done: bool,
+}
+
+impl TruncateTable {
+    /// Create a new TRUNCATE TABLE executor (non-Raft mode)
+    pub fn new(
+        table: crate::catalog::TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            raft_node: None,
+            mvcc: Some(mvcc),
+            done: false,
+        }
+    }
+
+    /// Create a new TRUNCATE TABLE executor with Raft replication
+    pub fn with_raft(
+        table: crate::catalog::TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        raft_node: Arc<RaftNode>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            raft_node: Some(raft_node),
+            mvcc: None,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        if is_system_table(&self.table) {
+            return Err(ExecutorError::Internal(format!(
+                "cannot truncate system table '{}'",
+                self.table
+            )));
+        }
+
+        let (old_def, indexes) = {
+            let catalog = self.catalog.read();
+            let def = catalog
+                .get_table(&self.table)
+                .ok_or_else(|| ExecutorError::TableNotFound(self.table.to_string()))?
+                .clone();
+            let indexes = catalog.table_indexes(&self.table);
+            (def, indexes)
+        };
+        let old_id = old_def.id;
+
+        if let Some(ref raft_node) = self.raft_node {
+            let new_id = super::encoding::TableId(
+                raft_node
+                    .alloc_ids(1)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?,
+            );
+            let mut new_def = old_def;
+            new_def.id = new_id;
+            let record = crate::catalog::store::TableRecord {
+                def: new_def,
+                indexes,
+            };
+            let mut changeset = ChangeSet::new(0);
+            changeset.push(crate::catalog::store::switch_table(old_id, &record));
+            changeset.forget_table(old_id);
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+        } else {
+            let new_id = super::encoding::local_table_id();
+            let mut new_def = old_def;
+            new_def.id = new_id;
+            new_def.version += 1;
+            if let Some(ref mvcc) = self.mvcc {
+                let (start, end) = super::encoding::table_range(old_id);
+                mvcc.inner()
+                    .write_batch(vec![crate::storage::traits::WriteOp::ForgetRange {
+                        start,
+                        end,
+                    }])
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            }
+            let mut catalog = self.catalog.write();
+            catalog.set_table(new_def, indexes);
+        }
+
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(TruncateTable);
+
 /// CREATE INDEX executor
 pub struct CreateIndex {
     /// Index name

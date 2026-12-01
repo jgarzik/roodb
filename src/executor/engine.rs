@@ -23,7 +23,7 @@ use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, S
 use super::context::TransactionContext;
 use super::ddl::{
     CreateDatabase, CreateIndex, CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase,
-    DropIndex, DropTable, Materialize,
+    DropIndex, DropTable, Materialize, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -1257,6 +1257,22 @@ impl ExecutorEngine {
                     }
                 }
                 Ok(Box::new(super::multi_exec::MultiExecutor::new(executors)))
+            }
+
+            PhysicalPlan::TruncateTable { table } => {
+                if let Some(ref raft_node) = self.raft_node {
+                    Ok(Box::new(TruncateTable::with_raft(
+                        table.clone(),
+                        self.catalog.clone(),
+                        raft_node.clone(),
+                    )))
+                } else {
+                    Ok(Box::new(TruncateTable::new(
+                        table.clone(),
+                        self.catalog.clone(),
+                        self.mvcc.clone(),
+                    )))
+                }
             }
 
             PhysicalPlan::CreateIndex {

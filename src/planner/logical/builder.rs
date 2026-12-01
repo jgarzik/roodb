@@ -128,6 +128,7 @@ impl LogicalPlanBuilder {
             ResolvedStatement::DropTable { name, if_exists } => {
                 Ok(LogicalPlan::DropTable { name, if_exists })
             }
+            ResolvedStatement::TruncateTable { table } => Ok(LogicalPlan::TruncateTable { table }),
             ResolvedStatement::CreateView {
                 name,
                 query_sql,

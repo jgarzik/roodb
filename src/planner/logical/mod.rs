@@ -383,6 +383,8 @@ pub enum ResolvedStatement {
         names: Vec<TableName>,
         if_exists: bool,
     },
+    /// TRUNCATE TABLE
+    TruncateTable { table: TableName },
     /// CREATE INDEX
     CreateIndex {
         name: String,
@@ -653,6 +655,8 @@ pub enum LogicalPlan {
         names: Vec<TableName>,
         if_exists: bool,
     },
+    /// TRUNCATE TABLE
+    TruncateTable { table: TableName },
 
     /// CREATE INDEX
     CreateIndex {
@@ -814,6 +818,7 @@ impl LogicalPlan {
             | LogicalPlan::CreateTableAs { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::DropMultipleTables { .. }
+            | LogicalPlan::TruncateTable { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::DropIndex { .. }
             | LogicalPlan::CreateDatabase { .. }
@@ -848,6 +853,7 @@ impl LogicalPlan {
             LogicalPlan::CreateTable { .. }
                 | LogicalPlan::DropTable { .. }
                 | LogicalPlan::DropMultipleTables { .. }
+                | LogicalPlan::TruncateTable { .. }
                 | LogicalPlan::CreateIndex { .. }
                 | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::CreateDatabase { .. }

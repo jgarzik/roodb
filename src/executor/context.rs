@@ -345,7 +345,9 @@ impl TransactionContext {
         // Populate write buffer from pending changes for read-your-writes
         for change in pending_changes {
             match change.op {
-                crate::raft::ChangeOp::Insert | crate::raft::ChangeOp::Update => {
+                crate::raft::ChangeOp::Insert
+                | crate::raft::ChangeOp::Update
+                | crate::raft::ChangeOp::SwitchTable { .. } => {
                     if let Some(ref value) = change.value {
                         ctx.write_buffer
                             .insert(change.key.clone(), Some(value.clone()));

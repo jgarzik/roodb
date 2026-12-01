@@ -1267,6 +1267,9 @@ impl QueryEngine {
             ResolvedStatement::DropTable { name, .. } => {
                 vec![RequiredPrivilege::drop_table(&name.database, &name.table)]
             }
+            ResolvedStatement::TruncateTable { table } => {
+                vec![RequiredPrivilege::drop_table(&table.database, &table.table)]
+            }
             ResolvedStatement::DropMultipleTables { names, .. } => names
                 .iter()
                 .map(|name| RequiredPrivilege::drop_table(&name.database, &name.table))
@@ -1483,6 +1486,7 @@ impl QueryEngine {
             PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
                 | PhysicalPlan::DropIndex { .. }
+                | PhysicalPlan::TruncateTable { .. }
         ) {
             match self.drop_temp_tables(compiled.physical.clone()) {
                 TempDrop::Plan(plan) => {
@@ -2039,6 +2043,15 @@ impl QueryEngine {
                     TempDrop::Plan(Box::new(PhysicalPlan::DropIndex { name }))
                 }
             }
+            PhysicalPlan::TruncateTable { table } => {
+                if self.truncate_own_temp_table(&table) {
+                    TempDrop::Done
+                } else if self.is_foreign_temp_table(&table) {
+                    TempDrop::NoSuchTable(table)
+                } else {
+                    TempDrop::Plan(Box::new(PhysicalPlan::TruncateTable { table }))
+                }
+            }
             other => TempDrop::Plan(Box::new(other)),
         }
     }
@@ -2059,6 +2072,22 @@ impl QueryEngine {
             self.txn_manager.auto_increment().forget(id);
         }
         let _ = self.catalog.write().drop_table(name);
+        true
+    }
+
+    /// Truncate one of this session's temporary tables: clear its rows, any
+    /// uncommitted pending changes targeting it, and its in-memory
+    /// AUTO_INCREMENT counter. False if the table is not one.
+    fn truncate_own_temp_table(&mut self, name: &TableName) -> bool {
+        let Some((start, end)) = self.temp.key_range(name) else {
+            return false;
+        };
+        self.session
+            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
+        self.temp.truncate_table(name);
+        if let Some(id) = self.catalog.read().get_table(name).map(|def| def.id) {
+            self.txn_manager.auto_increment().forget(id);
+        }
         true
     }
 
@@ -2366,7 +2395,9 @@ impl QueryEngine {
             }
         };
         match plan {
-            PhysicalPlan::CreateTable { name, .. } | PhysicalPlan::DropTable { name, .. } => {
+            PhysicalPlan::CreateTable { name, .. }
+            | PhysicalPlan::DropTable { name, .. }
+            | PhysicalPlan::TruncateTable { table: name } => {
                 table(&mut names, name);
             }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {

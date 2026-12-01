@@ -127,7 +127,7 @@ is done: the query's rows are not stored.
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
-| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. Not yet: `TRUNCATE` does not reset the counter, and the `AUTO_INCREMENT=` table option is ignored. |
+| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. Not yet: the `AUTO_INCREMENT=` table option is ignored. |
 | `UNIQUE` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `UNIQUE` is ignored entirely. |
 | `FOREIGN KEY` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**: no check on insert, update, delete or `DROP TABLE` of the referenced table. Naming a referenced table or column that does not exist is refused. A column-level `REFERENCES` clause is ignored. |
 | `CHECK` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `CHECK` is ignored. |
@@ -189,8 +189,10 @@ TRUNCATE [TABLE] name
 ```
 
 `DROP TABLE` removes the table, its rows, its index entries and its
-triggers. `TRUNCATE` deletes all rows (it is executed as an unfiltered
-`DELETE`).
+triggers. `TRUNCATE` is a schema change (requires `DROP` privilege, commits
+an open transaction, takes an exclusive metadata lock, switches the table
+to a fresh internal ID, forgets the old range in one log entry, and resets
+`AUTO_INCREMENT` without firing triggers; on a view it returns error 1146).
 
 ### Indexes
 
@@ -797,8 +799,8 @@ supported.
 - **A schema change commits.** A statement that changes the schema
   (the above, and `CREATE`/`DROP` of a procedure or function) first commits
   the session's open transaction, as in MySQL, and is not itself part of a
-  transaction: it cannot be rolled back. `TRUNCATE` does not commit yet;
-  nor does anything done to a temporary table.
+  transaction: it cannot be rolled back. Changes to a temporary table do
+  not commit the open transaction.
 - **A conflict can still be found at `COMMIT`** when a transaction changes
   a row it did not lock at the time, which today means a row it inserted
   itself (see the next point). The commit then fails with error 1213 and
@@ -1094,8 +1096,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
   is found at `COMMIT`).
 - `UPDATE` and `DELETE` do not find rows the same transaction inserted.
 - No savepoints, no `XA`, no `COMMIT WORK` / `AND CHAIN`.
-- DDL is not transactional (as in MySQL, it commits the open transaction).
-  `TRUNCATE` is run as a `DELETE` and does not commit.
+- DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
+  the open transaction).
 
 **Queries**
 
@@ -1125,8 +1127,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - No `RENAME TABLE`, `CREATE TABLE ... LIKE`, generated columns,
   `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`, partitioning, `FULLTEXT` or
   `SPATIAL` indexes, events.
-- `TRUNCATE` does not reset a table's `AUTO_INCREMENT` counter, and the
-  counter cannot be set (`AUTO_INCREMENT=` is ignored).
+- The `AUTO_INCREMENT=` table option cannot be set yet (`AUTO_INCREMENT=` is
+  ignored).
 
 **Administration through SQL**
 

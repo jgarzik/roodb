@@ -297,6 +297,10 @@ impl ExplainOutput {
                 writeln!(out, "{}DropMultipleTables: {}", prefix, names.join(", ")).unwrap();
             }
 
+            PhysicalPlan::TruncateTable { table } => {
+                writeln!(out, "{}TruncateTable: {}", prefix, table).unwrap();
+            }
+
             PhysicalPlan::CreateIndex { name, table, .. } => {
                 writeln!(out, "{}CreateIndex: {} on {}", prefix, name, table).unwrap();
             }

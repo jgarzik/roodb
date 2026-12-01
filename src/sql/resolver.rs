@@ -243,30 +243,17 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::AnalyzeTable { table })
             }
 
-            // TRUNCATE TABLE — resolve as DELETE with no filter (deletes all rows)
+            // TRUNCATE TABLE — resolved as a schema change (replaces table ID,
+            // forgets old range, resets AUTO_INCREMENT; views return 1146).
             sp::Statement::Truncate(truncate) => {
                 let table = match truncate.table_names.first() {
                     Some(target) => self.canonical(&target.name)?,
                     None => return Err(SqlError::Parse("a table name is required".to_string())),
                 };
-                // Verify table exists
+                // Verify table exists (views are not in catalog.tables -> 1146).
                 self.table(&table)
                     .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
-                Ok(ResolvedStatement::Delete {
-                    table: table.clone(),
-                    table_columns: self
-                        .table(&table)
-                        .map(|td| {
-                            td.columns
-                                .iter()
-                                .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    filter: None,
-                    order_by: Vec::new(),
-                    limit: None,
-                })
+                Ok(ResolvedStatement::TruncateTable { table })
             }
 
             // EXPLAIN statement

@@ -123,6 +123,24 @@ impl SessionStorage {
                 .any(|(name, _, _)| name == table)
     }
 
+    /// Remove all rows of one of this session's temporary tables while keeping
+    /// the table definition registered. Returns false if it was not one.
+    pub fn truncate_table(&self, table: &TableName) -> bool {
+        let mut temp = self.temp.write();
+        let Some((_, prefix, end)) = temp.tables.iter().find(|(name, _, _)| name == table) else {
+            return false;
+        };
+        let keys: Vec<Vec<u8>> = temp
+            .rows
+            .range(prefix.clone()..end.clone())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            temp.remove(&key);
+        }
+        true
+    }
+
     /// Drop a temporary table and its rows. Returns false if it was not one.
     pub fn remove_table(&self, table: &TableName) -> bool {
         let mut temp = self.temp.write();
@@ -234,7 +252,7 @@ impl SessionStorage {
                     }
                     live.insert(change.key.as_slice(), true);
                 }
-                ChangeOp::Update => {
+                ChangeOp::Update | ChangeOp::SwitchTable { .. } => {
                     live.insert(change.key.as_slice(), true);
                 }
                 ChangeOp::Delete => {
@@ -264,10 +282,10 @@ impl SessionStorage {
                     }
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
-                (ChangeOp::Update, Some(value)) => {
+                (ChangeOp::Update | ChangeOp::SwitchTable { .. }, Some(value)) => {
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
-                (ChangeOp::Insert | ChangeOp::Update, None) => {}
+                (ChangeOp::Insert | ChangeOp::Update | ChangeOp::SwitchTable { .. }, None) => {}
                 // No other session reads these rows, so no one needs to be
                 // told that a row was deleted: it is simply removed.
                 (ChangeOp::Delete, _) => temp.remove(&change.key),
