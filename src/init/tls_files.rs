@@ -59,12 +59,19 @@ pub enum TlsGenError {
 }
 
 /// Whether `name` is an IP address or a DNS host name (labels of letters,
-/// digits and hyphens, not starting or ending with a hyphen).
+/// digits and hyphens, not starting or ending with a hyphen, the last
+/// not all digits). The last rule refuses a mistyped address such as
+/// 10.0.0.300, which would otherwise become a DNS name no client matches.
 fn is_host_name(name: &str) -> bool {
     if name.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
-    name.len() <= 253
+    let last_label_numeric = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    !last_label_numeric
+        && name.len() <= 253
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -251,7 +258,16 @@ mod tests {
             subject_alt_names(&["db.example".into(), "LOCALHOST".into(), " ".into()]).unwrap();
         assert_eq!(names, vec!["localhost", "127.0.0.1", "::1", "db.example"]);
         assert!(subject_alt_names(&["10.0.0.7".into(), "fe80::1".into()]).is_ok());
-        for bad in ["a b", "-x.example", "x..example", "x_y", "\u{7f}"] {
+        for bad in [
+            "a b",
+            "-x.example",
+            "x..example",
+            "x_y",
+            "\u{7f}",
+            "10.0.0.300",
+            "10.0.0",
+            "300",
+        ] {
             assert!(subject_alt_names(&[bad.into()]).is_err(), "{bad:?}");
         }
     }
