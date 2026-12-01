@@ -777,3 +777,115 @@ async fn a_node_that_lost_its_data_does_not_get_its_old_place() {
     until_rows(&mut conn, &again, "SELECT id FROM formed", &[1]).await;
     let _ = &second;
 }
+
+/// DROP TABLE and DROP DATABASE forget their ranges in one replicated entry,
+/// and recreating under the same name starts empty on every node.
+#[tokio::test]
+async fn drop_table_and_database_forget_replicate() {
+    let [first, second, third] = cluster_of_three().await;
+    let mut primary = connect(&first).await;
+    let mut on_second = connect(&second).await;
+    let mut on_third = connect(&third).await;
+
+    primary
+        .query_drop("CREATE TABLE drop_rep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let values: Vec<String> = (1..=200).map(|i| format!("({i})")).collect();
+    primary
+        .query_drop(format!("INSERT INTO drop_rep VALUES {}", values.join(", ")))
+        .await
+        .unwrap();
+
+    let expected: Vec<i32> = (1..=200).collect();
+    until_rows(
+        &mut on_second,
+        &second,
+        "SELECT id FROM drop_rep ORDER BY id",
+        &expected,
+    )
+    .await;
+    until_rows(
+        &mut on_third,
+        &third,
+        "SELECT id FROM drop_rep ORDER BY id",
+        &expected,
+    )
+    .await;
+
+    primary.query_drop("DROP TABLE drop_rep").await.unwrap();
+    primary
+        .query_drop("CREATE TABLE drop_rep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    primary
+        .query_drop("INSERT INTO drop_rep VALUES (999)")
+        .await
+        .unwrap();
+
+    until_rows(
+        &mut on_second,
+        &second,
+        "SELECT id FROM drop_rep ORDER BY id",
+        &[999],
+    )
+    .await;
+    until_rows(
+        &mut on_third,
+        &third,
+        "SELECT id FROM drop_rep ORDER BY id",
+        &[999],
+    )
+    .await;
+
+    primary
+        .query_drop("CREATE DATABASE drop_db_rep")
+        .await
+        .unwrap();
+    primary
+        .query_drop("CREATE TABLE drop_db_rep.t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    primary
+        .query_drop("INSERT INTO drop_db_rep.t VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    until_rows(
+        &mut on_second,
+        &second,
+        "SELECT id FROM drop_db_rep.t ORDER BY id",
+        &[1, 2, 3],
+    )
+    .await;
+
+    primary
+        .query_drop("DROP DATABASE drop_db_rep")
+        .await
+        .unwrap();
+    primary
+        .query_drop("CREATE DATABASE drop_db_rep")
+        .await
+        .unwrap();
+    primary
+        .query_drop("CREATE TABLE drop_db_rep.t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    primary
+        .query_drop("INSERT INTO drop_db_rep.t VALUES (42)")
+        .await
+        .unwrap();
+    until_rows(
+        &mut on_second,
+        &second,
+        "SELECT id FROM drop_db_rep.t ORDER BY id",
+        &[42],
+    )
+    .await;
+    until_rows(
+        &mut on_third,
+        &third,
+        "SELECT id FROM drop_db_rep.t ORDER BY id",
+        &[42],
+    )
+    .await;
+}

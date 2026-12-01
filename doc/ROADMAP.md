@@ -77,10 +77,7 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **A — Forgotten ranges, `DROP`, `TRUNCATE`**
-  - Forgotten key ranges (`WriteOp::ForgetRange`) carried through Raft
-    changesets and validated at apply; `DROP TABLE` and `DROP DATABASE`
-    forget all table/index ranges in one log entry; measure shared-L0 drops.
+- **A — `TRUNCATE TABLE` as a schema change**
   - `TRUNCATE TABLE` as a resolved schema change under a new `TableId`
     (`CatalogOp::Switch` + forget old ID + drop old counter, implicit commit,
     exclusive MDL, `DROP` privilege, `AUTO_INCREMENT` reset).

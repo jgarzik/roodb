@@ -188,15 +188,15 @@ impl CreateTable {
 impl_one_shot_ddl!(CreateTable);
 
 /// The changes that drop a table: its record (and with it its definition
-/// and its indexes), its triggers, and its rows. `triggers` is what
-/// `system.triggers` holds.
-async fn drop_table_changes(
-    mvcc: &crate::txn::MvccStorage,
+/// and its indexes), its triggers, and forgetting its entire key range
+/// (`table_range(id)` — rows and all secondary indexes) in one Raft entry.
+/// `triggers` is what `system.triggers` holds.
+fn drop_table_changes(
     name: &crate::catalog::TableName,
     id: super::encoding::TableId,
     triggers: &[crate::catalog::store::StoredRow],
     changeset: &mut ChangeSet,
-) -> ExecutorResult<()> {
+) {
     changeset.push(crate::catalog::store::drop_table(name, id));
 
     // Left behind, its triggers would come back with the next table of
@@ -212,17 +212,9 @@ async fn drop_table_changes(
         }
     }
 
-    // Everything stored under the table's ID.
-    let prefix = super::encoding::table_key_prefix(id);
-    let end = super::encoding::table_key_end(id);
-    let data_rows = mvcc
-        .scan_raw(&prefix, &end)
-        .await
-        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-    for (key, _value) in data_rows {
-        changeset.push(RowChange::delete(key));
-    }
-    Ok(())
+    // Forget every key under the table's ID (rows and all indexes) in O(1)
+    // Raft log space instead of emitting a delete tombstone per row.
+    changeset.forget_table(id);
 }
 
 /// DROP TABLE executor
@@ -311,7 +303,7 @@ impl DropTable {
             let triggers = crate::catalog::store::scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            drop_table_changes(mvcc, &self.name, table_id, &triggers, &mut changeset).await?;
+            drop_table_changes(&self.name, table_id, &triggers, &mut changeset);
 
             // Propose to Raft - catalog is updated synchronously in apply()
             raft_node
@@ -707,7 +699,7 @@ impl DropDatabase {
                 .await
                 .map_err(internal)?;
             for (name, id) in &tables {
-                drop_table_changes(mvcc, name, *id, &triggers, &mut changeset).await?;
+                drop_table_changes(name, *id, &triggers, &mut changeset);
             }
             // Its views: their rows begin with the database's name.
             for view in scan_rows(mvcc.inner().as_ref(), SYSTEM_VIEWS)
