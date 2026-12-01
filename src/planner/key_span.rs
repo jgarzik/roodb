@@ -881,14 +881,23 @@ impl RangeSet {
     }
 
     pub fn intersect(&self, other: &Self, schema: &KeySchema) -> Self {
+        self.intersect_checked(other, schema).0
+    }
+
+    /// Intersect two `RangeSet`s, returning `(result, truncated)` where
+    /// `truncated` is `true` if the Cartesian product exceeded
+    /// [`MAX_COMPOSITE_SPANS`] and fell back to `self.clone()`. Callers MUST
+    /// retain the `other` predicate in the residual filter whenever `truncated`
+    /// is `true`.
+    pub fn intersect_checked(&self, other: &Self, schema: &KeySchema) -> (Self, bool) {
         if self.is_empty() || other.is_empty() {
-            return Self::empty();
+            return (Self::empty(), false);
         }
         if self.is_full() {
-            return other.clone();
+            return (other.clone(), false);
         }
         if other.is_full() {
-            return self.clone();
+            return (self.clone(), false);
         }
         let mut out = Vec::new();
         for a in &self.spans {
@@ -896,12 +905,12 @@ impl RangeSet {
                 if let Some(inter) = a.intersect(b, schema) {
                     out.push(inter);
                     if out.len() > MAX_COMPOSITE_SPANS {
-                        return self.clone();
+                        return (self.clone(), true);
                     }
                 }
             }
         }
-        Self::from_spans(out, schema)
+        (Self::from_spans(out, schema), false)
     }
 
     /// If every span in this set is a full point (all schema columns bound),
@@ -1171,47 +1180,127 @@ pub enum CompiledDynamicPartPred {
     InList(Vec<Arc<ExecExpr>>),
 }
 
+#[inline]
+fn is_string_or_blob_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Varchar(_) | DataType::Text | DataType::Blob)
+}
+
+#[inline]
+fn is_numeric_or_bool_datum(d: &Datum) -> bool {
+    matches!(
+        d,
+        Datum::Int(_)
+            | Datum::UnsignedInt(_)
+            | Datum::Float(_)
+            | Datum::Decimal { .. }
+            | Datum::Bool(_)
+            | Datum::Bit { .. }
+    )
+}
+
+#[inline]
+fn is_string_or_blob_expr(expr: &ResolvedExpr) -> bool {
+    match expr {
+        ResolvedExpr::Literal(Literal::String(_) | Literal::Blob(_) | Literal::Null) => true,
+        ResolvedExpr::Literal(Literal::Placeholder(_)) => false,
+        _ => {
+            if expr_contains_placeholder(expr) {
+                false
+            } else {
+                is_string_or_blob_type(&expr.data_type())
+            }
+        }
+    }
+}
+
+fn expr_contains_placeholder(expr: &ResolvedExpr) -> bool {
+    match expr {
+        ResolvedExpr::Literal(Literal::Placeholder(_)) => true,
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            expr_contains_placeholder(left) || expr_contains_placeholder(right)
+        }
+        ResolvedExpr::UnaryOp { expr, .. } | ResolvedExpr::Cast { expr, .. } => {
+            expr_contains_placeholder(expr)
+        }
+        ResolvedExpr::Function { args, .. } => args.iter().any(expr_contains_placeholder),
+        _ => false,
+    }
+}
+
+/// Deduplicate and sort a slice of discrete single-point intervals without
+/// coalescing adjacent integers into a `[a, b]` range, so subsequent composite
+/// key parts remain applicable to every point.
+fn dedup_point_intervals(mut ivs: Vec<PartInterval>) -> Vec<PartInterval> {
+    ivs.sort_by(|a, b| {
+        PartInterval::cmp_low(&a.low, &b.low).then_with(|| PartInterval::cmp_high(&a.high, &b.high))
+    });
+    ivs.dedup();
+    ivs
+}
+
 impl CompiledDynamicPartPred {
     fn eval_intervals(
         &self,
         spec: &KeyColumnSpec,
         eval_ctx: &EvalCtx<'_>,
     ) -> ExecutorResult<Vec<PartInterval>> {
+        let is_str_col = is_string_or_blob_type(&spec.data_type);
         match self {
             CompiledDynamicPartPred::Static(ivs) => Ok(ivs.clone()),
             CompiledDynamicPartPred::Eq(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_point(d, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::NullSafeEq(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_null_safe_eq(d, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::Gt(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_comparison(d, true, false, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::GtEq(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_comparison(d, true, true, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::Lt(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_comparison(d, false, false, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::LtEq(e) => {
                 let d = evaluate(e, eval_ctx)?;
+                if is_str_col && is_numeric_or_bool_datum(&d) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (iv, _) = PartInterval::from_comparison(d, false, true, spec);
                 Ok(iv.into_iter().collect())
             }
             CompiledDynamicPartPred::Between { low, high } => {
                 let ld = evaluate(low, eval_ctx)?;
                 let hd = evaluate(high, eval_ctx)?;
+                if is_str_col && (is_numeric_or_bool_datum(&ld) || is_numeric_or_bool_datum(&hd)) {
+                    return Ok(vec![PartInterval::full()]);
+                }
                 let (low_iv, _) = PartInterval::from_comparison(ld, true, true, spec);
                 let (high_iv, _) = PartInterval::from_comparison(hd, false, true, spec);
                 let combined = match (low_iv, high_iv) {
@@ -1224,6 +1313,9 @@ impl CompiledDynamicPartPred {
                 let mut out = Vec::with_capacity(list.len());
                 for item in list {
                     let d = evaluate(item, eval_ctx)?;
+                    if is_str_col && is_numeric_or_bool_datum(&d) {
+                        return Ok(vec![PartInterval::full()]);
+                    }
                     let (iv, _) = PartInterval::from_point(d, spec);
                     if let Some(iv) = iv {
                         out.push(iv);
@@ -1309,7 +1401,13 @@ impl DynamicRangeExpr {
             return None;
         }
         match &preds[0] {
-            DynamicPartPred::Eq(e) => Some(e.clone()),
+            DynamicPartPred::Eq(e) => {
+                if is_string_or_blob_type(&schema.parts[0].data_type) && !is_string_or_blob_expr(e)
+                {
+                    return None;
+                }
+                Some(e.clone())
+            }
             _ => None,
         }
     }
@@ -1342,9 +1440,20 @@ impl DynamicRangeExpr {
                     if *part_idx != expected_idx || preds.len() != 1 {
                         return None;
                     }
+                    let is_str = is_string_or_blob_type(&schema.parts[*part_idx].data_type);
                     let exprs: Vec<ResolvedExpr> = match &preds[0] {
-                        DynamicPartPred::Eq(e) => vec![e.clone()],
-                        DynamicPartPred::InList(list) => list.clone(),
+                        DynamicPartPred::Eq(e) => {
+                            if is_str && !is_string_or_blob_expr(e) {
+                                return None;
+                            }
+                            vec![e.clone()]
+                        }
+                        DynamicPartPred::InList(list) => {
+                            if is_str && list.iter().any(|e| !is_string_or_blob_expr(e)) {
+                                return None;
+                            }
+                            list.clone()
+                        }
                         DynamicPartPred::Static(ivs) => {
                             let mut pts = Vec::with_capacity(ivs.len());
                             for iv in ivs {
@@ -1416,36 +1525,41 @@ impl DynamicRangeExpr {
         if !ors.is_empty() || per_part.len() != 1 || per_part[0].0 != 0 {
             return None;
         }
+        let is_str = is_string_or_blob_type(&schema.parts[0].data_type);
         let mut start: Option<(ResolvedExpr, bool)> = None;
         let mut end: Option<(ResolvedExpr, bool)> = None;
         for pred in &per_part[0].1 {
             match pred {
                 DynamicPartPred::Gt(e) => {
-                    if start.is_some() {
+                    if start.is_some() || (is_str && !is_string_or_blob_expr(e)) {
                         return None;
                     }
                     start = Some((e.clone(), false));
                 }
                 DynamicPartPred::GtEq(e) => {
-                    if start.is_some() {
+                    if start.is_some() || (is_str && !is_string_or_blob_expr(e)) {
                         return None;
                     }
                     start = Some((e.clone(), true));
                 }
                 DynamicPartPred::Lt(e) => {
-                    if end.is_some() {
+                    if end.is_some() || (is_str && !is_string_or_blob_expr(e)) {
                         return None;
                     }
                     end = Some((e.clone(), false));
                 }
                 DynamicPartPred::LtEq(e) => {
-                    if end.is_some() {
+                    if end.is_some() || (is_str && !is_string_or_blob_expr(e)) {
                         return None;
                     }
                     end = Some((e.clone(), true));
                 }
                 DynamicPartPred::Between { low, high } => {
-                    if start.is_some() || end.is_some() {
+                    if start.is_some()
+                        || end.is_some()
+                        || (is_str
+                            && (!is_string_or_blob_expr(low) || !is_string_or_blob_expr(high)))
+                    {
                         return None;
                     }
                     start = Some((low.clone(), true));
@@ -1535,7 +1649,8 @@ impl CompiledDynamicRangeExpr {
             }
             CompiledDynamicRangeExpr::And { per_part, ors } => {
                 let mut current = RangeSet::full();
-                for (part_idx, preds) in per_part {
+                for (step_idx, (part_idx, preds)) in per_part.iter().enumerate() {
+                    let has_more_parts = step_idx + 1 < per_part.len();
                     let spec = &schema.parts[*part_idx];
                     let mut part_intervals: Option<Vec<PartInterval>> = None;
                     for pred in preds {
@@ -1544,7 +1659,13 @@ impl CompiledDynamicRangeExpr {
                             return Ok(RangeSet::empty());
                         }
                         part_intervals = match part_intervals {
-                            None => Some(coalesce_intervals(ivs, spec)),
+                            None => {
+                                if has_more_parts && ivs.iter().all(|iv| iv.as_point().is_some()) {
+                                    Some(dedup_point_intervals(ivs))
+                                } else {
+                                    Some(coalesce_intervals(ivs, spec))
+                                }
+                            }
                             Some(existing) => {
                                 let mut inter = Vec::new();
                                 for a in &existing {
@@ -1557,7 +1678,12 @@ impl CompiledDynamicRangeExpr {
                                 if inter.is_empty() {
                                     return Ok(RangeSet::empty());
                                 }
-                                Some(coalesce_intervals(inter, spec))
+                                if has_more_parts && inter.iter().all(|iv| iv.as_point().is_some())
+                                {
+                                    Some(dedup_point_intervals(inter))
+                                } else {
+                                    Some(coalesce_intervals(inter, spec))
+                                }
                             }
                         };
                     }
@@ -1583,7 +1709,22 @@ impl CompiledDynamicRangeExpr {
                             ));
                         }
                     }
-                    current = RangeSet::from_spans(next_spans, schema);
+                    // When further composite key parts follow and every span is
+                    // an exact point on this part, keep them as discrete
+                    // `prefix_eq` points rather than coalescing adjacent
+                    // integers into a `[a, b]` range (which would block
+                    // narrowing subsequent key parts).
+                    if has_more_parts
+                        && next_spans
+                            .iter()
+                            .all(|s| s.prefix_eq.len() == part_idx + 1 && s.tail.is_none())
+                    {
+                        next_spans.sort_by(|a, b| a.prefix_eq.cmp(&b.prefix_eq));
+                        next_spans.dedup();
+                        current = RangeSet { spans: next_spans };
+                    } else {
+                        current = RangeSet::from_spans(next_spans, schema);
+                    }
                     if !current
                         .spans
                         .iter()
@@ -1855,7 +1996,13 @@ fn extract_atomic_part_constraint(
             };
             let part_idx = schema.part_position(col_idx)?;
             let spec = &schema.parts[part_idx];
+            let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let Some(const_val) = try_const_datum(bound_expr) {
+                // MySQL compares string columns against numbers numerically, so
+                // a lexicographic string index cannot narrow `varchar_col = 123`.
+                if is_str_col && is_numeric_or_bool_datum(&const_val) {
+                    return None;
+                }
                 match effective_op {
                     BinaryOp::Eq => {
                         let (iv, exact) = PartInterval::from_point(const_val, spec);
@@ -1912,7 +2059,14 @@ fn extract_atomic_part_constraint(
                     _ => None,
                 }
             } else if is_safe_constant_bound(bound_expr) {
-                let exact = !spec.is_prefix_truncated();
+                if is_str_col
+                    && !expr_contains_placeholder(bound_expr)
+                    && !is_string_or_blob_type(&bound_expr.data_type())
+                {
+                    return None;
+                }
+                let exact = !spec.is_prefix_truncated()
+                    && (!is_str_col || is_string_or_blob_expr(bound_expr));
                 let pred = match effective_op {
                     BinaryOp::Eq => DynamicPartPred::Eq(bound_expr.clone()),
                     BinaryOp::Spaceship => DynamicPartPred::NullSafeEq(bound_expr.clone()),
@@ -1945,7 +2099,11 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let (Some(ld), Some(hd)) = (try_const_datum(low), try_const_datum(high)) {
+                if is_str_col && (is_numeric_or_bool_datum(&ld) || is_numeric_or_bool_datum(&hd)) {
+                    return None;
+                }
                 let (low_iv, ex1) = PartInterval::from_comparison(ld, true, true, spec);
                 let (high_iv, ex2) = PartInterval::from_comparison(hd, false, true, spec);
                 let combined = match (low_iv, high_iv) {
@@ -1958,13 +2116,24 @@ fn extract_atomic_part_constraint(
                     exact: ex1 && ex2,
                 })
             } else if is_safe_constant_bound(low) && is_safe_constant_bound(high) {
+                if is_str_col
+                    && ((!expr_contains_placeholder(low)
+                        && !is_string_or_blob_type(&low.data_type()))
+                        || (!expr_contains_placeholder(high)
+                            && !is_string_or_blob_type(&high.data_type())))
+                {
+                    return None;
+                }
+                let exact = !spec.is_prefix_truncated()
+                    && (!is_str_col
+                        || (is_string_or_blob_expr(low) && is_string_or_blob_expr(high)));
                 Some(AtomicConstraint::Dynamic {
                     part_idx,
                     pred: DynamicPartPred::Between {
                         low: low.as_ref().clone(),
                         high: high.as_ref().clone(),
                     },
-                    exact: !spec.is_prefix_truncated(),
+                    exact,
                 })
             } else {
                 None
@@ -1983,11 +2152,15 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            let is_str_col = is_string_or_blob_type(&spec.data_type);
             if list.iter().all(|item| try_const_datum(item).is_some()) {
                 let mut intervals = Vec::with_capacity(list.len());
                 let mut all_exact = true;
                 for item in list {
                     let d = try_const_datum(item)?;
+                    if is_str_col && is_numeric_or_bool_datum(&d) {
+                        return None;
+                    }
                     let (iv, ex) = PartInterval::from_point(d, spec);
                     all_exact &= ex;
                     if let Some(iv) = iv {
@@ -2000,10 +2173,19 @@ fn extract_atomic_part_constraint(
                     exact: all_exact,
                 })
             } else if !list.is_empty() && list.iter().all(is_safe_constant_bound) {
+                if is_str_col
+                    && list.iter().any(|e| {
+                        !expr_contains_placeholder(e) && !is_string_or_blob_type(&e.data_type())
+                    })
+                {
+                    return None;
+                }
+                let exact = !spec.is_prefix_truncated()
+                    && (!is_str_col || list.iter().all(is_string_or_blob_expr));
                 Some(AtomicConstraint::Dynamic {
                     part_idx,
                     pred: DynamicPartPred::InList(list.clone()),
-                    exact: !spec.is_prefix_truncated(),
+                    exact,
                 })
             } else {
                 None
@@ -2299,9 +2481,10 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
             let RangeSource::Static(sub_rs) = src else {
                 unreachable!()
             };
-            current = current.intersect(&sub_rs, schema);
+            let (next, truncated) = current.intersect_checked(&sub_rs, schema);
+            current = next;
             narrowed = !current.is_full();
-            if sub_exact {
+            if sub_exact && !truncated {
                 proven[ci] = true;
             }
             if current.is_empty() {
@@ -2338,12 +2521,18 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
     // Dynamic path (at least one leading key part or nested OR has a
     // placeholder / runtime-constant expression).
     let mut dyn_parts: Vec<(usize, Vec<DynamicPartPred>)> = Vec::new();
+    let mut max_possible_spans: usize = 1;
+    let mut prefix_guaranteed_exact = true;
     for (p, items) in per_part.into_iter().enumerate() {
         if items.is_empty() {
             break;
         }
+        let spec = &schema.parts[p];
         let mut preds = Vec::with_capacity(items.len());
         let mut any_point = false;
+        let mut part_min_max_ivs: usize = usize::MAX;
+        let mut part_can_widen_at_runtime = false;
+        let mut part_conjuncts: Vec<(usize, bool)> = Vec::with_capacity(items.len());
         for item in items {
             match item {
                 PartItem::Static(c) => {
@@ -2354,9 +2543,8 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
                             narrowed: true,
                         };
                     }
-                    if c.exact {
-                        proven[c.conjunct_idx] = true;
-                    }
+                    part_min_max_ivs = part_min_max_ivs.min(c.intervals.len());
+                    part_conjuncts.push((c.conjunct_idx, c.exact));
                     let pred = DynamicPartPred::Static(c.intervals);
                     if pred.guarantees_point() {
                         any_point = true;
@@ -2364,15 +2552,43 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
                     preds.push(pred);
                 }
                 PartItem::Dynamic(c) => {
-                    if c.exact {
-                        proven[c.conjunct_idx] = true;
+                    let pred_max = match &c.pred {
+                        DynamicPartPred::InList(list) => list.len(),
+                        DynamicPartPred::Static(ivs) => ivs.len(),
+                        _ => 1,
+                    };
+                    part_min_max_ivs = part_min_max_ivs.min(pred_max);
+                    if is_string_or_blob_type(&spec.data_type) && !c.exact {
+                        // A runtime numeric parameter on a string column widens
+                        // this part to `PartInterval::full()`, preventing any
+                        // subsequent parts from applying.
+                        part_can_widen_at_runtime = true;
                     }
+                    part_conjuncts.push((c.conjunct_idx, c.exact));
                     if c.pred.guarantees_point() {
                         any_point = true;
                     }
                     preds.push(c.pred);
                 }
             }
+        }
+        let part_max_ivs = if part_min_max_ivs == usize::MAX {
+            1
+        } else {
+            part_min_max_ivs
+        };
+        let next_max_spans = max_possible_spans.saturating_mul(part_max_ivs);
+        let can_overflow = next_max_spans > MAX_COMPOSITE_SPANS;
+        if prefix_guaranteed_exact && !can_overflow {
+            for (ci, exact) in part_conjuncts {
+                if exact {
+                    proven[ci] = true;
+                }
+            }
+        }
+        max_possible_spans = next_max_spans;
+        if can_overflow || part_can_widen_at_runtime {
+            prefix_guaranteed_exact = false;
         }
         dyn_parts.push((p, preds));
         if !any_point {
@@ -2381,10 +2597,9 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
     }
 
     let mut dyn_ors = Vec::with_capacity(or_sub_extractions.len());
-    for (ci, src, sub_exact) in or_sub_extractions {
-        if sub_exact {
-            proven[ci] = true;
-        }
+    for (_ci, src, _sub_exact) in or_sub_extractions {
+        // Dynamic OR intersections can overflow `MAX_COMPOSITE_SPANS` at
+        // runtime, so retain the OR conjunct in `residual` to stay sound.
         match src {
             RangeSource::Static(rs) => dyn_ors.push(DynamicRangeExpr::Static(rs)),
             RangeSource::Dynamic(de) => dyn_ors.push(de),

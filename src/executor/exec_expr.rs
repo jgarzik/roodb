@@ -185,9 +185,14 @@ pub struct PreparedInSet {
     /// numeric probe (`WHERE int_col IN ('1', '2')`) can match lazily via
     /// MySQL string-to-number coercion.
     string_items: Vec<String>,
-    /// Lazy numeric projection of `string_items`, built only if a numeric
-    /// value probes a list containing strings.
-    lazy_string_num_view: OnceLock<InLookup>,
+    /// Lazy exact-domain numeric projection of `string_items`, built only if
+    /// an exact numeric/bool value probes a list containing strings.
+    lazy_string_exact_view: OnceLock<InLookup>,
+    /// Lazy float-domain numeric projection of `string_items`, built only if
+    /// a `Datum::Float` value probes a list containing strings. Kept separate
+    /// from `lazy_string_exact_view` so cached prepared plans mixing Float and
+    /// Int bindings never corrupt the lookup domain.
+    lazy_string_float_view: OnceLock<InLookup>,
     /// True when the list contained any numeric/bool item (so a string probe
     /// can match via MySQL string-to-number coercion).
     has_numerics: bool,
@@ -230,7 +235,8 @@ impl PreparedInSet {
                 floats: None,
                 lazy_float_view: OnceLock::new(),
                 string_items: Vec::new(),
-                lazy_string_num_view: OnceLock::new(),
+                lazy_string_exact_view: OnceLock::new(),
+                lazy_string_float_view: OnceLock::new(),
                 has_numerics: true,
                 has_null,
                 float_only: true,
@@ -280,7 +286,8 @@ impl PreparedInSet {
             floats,
             lazy_float_view: OnceLock::new(),
             string_items,
-            lazy_string_num_view: OnceLock::new(),
+            lazy_string_exact_view: OnceLock::new(),
+            lazy_string_float_view: OnceLock::new(),
             has_numerics,
             has_null,
             float_only: false,
@@ -337,7 +344,7 @@ impl PreparedInSet {
                 }
             }
             if !self.string_items.is_empty() {
-                let view = self.lazy_string_num_view.get_or_init(|| {
+                let view = self.lazy_string_float_view.get_or_init(|| {
                     let keys: Vec<CanonicalKey> = self
                         .string_items
                         .iter()
@@ -369,7 +376,7 @@ impl PreparedInSet {
             | Datum::Bool(_)
                 if !self.string_items.is_empty() =>
             {
-                let view = self.lazy_string_num_view.get_or_init(|| {
+                let view = self.lazy_string_exact_view.get_or_init(|| {
                     let keys: Vec<CanonicalKey> = self
                         .string_items
                         .iter()

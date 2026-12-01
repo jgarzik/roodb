@@ -878,3 +878,87 @@ async fn test_update_and_delete_via_secondary_and_pk_range_indexes() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Regression tests for composite dynamic KeySpan bounds (adjacent integer IN +
+/// range on part 2), indexed VARCHAR compared to numbers (static and prepared),
+/// and PreparedInSet across Float + Int bindings on the same cached plan.
+#[tokio::test]
+async fn test_keyspan_composite_dynamic_string_num_and_prepared_in_domains() {
+    let server = TestServer::start("sec_idx_regress").await;
+    let mut conn = server.connect().await;
+
+    // 1. Prepared composite key `a IN (?, ?) AND b > ?` with adjacent integers (1, 2)
+    conn.query_drop("CREATE TABLE comp_dyn (a INT, b INT, PRIMARY KEY (a, b))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO comp_dyn VALUES (1, 10), (1, 20), (2, 10), (2, 20), (3, 20)")
+        .await
+        .unwrap();
+    let stmt = conn
+        .prep("SELECT a, b FROM comp_dyn WHERE a IN (?, ?) AND b > ? ORDER BY a, b")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = conn.exec(&stmt, (1, 2, 15)).await.unwrap();
+    assert_eq!(rows, vec![(1, 20), (2, 20)]);
+
+    // 2. Indexed VARCHAR compared to numbers (static + prepared) must match full scan
+    conn.query_drop("CREATE TABLE str_num (id INT PRIMARY KEY, s VARCHAR(20), KEY idx_s (s))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO str_num VALUES (1, '20'), (2, '0123'), (3, '123abc'), (4, '0200')",
+    )
+    .await
+    .unwrap();
+
+    // Static numeric comparison on indexed VARCHAR must NOT use string index lexicographically
+    let (ty, key, _) = explain_full(&mut conn, "SELECT id FROM str_num WHERE s = 123").await;
+    assert_eq!(ty, "ALL");
+    assert_eq!(key, None);
+    let eq_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM str_num WHERE s = 123 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(eq_rows, vec![(2,), (3,)]);
+
+    let lt_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM str_num WHERE s < 100 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(lt_rows, vec![(1,)]);
+
+    let in_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM str_num WHERE s IN (123, 20) ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(in_rows, vec![(1,), (2,), (3,)]);
+
+    // Prepared `WHERE s = ?` works for BOTH string binding and numeric binding
+    let ps_str = conn
+        .prep("SELECT id FROM str_num WHERE s = ? ORDER BY id")
+        .await
+        .unwrap();
+    let r_str: Vec<(i32,)> = conn.exec(&ps_str, ("0123",)).await.unwrap();
+    assert_eq!(r_str, vec![(2,)]);
+    let r_num: Vec<(i32,)> = conn.exec(&ps_str, (123i64,)).await.unwrap();
+    assert_eq!(r_num, vec![(2,), (3,)]);
+
+    // 3. Cached PreparedInSet probed with Float then Int (and Int then Float)
+    let ps_in1 = conn.prep("SELECT ? IN ('1', '2')").await.unwrap();
+    let f_first: Option<i64> = conn.exec_first(&ps_in1, (1.0f64,)).await.unwrap();
+    let i_second: Option<i64> = conn.exec_first(&ps_in1, (1i64,)).await.unwrap();
+    assert_eq!(f_first, Some(1));
+    assert_eq!(i_second, Some(1));
+
+    let ps_in2 = conn.prep("SELECT ? IN ('3', '4')").await.unwrap();
+    let i_first: Option<i64> = conn.exec_first(&ps_in2, (3i64,)).await.unwrap();
+    let f_second: Option<i64> = conn.exec_first(&ps_in2, (3.0f64,)).await.unwrap();
+    assert_eq!(i_first, Some(1));
+    assert_eq!(f_second, Some(1));
+
+    conn.query_drop("DROP TABLE comp_dyn, str_num")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
