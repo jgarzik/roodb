@@ -65,6 +65,18 @@ impl MvccStorage {
             .await
     }
 
+    /// Read the table's current next AUTO_INCREMENT value without advancing it
+    /// (`None` if no counter has been persisted or loaded yet).
+    pub async fn peek_auto_increment(
+        &self,
+        table: crate::executor::encoding::TableId,
+    ) -> StorageResult<Option<u64>> {
+        self.txn_manager
+            .auto_increment()
+            .peek(self.inner.as_ref(), table)
+            .await
+    }
+
     /// Create a new MVCC storage wrapper
     pub fn new(inner: Arc<dyn StorageEngine>, txn_manager: Arc<TransactionManager>) -> Self {
         Self { inner, txn_manager }

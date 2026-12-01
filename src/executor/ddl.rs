@@ -1442,6 +1442,296 @@ impl RenameTable {
 
 impl_one_shot_ddl!(RenameTable);
 
+/// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
+/// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
+pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>) -> String {
+    use crate::catalog::system_tables::data_type_to_string;
+
+    let mut parts = Vec::new();
+
+    for col in &td.columns {
+        let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
+        if !col.nullable {
+            col_str.push_str(" NOT NULL");
+        }
+        if let Some(ref default) = col.default {
+            col_str.push_str(&format!(" DEFAULT {}", default));
+        }
+        if col.auto_increment {
+            col_str.push_str(" AUTO_INCREMENT");
+        }
+        parts.push(col_str);
+    }
+
+    // Emit PRIMARY first, then public secondary indexes in definition order.
+    let ordered_indexes = td
+        .indexes
+        .iter()
+        .filter(|idx| idx.is_public() && idx.is_primary())
+        .chain(
+            td.indexes
+                .iter()
+                .filter(|idx| idx.is_public() && !idx.is_primary()),
+        );
+    for index in ordered_indexes {
+        let col_list: Vec<String> = index
+            .parts
+            .iter()
+            .filter_map(|p| {
+                let col = td.get_column_by_id(p.column_id)?;
+                let mut part = format!("`{}`", col.name);
+                if let Some(len) = p.prefix_len {
+                    part.push_str(&format!("({len})"));
+                }
+                if p.descending {
+                    part.push_str(" DESC");
+                }
+                Some(part)
+            })
+            .collect();
+        let mut line = if index.is_primary() {
+            format!("PRIMARY KEY ({})", col_list.join(", "))
+        } else if index.unique {
+            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(", "))
+        } else {
+            format!("KEY `{}` ({})", index.name, col_list.join(", "))
+        };
+        if !index.comment.is_empty() {
+            let escaped = index.comment.replace('\'', "''");
+            line.push_str(&format!(" COMMENT '{escaped}'"));
+        }
+        if !index.visible {
+            line.push_str(" /*!80000 INVISIBLE */");
+        }
+        parts.push(line);
+    }
+
+    for constraint in &td.constraints {
+        match constraint {
+            Constraint::PrimaryKey(cols) => {
+                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
+                parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
+            }
+            Constraint::Unique(cols) => {
+                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
+                parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
+            }
+            Constraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+            } => {
+                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
+                let ref_list: Vec<String> =
+                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
+                if let Some(fk_name) = name {
+                    parts.push(format!(
+                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
+                        fk_name,
+                        col_list.join(", "),
+                        ref_table,
+                        ref_list.join(", ")
+                    ));
+                } else {
+                    parts.push(format!(
+                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
+                        col_list.join(", "),
+                        ref_table,
+                        ref_list.join(", ")
+                    ));
+                }
+            }
+            Constraint::Check(expr) => {
+                parts.push(format!("CHECK ({})", expr));
+            }
+        }
+    }
+
+    let create_kw = if td.is_temporary {
+        "CREATE TEMPORARY TABLE"
+    } else {
+        "CREATE TABLE"
+    };
+    let auto_inc_opt = match next_auto_increment {
+        Some(n) if n > 1 => format!(" AUTO_INCREMENT={n}"),
+        _ => String::new(),
+    };
+    format!(
+        "{create_kw} `{}` (\n  {}\n) ENGINE=RooDB{auto_inc_opt} DEFAULT CHARSET=utf8mb4",
+        td.name.table,
+        parts.join(",\n  ")
+    )
+}
+
+/// `SHOW {INDEX | INDEXES | KEYS}` executor returning MySQL 8.0's 15-column
+/// index metadata result set (`PRIMARY` first, then public secondary indexes).
+pub struct ShowIndex {
+    table: TableName,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    rows: Vec<Row>,
+    emitted: bool,
+}
+
+impl ShowIndex {
+    pub fn new(
+        table: TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            temp,
+            rows: Vec::new(),
+            emitted: false,
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for ShowIndex {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        self.emitted = false;
+        let td = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(&self.table))
+            .or_else(|| self.catalog.read().get_table(&self.table).cloned())
+            .ok_or_else(|| {
+                ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{}' doesn't exist", self.table),
+                )
+            })?;
+
+        let shown_table = td.name.table.clone();
+        let ordered_indexes = td
+            .indexes
+            .iter()
+            .filter(|idx| idx.is_public() && idx.is_primary())
+            .chain(
+                td.indexes
+                    .iter()
+                    .filter(|idx| idx.is_public() && !idx.is_primary()),
+            );
+
+        for idx in ordered_indexes {
+            for (seq, part) in idx.parts.iter().enumerate() {
+                let Some(col) = td.get_column_by_id(part.column_id) else {
+                    continue;
+                };
+                self.rows.push(Row::new(vec![
+                    Datum::String(shown_table.clone()),
+                    Datum::Int(if idx.unique { 0 } else { 1 }),
+                    Datum::String(idx.name.clone()),
+                    Datum::Int((seq + 1) as i64),
+                    Datum::String(col.name.clone()),
+                    Datum::String(if part.descending { "D" } else { "A" }.to_string()),
+                    Datum::Int(0),
+                    part.prefix_len
+                        .map(|n| Datum::Int(i64::from(n)))
+                        .unwrap_or(Datum::Null),
+                    Datum::Null,
+                    Datum::String(if col.nullable { "YES" } else { "" }.to_string()),
+                    Datum::String("BTREE".to_string()),
+                    Datum::String(String::new()),
+                    Datum::String(idx.comment.clone()),
+                    Datum::String(if idx.visible { "YES" } else { "NO" }.to_string()),
+                    Datum::Null,
+                ]));
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if !self.emitted {
+            self.emitted = true;
+            out.append(&mut self.rows);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        Ok(())
+    }
+}
+
+/// `SHOW CREATE TABLE` executor reading live table/view metadata and
+/// `AUTO_INCREMENT` state from the catalog and storage.
+pub struct ShowCreateTable {
+    table: TableName,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    mvcc: Arc<crate::txn::MvccStorage>,
+    done: bool,
+}
+
+impl ShowCreateTable {
+    pub fn new(
+        table: TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            temp,
+            mvcc,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        let td = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(&self.table))
+            .or_else(|| self.catalog.read().get_table(&self.table).cloned());
+
+        let row = if let Some(td) = td {
+            let next_auto_inc = if td.columns.iter().any(|c| c.auto_increment) {
+                self.mvcc
+                    .peek_auto_increment(td.id)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?
+                    .filter(|&n| n > 1)
+            } else {
+                None
+            };
+            let ddl = reconstruct_create_table(&td, next_auto_inc);
+            Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
+        } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
+            let ddl = format!(
+                "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
+                vd.name.table, vd.query_sql
+            );
+            Row::new(vec![Datum::String(vd.name.table), Datum::String(ddl)])
+        } else {
+            return Err(ExecutorError::mysql(
+                1146,
+                "42S02",
+                format!("Table '{}' doesn't exist", self.table),
+            ));
+        };
+
+        self.done = true;
+        Ok(Some(row))
+    }
+}
+
+impl_one_shot_ddl!(ShowCreateTable);
+
 /// CREATE INDEX executor
 pub struct CreateIndex {
     /// Table name

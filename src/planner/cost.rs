@@ -245,6 +245,8 @@ impl CostEstimator {
             | PhysicalPlan::Grant { .. }
             | PhysicalPlan::Revoke { .. }
             | PhysicalPlan::ShowGrants { .. }
+            | PhysicalPlan::ShowIndex { .. }
+            | PhysicalPlan::ShowCreateTable { .. }
             | PhysicalPlan::AnalyzeTable { .. }
             | PhysicalPlan::Explain { .. }
             | PhysicalPlan::DropMultipleTables { .. } => Cost::zero(),

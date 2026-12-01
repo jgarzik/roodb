@@ -24,7 +24,7 @@ use super::context::TransactionContext;
 use super::ddl::{
     AlterTable, AlterTableParams, CreateDatabase, CreateIndex, CreateTable, CreateTableAs,
     CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize, RenameTable,
-    TruncateTable,
+    ShowCreateTable, ShowIndex, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -1525,6 +1525,19 @@ impl ExecutorEngine {
             PhysicalPlan::ShowGrants { for_user } => Ok(Box::new(ShowGrants::new(
                 for_user.clone(),
                 self.mvcc.inner().clone(),
+            ))),
+
+            PhysicalPlan::ShowIndex { table } => Ok(Box::new(ShowIndex::new(
+                table.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+            ))),
+
+            PhysicalPlan::ShowCreateTable { table, .. } => Ok(Box::new(ShowCreateTable::new(
+                table.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+                self.mvcc.clone(),
             ))),
 
             PhysicalPlan::AlterUser {

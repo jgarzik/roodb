@@ -388,6 +388,12 @@ impl ExplainOutput {
                     writeln!(out, "{}ShowGrants: for current user", prefix).unwrap();
                 }
             }
+            PhysicalPlan::ShowIndex { table } => {
+                writeln!(out, "{}ShowIndex: {}", prefix, table).unwrap();
+            }
+            PhysicalPlan::ShowCreateTable { table, .. } => {
+                writeln!(out, "{}ShowCreateTable: {}", prefix, table).unwrap();
+            }
 
             PhysicalPlan::CreateDatabase {
                 name,

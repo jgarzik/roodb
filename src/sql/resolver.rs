@@ -184,6 +184,35 @@ impl<'a> Resolver<'a> {
     /// Resolve a statement
     pub fn resolve(&self, stmt: sp::Statement) -> SqlResult<ResolvedStatement> {
         match stmt {
+            sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::Table,
+                obj_name,
+            } => {
+                let table = self.canonical(&obj_name)?;
+                let is_view = if self.table(&table).is_some() {
+                    false
+                } else if self.catalog.get_view(&table).is_some() {
+                    self.used.borrow_mut().push(table.clone());
+                    true
+                } else {
+                    false
+                };
+                Ok(ResolvedStatement::ShowCreateTable { table, is_view })
+            }
+            sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::Event,
+                obj_name,
+            } if obj_name
+                .0
+                .first()
+                .and_then(|p| p.as_ident())
+                .is_some_and(|id| id.value == crate::sql::parser::SHOW_INDEX_SENTINEL) =>
+            {
+                let rest = sp::ObjectName(obj_name.0[1..].to_vec());
+                let table = self.canonical(&rest)?;
+                let _ = self.table(&table);
+                Ok(ResolvedStatement::ShowIndex { table })
+            }
             sp::Statement::CreateTable(create) => self.resolve_create_table(&create),
             sp::Statement::AlterTable(alter) => self.resolve_alter_table(&alter),
             sp::Statement::RenameTable(renames) => {
@@ -309,18 +338,41 @@ impl<'a> Resolver<'a> {
         let mut raw_indexes: Vec<RawIndexSpec> = Vec::new();
         let mut pk_count = 0usize;
 
-        // Track column names (case-insensitive) for duplicate check (1060).
+        // Track column names (case-insensitive) for duplicate check (1060),
+        // and bounded BINARY(n)/VARBINARY(n) lengths (which map to DataType::Blob
+        // in storage but do not require a key prefix in MySQL).
         let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut bounded_binary: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
 
         for col in &create.columns {
             let col_def = convert_column_def(col)?;
             let lower = col_def.name.to_ascii_lowercase();
-            if !seen_cols.insert(lower) {
+            if !seen_cols.insert(lower.clone()) {
                 return Err(SqlError::mysql(
                     1060,
                     "42S21",
                     format!("Duplicate column name '{}'", col_def.name),
                 ));
+            }
+            match &col.data_type {
+                sp::DataType::Binary(len) => {
+                    bounded_binary.insert(lower, len.unwrap_or(1) as u32);
+                }
+                sp::DataType::Varbinary(len) => {
+                    let n = match len {
+                        Some(sp::BinaryLength::IntegerLength { length }) => *length as u32,
+                        _ => 255,
+                    };
+                    bounded_binary.insert(lower, n);
+                }
+                sp::DataType::Enum(..) | sp::DataType::Set(_) => {
+                    bounded_binary.insert(lower, 255);
+                }
+                sp::DataType::Time(_, _) => {
+                    bounded_binary.insert(lower, 32);
+                }
+                _ => {}
             }
             for opt_def in &col.options {
                 match &opt_def.option {
@@ -430,7 +482,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            let indexes = resolve_create_table_indexes(&mut merged, raw_indexes)?;
+            let indexes = resolve_create_table_indexes(&mut merged, raw_indexes, &bounded_binary)?;
 
             return Ok(ResolvedStatement::CreateTableAs {
                 name,
@@ -443,7 +495,7 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        let indexes = resolve_create_table_indexes(&mut columns, raw_indexes)?;
+        let indexes = resolve_create_table_indexes(&mut columns, raw_indexes, &bounded_binary)?;
 
         Ok(ResolvedStatement::CreateTable {
             name,
@@ -4016,6 +4068,14 @@ pub fn validate_index_spec_against_columns(
     columns: &[ColumnDef],
     spec: &crate::catalog::IndexSpec,
 ) -> SqlResult<()> {
+    validate_index_spec_with_binary_bounds(columns, spec, None)
+}
+
+fn validate_index_spec_with_binary_bounds(
+    columns: &[ColumnDef],
+    spec: &crate::catalog::IndexSpec,
+    bounded_binary: Option<&std::collections::HashMap<String, u32>>,
+) -> SqlResult<()> {
     if !spec.is_primary {
         if let Some(ref n) = spec.name {
             if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
@@ -4071,20 +4131,32 @@ pub fn validate_index_spec_against_columns(
             ));
         }
 
+        let mut bounded_len: Option<u32> = None;
         match &col_def.data_type {
             DataType::Text | DataType::Blob => {
-                let Some(p) = part.prefix_len else {
-                    return Err(SqlError::mysql(
-                        1170,
-                        "42000",
-                        format!(
-                            "BLOB/TEXT column '{}' used in key specification without a key length",
-                            col_def.name
-                        ),
-                    ));
-                };
-                if p == 0 {
-                    return Err(wrong_sub_key_error());
+                if let Some(&max_col_len) =
+                    bounded_binary.and_then(|m| m.get(&col_def.name.to_ascii_lowercase()))
+                {
+                    if let Some(p) = part.prefix_len {
+                        if p == 0 || p > max_col_len {
+                            return Err(wrong_sub_key_error());
+                        }
+                    }
+                    bounded_len = Some(max_col_len);
+                } else {
+                    let Some(p) = part.prefix_len else {
+                        return Err(SqlError::mysql(
+                            1170,
+                            "42000",
+                            format!(
+                                "BLOB/TEXT column '{}' used in key specification without a key length",
+                                col_def.name
+                            ),
+                        ));
+                    };
+                    if p == 0 {
+                        return Err(wrong_sub_key_error());
+                    }
                 }
             }
             DataType::Varchar(max_len) => {
@@ -4106,8 +4178,12 @@ pub fn validate_index_spec_against_columns(
             }
         }
 
-        total_bytes =
-            total_bytes.saturating_add(key_part_max_bytes(&col_def.data_type, part.prefix_len));
+        let part_bytes = if let Some(max_bin_len) = bounded_len {
+            part.prefix_len.unwrap_or(max_bin_len)
+        } else {
+            key_part_max_bytes(&col_def.data_type, part.prefix_len)
+        };
+        total_bytes = total_bytes.saturating_add(part_bytes);
         if total_bytes > MAX_KEY_LENGTH_BYTES {
             return Err(SqlError::mysql(
                 1071,
@@ -4288,152 +4364,38 @@ pub fn resolve_index_spec(
     unique: bool,
     index_options: &[sp::IndexOption],
 ) -> SqlResult<crate::catalog::IndexSpec> {
-    use crate::catalog::{IndexPartSpec, IndexSpec};
-    use crate::sql::parser::{INDEX_INVISIBLE_SENTINEL, INDEX_VISIBLE_SENTINEL};
-
-    if !is_primary {
-        if let Some(ref n) = name {
-            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
-                return Err(SqlError::mysql(
-                    1280,
-                    "42000",
-                    format!("Incorrect index name '{n}'"),
-                ));
-            }
-        }
-    }
-
-    if index_cols.is_empty() {
-        return Err(SqlError::Parse(
-            "Index must specify at least one column".to_string(),
-        ));
-    }
-    if index_cols.len() > MAX_KEY_PARTS {
-        return Err(SqlError::mysql(
-            1070,
-            "42000",
-            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
-        ));
-    }
-
-    let mut visible = true;
-    let mut comment = String::new();
-    for opt in index_options {
-        match opt {
-            sp::IndexOption::Comment(s) => {
-                if s == INDEX_INVISIBLE_SENTINEL {
-                    visible = false;
-                } else if s == INDEX_VISIBLE_SENTINEL {
-                    visible = true;
-                } else {
-                    comment = s.clone();
-                }
-            }
-            sp::IndexOption::Using(_) => {}
-        }
-    }
-    if is_primary && !visible {
-        return Err(SqlError::mysql(
-            3522,
-            "HY000",
-            "A primary key index cannot be invisible",
-        ));
-    }
-
-    let mut parts = Vec::with_capacity(index_cols.len());
-    let mut seen_part_cols = std::collections::HashSet::new();
-    let mut total_bytes: u32 = 0;
-
-    for idx_col in index_cols {
-        let descending = idx_col.column.options.asc == Some(false);
-        let (col_name, prefix_len) = extract_index_column_part(&idx_col.column.expr)?;
-
-        let col_def = columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&col_name))
-            .ok_or_else(|| {
-                SqlError::mysql(
-                    1072,
-                    "42000",
-                    format!("Key column '{col_name}' doesn't exist in table"),
-                )
-            })?;
-
-        let lower = col_def.name.to_ascii_lowercase();
-        if !seen_part_cols.insert(lower) {
-            return Err(SqlError::mysql(
-                1060,
-                "42S21",
-                format!("Duplicate column name '{}'", col_def.name),
-            ));
-        }
-
-        match &col_def.data_type {
-            DataType::Text | DataType::Blob => {
-                let Some(p) = prefix_len else {
-                    return Err(SqlError::mysql(
-                        1170,
-                        "42000",
-                        format!(
-                            "BLOB/TEXT column '{}' used in key specification without a key length",
-                            col_def.name
-                        ),
-                    ));
-                };
-                if p == 0 {
-                    return Err(wrong_sub_key_error());
-                }
-            }
-            DataType::Varchar(max_len) => {
-                if let Some(p) = prefix_len {
-                    if p == 0 || p > *max_len {
-                        return Err(wrong_sub_key_error());
-                    }
-                }
-            }
-            DataType::Json | DataType::Geometry => {
-                return Err(SqlError::NotSupportedYet(
-                    "indexing JSON or GEOMETRY columns".to_string(),
-                ));
-            }
-            _ => {
-                if prefix_len.is_some() {
-                    return Err(wrong_sub_key_error());
-                }
-            }
-        }
-
-        total_bytes =
-            total_bytes.saturating_add(key_part_max_bytes(&col_def.data_type, prefix_len));
-        if total_bytes > MAX_KEY_LENGTH_BYTES {
-            return Err(SqlError::mysql(
-                1071,
-                "42000",
-                format!(
-                    "Specified key was too long; max key length is {MAX_KEY_LENGTH_BYTES} bytes"
-                ),
-            ));
-        }
-
-        parts.push(IndexPartSpec {
-            column: col_def.name.clone(),
-            descending,
-            prefix_len,
-        });
-    }
-
-    Ok(IndexSpec {
+    resolve_index_spec_with_bounds(
+        columns,
+        index_cols,
         is_primary,
-        name: if is_primary {
-            Some("PRIMARY".to_string())
-        } else {
-            name
-        },
-        parts,
-        unique: is_primary || unique,
-        visible,
-        comment,
-    })
+        name,
+        unique,
+        index_options,
+        None,
+    )
+}
+
+fn resolve_index_spec_with_bounds(
+    columns: &[ColumnDef],
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+    bounded_binary: Option<&std::collections::HashMap<String, u32>>,
+) -> SqlResult<crate::catalog::IndexSpec> {
+    let mut spec = parse_raw_index_spec(index_cols, is_primary, name, unique, index_options)?;
+    validate_index_spec_with_binary_bounds(columns, &spec, bounded_binary)?;
+    // Canonicalize part column names to match the column's declared casing.
+    for part in &mut spec.parts {
+        if let Some(col_def) = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+        {
+            part.column = col_def.name.clone();
+        }
+    }
+    Ok(spec)
 }
 
 /// Extract `(column_name, optional_prefix_len)` from an index key-part expression.
@@ -4490,6 +4452,7 @@ fn extract_index_column_part(expr: &sp::Expr) -> SqlResult<(String, Option<u32>)
 fn resolve_create_table_indexes(
     columns: &mut [ColumnDef],
     raw_indexes: Vec<RawIndexSpec>,
+    bounded_binary: &std::collections::HashMap<String, u32>,
 ) -> SqlResult<Vec<crate::catalog::IndexSpec>> {
     if raw_indexes.len() > MAX_INDEXES_PER_TABLE {
         return Err(SqlError::mysql(
@@ -4513,7 +4476,15 @@ fn resolve_create_table_indexes(
                     column: sp::OrderByExpr::from(sp::Ident::new(column)),
                     operator_class: None,
                 };
-                resolve_index_spec(columns, &[idx_col], is_primary, None, unique, &[])?
+                resolve_index_spec_with_bounds(
+                    columns,
+                    &[idx_col],
+                    is_primary,
+                    None,
+                    unique,
+                    &[],
+                    Some(bounded_binary),
+                )?
             }
             RawIndexSpec::Table {
                 is_primary,
@@ -4521,7 +4492,15 @@ fn resolve_create_table_indexes(
                 columns: idx_cols,
                 unique,
                 options,
-            } => resolve_index_spec(columns, &idx_cols, is_primary, name, unique, &options)?,
+            } => resolve_index_spec_with_bounds(
+                columns,
+                &idx_cols,
+                is_primary,
+                name,
+                unique,
+                &options,
+                Some(bounded_binary),
+            )?,
         };
 
         if spec.is_primary {

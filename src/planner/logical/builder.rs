@@ -253,6 +253,10 @@ impl LogicalPlanBuilder {
                 grantee_host,
             }),
             ResolvedStatement::ShowGrants { for_user } => Ok(LogicalPlan::ShowGrants { for_user }),
+            ResolvedStatement::ShowIndex { table } => Ok(LogicalPlan::ShowIndex { table }),
+            ResolvedStatement::ShowCreateTable { table, is_view } => {
+                Ok(LogicalPlan::ShowCreateTable { table, is_view })
+            }
 
             ResolvedStatement::AnalyzeTable { table } => Ok(LogicalPlan::AnalyzeTable { table }),
 

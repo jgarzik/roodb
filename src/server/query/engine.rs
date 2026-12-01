@@ -1399,8 +1399,10 @@ impl QueryEngine {
                 // These require CREATE USER or GRANT privileges - checked elsewhere
                 vec![]
             }
-            ResolvedStatement::ShowGrants { .. } => {
-                // Users can always see their own grants
+            ResolvedStatement::ShowGrants { .. }
+            | ResolvedStatement::ShowIndex { .. }
+            | ResolvedStatement::ShowCreateTable { .. } => {
+                // SHOW metadata statements don't require extra table privileges
                 vec![]
             }
             // CREATE DATABASE needs CREATE on the database, DROP DATABASE
@@ -1618,6 +1620,8 @@ impl QueryEngine {
                 | PhysicalPlan::SingleRow
                 | PhysicalPlan::Materialize { .. }
                 | PhysicalPlan::ShowGrants { .. }
+                | PhysicalPlan::ShowIndex { .. }
+                | PhysicalPlan::ShowCreateTable { .. }
                 | PhysicalPlan::AnalyzeTable { .. }
                 | PhysicalPlan::Explain { .. }
         );
@@ -3575,107 +3579,6 @@ impl QueryEngine {
             self.send_custom_result_set(&[&col_name], &rows)
                 .await
                 .map(Some)
-        }
-        // SHOW CREATE TABLE
-        else if sql_upper.starts_with("SHOW CREATE TABLE ") {
-            let table_name = sql_trimmed[18..]
-                .trim()
-                .trim_end_matches(';')
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-
-            let table_name = &self.table_name(table_name)?;
-            let result = if let Some(temp_def) = self.temp.get_table(table_name) {
-                Some(reconstruct_create_table(&temp_def))
-            } else {
-                let catalog = self.catalog.read();
-                catalog.get_table(table_name).map(reconstruct_create_table)
-            };
-
-            match result {
-                Some(ddl) => {
-                    let rows = vec![vec![table_name.table.clone(), ddl]];
-                    self.send_custom_result_set(&["Table", "Create Table"], &rows)
-                        .await
-                        .map(Some)
-                }
-                None => {
-                    // Check if it's a view
-                    let view_def = {
-                        let catalog = self.catalog.read();
-                        catalog.get_view(table_name).cloned()
-                    };
-                    if let Some(vd) = view_def {
-                        let create_view = format!(
-                            "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
-                            vd.name.table, vd.query_sql
-                        );
-                        let rows = vec![vec![table_name.table.clone(), create_view]];
-                        self.send_custom_result_set(&["View", "Create View"], &rows)
-                            .await
-                            .map(Some)
-                    } else {
-                        self.send_error(
-                            codes::ER_NO_SUCH_TABLE,
-                            states::NO_SUCH_TABLE,
-                            &format!("Table '{}' doesn't exist", table_name),
-                        )
-                        .await
-                        .map(|_| Some(()))
-                    }
-                }
-            }
-        }
-        // SHOW KEYS FROM / SHOW INDEX FROM / SHOW INDEXES FROM
-        else if sql_upper.starts_with("SHOW KEYS FROM ")
-            || sql_upper.starts_with("SHOW INDEX FROM ")
-            || sql_upper.starts_with("SHOW INDEXES FROM ")
-        {
-            let table_name = sql_trimmed
-                .split_whitespace()
-                .nth(3)
-                .unwrap_or("")
-                .trim_end_matches(';')
-                .trim_matches('`');
-
-            // Shown under the table's own name; looked up under the
-            // catalog's.
-            let table_name = &self.table_name(table_name)?;
-            let shown = table_name.table.clone();
-            let rows = {
-                let table_def = self
-                    .temp
-                    .get_table(table_name)
-                    .or_else(|| self.catalog.read().get_table(table_name).cloned());
-                let mut rows = Vec::new();
-                if let Some(table_def) = table_def {
-                    for idx in &table_def.indexes {
-                        for (seq, col) in table_def.index_column_names(idx).iter().enumerate() {
-                            rows.push(vec![
-                                shown.clone(),
-                                if idx.unique { "0" } else { "1" }.to_string(),
-                                idx.name.clone(),
-                                (seq + 1).to_string(),
-                                col.clone(),
-                            ]);
-                        }
-                    }
-                }
-                rows
-            };
-            self.send_custom_result_set(
-                &[
-                    "Table",
-                    "Non_unique",
-                    "Key_name",
-                    "Seq_in_index",
-                    "Column_name",
-                ],
-                &rows,
-            )
-            .await
-            .map(Some)
         }
         // DESCRIBE / DESC / SHOW COLUMNS FROM / SHOW FULL COLUMNS FROM
         else if sql_upper.starts_with("DESCRIBE ")
@@ -7067,112 +6970,6 @@ fn executor_error_code_and_state(
             }
         }
     }
-}
-
-/// Reconstruct a CREATE TABLE DDL statement from a TableDef
-fn reconstruct_create_table(td: &crate::catalog::TableDef) -> String {
-    use crate::catalog::system_tables::data_type_to_string;
-    use crate::catalog::Constraint;
-
-    let mut parts = Vec::new();
-
-    for col in &td.columns {
-        let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
-        if !col.nullable {
-            col_str.push_str(" NOT NULL");
-        }
-        if let Some(ref default) = col.default {
-            col_str.push_str(&format!(" DEFAULT {}", default));
-        }
-        if col.auto_increment {
-            col_str.push_str(" AUTO_INCREMENT");
-        }
-        parts.push(col_str);
-    }
-
-    for index in &td.indexes {
-        if !index.is_public() {
-            continue;
-        }
-        let col_list: Vec<String> = index
-            .parts
-            .iter()
-            .filter_map(|p| {
-                let col = td.get_column_by_id(p.column_id)?;
-                let mut part = format!("`{}`", col.name);
-                if let Some(len) = p.prefix_len {
-                    part.push_str(&format!("({len})"));
-                }
-                if p.descending {
-                    part.push_str(" DESC");
-                }
-                Some(part)
-            })
-            .collect();
-        let mut line = if index.is_primary() {
-            format!("PRIMARY KEY ({})", col_list.join(", "))
-        } else if index.unique {
-            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(", "))
-        } else {
-            format!("KEY `{}` ({})", index.name, col_list.join(", "))
-        };
-        if !index.comment.is_empty() {
-            let escaped = index.comment.replace('\'', "''");
-            line.push_str(&format!(" COMMENT '{escaped}'"));
-        }
-        if !index.visible {
-            line.push_str(" /*!80000 INVISIBLE */");
-        }
-        parts.push(line);
-    }
-
-    for constraint in &td.constraints {
-        match constraint {
-            Constraint::PrimaryKey(cols) => {
-                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
-            }
-            Constraint::Unique(cols) => {
-                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
-            }
-            Constraint::ForeignKey {
-                name,
-                columns,
-                ref_table,
-                ref_columns,
-            } => {
-                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
-                let ref_list: Vec<String> =
-                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
-                if let Some(fk_name) = name {
-                    parts.push(format!(
-                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        fk_name,
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
-                } else {
-                    parts.push(format!(
-                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
-                }
-            }
-            Constraint::Check(expr) => {
-                parts.push(format!("CHECK ({})", expr));
-            }
-        }
-    }
-
-    format!(
-        "CREATE TABLE `{}` (\n  {}\n) ENGINE=RooDB DEFAULT CHARSET=utf8mb4",
-        td.name.table,
-        parts.join(",\n  ")
-    )
 }
 
 /// Generate DESCRIBE output rows from a TableDef

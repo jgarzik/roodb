@@ -1790,6 +1790,8 @@ fn compile_plan_exprs(
         | PhysicalPlan::Grant { .. }
         | PhysicalPlan::Revoke { .. }
         | PhysicalPlan::ShowGrants { .. }
+        | PhysicalPlan::ShowIndex { .. }
+        | PhysicalPlan::ShowCreateTable { .. }
         | PhysicalPlan::AnalyzeTable { .. } => {}
     }
 }

@@ -140,12 +140,12 @@ async fn test_same_index_name_allowed_on_different_tables() {
     conn.query_drop("ALTER TABLE idx_t1 RENAME COLUMN v TO v2")
         .await
         .unwrap();
-    let idx_rows: Vec<(String, String, String, String, String)> =
-        conn.query("SHOW INDEX FROM idx_t1").await.unwrap();
+    let idx_rows: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM idx_t1").await.unwrap();
     assert!(
-        idx_rows
-            .iter()
-            .any(|(_, _, key_name, _, col)| key_name == "idx_shared" && col == "v2"),
+        idx_rows.iter().any(|r| {
+            r.get::<String, _>("Key_name").as_deref() == Some("idx_shared")
+                && r.get::<String, _>("Column_name").as_deref() == Some("v2")
+        }),
         "expected idx_shared to follow renamed column v2, got {idx_rows:?}"
     );
 
@@ -367,6 +367,212 @@ async fn test_create_table_index_error_codes() {
         .unwrap_err();
     assert_eq!(server_error_code(err), 1235);
 
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// Full 15-column SHOW INDEX / SHOW INDEXES / SHOW KEYS and SHOW CREATE TABLE
+/// from the catalog, including live AUTO_INCREMENT, cross-DB forms, views,
+/// temp tables, missing-table error 1146, and round-tripping DDL.
+#[tokio::test]
+async fn test_show_index_15_columns_and_show_create_table() {
+    let server = TestServer::start("show_index_create").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE DATABASE si_db").await.unwrap();
+    conn.query_drop(
+        "CREATE TABLE si_db.items (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            code VARCHAR(32) NOT NULL,
+            note VARCHAR(100),
+            UNIQUE KEY uq_code (code(12) DESC) COMMENT 'unique code',
+            KEY k_note (note(16), code) INVISIBLE COMMENT 'note lookup'
+        ) AUTO_INCREMENT = 50",
+    )
+    .await
+    .unwrap();
+
+    // All SHOW INDEX / INDEXES / KEYS syntax forms return the same 15 columns.
+    for sql in [
+        "SHOW INDEX FROM si_db.items",
+        "SHOW INDEXES IN si_db.items",
+        "SHOW KEYS FROM items FROM si_db",
+        "SHOW EXTENDED INDEX IN items IN si_db",
+    ] {
+        let rows: Vec<mysql_async::Row> = conn
+            .query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows.len(), 4, "{sql}");
+        let col_names: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(
+            col_names,
+            vec![
+                "Table",
+                "Non_unique",
+                "Key_name",
+                "Seq_in_index",
+                "Column_name",
+                "Collation",
+                "Cardinality",
+                "Sub_part",
+                "Packed",
+                "Null",
+                "Index_type",
+                "Comment",
+                "Index_comment",
+                "Visible",
+                "Expression",
+            ],
+            "{sql}"
+        );
+
+        // Row 0: PRIMARY (id)
+        assert_eq!(rows[0].get::<String, _>("Table").unwrap(), "items");
+        assert_eq!(rows[0].get::<i64, _>("Non_unique").unwrap(), 0);
+        assert_eq!(rows[0].get::<String, _>("Key_name").unwrap(), "PRIMARY");
+        assert_eq!(rows[0].get::<i64, _>("Seq_in_index").unwrap(), 1);
+        assert_eq!(rows[0].get::<String, _>("Column_name").unwrap(), "id");
+        assert_eq!(rows[0].get::<String, _>("Collation").unwrap(), "A");
+        assert_eq!(rows[0].get::<Option<i64>, _>("Sub_part").unwrap(), None);
+        assert_eq!(rows[0].get::<Option<String>, _>("Packed").unwrap(), None);
+        assert_eq!(rows[0].get::<String, _>("Null").unwrap(), "");
+        assert_eq!(rows[0].get::<String, _>("Index_type").unwrap(), "BTREE");
+        assert_eq!(rows[0].get::<String, _>("Index_comment").unwrap(), "");
+        assert_eq!(rows[0].get::<String, _>("Visible").unwrap(), "YES");
+        assert_eq!(
+            rows[0].get::<Option<String>, _>("Expression").unwrap(),
+            None
+        );
+
+        // Row 1: uq_code (code(12) DESC)
+        assert_eq!(rows[1].get::<i64, _>("Non_unique").unwrap(), 0);
+        assert_eq!(rows[1].get::<String, _>("Key_name").unwrap(), "uq_code");
+        assert_eq!(rows[1].get::<String, _>("Column_name").unwrap(), "code");
+        assert_eq!(rows[1].get::<String, _>("Collation").unwrap(), "D");
+        assert_eq!(rows[1].get::<Option<i64>, _>("Sub_part").unwrap(), Some(12));
+        assert_eq!(rows[1].get::<String, _>("Null").unwrap(), "");
+        assert_eq!(
+            rows[1].get::<String, _>("Index_comment").unwrap(),
+            "unique code"
+        );
+        assert_eq!(rows[1].get::<String, _>("Visible").unwrap(), "YES");
+
+        // Row 2 & 3: k_note (note(16), code) INVISIBLE
+        assert_eq!(rows[2].get::<i64, _>("Non_unique").unwrap(), 1);
+        assert_eq!(rows[2].get::<String, _>("Key_name").unwrap(), "k_note");
+        assert_eq!(rows[2].get::<i64, _>("Seq_in_index").unwrap(), 1);
+        assert_eq!(rows[2].get::<String, _>("Column_name").unwrap(), "note");
+        assert_eq!(rows[2].get::<Option<i64>, _>("Sub_part").unwrap(), Some(16));
+        assert_eq!(rows[2].get::<String, _>("Null").unwrap(), "YES");
+        assert_eq!(
+            rows[2].get::<String, _>("Index_comment").unwrap(),
+            "note lookup"
+        );
+        assert_eq!(rows[2].get::<String, _>("Visible").unwrap(), "NO");
+
+        assert_eq!(rows[3].get::<i64, _>("Seq_in_index").unwrap(), 2);
+        assert_eq!(rows[3].get::<String, _>("Column_name").unwrap(), "code");
+        assert_eq!(rows[3].get::<Option<i64>, _>("Sub_part").unwrap(), None);
+        assert_eq!(rows[3].get::<String, _>("Null").unwrap(), "");
+    }
+
+    // Missing table -> error 1146.
+    let err = conn
+        .query_drop("SHOW INDEX FROM si_db.missing_tbl")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1146);
+    let err = conn
+        .query_drop("SHOW CREATE TABLE si_db.missing_tbl")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1146);
+
+    // SHOW CREATE TABLE shows live AUTO_INCREMENT=50, advances after insert.
+    let (_, ddl): (String, String) = conn
+        .query_first("SHOW CREATE TABLE si_db.items")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ddl.contains("AUTO_INCREMENT=50"), "ddl:\n{ddl}");
+    assert!(
+        ddl.contains("UNIQUE KEY `uq_code` (`code`(12) DESC) COMMENT 'unique code'"),
+        "ddl:\n{ddl}"
+    );
+    assert!(
+        ddl.contains(
+            "KEY `k_note` (`note`(16), `code`) COMMENT 'note lookup' /*!80000 INVISIBLE */"
+        ),
+        "ddl:\n{ddl}"
+    );
+
+    conn.query_drop("INSERT INTO si_db.items (code, note) VALUES ('x', 'y')")
+        .await
+        .unwrap();
+    let (_, ddl_after): (String, String) = conn
+        .query_first("SHOW CREATE TABLE si_db.items")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ddl_after.contains("AUTO_INCREMENT=51"),
+        "ddl_after:\n{ddl_after}"
+    );
+
+    // Round-trip SHOW CREATE TABLE output under a new name.
+    let cloned_ddl = ddl_after.replacen("`items`", "`items_clone`", 1);
+    conn.query_drop(&cloned_ddl)
+        .await
+        .unwrap_or_else(|e| panic!("round-trip DDL failed: {e}\n{cloned_ddl}"));
+    let clone_rows: Vec<mysql_async::Row> =
+        conn.query("SHOW INDEX FROM items_clone").await.unwrap();
+    assert_eq!(clone_rows.len(), 4);
+    assert_eq!(clone_rows[2].get::<String, _>("Visible").unwrap(), "NO");
+
+    // View and temporary table SHOW CREATE TABLE.
+    conn.query_drop("CREATE VIEW si_view AS SELECT id FROM si_db.items")
+        .await
+        .unwrap();
+    let view_row: mysql_async::Row = conn
+        .query_first("SHOW CREATE TABLE si_view")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view_row.columns_ref()[0].name_str(), "View");
+    assert_eq!(view_row.columns_ref()[1].name_str(), "Create View");
+    assert!(view_row
+        .get::<String, _>(1)
+        .unwrap()
+        .contains("CREATE ALGORITHM=UNDEFINED VIEW `si_view`"));
+
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE si_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v INT, KEY k_v (v)) AUTO_INCREMENT = 77",
+    )
+    .await
+    .unwrap();
+    let (_, tmp_ddl): (String, String) = conn
+        .query_first("SHOW CREATE TABLE si_tmp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tmp_ddl.starts_with("CREATE TEMPORARY TABLE `si_tmp`"),
+        "tmp_ddl:\n{tmp_ddl}"
+    );
+    assert!(tmp_ddl.contains("AUTO_INCREMENT=77"), "tmp_ddl:\n{tmp_ddl}");
+    let tmp_idx: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM si_tmp").await.unwrap();
+    assert_eq!(tmp_idx.len(), 2);
+
+    conn.query_drop("DROP VIEW si_view").await.unwrap();
+    conn.query_drop("DROP TABLE items_clone, si_tmp")
+        .await
+        .unwrap();
+    conn.query_drop("DROP DATABASE si_db").await.unwrap();
     drop(conn);
     server.shutdown().await;
 }

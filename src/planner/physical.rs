@@ -365,6 +365,10 @@ pub enum PhysicalPlan {
     ShowGrants {
         for_user: Option<(String, HostPattern)>,
     },
+    /// SHOW {INDEX | INDEXES | KEYS}
+    ShowIndex { table: TableName },
+    /// SHOW CREATE TABLE
+    ShowCreateTable { table: TableName, is_view: bool },
 
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
@@ -470,6 +474,123 @@ impl PhysicalPlan {
             | PhysicalPlan::Grant { .. }
             | PhysicalPlan::Revoke { .. }
             | PhysicalPlan::ShowGrants { .. } => vec![],
+
+            // SHOW INDEX returns MySQL 8.0's 15-column result set
+            PhysicalPlan::ShowIndex { .. } => vec![
+                OutputColumn {
+                    id: 0,
+                    name: "Table".to_string(),
+                    data_type: DataType::Varchar(64),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 1,
+                    name: "Non_unique".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 2,
+                    name: "Key_name".to_string(),
+                    data_type: DataType::Varchar(64),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 3,
+                    name: "Seq_in_index".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 4,
+                    name: "Column_name".to_string(),
+                    data_type: DataType::Varchar(64),
+                    nullable: true,
+                },
+                OutputColumn {
+                    id: 5,
+                    name: "Collation".to_string(),
+                    data_type: DataType::Varchar(1),
+                    nullable: true,
+                },
+                OutputColumn {
+                    id: 6,
+                    name: "Cardinality".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: true,
+                },
+                OutputColumn {
+                    id: 7,
+                    name: "Sub_part".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: true,
+                },
+                OutputColumn {
+                    id: 8,
+                    name: "Packed".to_string(),
+                    data_type: DataType::Varchar(10),
+                    nullable: true,
+                },
+                OutputColumn {
+                    id: 9,
+                    name: "Null".to_string(),
+                    data_type: DataType::Varchar(3),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 10,
+                    name: "Index_type".to_string(),
+                    data_type: DataType::Varchar(16),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 11,
+                    name: "Comment".to_string(),
+                    data_type: DataType::Varchar(16),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 12,
+                    name: "Index_comment".to_string(),
+                    data_type: DataType::Varchar(1024),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 13,
+                    name: "Visible".to_string(),
+                    data_type: DataType::Varchar(3),
+                    nullable: false,
+                },
+                OutputColumn {
+                    id: 14,
+                    name: "Expression".to_string(),
+                    data_type: DataType::Text,
+                    nullable: true,
+                },
+            ],
+
+            // SHOW CREATE TABLE returns (Table, Create Table) or (View, Create View)
+            PhysicalPlan::ShowCreateTable { is_view, .. } => {
+                let (c0, c1) = if *is_view {
+                    ("View", "Create View")
+                } else {
+                    ("Table", "Create Table")
+                };
+                vec![
+                    OutputColumn {
+                        id: 0,
+                        name: c0.to_string(),
+                        data_type: DataType::Varchar(64),
+                        nullable: false,
+                    },
+                    OutputColumn {
+                        id: 1,
+                        name: c1.to_string(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ]
+            }
 
             // EXPLAIN returns MySQL-format 12-column result set
             PhysicalPlan::Explain { .. } => {
@@ -2022,6 +2143,10 @@ impl PhysicalPlanner {
                 grantee_host,
             }),
             LogicalPlan::ShowGrants { for_user } => Ok(PhysicalPlan::ShowGrants { for_user }),
+            LogicalPlan::ShowIndex { table } => Ok(PhysicalPlan::ShowIndex { table }),
+            LogicalPlan::ShowCreateTable { table, is_view } => {
+                Ok(PhysicalPlan::ShowCreateTable { table, is_view })
+            }
 
             LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
 

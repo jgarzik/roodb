@@ -888,9 +888,9 @@ checked.
 | `SHOW CLUSTER MEMBERS` | The nodes of the cluster: `Node_id`, `Address` (of its Raft port), `Role` (`PRIMARY`, `SECONDARY`, or `LEARNER` for a node still being brought up to date). Works on any node |
 | `SHOW TABLES`, `SHOW FULL TABLES` | All tables and views (one column) |
 | `SHOW TABLES {FROM \| IN} db` | All tables |
-| `SHOW CREATE TABLE name` | Reconstructed `CREATE TABLE` (stored types, primary key), or the view definition |
+| `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, live `AUTO_INCREMENT=n`), or the view definition |
 | `DESCRIBE t`, `DESC t`, `SHOW [FULL] {COLUMNS \| FIELDS} FROM t` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra`; a `LIKE` clause is ignored |
-| `SHOW {INDEX \| INDEXES \| KEYS} FROM t` | Recorded indexes and the primary key |
+| `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE name`, `SHOW CREATE FUNCTION name` | |
 | `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; the list is normally empty |

@@ -38,6 +38,9 @@ pub const ALTER_INDEX_VIS_PREFIX: &str = "__roodb_idx_vis__";
 /// `DROP INDEX name ON table` through `sqlparser` 0.61's `Statement::Drop`.
 pub const DROP_INDEX_ALG_PREFIX: &str = "__roodb_alg__";
 pub const DROP_INDEX_LOCK_PREFIX: &str = "__roodb_lock__";
+/// Sentinel first identifier used to carry `SHOW {INDEX|INDEXES|KEYS}` through
+/// `sqlparser` 0.61's `Statement::ShowCreate { obj_type: Event, .. }`.
+pub const SHOW_INDEX_SENTINEL: &str = "__roodb_show_index__";
 
 /// SQL parser
 pub struct Parser;
@@ -345,6 +348,8 @@ impl Parser {
                 || contains_ascii_ci(&cur, "KEY")
                 || contains_ascii_ci(&cur, "INDEX")))
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
+            || (contains_ascii_ci(&cur, "SHOW")
+                && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
                 cur = Cow::Owned(s);
@@ -537,6 +542,66 @@ impl Parser {
         let mut depth: i32 = 0;
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
+
+        // Top-level `SHOW [EXTENDED] {INDEX | INDEXES | KEYS} {FROM | IN} [db.]tbl [{FROM | IN} db]`
+        if word_eq(0, "SHOW") {
+            let mut k = 1;
+            if word_eq(k, "EXTENDED") {
+                k += 1;
+            }
+            if (word_eq(k, "INDEX") || word_eq(k, "INDEXES") || word_eq(k, "KEYS"))
+                && (word_eq(k + 1, "FROM") || word_eq(k + 1, "IN"))
+                && is_ident_tok(k + 2)
+            {
+                let mut p = k + 2;
+                let first_ident = unquote_ident(&toks[p]);
+                p += 1;
+                let mut second_ident: Option<String> = None;
+                if toks
+                    .get(p)
+                    .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == ".")
+                    && is_ident_tok(p + 1)
+                {
+                    second_ident = Some(unquote_ident(&toks[p + 1]));
+                    p += 2;
+                }
+                let mut trailing_db: Option<String> = None;
+                if (word_eq(p, "FROM") || word_eq(p, "IN")) && is_ident_tok(p + 1) {
+                    trailing_db = Some(unquote_ident(&toks[p + 1]));
+                    p += 2;
+                }
+                let at_end = p == toks.len()
+                    || (p + 1 == toks.len() && &sql[toks[p].start..toks[p].end] == ";");
+                if at_end {
+                    let rewritten = match (trailing_db, second_ident) {
+                        (Some(db), Some(tbl)) => format!(
+                            "SHOW CREATE EVENT {}.{}.{}",
+                            SHOW_INDEX_SENTINEL,
+                            quote_backtick(&db),
+                            quote_backtick(&tbl)
+                        ),
+                        (Some(db), None) => format!(
+                            "SHOW CREATE EVENT {}.{}.{}",
+                            SHOW_INDEX_SENTINEL,
+                            quote_backtick(&db),
+                            quote_backtick(&first_ident)
+                        ),
+                        (None, Some(tbl)) => format!(
+                            "SHOW CREATE EVENT {}.{}.{}",
+                            SHOW_INDEX_SENTINEL,
+                            quote_backtick(&first_ident),
+                            quote_backtick(&tbl)
+                        ),
+                        (None, None) => format!(
+                            "SHOW CREATE EVENT {}.{}",
+                            SHOW_INDEX_SENTINEL,
+                            quote_backtick(&first_ident)
+                        ),
+                    };
+                    return Cow::Owned(rewritten);
+                }
+            }
+        }
 
         // Top-level `DROP INDEX name ON table [ALGORITHM [=] a] [LOCK [=] l]`
         if is_drop_index && toks.len() >= 5 && is_ident_tok(2) && word_eq(3, "ON") {

@@ -77,16 +77,6 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **C — Index DDL, planned `ALTER TABLE`, `RENAME TABLE`, `SHOW`**
-  - `KEY`/`INDEX`/`UNIQUE` in `CREATE TABLE` with MySQL naming, `ASC`/`DESC`,
-    prefix `col(n)`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and MySQL error codes.
-  - `ALTER TABLE` resolved, planned, and executed with `ALTER` privilege
-    checks, `ADD`/`DROP`/`RENAME INDEX`, `DROP COLUMN` trimming/dropping
-    affected indexes, `AUTO_INCREMENT=n`, `CREATE`/`DROP INDEX ... ON t`,
-    and `ALGORITHM`/`LOCK` validation (1235 on rebuilds until H).
-  - Atomic multi-pair `RENAME TABLE` (`CatalogOp::Rename`, sorted exclusive
-    MDL, cross-database, swap chains, views, triggers).
-  - `SHOW INDEX` (15 columns) and `SHOW CREATE TABLE` from the catalog.
 - **D — Index maintenance, gap-lock index, `UNIQUE`**
   - Central `executor/index_maint.rs` helper wired into all DML writers;
     refuse `CREATE INDEX`/`ADD UNIQUE` on non-empty tables (1235) until H.

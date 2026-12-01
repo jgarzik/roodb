@@ -637,6 +637,10 @@ pub enum ResolvedStatement {
         /// If None, show grants for current user
         for_user: Option<(String, HostPattern)>,
     },
+    /// SHOW {INDEX | INDEXES | KEYS} {FROM | IN} [db.]table [{FROM | IN} db]
+    ShowIndex { table: TableName },
+    /// SHOW CREATE TABLE [db.]table
+    ShowCreateTable { table: TableName, is_view: bool },
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
     /// EXPLAIN statement
@@ -895,6 +899,10 @@ pub enum LogicalPlan {
     ShowGrants {
         for_user: Option<(String, HostPattern)>,
     },
+    /// SHOW {INDEX | INDEXES | KEYS}
+    ShowIndex { table: TableName },
+    /// SHOW CREATE TABLE
+    ShowCreateTable { table: TableName, is_view: bool },
 
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
@@ -994,7 +1002,9 @@ impl LogicalPlan {
             | LogicalPlan::SetPassword { .. }
             | LogicalPlan::Grant { .. }
             | LogicalPlan::Revoke { .. }
-            | LogicalPlan::ShowGrants { .. } => vec![],
+            | LogicalPlan::ShowGrants { .. }
+            | LogicalPlan::ShowIndex { .. }
+            | LogicalPlan::ShowCreateTable { .. } => vec![],
 
             // ANALYZE TABLE returns a result set (handled by executor)
             LogicalPlan::AnalyzeTable { .. } => vec![],
