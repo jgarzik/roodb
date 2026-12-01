@@ -34,12 +34,6 @@ only on GitHub-hosted runners. Each Windows check needs a pushed ref:
 read with `gh run view --log-failed` and `gh run download`. Every run must
 report everything needed to diagnose it.
 
-Done: `packaging/windows/roodb.wxs` builds an MSI that installs the two
-programs and LICENSE into `%ProgramFiles%\RooDB` and puts that directory
-on the system `PATH` (WiX 7.0.1, x64, per-machine, fixed UpgradeCode,
-`MajorUpgrade`, downgrade refused). `.github/workflows/windows-installer.yml`
-builds it and runs a PowerShell smoke test with a hard kill.
-
 **Not taken, and why**
 
 - A Windows Event Log source. The service control manager already writes
