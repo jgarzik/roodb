@@ -542,9 +542,9 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 - `put()`: Insert to memtable; a full memtable is frozen and handed to the background task
 - `snapshot_view()`: the table files as they are at one moment, readable in chunks while the engine goes on changing; `ingest()`: a complete replacement of the contents, written as table files and switched to atomically.
 - `next_key()` / `prev_key()`: the nearest live key after or before a key, found by asking each memtable and table for its own nearest entry (one block read per table) instead of reading the range.
-- `open_scan()` / `scan()`: Bounded streaming merge (`LsmScanStream`) pulling chunks of keys with per-SSTable bounded block lookahead (up to 1 MiB coalesced runs via `fetch_blocks`), avoiding whole-table materialization.
+- `open_scan()` / `scan()`: Bounded streaming merge (`LsmScan`) pulling chunks of keys with per-SSTable bounded block lookahead (up to 1 MiB coalesced runs via `fetch_blocks`), re-capturing `ReadSources` per chunk so slow streaming scans never pin flushed memtables or retired SSTable handles.
 - `multi_get()`: Single-snapshot batched lookup over sorted keys with per-SSTable bloom filtering and one coalesced `fetch_blocks` per SSTable.
-- `open_multi_range_scan()`: Streams multiple sorted disjoint key ranges from a single atomic LSM snapshot.
+- `open_multi_range_scan()`: Streams multiple sorted disjoint key ranges via `LsmMultiRangeScan`, releasing `ReadSources` between chunks.
 - `write_batch()`: several writes as one unit, in order: all of a batch reaches disk or none of it. One of the writes can be `WriteOp::ForgetRange { start, end }`, which forgets every key in `[start, end)` for good; see Forgotten ranges below.
 - `get_durable()`: like `get()` but from the tables and the manifest only, which is what a restart would find; writes still in memory, forgotten ranges among them, are not in it.
 

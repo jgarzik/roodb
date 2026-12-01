@@ -1545,7 +1545,7 @@ impl Inner {
     }
 
     fn open_scan(
-        &self,
+        self: &Arc<Self>,
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
     ) -> StorageResult<Box<dyn StorageScan>> {
@@ -1555,17 +1555,8 @@ impl Inner {
                 return Ok(Box::new(LsmScan::empty()));
             }
         }
-        let mut sources = self.read_sources()?;
-        // Pre-prune SSTables that cannot overlap [start, end).
-        sources.tables.retain(|src| {
-            let meta = src.table.metadata();
-            start
-                .as_deref()
-                .is_none_or(|s| meta.max_key.as_slice() >= s)
-                && end.as_deref().is_none_or(|e| meta.min_key.as_slice() < e)
-        });
         Ok(Box::new(LsmScan {
-            sources: Some(Arc::new(sources)),
+            engine: Some(Arc::clone(self)),
             start,
             end,
             cursor: None,
@@ -1722,7 +1713,7 @@ impl Inner {
     }
 
     fn open_multi_range(
-        &self,
+        self: &Arc<Self>,
         ranges: Vec<StorageKeyRange>,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.check_open()?;
@@ -1730,22 +1721,10 @@ impl Inner {
         if merged.is_empty() {
             return Ok(Box::new(LsmScan::empty()));
         }
-        let mut sources = self.read_sources()?;
-        // Pre-prune SSTables that do not overlap any merged range.
-        sources.tables.retain(|src| {
-            let meta = src.table.metadata();
-            merged.iter().any(|r| {
-                r.start
-                    .as_deref()
-                    .is_none_or(|s| meta.max_key.as_slice() >= s)
-                    && r.end.as_deref().is_none_or(|e| meta.min_key.as_slice() < e)
-            })
-        });
-        let sources = Arc::new(sources);
         if merged.len() == 1 {
             let r = merged.into_iter().next().unwrap();
             return Ok(Box::new(LsmScan {
-                sources: Some(sources),
+                engine: Some(Arc::clone(self)),
                 start: r.start,
                 end: r.end,
                 cursor: None,
@@ -1753,17 +1732,18 @@ impl Inner {
             }));
         }
         Ok(Box::new(LsmMultiRangeScan {
-            sources,
+            engine: Arc::clone(self),
             ranges: merged.into(),
             current: None,
         }))
     }
 }
 
-/// Bounded streaming scan over multiple sorted, disjoint key ranges sharing
-/// one [`ReadSources`] snapshot.
+/// Bounded streaming scan over multiple sorted, disjoint key ranges.
+/// Re-captures `ReadSources` per chunk so slow clients never pin flushed
+/// memtables or retired SSTable handles.
 struct LsmMultiRangeScan {
-    sources: Arc<ReadSources>,
+    engine: Arc<Inner>,
     ranges: std::collections::VecDeque<StorageKeyRange>,
     current: Option<LsmScan>,
 }
@@ -1783,7 +1763,7 @@ impl StorageScan for LsmMultiRangeScan {
                 return Ok(Vec::new());
             };
             self.current = Some(LsmScan {
-                sources: Some(Arc::clone(&self.sources)),
+                engine: Some(Arc::clone(&self.engine)),
                 start: next_range.start,
                 end: next_range.end,
                 cursor: None,
@@ -1793,9 +1773,13 @@ impl StorageScan for LsmMultiRangeScan {
     }
 }
 
-/// Bounded streaming range scan over an LSM snapshot (`ReadSources`).
+/// Bounded streaming range scan over an LSM engine.
+///
+/// Captures `ReadSources` transiently per `next_chunk` call and drops it
+/// before returning, so slow or idle readers never pin flushed memtables
+/// beyond the memory budget or hold retired SSTable files open.
 struct LsmScan {
-    sources: Option<Arc<ReadSources>>,
+    engine: Option<Arc<Inner>>,
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
@@ -1805,7 +1789,7 @@ struct LsmScan {
 impl LsmScan {
     fn empty() -> Self {
         Self {
-            sources: None,
+            engine: None,
             start: None,
             end: None,
             cursor: None,
@@ -1820,10 +1804,12 @@ impl StorageScan for LsmScan {
         if self.done {
             return Ok(Vec::new());
         }
-        let Some(ref sources) = self.sources else {
+        let Some(ref engine) = self.engine else {
             self.done = true;
             return Ok(Vec::new());
         };
+        engine.check_open()?;
+        let sources = engine.read_sources()?;
         let budget = max_bytes.max(1);
 
         loop {
@@ -1960,6 +1946,7 @@ impl StorageScan for LsmScan {
                     let chunk_done = bound.is_none() && next_start.is_none();
                     if chunk_done {
                         self.done = true;
+                        self.engine = None;
                     } else {
                         self.cursor = Some(reached_key);
                     }
@@ -1980,6 +1967,7 @@ impl StorageScan for LsmScan {
                     Some(ns) => reach = Some(ns),
                     None => {
                         self.done = true;
+                        self.engine = None;
                         return Ok(Vec::new());
                     }
                 }
@@ -2494,6 +2482,59 @@ mod tests {
         expected_mr.extend(engine.scan(Some(b"k:0045"), Some(b"k:0055")).await.unwrap());
         expected_mr.extend(engine.scan(Some(b"k:0199"), Some(b"k:0205")).await.unwrap());
         assert_eq!(streamed, expected_mr);
+
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_scan_does_not_pin_flushed_memtables_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(
+            io,
+            LsmConfig {
+                dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        for i in 0..40u32 {
+            engine
+                .put(
+                    format!("row:{i:04}").as_bytes(),
+                    format!("val:{i:04}-{}", "x".repeat(64)).as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Capture a Weak handle to the active memtable before opening a streaming scan.
+        let old_mem = Arc::downgrade(&engine.inner.memtable.read());
+
+        let mut scan = engine.open_scan(None, None).await.unwrap();
+        let first_chunk = scan.next_chunk(256).await.unwrap();
+        assert!(!first_chunk.is_empty());
+
+        // Flush while the streaming scan is paused between chunks.
+        // The flushed memtable must be freed rather than pinned by the idle scan.
+        engine.flush().await.unwrap();
+        assert!(
+            old_mem.upgrade().is_none(),
+            "paused streaming scan must not pin flushed memtables in memory"
+        );
+
+        // Resuming the scan must seamlessly read the remaining rows from the flushed SSTable.
+        let mut all = first_chunk;
+        loop {
+            let chunk = scan.next_chunk(256).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            all.extend(chunk);
+        }
+        assert_eq!(all.len(), 40);
 
         engine.close().await.unwrap();
     }
