@@ -203,3 +203,68 @@ async fn test_oversized_prelogin_is_rejected() {
     );
     server.shutdown().await;
 }
+
+/// A TDS login that names no database starts in `mysql`. User tables created
+/// there must work normally (CREATE, INSERT, SELECT, DROP) while built-in
+/// system tables remain protected.
+#[tokio::test]
+async fn test_tds_login_without_database_creates_and_drops_table() {
+    use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+    let server = TestServer::start("tds_default_db").await;
+    let mut config = Config::new();
+    config.host("127.0.0.1");
+    config.port(server.tds_port());
+    config.authentication(AuthMethod::sql_server("root", ""));
+    config.encryption(EncryptionLevel::Required);
+    config.trust_cert();
+
+    let tcp = TcpStream::connect(config.get_addr()).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let mut client = Client::connect(config, tcp.compat_write()).await.unwrap();
+
+    client
+        .simple_query("CREATE TABLE tds_default_tbl (id INT PRIMARY KEY, v VARCHAR(32))")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO tds_default_tbl VALUES (1, 'hello')")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let row = client
+        .simple_query("SELECT id, v FROM tds_default_tbl")
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<i32, _>(0), Some(1));
+    assert_eq!(row.get::<&str, _>(1), Some("hello"));
+    client
+        .simple_query("DROP TABLE tds_default_tbl")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+
+    // Built-in system table in `mysql` is still protected.
+    let res = match client.simple_query("DROP TABLE users").await {
+        Ok(stream) => stream.into_results().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    assert!(
+        res.is_err(),
+        "DROP TABLE on system table mysql.users must fail"
+    );
+
+    server.shutdown().await;
+}

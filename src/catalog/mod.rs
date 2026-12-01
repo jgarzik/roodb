@@ -848,11 +848,11 @@ impl Catalog {
     /// Clear all non-system tables (for testing or re-initialization)
     pub fn clear_user_tables(&mut self) {
         self.tables
-            .retain(|name, _| system_tables::is_system_table(name));
+            .retain(|_, def| system_tables::is_system_table_id(def.id));
         self.layouts
-            .retain(|name, _| system_tables::is_system_table(name));
+            .retain(|name, _| self.tables.contains_key(name));
         self.names
-            .retain(|_, name| system_tables::is_system_table(name));
+            .retain(|id, _| system_tables::is_system_table_id(*id));
         self.indexes.clear();
     }
 

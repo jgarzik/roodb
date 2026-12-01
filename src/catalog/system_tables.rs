@@ -33,9 +33,27 @@ pub const SYSTEM_VIEWS: &str = "views";
 // Triggers
 pub const SYSTEM_TRIGGERS: &str = "triggers";
 
-/// Check if a table name is a system table
+/// Check if a table ID belongs to one of the system's own tables (`1..FIRST_USER_TABLE_ID`).
+pub fn is_system_table_id(id: TableId) -> bool {
+    id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
+}
+
+/// Check if a table name refers to one of the system's own built-in tables in
+/// `mysql`. User-created tables in database `mysql` return `false`.
 pub fn is_system_table(name: &TableName) -> bool {
-    name.is_in(SYSTEM_DATABASE)
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+
+    if !name.is_in(SYSTEM_DATABASE) {
+        return false;
+    }
+    static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        bootstrap_system_tables()
+            .into_iter()
+            .map(|def| def.name.table)
+            .collect()
+    });
+    NAMES.contains(name.table.as_str())
 }
 
 /// The database the system's own tables are in, as in MySQL.
@@ -343,9 +361,13 @@ mod tests {
     #[test]
     fn test_is_system_table() {
         assert!(is_system_table(&system_name(SYSTEM_TABLES)));
-        assert!(is_system_table(&TableName::new("mysql", "anything")));
+        assert!(is_system_table(&system_name(SYSTEM_USERS)));
+        assert!(!is_system_table(&TableName::new("mysql", "anything")));
         assert!(!is_system_table(&TableName::new("shop", "tables")));
         assert!(!is_system_table(&TableName::bare("mysql")));
+        assert!(is_system_table_id(system_table_id(SYSTEM_TABLES)));
+        assert!(!is_system_table_id(TableId(0)));
+        assert!(!is_system_table_id(TableId(FIRST_USER_TABLE_ID)));
         assert!(is_system_database("mysql"));
         assert!(is_system_database("INFORMATION_SCHEMA"));
         assert!(!is_system_database("shop"));

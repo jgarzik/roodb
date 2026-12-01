@@ -12,7 +12,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::system_tables::{is_system_table, SYSTEM_TRIGGERS};
+use crate::catalog::system_tables::{is_system_table, is_system_table_id, SYSTEM_TRIGGERS};
 use crate::catalog::{Catalog, ColumnDef, Constraint, IndexDef, TableDef};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
 use crate::storage::row_id::allocate_row_id_batch;
@@ -113,10 +113,7 @@ impl CreateTable {
 
         // Prevent creating tables with system. prefix
         if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot create system table '{}'",
-                self.name
-            )));
+            return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
         // Check if table exists (catalog read)
@@ -275,19 +272,16 @@ impl DropTable {
             return Ok(None);
         }
 
-        // Prevent dropping system tables
-        if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot drop system table '{}'",
-                self.name
-            )));
-        }
-
         // The table, if it exists (catalog read)
         let table_id = {
             let catalog = self.catalog.read();
             match catalog.get_table(&self.name) {
-                Some(def) => def.id,
+                Some(def) => {
+                    if is_system_table_id(def.id) {
+                        return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
+                    }
+                    def.id
+                }
                 None => {
                     if self.if_exists {
                         self.done = true;
@@ -378,19 +372,15 @@ impl TruncateTable {
             return Ok(None);
         }
 
-        if is_system_table(&self.table) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot truncate system table '{}'",
-                self.table
-            )));
-        }
-
         let (old_def, indexes) = {
             let catalog = self.catalog.read();
             let def = catalog
                 .get_table(&self.table)
                 .ok_or_else(|| ExecutorError::TableNotFound(self.table.to_string()))?
                 .clone();
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
+            }
             let indexes = catalog.table_indexes(&self.table);
             (def, indexes)
         };
@@ -514,6 +504,9 @@ impl CreateIndex {
             let Some(def) = catalog.get_table(&self.table) else {
                 return Err(ExecutorError::TableNotFound(self.table.to_string()));
             };
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
+            }
             if catalog.get_index(&self.name).is_some() {
                 return Err(ExecutorError::DuplicateKeyName(self.name.clone()));
             }
@@ -927,10 +920,7 @@ impl CreateTableAs {
     /// nowhere to put rows.
     async fn create_table_ddl(&mut self) -> ExecutorResult<Option<(TableLayout, Vec<usize>)>> {
         if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot create system table '{}'",
-                self.name
-            )));
+            return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
         // Check if table exists

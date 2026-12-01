@@ -239,3 +239,60 @@ async fn test_truncate_table_schema_change_semantics() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_system_tables_protected_with_3554_while_mysql_user_tables_work() {
+    let server = TestServer::start("sys_table_by_id").await;
+    let mut conn = server.connect().await;
+
+    // Built-in system tables reject DDL with MySQL error 3554 (ER_NO_SYSTEM_TABLE_ACCESS).
+    for stmt in [
+        "CREATE TABLE mysql.users (id INT)",
+        "DROP TABLE mysql.users",
+        "TRUNCATE TABLE mysql.users",
+        "ALTER TABLE mysql.users ADD COLUMN extra INT",
+        "CREATE INDEX idx_sys ON mysql.users (username)",
+    ] {
+        let err = conn
+            .query_drop(stmt)
+            .await
+            .expect_err(&format!("DDL on system table must fail: {stmt}"));
+        match err {
+            mysql_async::Error::Server(ref e) => {
+                assert_eq!(e.code, 3554, "expected 3554 for `{stmt}`, got {e:?}");
+            }
+            other => panic!("expected server error 3554 for `{stmt}`, got {other:?}"),
+        }
+    }
+
+    // User-created tables inside database `mysql` work normally for all DDL/DML.
+    conn.query_drop("CREATE TABLE mysql.user_app_tbl (id INT PRIMARY KEY, v VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mysql.user_app_tbl VALUES (1, 'ok')")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE mysql.user_app_tbl ADD COLUMN extra INT DEFAULT 7")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, v, extra FROM mysql.user_app_tbl")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, "ok".to_string(), 7)]);
+    conn.query_drop("TRUNCATE TABLE mysql.user_app_tbl")
+        .await
+        .unwrap();
+    let count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.user_app_tbl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0);
+    conn.query_drop("DROP TABLE mysql.user_app_tbl")
+        .await
+        .unwrap();
+
+    drop(conn);
+    server.shutdown().await;
+}

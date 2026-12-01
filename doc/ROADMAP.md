@@ -78,9 +78,6 @@ below changes.
 **Steps, in order** (each is deleted when done)
 
 - **B — Table/index catalog model and session temporary tables**
-  - System tables identified by ID (`< 1024`), not database name `mysql`, so
-    user tables in `mysql` (the TDS default database) work normally and DDL
-    on system tables returns 3554.
   - Per-table `IndexDef` with monotonic IDs (`0` = clustered) inside
     `TableRecord`, clustered-key choice (PK → first non-prefixed
     `UNIQUE NOT NULL` → hidden row ID), deleting global `Catalog.indexes`.

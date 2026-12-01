@@ -2202,7 +2202,7 @@ impl QueryEngine {
                     }
                     // The system's own tables have no versions: their
                     // definitions are the server's.
-                    Some(def) if crate::catalog::system_tables::is_system_table(&def.name) => {}
+                    Some(def) if crate::catalog::system_tables::is_system_table_id(def.id) => {}
                     Some(def) => tables.push((id, def.version)),
                     // Not a table this node knows (any more): no version
                     // of it is the right one.
@@ -3067,9 +3067,12 @@ impl QueryEngine {
         match self.alter_table(sql).await {
             Err(ProtocolError::Sql(e)) => self.send_sql_error(&e).await.map(Some),
             Err(ProtocolError::Planner(e)) => self.send_planner_error(&e).await.map(Some),
+            Err(ProtocolError::Executor(ref e)) => {
+                let (code, state, msg) = executor_error_code_and_state(e);
+                self.send_error(code, state, &msg).await.map(Some)
+            }
             Err(
                 e @ (ProtocolError::Unsupported(_)
-                | ProtocolError::Executor(_)
                 | ProtocolError::Transaction(_)
                 | ProtocolError::Raft(_)
                 | ProtocolError::Internal(_)),
@@ -3147,6 +3150,11 @@ impl QueryEngine {
                         })?
                         .clone()
                 };
+                if crate::catalog::system_tables::is_system_table_id(new_def.id) {
+                    return Err(ProtocolError::Executor(
+                        crate::executor::ExecutorError::NoSystemTableAccess(table_name.to_string()),
+                    ));
+                }
 
                 // Apply each operation to the cloned def
                 let mut effects = AlterEffects::default();
@@ -5007,9 +5015,9 @@ impl QueryEngine {
         if crate::catalog::system_tables::is_system_table(&def.table_name) {
             return self
                 .send_error(
-                    codes::ER_UNKNOWN_ERROR,
+                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
                     states::GENERAL_ERROR,
-                    "Triggers cannot be created on system tables",
+                    &format!("Access to system table '{}' is rejected.", def.table_name),
                 )
                 .await;
         }
@@ -7213,6 +7221,11 @@ fn executor_error_code_and_state(
         ExecutorError::TruncatedWrongValue(_) => (
             codes::ER_TRUNCATED_WRONG_VALUE,
             "22007",
+            exec_err.to_string(),
+        ),
+        ExecutorError::NoSystemTableAccess(_) => (
+            codes::ER_NO_SYSTEM_TABLE_ACCESS,
+            states::GENERAL_ERROR,
             exec_err.to_string(),
         ),
         ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),

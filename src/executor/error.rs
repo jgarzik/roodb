@@ -83,6 +83,9 @@ pub enum ExecutorError {
     /// (MySQL error 1317 when killed).
     QueryInterrupted,
 
+    /// DDL or forbidden access on a built-in system table (MySQL error 3554).
+    NoSystemTableAccess(String),
+
     /// Internal executor error
     Internal(String),
 }
@@ -145,6 +148,9 @@ impl fmt::Display for ExecutorError {
                 "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
             ),
             ExecutorError::QueryInterrupted => write!(f, "Query execution was interrupted"),
+            ExecutorError::NoSystemTableAccess(name) => {
+                write!(f, "Access to system table '{}' is rejected.", name)
+            }
             ExecutorError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
     }

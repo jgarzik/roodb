@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 
 use crate::catalog::store::{decode_table, table_of_key, TableRecord};
 use crate::catalog::system_tables::{
-    is_system_table, row_to_procedure_def, row_to_trigger_def, row_to_view_def, system_table_id,
+    is_system_table_id, row_to_procedure_def, row_to_trigger_def, row_to_view_def, system_table_id,
     SYSTEM_DATABASES, SYSTEM_PROCEDURES, SYSTEM_TABLES, SYSTEM_TRIGGERS, SYSTEM_VIEWS,
 };
 use crate::catalog::{Catalog, TableName};
@@ -390,11 +390,15 @@ impl LsmRaftStorage {
         // Update catalog (clear and rebuild)
         let mut catalog = self.catalog.write();
 
-        // Clear existing user tables/indexes (keep system tables)
+        // Clear existing user tables/indexes (keep system tables by ID)
         let existing_tables: Vec<TableName> = catalog
             .list_tables()
             .into_iter()
-            .filter(|t| !is_system_table(t))
+            .filter(|t| {
+                catalog
+                    .get_table(t)
+                    .is_some_and(|def| !is_system_table_id(def.id))
+            })
             .cloned()
             .collect();
         for table_name in existing_tables {
