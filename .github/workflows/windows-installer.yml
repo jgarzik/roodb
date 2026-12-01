@@ -5,11 +5,14 @@ name: Windows installer
 # Rust scenarios in tests/roodb_suite/windows_installer.rs: a fresh install
 # through uninstall and reinstall, an upgrade, a refused downgrade, and
 # failed starts. Every run uploads the MSIs, their checksums, and each
-# scenario's diagnostics, pass or fail.
+# scenario's diagnostics, pass or fail. On a v* tag, once every scenario
+# has passed, the MSI and its checksum go to a draft GitHub release, for
+# the owner to review and publish.
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -221,3 +224,51 @@ jobs:
           name: diagnostics-${{ matrix.scenario }}
           path: ${{ runner.temp }}/diag
           if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, scenario]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: roodb-msi
+          path: msi
+
+      - name: Check the tag names the version being released
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"
+            exit 1
+          fi
+          cd msi
+          ls -l
+          sha256sum -c "roodb-$VERSION-x64.msi.sha256"
+
+      - name: Draft the release
+        run: |
+          set -eu
+          cat > notes.md <<EOF
+          RooDB $VERSION for Windows x64: \`roodb-$VERSION-x64.msi\`.
+
+          **Unsigned prerelease.** The installer and programs are not
+          Authenticode-signed; Windows SmartScreen may warn about an unknown
+          publisher. Check the file against \`roodb-$VERSION-x64.msi.sha256\`:
+
+              (Get-FileHash .\\roodb-$VERSION-x64.msi -Algorithm SHA256).Hash
+
+          Installing, initialising, upgrading and uninstalling:
+          https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/admin.md#windows
+          EOF
+          cat notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --prerelease --verify-tag \
+            --title "RooDB $VERSION" --notes-file notes.md \
+            "msi/roodb-$VERSION-x64.msi" "msi/roodb-$VERSION-x64.msi.sha256"

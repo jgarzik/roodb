@@ -46,6 +46,13 @@ uninstall registry entries, `netstat`, `roodb.toml` and the server's log
 files (never keys or passwords). Read them with `gh run view --log-failed`
 and `gh run download <run-id> -n diagnostics-<scenario>`.
 
+On a `v*` tag (pushed by the owner), the same workflow runs, and once every
+scenario has passed, a last job checks the tag is `v` plus the `Cargo.toml`
+version and uploads `roodb-<version>-x64.msi` and its `.sha256` to a
+**draft** GitHub release marked as an unsigned prerelease, for the owner to
+review and publish. The first such tag waits for the MIG phase (see
+`doc/ROADMAP.md`).
+
 On Linux, before pushing Windows changes, run
 `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
 (needs the `x86_64-pc-windows-gnu` Rust target and `gcc-mingw-w64-x86-64`):

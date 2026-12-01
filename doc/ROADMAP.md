@@ -60,13 +60,12 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-8. Release: on a `v*` tag, once every scenario passes, a draft release
-   with `roodb-<version>-x64.msi` and its `.sha256`, marked unsigned. The
-   first tag waits for MIG.
 9. README.md quick start for Windows; CLAUDE.md.
 
 **Waiting on something else**
 
+- The first `v*` tag, which drafts the first release with the MSI: MIG
+  first, so that no upgrade ever needs a dump and reload.
 - Authenticode signing (Azure Artifact Signing), on tags: both programs,
   then the MSI, verified with `signtool verify /pa`. Needs the owner to
   set up the Azure side and the repository secrets.
