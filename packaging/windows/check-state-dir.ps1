@@ -64,9 +64,11 @@ if (@($system, $admins, $trustedInstaller) -notcontains $owner) {
 }
 # Rights that change a folder's contents or security: write data / add file,
 # append / add subdirectory, write extended attributes, delete child, write
-# attributes, delete, change permissions, take ownership, and the generic
-# write and all rights.
-$writeRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+# attributes, delete, change permissions, take ownership, the generic write
+# and all rights, and maximum allowed: the same set as the service's own
+# check (WRITE_RIGHTS in src/service.rs), so that a folder the installer
+# accepts is one the service accepts.
+$writeRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000 -bor 0x02000000
 $writers = @($system, $admins, $trustedInstaller, $ownerRights, $creatorOwner, $service)
 foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
     if ($rule.AccessControlType -ne 'Allow') { continue }

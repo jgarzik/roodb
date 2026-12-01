@@ -77,7 +77,8 @@ const SERVICE_SID: &str = "S-1-5-80-2636615705-3595156221-2115813780-528353856-1
 /// file, or the object's security: write/add file, append/add
 /// subdirectory, write extended attributes, delete child, write
 /// attributes, delete, write DAC, write owner, generic all, generic write,
-/// maximum allowed.
+/// maximum allowed. packaging/windows/check-state-dir.ps1 uses the same
+/// set.
 const WRITE_RIGHTS: u32 = 0x2
     | 0x4
     | 0x10
@@ -218,9 +219,10 @@ fn security(path: &std::path::Path) -> std::io::Result<Security> {
                             writers.push(unsafe { sid_string(sid) }?);
                         }
                     }
-                    // ACCESS_DENIED_ACE_TYPE and the audit and alarm types
-                    // grant nothing.
-                    1 | 2 | 3 | 6 | 7 | 8 | 10 | 13 | 14 | 15 | 16 => {}
+                    // Denied (1, 6, 10, 12), audit and alarm (2, 3, 7, 8,
+                    // 13 to 16), and label, attribute, policy, trust and
+                    // filter entries (17 to 21) grant nothing.
+                    1 | 2 | 3 | 6 | 7 | 8 | 10 | 12..=21 => {}
                     // Any other allowing type (object, callback, compound)
                     // is not expected here: count it as an unknown writer.
                     other => writers.push(format!("(ACE type {other})")),
