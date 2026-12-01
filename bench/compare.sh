@@ -43,7 +43,7 @@ echo "  Time:   $(jq -r '.timestamp' "$FILE2")"
 echo ""
 
 # Get workloads present in both files
-WORKLOADS=$(jq -r '.workloads | keys[]' "$FILE1" | sort)
+WORKLOADS=$(jq -r '.workloads // {} | keys[]' "$FILE1" | sort)
 
 for wl in $WORKLOADS; do
     # Check if workload exists in both files
@@ -116,3 +116,53 @@ for wl in $WORKLOADS; do
         echo ""
     done
 done
+
+# Compare predicate benchmark scenarios when present in both files
+PREDICATES=$(jq -r '.predicates // {} | keys[] | select(. != "_telemetry")' "$FILE1" | sort)
+
+if [ -n "$PREDICATES" ] && jq -e '.predicates' "$FILE2" >/dev/null 2>&1; then
+    echo "========================================"
+    echo "  Predicate Benchmark Comparison (ms)"
+    echo "========================================"
+    echo ""
+    for target in roodb mysql; do
+        printed_hdr=false
+        for sc in $PREDICATES; do
+            if ! jq -e ".predicates[\"$sc\"][\"$target\"]" "$FILE1" >/dev/null 2>&1; then
+                continue
+            fi
+            if ! jq -e ".predicates[\"$sc\"][\"$target\"]" "$FILE2" >/dev/null 2>&1; then
+                continue
+            fi
+            err1=$(jq -r ".predicates[\"$sc\"][\"$target\"].error // empty" "$FILE1")
+            err2=$(jq -r ".predicates[\"$sc\"][\"$target\"].error // empty" "$FILE2")
+            if [ -n "$err1" ] || [ -n "$err2" ]; then
+                continue
+            fi
+            if [ "$printed_hdr" = false ]; then
+                echo "Target: $target"
+                printf "%-28s %10s %10s %10s %10s %10s\n" "Scenario" "Run1 avg" "Run2 avg" "Delta" "Run1 p95" "Run2 p95"
+                printf "%-28s %10s %10s %10s %10s %10s\n" "---" "---" "---" "---" "---" "---"
+                printed_hdr=true
+            fi
+            a1=$(jq -r ".predicates[\"$sc\"][\"$target\"].avg_ms // 0" "$FILE1")
+            a2=$(jq -r ".predicates[\"$sc\"][\"$target\"].avg_ms // 0" "$FILE2")
+            p1=$(jq -r ".predicates[\"$sc\"][\"$target\"].p95_ms // 0" "$FILE1")
+            p2=$(jq -r ".predicates[\"$sc\"][\"$target\"].p95_ms // 0" "$FILE2")
+            delta="n/a"
+            if command -v bc &>/dev/null && [ "$(echo "$a1 > 0" | bc -l 2>/dev/null)" = "1" ]; then
+                pct=$(echo "scale=1; ($a2 - $a1) * 100 / $a1" | bc -l 2>/dev/null || echo "n/a")
+                if [ "$pct" != "n/a" ]; then
+                    if echo "$pct" | grep -qv "^-"; then
+                        pct="+${pct}"
+                    fi
+                    delta="${pct}%"
+                fi
+            fi
+            printf "%-28s %10s %10s %10s %10s %10s\n" "$sc" "$a1" "$a2" "$delta" "$p1" "$p2"
+        done
+        if [ "$printed_hdr" = true ]; then
+            echo ""
+        fi
+    done
+fi

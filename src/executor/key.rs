@@ -16,10 +16,11 @@
 //! (`for_lookup`): the key of the integer 3 is not that of the float 3.0.
 
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 use crate::catalog::DataType;
 
-use super::datum::Datum;
+use super::datum::{cmp_json, hash_json, Datum, ExactNum};
 
 /// Turns a string into the bytes it sorts by.
 pub trait Collation: Send + Sync {
@@ -448,7 +449,7 @@ fn convert(datum: Datum, column: &DataType) -> Lookup {
 fn whole_number(datum: &Datum, toward: Toward) -> Option<(i128, bool)> {
     match datum {
         Datum::Int(value) => Some((i128::from(*value), true)),
-        Datum::UnsignedInt(value) => Some((i128::from(*value), true)),
+        Datum::UnsignedInt(value) | Datum::Bit { value, .. } => Some((i128::from(*value), true)),
         Datum::Bool(value) => Some((i128::from(*value), true)),
         Datum::Float(value) => {
             if value.is_nan() {
@@ -486,6 +487,214 @@ fn whole_number(datum: &Datum, toward: Toward) -> Option<(i128, bool)> {
             Some((whole, exact))
         }
         _ => None,
+    }
+}
+
+/// Comparison domain for [`CanonicalKey`].
+///
+/// Separates SQL comparison semantics (such as MySQL's `DOUBLE` promotion when
+/// floats meet integers or decimals, and collation-aware string comparison)
+/// from raw [`Datum`] storage values so hash sets, hash joins, `GROUP BY`,
+/// `DISTINCT`, `WINDOW`, and prepared `IN` sets all satisfy `Eq + Ord + Hash`.
+#[derive(Clone, Copy)]
+pub enum KeyDomain {
+    /// General value domain: exact numeric equivalence plus `collation` for strings.
+    Generic(&'static dyn Collation),
+    /// Floating-point comparison domain (MySQL `DOUBLE` promotion).
+    Float,
+    /// Exact numeric domain (`Int`, `UnsignedInt`, `Bit`, `Decimal`, exact `Float`).
+    ExactNumeric,
+    /// Collation-aware string domain.
+    String(&'static dyn Collation),
+}
+
+/// Canonical, collation-aware comparison and hash key derived from a [`Datum`].
+///
+/// Two keys compare equal if and only if they represent the same SQL value in
+/// their [`KeyDomain`], and their `Ord` and `Hash` implementations are
+/// guaranteed consistent with `Eq`.
+#[derive(Debug, Clone)]
+pub struct CanonicalKey(CanonicalKeyRepr);
+
+#[derive(Debug, Clone)]
+enum CanonicalKeyRepr {
+    Null,
+    Bool(bool),
+    Number(ExactNum),
+    FloatBits(u64),
+    String(Vec<u8>),
+    Bytes(Vec<u8>),
+    Timestamp(i64),
+    Json(serde_json::Value),
+    Geometry(Vec<u8>),
+}
+
+impl CanonicalKey {
+    /// Build a canonical key in the general domain using `collation` for strings.
+    pub fn from_datum(datum: &Datum, collation: &'static dyn Collation) -> Self {
+        if let Some(num) = ExactNum::from_datum(datum) {
+            return Self(CanonicalKeyRepr::Number(num));
+        }
+        let repr = match datum {
+            Datum::Null => CanonicalKeyRepr::Null,
+            Datum::Bool(b) => CanonicalKeyRepr::Bool(*b),
+            Datum::String(s) => {
+                let mut sort_key = Vec::with_capacity(s.len());
+                collation.sort_key(s, &mut sort_key);
+                CanonicalKeyRepr::String(sort_key)
+            }
+            Datum::Bytes(b) => CanonicalKeyRepr::Bytes(b.clone()),
+            Datum::Timestamp(t) => CanonicalKeyRepr::Timestamp(*t),
+            Datum::Json(v) => CanonicalKeyRepr::Json(v.clone()),
+            Datum::Geometry(g) => CanonicalKeyRepr::Geometry(g.clone()),
+            Datum::Int(_)
+            | Datum::UnsignedInt(_)
+            | Datum::Float(_)
+            | Datum::Bit { .. }
+            | Datum::Decimal { .. } => unreachable!(),
+        };
+        Self(repr)
+    }
+
+    /// Build a canonical key for a slice of datums (e.g. `GROUP BY`, `DISTINCT`,
+    /// `HashJoin`, `WINDOW` partition).
+    pub fn from_row(values: &[Datum], collation: &'static dyn Collation) -> Vec<Self> {
+        values
+            .iter()
+            .map(|d| Self::from_datum(d, collation))
+            .collect()
+    }
+
+    /// Build a canonical key in a specific comparison `domain`.
+    /// Returns `None` when `datum` cannot match any value in `domain`.
+    pub fn from_datum_in_domain(datum: &Datum, domain: KeyDomain) -> Option<Self> {
+        match domain {
+            KeyDomain::Generic(collation) => Some(Self::from_datum(datum, collation)),
+            KeyDomain::Float => {
+                let f = datum.numeric_as_f64()?;
+                let normalized = if f.is_nan() {
+                    return None;
+                } else if f == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                Some(Self(CanonicalKeyRepr::FloatBits(normalized)))
+            }
+            KeyDomain::ExactNumeric => {
+                ExactNum::from_datum(datum).map(|n| Self(CanonicalKeyRepr::Number(n)))
+            }
+            KeyDomain::String(collation) => match datum {
+                Datum::String(s) => {
+                    let mut sort_key = Vec::with_capacity(s.len());
+                    collation.sort_key(s, &mut sort_key);
+                    Some(Self(CanonicalKeyRepr::String(sort_key)))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Returns `true` if this key represents SQL `NULL`.
+    pub fn is_null(&self) -> bool {
+        matches!(self.0, CanonicalKeyRepr::Null)
+    }
+
+    /// Approximate memory footprint in bytes (stack + owned heap buffer).
+    pub fn approx_bytes(&self) -> usize {
+        let heap = match &self.0 {
+            CanonicalKeyRepr::String(b)
+            | CanonicalKeyRepr::Bytes(b)
+            | CanonicalKeyRepr::Geometry(b) => b.capacity(),
+            CanonicalKeyRepr::Json(_) => 64,
+            _ => 0,
+        };
+        std::mem::size_of::<Self>() + heap
+    }
+
+    /// Project a numeric key into the `KeyDomain::Float` domain (matching
+    /// MySQL `DOUBLE` promotion when a `Float` probes an exact numeric set).
+    pub(crate) fn to_float_key(&self) -> Option<Self> {
+        let f = match &self.0 {
+            CanonicalKeyRepr::Number(n) => n.to_f64(),
+            CanonicalKeyRepr::FloatBits(bits) => f64::from_bits(*bits),
+            _ => return None,
+        };
+        let bits = if f.is_nan() {
+            f64::NAN.to_bits()
+        } else if f == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            f.to_bits()
+        };
+        Some(Self(CanonicalKeyRepr::FloatBits(bits)))
+    }
+
+    fn rank(&self) -> u8 {
+        match self.0 {
+            CanonicalKeyRepr::Null => 0,
+            CanonicalKeyRepr::Bool(_) => 1,
+            CanonicalKeyRepr::Number(_) => 2,
+            CanonicalKeyRepr::FloatBits(_) => 3,
+            CanonicalKeyRepr::String(_) => 4,
+            CanonicalKeyRepr::Bytes(_) => 5,
+            CanonicalKeyRepr::Timestamp(_) => 6,
+            CanonicalKeyRepr::Json(_) => 7,
+            CanonicalKeyRepr::Geometry(_) => 8,
+        }
+    }
+}
+
+impl PartialEq for CanonicalKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for CanonicalKey {}
+
+impl PartialOrd for CanonicalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CanonicalKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let rank_ord = self.rank().cmp(&other.rank());
+        if rank_ord != Ordering::Equal {
+            return rank_ord;
+        }
+        match (&self.0, &other.0) {
+            (CanonicalKeyRepr::Null, CanonicalKeyRepr::Null) => Ordering::Equal,
+            (CanonicalKeyRepr::Bool(a), CanonicalKeyRepr::Bool(b)) => a.cmp(b),
+            (CanonicalKeyRepr::Number(a), CanonicalKeyRepr::Number(b)) => a.cmp(b),
+            (CanonicalKeyRepr::FloatBits(a), CanonicalKeyRepr::FloatBits(b)) => {
+                f64::from_bits(*a).total_cmp(&f64::from_bits(*b))
+            }
+            (CanonicalKeyRepr::String(a), CanonicalKeyRepr::String(b)) => a.cmp(b),
+            (CanonicalKeyRepr::Bytes(a), CanonicalKeyRepr::Bytes(b)) => a.cmp(b),
+            (CanonicalKeyRepr::Timestamp(a), CanonicalKeyRepr::Timestamp(b)) => a.cmp(b),
+            (CanonicalKeyRepr::Json(a), CanonicalKeyRepr::Json(b)) => cmp_json(a, b),
+            (CanonicalKeyRepr::Geometry(a), CanonicalKeyRepr::Geometry(b)) => a.cmp(b),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Hash for CanonicalKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.rank().hash(state);
+        match &self.0 {
+            CanonicalKeyRepr::Null => {}
+            CanonicalKeyRepr::Bool(b) => b.hash(state),
+            CanonicalKeyRepr::Number(n) => n.hash(state),
+            CanonicalKeyRepr::FloatBits(bits) => bits.hash(state),
+            CanonicalKeyRepr::String(s) => s.hash(state),
+            CanonicalKeyRepr::Bytes(b) | CanonicalKeyRepr::Geometry(b) => b.hash(state),
+            CanonicalKeyRepr::Timestamp(t) => t.hash(state),
+            CanonicalKeyRepr::Json(v) => hash_json(v, state),
+        }
     }
 }
 
@@ -837,6 +1046,73 @@ mod tests {
         assert_eq!(
             for_lookup(Datum::String(long), &DataType::Int, Toward::Above),
             Lookup::Beyond(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn canonical_key_respects_collation_and_domains() {
+        use std::collections::HashSet;
+
+        struct AsciiCi;
+        impl Collation for AsciiCi {
+            fn name(&self) -> &'static str {
+                "ascii_ci"
+            }
+            fn sort_key(&self, text: &str, out: &mut Vec<u8>) {
+                out.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
+            }
+        }
+
+        // Binary vs case-insensitive collation
+        let bin_a = CanonicalKey::from_datum(&Datum::String("Foo".into()), &Binary);
+        let bin_b = CanonicalKey::from_datum(&Datum::String("foo".into()), &Binary);
+        assert_ne!(bin_a, bin_b);
+
+        let ci_a = CanonicalKey::from_datum(&Datum::String("Foo".into()), &AsciiCi);
+        let ci_b = CanonicalKey::from_datum(&Datum::String("foo".into()), &AsciiCi);
+        assert_eq!(ci_a, ci_b);
+        let mut set = HashSet::new();
+        set.insert(ci_a);
+        assert!(set.contains(&ci_b));
+
+        // ExactNumeric domain matches Int, UnsignedInt, Bit, Decimal, exact Float
+        let mut num_set = HashSet::new();
+        num_set.insert(
+            CanonicalKey::from_datum_in_domain(
+                &Datum::Decimal {
+                    value: 15,
+                    scale: 1,
+                },
+                KeyDomain::ExactNumeric,
+            )
+            .unwrap(),
+        );
+        assert!(num_set.contains(
+            &CanonicalKey::from_datum_in_domain(&Datum::Float(1.5), KeyDomain::ExactNumeric)
+                .unwrap()
+        ));
+
+        // Float domain matches Decimal(1,1) and Float(0.1) under SQL DOUBLE rules
+        let mut fset = HashSet::new();
+        fset.insert(
+            CanonicalKey::from_datum_in_domain(
+                &Datum::Decimal { value: 1, scale: 1 },
+                KeyDomain::Float,
+            )
+            .unwrap(),
+        );
+        assert!(fset.contains(
+            &CanonicalKey::from_datum_in_domain(&Datum::Float(0.1), KeyDomain::Float).unwrap()
+        ));
+
+        // Bit in for_lookup
+        assert_eq!(
+            for_lookup(
+                Datum::Bit { value: 7, width: 8 },
+                &DataType::Int,
+                Toward::Above
+            ),
+            Lookup::Exact(Datum::Int(7))
         );
     }
 }

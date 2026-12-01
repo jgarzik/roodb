@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -17,7 +18,8 @@ pub struct Union {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_exhausted: bool,
-    seen: Option<HashSet<Vec<super::datum::Datum>>>,
+    seen: Option<HashSet<Vec<CanonicalKey>>>,
+    in_batch: Vec<Row>,
 }
 
 impl Union {
@@ -27,6 +29,7 @@ impl Union {
             right,
             left_exhausted: false,
             seen: if all { None } else { Some(HashSet::new()) },
+            in_batch: Vec::new(),
         }
     }
 }
@@ -37,40 +40,53 @@ impl Executor for Union {
         self.left.open().await?;
         self.right.open().await?;
         self.left_exhausted = false;
+        self.in_batch.clear();
+        if let Some(ref mut seen) = self.seen {
+            seen.clear();
+        }
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let mut pulls = 0usize;
         loop {
-            let row = if !self.left_exhausted {
-                match self.left.next().await? {
-                    Some(row) => Some(row),
-                    None => {
-                        self.left_exhausted = true;
-                        self.right.next().await?
-                    }
+            if pulls > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            self.in_batch.clear();
+            if !self.left_exhausted {
+                self.left.next_batch(&mut self.in_batch).await?;
+                if self.in_batch.is_empty() {
+                    self.left_exhausted = true;
+                    self.right.next_batch(&mut self.in_batch).await?;
                 }
             } else {
-                self.right.next().await?
-            };
+                self.right.next_batch(&mut self.in_batch).await?;
+            }
+            if self.in_batch.is_empty() {
+                return Ok(());
+            }
+            pulls += 1;
 
-            match row {
-                Some(row) => {
-                    if let Some(ref mut seen) = self.seen {
-                        // UNION DISTINCT: skip duplicate rows
-                        let key = row.values().to_vec();
-                        if !seen.insert(key) {
-                            continue;
-                        }
+            if let Some(ref mut seen) = self.seen {
+                for row in self.in_batch.drain(..) {
+                    let key = CanonicalKey::from_row(row.values(), &Binary);
+                    if seen.insert(key) {
+                        out.push(row);
                     }
-                    return Ok(Some(row));
                 }
-                None => return Ok(None),
+                if !out.is_empty() {
+                    return Ok(());
+                }
+            } else {
+                out.append(&mut self.in_batch);
+                return Ok(());
             }
         }
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.left.close().await?;
         self.right.close().await?;
         Ok(())

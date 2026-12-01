@@ -2,7 +2,7 @@
 //!
 //! O(log n) single-row lookup by primary key using storage get() instead of scan().
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{SelectiveDecoder, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,9 +13,11 @@ use crate::txn::MvccStorage;
 use crate::server::session::UserVariables;
 
 use super::context::TransactionContext;
+use super::datum::Datum;
 use super::encoding::encode_pk_key;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -25,8 +27,10 @@ pub struct PointGet {
     table: crate::catalog::TableName,
     /// The table's ID: what its keys begin with
     layout: TableLayout,
-    /// Primary key value expression
-    key_expr: ResolvedExpr,
+    /// Compiled primary key value expression
+    key_expr: Arc<ExecExpr>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// The key column's type, if known.
     key_type: Option<crate::catalog::DataType>,
     /// MVCC-aware storage
@@ -39,6 +43,10 @@ pub struct PointGet {
     returned: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Optional residual filter expression (e.g., `WHERE id = 5 AND age > 18`)
+    remaining_filter: Option<Arc<ExecExpr>>,
+    /// Subset of column positions required by ancestors (`None` = all)
+    required_cols: Option<Vec<usize>>,
 }
 
 impl PointGet {
@@ -51,16 +59,102 @@ impl PointGet {
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            table,
+            layout,
+            ExecExpr::compile_arc(&key_expr),
+            empty_params(),
+            key_type,
+            mvcc,
+            txn_context,
+            user_variables,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        key_expr: Arc<ExecExpr>,
+        params: Arc<[Datum]>,
+        key_type: Option<crate::catalog::DataType>,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+        remaining_filter: Option<Arc<ExecExpr>>,
+        required_cols: Option<Vec<usize>>,
+    ) -> Self {
         PointGet {
             table,
             layout,
             key_expr,
+            params,
             key_type,
             mvcc,
             txn_context,
             result: None,
             returned: false,
             user_variables,
+            remaining_filter,
+            required_cols,
+        }
+    }
+
+    fn decode_and_filter(&self, data: &[u8]) -> ExecutorResult<Option<Row>> {
+        if let Some(ref filter) = self.remaining_filter {
+            let mut filter_cols = std::collections::BTreeSet::new();
+            filter.collect_columns(&mut filter_cols);
+            let fvec: Vec<usize> = filter_cols.into_iter().collect();
+            let decoder = SelectiveDecoder::new(
+                &self.layout,
+                self.layout.shape.len(),
+                self.required_cols.as_deref(),
+                Some(&fvec),
+            )?;
+            let strict = StrictFlags::from_vars(&self.user_variables);
+            match decoder.mode() {
+                super::rowcodec::DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
+                    let mut scratch = decoder.make_scratch(&[]);
+                    super::rowcodec::decode_into(
+                        &self.layout.shape,
+                        data,
+                        filter_proj,
+                        scratch.values_mut(),
+                    )?;
+                    let ctx =
+                        EvalCtx::with_strict(&scratch, &self.params, &self.user_variables, strict);
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    Ok(Some(decoder.materialize_match(
+                        &self.layout.shape,
+                        data,
+                        &scratch,
+                        &[],
+                    )?))
+                }
+                _ => {
+                    let row = decoder.decode_direct(&self.layout.shape, data, &[])?;
+                    let ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    Ok(Some(row))
+                }
+            }
+        } else if let Some(ref req) = self.required_cols {
+            let decoder =
+                SelectiveDecoder::new(&self.layout, self.layout.shape.len(), Some(req), None)?;
+            Ok(Some(decoder.decode_direct(
+                &self.layout.shape,
+                data,
+                &[],
+            )?))
+        } else {
+            Ok(Some(self.layout.decode(data)?))
         }
     }
 }
@@ -68,10 +162,24 @@ impl PointGet {
 #[async_trait]
 impl Executor for PointGet {
     async fn open(&mut self) -> ExecutorResult<()> {
-        // Evaluate the key expression to get the PK value
-        // Use an empty row since the key expression is a literal
-        let empty_row = Row::empty();
-        let key_datum = evaluate(&self.key_expr, &empty_row, &self.user_variables)?;
+        // Fast path: avoid locking UserVariables for simple Literal/Param keys.
+        let key_datum = match self.key_expr.as_ref() {
+            ExecExpr::Literal(d) => d.clone(),
+            ExecExpr::Param(idx) => self.params.get(*idx).cloned().ok_or_else(|| {
+                super::error::ExecutorError::Internal(format!(
+                    "Missing parameter for placeholder index {} (got {} params)",
+                    idx,
+                    self.params.len()
+                ))
+            })?,
+            _ => {
+                let empty_row = Row::empty();
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+                evaluate(&self.key_expr, &ctx)?
+            }
+        };
         // In the key column's type. A value the column cannot hold (2.5 in
         // an integer column) is the key of no row.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
@@ -91,7 +199,7 @@ impl Executor for PointGet {
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
                     LockedRow::Row(data) => {
-                        self.result = Some(self.layout.decode(&data)?);
+                        self.result = self.decode_and_filter(&data)?;
                     }
                     LockedRow::Skipped => {}
                     LockedRow::Missing { new_lock } => {
@@ -115,44 +223,34 @@ impl Executor for PointGet {
                 }
                 return Ok(());
             }
+            // Check uncommitted transaction write buffer before hitting storage
+            if let Some(buffered) = ctx.get_buffered(&storage_key) {
+                if let Some(buf_data) = buffered {
+                    self.result = self.decode_and_filter(buf_data)?;
+                }
+                return Ok(());
+            }
             self.mvcc.get(&storage_key, &ctx.read_view).await?
         } else {
             self.mvcc.inner().get(&storage_key).await?
         };
 
         if let Some(data) = value {
-            let row = self.layout.decode(&data)?;
-
-            // Check buffered writes for this key
-            if let Some(ref ctx) = self.txn_context {
-                if let Some(buffered) = ctx.get_buffered(&storage_key) {
-                    if let Some(buf_data) = buffered {
-                        self.result = Some(self.layout.decode(buf_data)?);
-                    }
-                    // else: buffered as delete, no result
-                    return Ok(());
-                }
-            }
-
-            self.result = Some(row);
-        } else {
-            // Not in storage, check buffer for uncommitted insert
-            if let Some(ref ctx) = self.txn_context {
-                if let Some(Some(buf_data)) = ctx.get_buffered(&storage_key) {
-                    self.result = Some(self.layout.decode(buf_data)?);
-                }
-            }
+            self.result = self.decode_and_filter(&data)?;
         }
 
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.returned {
-            return Ok(None);
+            return Ok(());
         }
         self.returned = true;
-        Ok(self.result.take())
+        if let Some(row) = self.result.take() {
+            out.push(row);
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

@@ -1,10 +1,27 @@
 //! SQL parser wrapper around sqlparser crate
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use sqlparser::ast::Statement;
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
 use crate::sql::error::{SqlError, SqlResult};
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_upper` must be ASCII uppercase).
+fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_upper.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_uppercase() == b))
+}
 
 /// SQL parser
 pub struct Parser;
@@ -12,7 +29,7 @@ pub struct Parser;
 impl Parser {
     /// Normalize SQL for ALTER TABLE parsing (subset of full normalization)
     pub fn normalize_for_alter(sql: &str) -> String {
-        Self::normalize_mysql_syntax(sql)
+        Self::normalize_mysql_syntax(sql).into_owned()
     }
 
     /// Parse a single SQL statement
@@ -65,7 +82,10 @@ impl Parser {
     ///
     /// sqlparser's `tokenize_comment_hints` incorrectly strips ALL leading digits
     /// (not just exactly 5), so we must handle this before sqlparser sees the SQL.
-    fn normalize_conditional_comments(sql: &str) -> String {
+    fn normalize_conditional_comments(sql: &str) -> Cow<'_, str> {
+        if !sql.contains("/*!") {
+            return Cow::Borrowed(sql);
+        }
         let mut result = String::with_capacity(sql.len());
         let bytes = sql.as_bytes();
         let len = bytes.len();
@@ -119,137 +139,194 @@ impl Parser {
             }
         }
 
-        result
+        Cow::Owned(result)
     }
 
-    fn normalize_mysql_syntax(sql: &str) -> String {
+    fn normalize_mysql_syntax(sql: &str) -> Cow<'_, str> {
         use regex::Regex;
 
+        static RE_SHARE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bLOCK\s+IN\s+SHARE\s+MODE\s*;?\s*$").unwrap());
+        static RE_OF: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)\bFOR\s+(UPDATE|SHARE)\s+OF\s+([`\w.]+(?:\s*,\s*[`\w.]+)+)((?:\s+NOWAIT|\s+SKIP\s+LOCKED)?)\s*;?\s*$",
+            )
+            .unwrap()
+        });
+        static RE_DO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*DO\s+").unwrap());
+        static RE_SCHEMA: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bSCHEMA\s*\(\s*\)").unwrap());
+        static RE_MOD_FN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bMOD\s*\(").unwrap());
+        static RE_MOD_INFIX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bMOD\b").unwrap());
+        static RE_INSERT_FN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bINSERT\s*\(").unwrap());
+        static RE_DEFAULT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bVALUES\b[^;]*").unwrap());
+        static RE_DEFAULT_KW: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bDEFAULT\b").unwrap());
+        static RE_ZEROFILL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
+        static RE_BLOB_SIZE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\b(BLOB|TEXT)\s*\(\s*\d+\s*\)").unwrap());
+        static RE_LONG_BYTE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bLONG\s+BYTE\b").unwrap());
+        static RE_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bLONG\b").unwrap());
+        static RE_CHARSET: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
+
+        #[inline]
+        fn apply_owned(cur: &mut Cow<'_, str>, next: Cow<'_, str>) {
+            if let Cow::Owned(s) = next {
+                *cur = Cow::Owned(s);
+            }
+        }
+
         // Process conditional comments first, before any other normalization
-        let sql = Self::normalize_conditional_comments(sql);
+        let mut cur = Self::normalize_conditional_comments(sql);
 
         // LOCK IN SHARE MODE is the older spelling of FOR SHARE.
-        let re_share = Regex::new(r"(?i)\bLOCK\s+IN\s+SHARE\s+MODE\s*;?\s*$").unwrap();
-        let sql = re_share.replace(&sql, "FOR SHARE").to_string();
+        if contains_ascii_ci(&cur, "LOCK") {
+            let next = RE_SHARE.replace(&cur, "FOR SHARE").into_owned();
+            if next != *cur {
+                cur = Cow::Owned(next);
+            }
+        }
 
         // `FOR UPDATE OF a, b` names several tables in one locking clause.
-        // The parser takes one name per clause, and MySQL also accepts the
-        // clause repeated, so the list is written out that way.
-        let re_of = Regex::new(
-            r"(?i)\bFOR\s+(UPDATE|SHARE)\s+OF\s+([`\w.]+(?:\s*,\s*[`\w.]+)+)((?:\s+NOWAIT|\s+SKIP\s+LOCKED)?)\s*;?\s*$",
-        )
-        .unwrap();
-        let sql = re_of
-            .replace(&sql, |caps: &regex::Captures| {
-                caps[2]
-                    .split(',')
-                    .map(|name| format!("FOR {} OF {}{}", &caps[1], name.trim(), &caps[3]))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .to_string();
+        if contains_ascii_ci(&cur, "FOR") && RE_OF.is_match(&cur) {
+            let replaced = RE_OF
+                .replace(&cur, |caps: &regex::Captures| {
+                    caps[2]
+                        .split(',')
+                        .map(|name| format!("FOR {} OF {}{}", &caps[1], name.trim(), &caps[3]))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .into_owned();
+            cur = Cow::Owned(replaced);
+        }
 
         // DO expr → SELECT expr (evaluate and discard result)
-        let re_do = Regex::new(r"(?i)^\s*DO\s+").unwrap();
-        let sql = re_do.replace(&sql, "SELECT ");
-        let sql = sql.to_string();
+        let trimmed_start = cur.trim_start();
+        if trimmed_start.len() >= 3
+            && trimmed_start.as_bytes()[0..2].eq_ignore_ascii_case(b"DO")
+            && trimmed_start.as_bytes()[2].is_ascii_whitespace()
+        {
+            let next = RE_DO.replace(&cur, "SELECT ");
+            if let Cow::Owned(s) = next {
+                cur = Cow::Owned(s);
+            }
+        }
 
-        // SCHEMA() is a synonym for DATABASE() but SCHEMA is a reserved keyword
-        // in sqlparser and can't be parsed as a function call. Rewrite to DATABASE().
-        let sql = {
-            let re_schema = Regex::new(r"(?i)\bSCHEMA\s*\(\s*\)").unwrap();
-            re_schema.replace_all(&sql, "DATABASE()").to_string()
-        };
+        // SCHEMA() is a synonym for DATABASE()
+        if contains_ascii_ci(&cur, "SCHEMA") {
+            let next = match RE_SCHEMA.replace_all(&cur, "DATABASE()") {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(s) => Some(s),
+            };
+            if let Some(s) = next {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // MOD is a keyword in sqlparser. Handle both MOD(x,y) function and x MOD y infix.
-        // Replace MOD( with _ROODB_MOD( for function call form.
-        let re_mod_fn = Regex::new(r"(?i)\bMOD\s*\(").unwrap();
-        let result = re_mod_fn.replace_all(&sql, "_ROODB_MOD(");
-        // Replace infix `MOD` keyword with `%` operator.
-        // \bMOD\b won't match _ROODB_MOD since \b needs a word boundary.
-        // MOD( was already replaced above, so only standalone MOD remains.
-        let re_mod_infix = Regex::new(r"(?i)\bMOD\b").unwrap();
-        let result = re_mod_infix.replace_all(&result, "%");
-        let re_insert_fn = Regex::new(r"(?i)\bINSERT\s*\(").unwrap();
-        let result = re_insert_fn.replace_all(&result, "_ROODB_INSERT(");
+        if contains_ascii_ci(&cur, "MOD") {
+            if let Cow::Owned(s) = RE_MOD_FN.replace_all(&cur, "_ROODB_MOD(") {
+                cur = Cow::Owned(s);
+            }
+            if let Cow::Owned(s) = RE_MOD_INFIX.replace_all(&cur, "%") {
+                cur = Cow::Owned(s);
+            }
+        }
+        if contains_ascii_ci(&cur, "INSERT") {
+            if let Cow::Owned(s) = RE_INSERT_FN.replace_all(&cur, "_ROODB_INSERT(") {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // MySQL `!expr` is NOT — sqlparser doesn't parse `!` as unary NOT in MySQL dialect.
-        // Replace `!` (when used as unary prefix, not !=) with NOT.
-        // Only replace outside string literals to avoid corrupting strings like 'Hello!'.
-        let result = Self::replace_bang_outside_strings(&result);
+        if cur.as_bytes().contains(&b'!') {
+            let replaced = Self::replace_bang_outside_strings(&cur);
+            cur = Cow::Owned(replaced);
+        }
 
         // MySQL `DEFAULT` keyword in VALUES context → special marker for resolver
-        // to substitute with the column's actual default value.
-        let re_default = Regex::new(r"(?i)\bVALUES\b[^;]*").unwrap();
-        let result = {
-            let s = result.to_string();
-            re_default
-                .replace_all(&s, |caps: &regex::Captures| {
-                    // Replace whole-word DEFAULT (case-insensitive) with marker
-                    let re_kw = Regex::new(r"(?i)\bDEFAULT\b").unwrap();
-                    re_kw.replace_all(&caps[0], "__ROODB_DEFAULT__").to_string()
-                })
-                .to_string()
-        };
+        if contains_ascii_ci(&cur, "VALUES") && contains_ascii_ci(&cur, "DEFAULT") {
+            if let Cow::Owned(s) = RE_DEFAULT.replace_all(&cur, |caps: &regex::Captures| {
+                RE_DEFAULT_KW
+                    .replace_all(&caps[0], "__ROODB_DEFAULT__")
+                    .into_owned()
+            }) {
+                cur = Cow::Owned(s);
+            }
+        }
 
-        // MySQL ZEROFILL is a display attribute that sqlparser doesn't handle. Strip it.
-        let re_zerofill = Regex::new(r"(?i)\s+ZEROFILL\b").unwrap();
-        let result = re_zerofill.replace_all(&result, "");
+        // MySQL ZEROFILL display attribute
+        if contains_ascii_ci(&cur, "ZEROFILL") {
+            if let Cow::Owned(s) = RE_ZEROFILL.replace_all(&cur, "") {
+                cur = Cow::Owned(s);
+            }
+        }
 
-        // MySQL allows BLOB(N) and TEXT(N) with size hints that sqlparser doesn't accept.
-        // Strip the size hint: BLOB(250) → BLOB, TEXT(70000) → TEXT
-        let re_blob_size = Regex::new(r"(?i)\b(BLOB|TEXT)\s*\(\s*\d+\s*\)").unwrap();
-        let result = re_blob_size.replace_all(&result, "$1");
+        // MySQL BLOB(N) and TEXT(N) size hints
+        if contains_ascii_ci(&cur, "BLOB") || contains_ascii_ci(&cur, "TEXT") {
+            if let Cow::Owned(s) = RE_BLOB_SIZE.replace_all(&cur, "$1") {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // MySQL `LONG` type = MEDIUMTEXT, `LONG BYTE` = MEDIUMBLOB
-        // Must replace LONG BYTE before standalone LONG
-        let re_long_byte = Regex::new(r"(?i)\bLONG\s+BYTE\b").unwrap();
-        let result = re_long_byte.replace_all(&result, "MEDIUMBLOB");
-        // Replace standalone LONG (not followed by known compound types)
-        // We match LONG and check the next word in a callback
-        let result = {
-            let s = result.to_string();
-            let re_long = Regex::new(r"(?i)\bLONG\b").unwrap();
-            let mut out = String::with_capacity(s.len());
-            let mut last = 0;
-            for m in re_long.find_iter(&s) {
-                out.push_str(&s[last..m.start()]);
-                // Check what follows LONG
-                let after = s[m.end()..].trim_start();
-                let next_word = after.split_whitespace().next().unwrap_or("").to_uppercase();
-                if matches!(next_word.as_str(), "VARCHAR" | "BLOB" | "TEXT" | "BYTE") {
-                    // Keep original (LONG VARCHAR, LONG BLOB, etc.)
-                    out.push_str(m.as_str());
-                } else {
-                    out.push_str("MEDIUMTEXT");
-                }
-                last = m.end();
+        if contains_ascii_ci(&cur, "LONG") {
+            if let Cow::Owned(s) = RE_LONG_BYTE.replace_all(&cur, "MEDIUMBLOB") {
+                cur = Cow::Owned(s);
             }
-            out.push_str(&s[last..]);
-            out
-        };
+            if RE_LONG.is_match(&cur) {
+                let mut out = String::with_capacity(cur.len());
+                let mut last = 0;
+                for m in RE_LONG.find_iter(&cur) {
+                    out.push_str(&cur[last..m.start()]);
+                    let after = cur[m.end()..].trim_start();
+                    let next_word = after.split_whitespace().next().unwrap_or("").to_uppercase();
+                    if matches!(next_word.as_str(), "VARCHAR" | "BLOB" | "TEXT" | "BYTE") {
+                        out.push_str(m.as_str());
+                    } else {
+                        out.push_str("MEDIUMTEXT");
+                    }
+                    last = m.end();
+                }
+                out.push_str(&cur[last..]);
+                cur = Cow::Owned(out);
+            }
+        }
 
-        // Replace bare `charset <name>` (not preceded by DEFAULT or CHARACTER)
-        // after a closing paren or table option context
-        let re = Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap();
-        let result = re.replace_all(&result, ") DEFAULT CHARSET=$1");
+        // Replace bare `) charset <name>`
+        if contains_ascii_ci(&cur, "CHARSET") {
+            if let Cow::Owned(s) = RE_CHARSET.replace_all(&cur, ") DEFAULT CHARSET=$1") {
+                cur = Cow::Owned(s);
+            }
+        }
 
-        // Normalize CREATE PROCEDURE: insert AS before BEGIN if missing
-        // MySQL: CREATE PROCEDURE name(...) BEGIN ... END
-        // sqlparser expects: CREATE PROCEDURE name(...) AS BEGIN ... END
-        // Use a non-regex approach to handle nested parens in param types like VARCHAR(50)
-        let result = Self::insert_procedure_as_keyword(&result);
+        // Normalize CREATE PROCEDURE syntax only when present
+        if contains_ascii_ci(&cur, "PROCEDURE") {
+            let s = Self::insert_procedure_as_keyword(&cur);
+            if s != *cur {
+                cur = Cow::Owned(s);
+            }
+            let s = Self::normalize_single_stmt_procedure(&cur);
+            if s != *cur {
+                cur = Cow::Owned(s);
+            }
+        }
 
-        // Normalize single-statement procedure bodies (no BEGIN/END):
-        // MySQL: CREATE PROCEDURE name(...) SELECT ...;
-        // → CREATE PROCEDURE name(...) AS BEGIN SELECT ...; END
-        // Uses balanced-paren scanner to handle types like CHAR(16) in params.
-        let result = Self::normalize_single_stmt_procedure(&result);
+        // Normalize DECLARE / WHILE / FETCH inside procedure bodies only when BEGIN is present
+        if contains_ascii_ci(&cur, "BEGIN") {
+            let s = Self::normalize_declare_in_body(&cur);
+            apply_owned(&mut cur, Cow::Owned(s));
+        }
 
-        // Normalize DECLARE variable statements inside procedure bodies.
-        // sqlparser's MySQL dialect only supports DECLARE ... CURSOR FOR ...,
-        // not DECLARE var TYPE [DEFAULT expr]. Convert to SET statements.
-        Self::normalize_declare_in_body(&result)
+        cur
     }
 
     /// Replace `!` with `NOT` outside quoted text: single- and
@@ -466,12 +543,13 @@ impl Parser {
         sql = Self::split_multi_var_declare(&sql);
 
         // Process each semicolon-delimited segment
-        let re_declare = Regex::new(r"(?i)\bDECLARE\s+(\w+)\s+").unwrap();
+        static RE_DECLARE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bDECLARE\s+(\w+)\s+").unwrap());
         let mut result = String::with_capacity(sql.len());
         let mut last_end = 0;
 
         // Find each DECLARE statement by scanning for the pattern
-        for m in re_declare.find_iter(&sql) {
+        for m in RE_DECLARE.find_iter(&sql) {
             let start = m.start();
             // Find the rest of this statement (up to the next semicolon)
             let rest_start = m.end();

@@ -8,8 +8,8 @@ use parking_lot::RwLock;
 
 use crate::catalog::Catalog;
 use crate::planner::logical::builder::LogicalPlanBuilder;
-use crate::planner::logical::{Literal, ResolvedExpr, ResolvedStatement};
-use crate::planner::physical::{datum_to_literal, PhysicalPlanner};
+use crate::planner::logical::{ResolvedExpr, ResolvedStatement};
+use crate::planner::physical::PhysicalPlanner;
 use crate::planner::PhysicalPlan;
 use crate::raft::RaftNode;
 use crate::server::session::UserVariables;
@@ -17,7 +17,7 @@ use crate::txn::MvccStorage;
 
 use super::datum::Datum;
 
-use super::aggregate::HashAggregate;
+use super::aggregate::{CompiledAggregate, HashAggregate};
 use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
@@ -25,9 +25,10 @@ use super::ddl::{
     CreateDatabase, CreateIndex, CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase,
     DropIndex, DropTable, Materialize,
 };
-use super::delete::{Delete, DeleteParams};
+use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
 use super::error::{ExecutorError, ExecutorResult};
+use super::exec_expr::{empty_params, CompiledPlan, ExecExpr, PreparedInSet};
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
 use super::hash_join::HashJoin;
@@ -35,14 +36,17 @@ use super::insert::Insert;
 use super::insert_select::InsertSelect;
 use super::join::NestedLoopJoin;
 use super::limit::Limit;
+use super::multi_get::MultiGet;
+use super::multi_range::MultiRange;
 use super::point_get::PointGet;
 use super::project::Project;
-use super::range_scan::RangeScan;
+use super::range_scan::{CompiledRangeScanBounds, RangeScan};
 use super::scan::TableScan;
-use super::single_row::SingleRow;
+use super::single_row::{Empty, SingleRow};
 use super::sort::Sort;
 use super::union::Union;
-use super::update::{Update, UpdateParams};
+use super::update::{CompiledUpdateParams, Update};
+use super::window::{CompiledWindowFunc, Window};
 use super::Executor;
 
 /// Check if a ResolvedExpr tree contains any outer-scope column references
@@ -160,275 +164,360 @@ impl ExecutorEngine {
 
     /// Build an executor tree from a physical plan
     pub fn build(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
-        self.build_node(plan)
+        let compiled = CompiledPlan::compile(plan);
+        self.build_compiled(&compiled, empty_params())
     }
 
     /// Build an executor tree, first materializing any subquery expressions in the plan.
     /// Use this instead of `build()` when the plan may contain scalar or IN subqueries.
-    pub async fn build_async(&self, mut plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
+    pub async fn build_async(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
+        let compiled = CompiledPlan::compile(plan);
+        self.build_compiled_async(&compiled, empty_params()).await
+    }
+
+    /// Build an executor tree directly from a precompiled plan and bound
+    /// parameters without cloning the `PhysicalPlan` or its expressions.
+    pub fn build_compiled(
+        &self,
+        compiled: &CompiledPlan,
+        params: Arc<[Datum]>,
+    ) -> ExecutorResult<Box<dyn Executor>> {
+        if compiled.has_param_in {
+            let bound = self.bind_param_in_exprs(&compiled.exprs, &params)?;
+            let mut cursor = 0usize;
+            let exec =
+                self.build_compiled_node(&compiled.physical, &bound, &mut cursor, &params)?;
+            debug_assert_eq!(cursor, bound.len());
+            return Ok(exec);
+        }
+        let mut cursor = 0usize;
+        let exec =
+            self.build_compiled_node(&compiled.physical, &compiled.exprs, &mut cursor, &params)?;
+        debug_assert_eq!(cursor, compiled.exprs.len());
+        Ok(exec)
+    }
+
+    /// Async counterpart to [`Self::build_compiled`] that materializes any
+    /// uncorrelated subqueries without mutating or cloning `compiled.physical`.
+    pub async fn build_compiled_async(
+        &self,
+        compiled: &CompiledPlan,
+        params: Arc<[Datum]>,
+    ) -> ExecutorResult<Box<dyn Executor>> {
+        if !compiled.has_subqueries {
+            return self.build_compiled(compiled, params);
+        }
         // Set up thread-local context for correlated subquery execution
         super::eval::set_subquery_context(super::eval::SubqueryContext {
             mvcc: self.mvcc.clone(),
             catalog: self.catalog.clone(),
             user_variables: self.user_variables.clone(),
+            params: Arc::clone(&params),
         });
-        self.materialize_subqueries_in_plan(&mut plan).await?;
-        self.build_node(plan)
+        let mut exprs = Vec::with_capacity(compiled.exprs.len());
+        for expr in &compiled.exprs {
+            let mat = if expr.contains_subquery() {
+                self.materialize_exec_expr(expr, &params).await?
+            } else {
+                Arc::clone(expr)
+            };
+            let bound = if compiled.has_param_in && mat.contains_param_in() {
+                Arc::new(mat.bind_param_in(&params, &self.user_variables)?)
+            } else {
+                mat
+            };
+            exprs.push(bound);
+        }
+        let mut cursor = 0usize;
+        let exec = self.build_compiled_node(&compiled.physical, &exprs, &mut cursor, &params)?;
+        debug_assert_eq!(cursor, exprs.len());
+        Ok(exec)
     }
 
-    /// Walk a physical plan and materialize all ScalarSubquery/InSubquery expression nodes.
-    /// Replaces them with Literal values (for scalar) or InList (for IN subquery).
-    fn materialize_subqueries_in_plan<'a>(
+    fn bind_param_in_exprs(
+        &self,
+        exprs: &[Arc<ExecExpr>],
+        params: &[Datum],
+    ) -> ExecutorResult<Vec<Arc<ExecExpr>>> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            if expr.contains_param_in() {
+                out.push(Arc::new(expr.bind_param_in(params, &self.user_variables)?));
+            } else {
+                out.push(Arc::clone(expr));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Recursively materialize uncorrelated subquery nodes inside an [`ExecExpr`].
+    fn materialize_exec_expr<'a>(
         &'a self,
-        plan: &'a mut PhysicalPlan,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecutorResult<()>> + Send + 'a>> {
+        expr: &'a Arc<ExecExpr>,
+        params: &'a Arc<[Datum]>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ExecutorResult<Arc<ExecExpr>>> + Send + 'a>,
+    > {
         Box::pin(async move {
-            match plan {
-                PhysicalPlan::TableScan { filter, .. } => {
-                    if let Some(f) = filter {
-                        self.materialize_expr(f).await?;
+            if !expr.contains_subquery() {
+                return Ok(Arc::clone(expr));
+            }
+            let next = match expr.as_ref() {
+                ExecExpr::ScalarSubquery { query } => {
+                    if has_outer_refs_in_select(query) {
+                        return Ok(Arc::clone(expr));
                     }
+                    let datum = self.execute_scalar_subquery(query, params).await?;
+                    ExecExpr::Literal(datum)
                 }
-                PhysicalPlan::PointGet { key_value, .. } => {
-                    self.materialize_expr(key_value).await?;
-                }
-                PhysicalPlan::RangeScan {
-                    start_key,
-                    end_key,
-                    remaining_filter,
-                    ..
+                ExecExpr::InSubquery {
+                    expr: inner,
+                    query,
+                    negated,
+                    lhs_is_float,
                 } => {
-                    if let Some(sk) = start_key {
-                        self.materialize_expr(sk).await?;
-                    }
-                    if let Some(ek) = end_key {
-                        self.materialize_expr(ek).await?;
-                    }
-                    if let Some(rf) = remaining_filter {
-                        self.materialize_expr(rf).await?;
-                    }
-                }
-                PhysicalPlan::Filter { input, predicate } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                    self.materialize_expr(predicate).await?;
-                }
-                PhysicalPlan::Project { input, expressions } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                    for (expr, _) in expressions {
-                        self.materialize_expr(expr).await?;
-                    }
-                }
-                PhysicalPlan::NestedLoopJoin {
-                    left,
-                    right,
-                    condition,
-                    ..
-                } => {
-                    self.materialize_subqueries_in_plan(left).await?;
-                    self.materialize_subqueries_in_plan(right).await?;
-                    if let Some(c) = condition {
-                        self.materialize_expr(c).await?;
-                    }
-                }
-                PhysicalPlan::HashJoin {
-                    left,
-                    right,
-                    condition,
-                    ..
-                } => {
-                    self.materialize_subqueries_in_plan(left).await?;
-                    self.materialize_subqueries_in_plan(right).await?;
-                    if let Some(c) = condition {
-                        self.materialize_expr(c).await?;
-                    }
-                }
-                PhysicalPlan::HashAggregate { input, .. } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                }
-                PhysicalPlan::Sort { input, order_by } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                    for (expr, _) in order_by {
-                        self.materialize_expr(expr).await?;
-                    }
-                }
-                PhysicalPlan::Limit { input, .. } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                }
-                PhysicalPlan::HashDistinct { input } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                }
-                PhysicalPlan::Union { left, right, .. } => {
-                    self.materialize_subqueries_in_plan(left).await?;
-                    self.materialize_subqueries_in_plan(right).await?;
-                }
-                PhysicalPlan::Materialize { input } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                }
-                PhysicalPlan::Window { input, .. } => {
-                    self.materialize_subqueries_in_plan(input).await?;
-                }
-                PhysicalPlan::Insert { values, .. } => {
-                    for row in values {
-                        for expr in row {
-                            self.materialize_expr(expr).await?;
+                    let mat_inner = self.materialize_exec_expr_box(inner, params).await?;
+                    if has_outer_refs_in_select(query) {
+                        ExecExpr::InSubquery {
+                            expr: Box::new(mat_inner),
+                            query: query.clone(),
+                            negated: *negated,
+                            lhs_is_float: *lhs_is_float,
+                        }
+                    } else {
+                        let values = self.execute_in_subquery(query, params).await?;
+                        ExecExpr::InPrepared {
+                            expr: Box::new(mat_inner),
+                            set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
+                            negated: *negated,
                         }
                     }
                 }
-                PhysicalPlan::InsertSelect { source, .. } => {
-                    self.materialize_subqueries_in_plan(source).await?;
-                }
-                PhysicalPlan::Update {
-                    assignments,
-                    filter,
-                    ..
-                } => {
-                    for (_, expr) in assignments {
-                        self.materialize_expr(expr).await?;
+                ExecExpr::ExistsSubquery { query, negated } => {
+                    if has_outer_refs_in_select(query) {
+                        return Ok(Arc::clone(expr));
                     }
-                    if let Some(f) = filter {
-                        self.materialize_expr(f).await?;
-                    }
+                    let exists = self.execute_exists_subquery(query, params).await?;
+                    let result = if *negated { !exists } else { exists };
+                    ExecExpr::Literal(Datum::Bool(result))
                 }
-                PhysicalPlan::Delete { filter, .. } => {
-                    if let Some(f) = filter {
-                        self.materialize_expr(f).await?;
-                    }
-                }
-                PhysicalPlan::CreateTableAs { source, .. } => {
-                    self.materialize_subqueries_in_plan(source).await?;
-                }
-                PhysicalPlan::Explain { inner } => {
-                    self.materialize_subqueries_in_plan(inner).await?;
-                }
-                // DDL/Auth operations have no expression parameters
-                PhysicalPlan::SingleRow
-                | PhysicalPlan::CreateTable { .. }
-                | PhysicalPlan::DropTable { .. }
-                | PhysicalPlan::DropMultipleTables { .. }
-                | PhysicalPlan::CreateIndex { .. }
-                | PhysicalPlan::DropIndex { .. }
-                | PhysicalPlan::CreateDatabase { .. }
-                | PhysicalPlan::DropDatabase { .. }
-                | PhysicalPlan::CreateView { .. }
-                | PhysicalPlan::DropView { .. }
-                | PhysicalPlan::CreateUser { .. }
-                | PhysicalPlan::DropUser { .. }
-                | PhysicalPlan::AlterUser { .. }
-                | PhysicalPlan::SetPassword { .. }
-                | PhysicalPlan::Grant { .. }
-                | PhysicalPlan::Revoke { .. }
-                | PhysicalPlan::ShowGrants { .. }
-                | PhysicalPlan::AnalyzeTable { .. } => {}
-            }
-            Ok(())
-        }) // end Box::pin
+                other => self.materialize_exec_expr_box(other, params).await?,
+            };
+            Ok(Arc::new(next))
+        })
     }
 
-    /// Recursively materialize ScalarSubquery and InSubquery nodes in an expression.
-    fn materialize_expr<'a>(
+    fn materialize_exec_expr_box<'a>(
         &'a self,
-        expr: &'a mut ResolvedExpr,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecutorResult<()>> + Send + 'a>> {
+        expr: &'a ExecExpr,
+        params: &'a Arc<[Datum]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecutorResult<ExecExpr>> + Send + 'a>>
+    {
         Box::pin(async move {
+            if !expr.contains_subquery() {
+                return Ok(expr.clone());
+            }
             match expr {
-                ResolvedExpr::ScalarSubquery { query, .. } => {
-                    // Skip materialization for correlated subqueries (has outer refs)
+                ExecExpr::ScalarSubquery { query } => {
                     if has_outer_refs_in_select(query) {
-                        return Ok(());
+                        return Ok(expr.clone());
                     }
-                    let datum = self.execute_scalar_subquery(query).await?;
-                    *expr = ResolvedExpr::Literal(datum_to_literal(&datum));
-                    Ok(())
+                    let datum = self.execute_scalar_subquery(query, params).await?;
+                    Ok(ExecExpr::Literal(datum))
                 }
-                ResolvedExpr::InSubquery {
-                    expr: inner_expr,
+                ExecExpr::InSubquery {
+                    expr: inner,
                     query,
                     negated,
+                    lhs_is_float,
                 } => {
-                    self.materialize_expr(inner_expr).await?;
+                    let mat_inner = self.materialize_exec_expr_box(inner, params).await?;
                     if has_outer_refs_in_select(query) {
-                        return Ok(());
+                        return Ok(ExecExpr::InSubquery {
+                            expr: Box::new(mat_inner),
+                            query: query.clone(),
+                            negated: *negated,
+                            lhs_is_float: *lhs_is_float,
+                        });
                     }
-                    let values = self.execute_in_subquery(query).await?;
-                    let negated_val = *negated;
-                    let materialized_inner = inner_expr.as_ref().clone();
-                    let list: Vec<ResolvedExpr> = values
-                        .into_iter()
-                        .map(|d| ResolvedExpr::Literal(datum_to_literal(&d)))
-                        .collect();
-                    *expr = ResolvedExpr::InList {
-                        expr: Box::new(materialized_inner),
-                        list,
-                        negated: negated_val,
-                    };
-                    Ok(())
+                    let values = self.execute_in_subquery(query, params).await?;
+                    Ok(ExecExpr::InPrepared {
+                        expr: Box::new(mat_inner),
+                        set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
+                        negated: *negated,
+                    })
                 }
-                ResolvedExpr::ExistsSubquery { query, negated } => {
+                ExecExpr::ExistsSubquery { query, negated } => {
                     if has_outer_refs_in_select(query) {
-                        return Ok(());
+                        return Ok(expr.clone());
                     }
-                    let exists = self.execute_exists_subquery(query).await?;
-                    let result = if *negated { !exists } else { exists };
-                    *expr = ResolvedExpr::Literal(Literal::Boolean(result));
-                    Ok(())
+                    let exists = self.execute_exists_subquery(query, params).await?;
+                    Ok(ExecExpr::Literal(Datum::Bool(if *negated {
+                        !exists
+                    } else {
+                        exists
+                    })))
                 }
-                ResolvedExpr::BinaryOp { left, right, .. } => {
-                    self.materialize_expr(left).await?;
-                    self.materialize_expr(right).await
-                }
-                ResolvedExpr::UnaryOp { expr: inner, .. } => self.materialize_expr(inner).await,
-                ResolvedExpr::Function { args, .. } => {
-                    for arg in args {
-                        self.materialize_expr(arg).await?;
+                ExecExpr::And(terms) => {
+                    let mut out = Vec::with_capacity(terms.len());
+                    for t in terms {
+                        out.push(self.materialize_exec_expr_box(t, params).await?);
                     }
-                    Ok(())
+                    Ok(ExecExpr::And(out))
                 }
-                ResolvedExpr::IsNull { expr: inner, .. } => self.materialize_expr(inner).await,
-                ResolvedExpr::InList { expr, list, .. } => {
-                    self.materialize_expr(expr).await?;
-                    for item in list {
-                        self.materialize_expr(item).await?;
+                ExecExpr::Or(terms) => {
+                    let mut out = Vec::with_capacity(terms.len());
+                    for t in terms {
+                        out.push(self.materialize_exec_expr_box(t, params).await?);
                     }
-                    Ok(())
+                    Ok(ExecExpr::Or(out))
                 }
-                ResolvedExpr::Between {
-                    expr, low, high, ..
+                ExecExpr::Assign { name, expr: inner } => Ok(ExecExpr::Assign {
+                    name: name.clone(),
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                }),
+                ExecExpr::BinaryOp { left, op, right } => Ok(ExecExpr::BinaryOp {
+                    left: Box::new(self.materialize_exec_expr_box(left, params).await?),
+                    op: *op,
+                    right: Box::new(self.materialize_exec_expr_box(right, params).await?),
+                }),
+                ExecExpr::UnaryOp { op, expr: inner } => Ok(ExecExpr::UnaryOp {
+                    op: *op,
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                }),
+                ExecExpr::IsNull {
+                    expr: inner,
+                    negated,
+                } => Ok(ExecExpr::IsNull {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    negated: *negated,
+                }),
+                ExecExpr::BooleanTest { expr: inner, test } => Ok(ExecExpr::BooleanTest {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    test: *test,
+                }),
+                ExecExpr::Between {
+                    expr: inner,
+                    low,
+                    high,
+                    negated,
+                } => Ok(ExecExpr::Between {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    low: Box::new(self.materialize_exec_expr_box(low, params).await?),
+                    high: Box::new(self.materialize_exec_expr_box(high, params).await?),
+                    negated: *negated,
+                }),
+                ExecExpr::InPrepared {
+                    expr: inner,
+                    set,
+                    negated,
+                } => Ok(ExecExpr::InPrepared {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    set: Arc::clone(set),
+                    negated: *negated,
+                }),
+                ExecExpr::InParameterized {
+                    expr: inner,
+                    items,
+                    negated,
+                    lhs_is_float,
                 } => {
-                    self.materialize_expr(expr).await?;
-                    self.materialize_expr(low).await?;
-                    self.materialize_expr(high).await
+                    let mut out = Vec::with_capacity(items.len());
+                    for i in items {
+                        out.push(self.materialize_exec_expr_box(i, params).await?);
+                    }
+                    Ok(ExecExpr::InParameterized {
+                        expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                        items: out,
+                        negated: *negated,
+                        lhs_is_float: *lhs_is_float,
+                    })
                 }
-                ResolvedExpr::BooleanTest { expr: inner, .. } => self.materialize_expr(inner).await,
-                ResolvedExpr::Cast { expr: inner, .. } => self.materialize_expr(inner).await,
-                ResolvedExpr::Case {
+                ExecExpr::InDynamic {
+                    expr: inner,
+                    list,
+                    negated,
+                } => {
+                    let mut out = Vec::with_capacity(list.len());
+                    for i in list {
+                        out.push(self.materialize_exec_expr_box(i, params).await?);
+                    }
+                    Ok(ExecExpr::InDynamic {
+                        expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                        list: out,
+                        negated: *negated,
+                    })
+                }
+                ExecExpr::Regex {
+                    expr: inner,
+                    compiled,
+                } => Ok(ExecExpr::Regex {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    compiled: compiled.clone(),
+                }),
+                ExecExpr::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => Ok(ExecExpr::If {
+                    cond: Box::new(self.materialize_exec_expr_box(cond, params).await?),
+                    then_expr: Box::new(self.materialize_exec_expr_box(then_expr, params).await?),
+                    else_expr: Box::new(self.materialize_exec_expr_box(else_expr, params).await?),
+                }),
+                ExecExpr::Cast {
+                    expr: inner,
+                    target_type,
+                } => Ok(ExecExpr::Cast {
+                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    target_type: target_type.clone(),
+                }),
+                ExecExpr::Case {
                     operand,
                     conditions,
                     results,
                     else_result,
-                    ..
                 } => {
-                    if let Some(op) = operand {
-                        self.materialize_expr(op).await?;
+                    let op = match operand {
+                        Some(e) => Some(Box::new(self.materialize_exec_expr_box(e, params).await?)),
+                        None => None,
+                    };
+                    let mut conds = Vec::with_capacity(conditions.len());
+                    for c in conditions {
+                        conds.push(self.materialize_exec_expr_box(c, params).await?);
                     }
-                    for cond in conditions {
-                        self.materialize_expr(cond).await?;
+                    let mut res = Vec::with_capacity(results.len());
+                    for r in results {
+                        res.push(self.materialize_exec_expr_box(r, params).await?);
                     }
-                    for result in results {
-                        self.materialize_expr(result).await?;
-                    }
-                    if let Some(e) = else_result {
-                        self.materialize_expr(e).await?;
-                    }
-                    Ok(())
+                    let el = match else_result {
+                        Some(e) => Some(Box::new(self.materialize_exec_expr_box(e, params).await?)),
+                        None => None,
+                    };
+                    Ok(ExecExpr::Case {
+                        operand: op,
+                        conditions: conds,
+                        results: res,
+                        else_result: el,
+                    })
                 }
-                // Window functions are pre-computed by the Window executor — nothing to materialize
-                ResolvedExpr::WindowFunction { .. } => Ok(()),
-                // Leaf nodes — nothing to do
-                ResolvedExpr::Column(_)
-                | ResolvedExpr::Literal(_)
-                | ResolvedExpr::UserVariable { .. } => Ok(()),
+                ExecExpr::Function {
+                    name,
+                    name_upper,
+                    args,
+                } => {
+                    let mut out = Vec::with_capacity(args.len());
+                    for a in args {
+                        out.push(self.materialize_exec_expr_box(a, params).await?);
+                    }
+                    Ok(ExecExpr::Function {
+                        name: name.clone(),
+                        name_upper: name_upper.clone(),
+                        args: out,
+                    })
+                }
+                other => Ok(other.clone()),
             }
-        }) // end Box::pin
+        })
     }
 
     /// Plan a subquery from a ResolvedSelect into a PhysicalPlan (sync helper).
@@ -439,8 +528,9 @@ impl ExecutorEngine {
         let resolved_stmt = ResolvedStatement::Select(query.clone());
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
+        let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
         let catalog_read = self.catalog.read();
-        let physical = PhysicalPlanner::plan(logical, &catalog_read).map_err(|e| {
+        let physical = PhysicalPlanner::plan(optimized, &catalog_read).map_err(|e| {
             ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
         })?;
         Ok(physical)
@@ -452,14 +542,30 @@ impl ExecutorEngine {
     async fn execute_scalar_subquery(
         &self,
         query: &crate::planner::logical::ResolvedSelect,
+        params: &Arc<[Datum]>,
     ) -> ExecutorResult<Datum> {
-        let mut physical = self.plan_subquery(query)?;
-        // Recursively materialize any subqueries nested inside this subquery's plan
-        self.materialize_subqueries_in_plan(&mut physical).await?;
-        let mut executor = self.build_node(physical)?;
+        let physical = self.plan_subquery(query)?;
+        let compiled = CompiledPlan::compile(physical);
+        let mut executor = self
+            .build_compiled_async(&compiled, Arc::clone(params))
+            .await?;
         executor.open().await?;
 
-        let first_row = executor.next().await?;
+        let mut batch = Vec::with_capacity(2);
+        executor.next_batch(&mut batch).await?;
+        let first_row = batch.first().cloned();
+        let mut too_many = batch.len() > 1;
+        if !too_many && first_row.is_some() {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            too_many = !batch.is_empty();
+        }
+        if too_many {
+            executor.close().await?;
+            return Err(ExecutorError::Internal(
+                "Subquery returns more than 1 row".to_string(),
+            ));
+        }
         let result = match &first_row {
             Some(row) => {
                 if row.is_empty() {
@@ -471,14 +577,6 @@ impl ExecutorEngine {
             None => Datum::Null,
         };
 
-        // Check that there's no second row
-        if first_row.is_some() && executor.next().await?.is_some() {
-            executor.close().await?;
-            return Err(ExecutorError::Internal(
-                "Subquery returns more than 1 row".to_string(),
-            ));
-        }
-
         executor.close().await?;
         Ok(result)
     }
@@ -487,17 +585,27 @@ impl ExecutorEngine {
     async fn execute_in_subquery(
         &self,
         query: &crate::planner::logical::ResolvedSelect,
+        params: &Arc<[Datum]>,
     ) -> ExecutorResult<Vec<Datum>> {
-        let mut physical = self.plan_subquery(query)?;
-        // Recursively materialize any subqueries nested inside this subquery's plan
-        self.materialize_subqueries_in_plan(&mut physical).await?;
-        let mut executor = self.build_node(physical)?;
+        let physical = self.plan_subquery(query)?;
+        let compiled = CompiledPlan::compile(physical);
+        let mut executor = self
+            .build_compiled_async(&compiled, Arc::clone(params))
+            .await?;
         executor.open().await?;
 
         let mut values = Vec::new();
-        while let Some(row) = executor.next().await? {
-            if !row.is_empty() {
-                values.push(row.get(0)?.clone());
+        let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        loop {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.drain(..) {
+                if !row.is_empty() {
+                    values.push(row.get(0)?.clone());
+                }
             }
         }
 
@@ -509,14 +617,18 @@ impl ExecutorEngine {
     async fn execute_exists_subquery(
         &self,
         query: &crate::planner::logical::ResolvedSelect,
+        params: &Arc<[Datum]>,
     ) -> ExecutorResult<bool> {
-        let mut physical = self.plan_subquery(query)?;
-        // Recursively materialize any subqueries nested inside this subquery's plan
-        self.materialize_subqueries_in_plan(&mut physical).await?;
-        let mut executor = self.build_node(physical)?;
+        let physical = self.plan_subquery(query)?;
+        let compiled = CompiledPlan::compile(physical);
+        let mut executor = self
+            .build_compiled_async(&compiled, Arc::clone(params))
+            .await?;
         executor.open().await?;
 
-        let has_rows = executor.next().await?.is_some();
+        let mut batch = Vec::with_capacity(1);
+        executor.next_batch(&mut batch).await?;
+        let has_rows = !batch.is_empty();
 
         executor.close().await?;
         Ok(has_rows)
@@ -535,41 +647,103 @@ impl ExecutorEngine {
             .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))
     }
 
-    fn build_node(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
+    fn take_expr(exprs: &[Arc<ExecExpr>], cursor: &mut usize) -> Arc<ExecExpr> {
+        let e = Arc::clone(&exprs[*cursor]);
+        *cursor += 1;
+        e
+    }
+
+    fn build_compiled_node(
+        &self,
+        plan: &PhysicalPlan,
+        exprs: &[Arc<ExecExpr>],
+        cursor: &mut usize,
+        params: &Arc<[Datum]>,
+    ) -> ExecutorResult<Box<dyn Executor>> {
         match plan {
             PhysicalPlan::SingleRow => Ok(Box::new(SingleRow::new())),
+
+            PhysicalPlan::Empty { .. } => Ok(Box::new(Empty::new())),
 
             PhysicalPlan::TableScan {
                 table,
                 columns,
                 filter,
+                required_cols,
             } => {
+                let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let schema_types: Vec<_> = columns.iter().map(|c| c.data_type.clone()).collect();
-                Ok(Box::new(TableScan::with_schema_types(
+                Ok(Box::new(TableScan::from_compiled(
                     table.clone(),
-                    self.table_layout(&table)?,
-                    filter,
+                    self.table_layout(table)?,
+                    compiled_filter,
+                    Arc::clone(params),
                     self.mvcc.clone(),
                     self.txn_context.clone(),
                     self.user_variables.clone(),
                     schema_types,
+                    required_cols.clone(),
                 )))
             }
 
             PhysicalPlan::PointGet {
                 table,
                 columns: _,
-                key_value,
+                key_value: _,
                 key_type,
-            } => Ok(Box::new(PointGet::new(
-                table.clone(),
-                self.table_layout(&table)?,
-                key_value,
-                Some(key_type),
-                self.mvcc.clone(),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-            ))),
+                remaining_filter,
+                required_cols,
+            } => {
+                let key_expr = Self::take_expr(exprs, cursor);
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(PointGet::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    key_expr,
+                    Arc::clone(params),
+                    Some(key_type.clone()),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    rem_filter,
+                    required_cols.clone(),
+                )))
+            }
+
+            PhysicalPlan::MultiGet {
+                table,
+                columns: _,
+                keys,
+                key_types,
+                remaining_filter,
+                required_cols,
+            } => {
+                let mut compiled_keys = Vec::with_capacity(keys.len());
+                for tuple in keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_keys.push(ct);
+                }
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(MultiGet::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    compiled_keys,
+                    key_types.clone(),
+                    rem_filter,
+                    Arc::clone(params),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    required_cols.clone(),
+                )))
+            }
 
             PhysicalPlan::RangeScan {
                 table,
@@ -580,36 +754,81 @@ impl ExecutorEngine {
                 inclusive_end,
                 remaining_filter,
                 key_type,
-            } => Ok(Box::new(RangeScan::new(
-                table.clone(),
-                self.table_layout(&table)?,
-                super::range_scan::RangeScanBounds {
-                    start_expr: start_key,
-                    end_expr: end_key,
-                    inclusive_start,
-                    inclusive_end,
-                    remaining_filter,
-                    key_type: Some(key_type),
-                },
-                self.mvcc.clone(),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-            ))),
+                required_cols,
+            } => {
+                let start_expr = start_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let end_expr = end_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(RangeScan::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    CompiledRangeScanBounds {
+                        start_expr,
+                        end_expr,
+                        inclusive_start: *inclusive_start,
+                        inclusive_end: *inclusive_end,
+                        remaining_filter: rem_filter,
+                        key_type: Some(key_type.clone()),
+                        required_cols: required_cols.clone(),
+                    },
+                    Arc::clone(params),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                )))
+            }
 
-            PhysicalPlan::Filter { input, predicate } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(Filter::new(
+            PhysicalPlan::MultiRange {
+                table,
+                columns: _,
+                range_set,
+                key_schema,
+                remaining_filter,
+                required_cols,
+            } => {
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(MultiRange::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    range_set.clone(),
+                    key_schema.clone(),
+                    rem_filter,
+                    Arc::clone(params),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    required_cols.clone(),
+                )))
+            }
+
+            PhysicalPlan::Filter {
+                input,
+                predicate: _,
+            } => {
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                let pred = Self::take_expr(exprs, cursor);
+                Ok(Box::new(Filter::from_compiled(
                     input_exec,
-                    predicate,
+                    pred,
+                    Arc::clone(params),
                     self.user_variables.clone(),
                 )))
             }
 
             PhysicalPlan::Project { input, expressions } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(Project::new(
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                let mut compiled = Vec::with_capacity(expressions.len());
+                for _ in expressions {
+                    compiled.push(Self::take_expr(exprs, cursor));
+                }
+                Ok(Box::new(Project::from_compiled(
                     input_exec,
-                    expressions,
+                    compiled,
+                    Arc::clone(params),
                     self.user_variables.clone(),
                 )))
             }
@@ -620,17 +839,18 @@ impl ExecutorEngine {
                 join_type,
                 condition,
             } => {
-                // Get output widths before building child executors
                 let left_width = left.output_columns().len();
                 let right_width = right.output_columns().len();
 
-                let left_exec = self.build_node(*left)?;
-                let right_exec = self.build_node(*right)?;
-                Ok(Box::new(NestedLoopJoin::new(
+                let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
+                let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
+                let cond = condition.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(NestedLoopJoin::from_compiled(
                     left_exec,
                     right_exec,
-                    join_type,
-                    condition,
+                    *join_type,
+                    cond,
+                    Arc::clone(params),
                     left_width,
                     right_width,
                     self.user_variables.clone(),
@@ -645,22 +865,48 @@ impl ExecutorEngine {
                 right_keys,
                 condition,
             } => {
-                let left_width = left.output_columns().len();
-                let right_width = right.output_columns().len();
+                let left_cols = left.output_columns();
+                let right_cols = right.output_columns();
+                let left_width = left_cols.len();
+                let right_width = right_cols.len();
+                let float_keys: Vec<bool> = left_keys
+                    .iter()
+                    .zip(right_keys.iter())
+                    .map(|(&lk, &rk)| {
+                        let l_float = left_cols.get(lk).is_some_and(|c| {
+                            matches!(
+                                c.data_type,
+                                crate::catalog::DataType::Float | crate::catalog::DataType::Double
+                            )
+                        });
+                        let r_float = right_cols.get(rk).is_some_and(|c| {
+                            matches!(
+                                c.data_type,
+                                crate::catalog::DataType::Float | crate::catalog::DataType::Double
+                            )
+                        });
+                        l_float || r_float
+                    })
+                    .collect();
 
-                let left_exec = self.build_node(*left)?;
-                let right_exec = self.build_node(*right)?;
-                Ok(Box::new(HashJoin::new(
-                    left_exec,
-                    right_exec,
-                    join_type,
-                    left_keys,
-                    right_keys,
-                    condition,
-                    left_width,
-                    right_width,
-                    self.user_variables.clone(),
-                )))
+                let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
+                let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
+                let cond = condition.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(
+                    HashJoin::from_compiled(
+                        left_exec,
+                        right_exec,
+                        *join_type,
+                        left_keys.clone(),
+                        right_keys.clone(),
+                        cond,
+                        Arc::clone(params),
+                        left_width,
+                        right_width,
+                        self.user_variables.clone(),
+                    )
+                    .with_float_keys(float_keys),
+                ))
             }
 
             PhysicalPlan::HashAggregate {
@@ -668,20 +914,43 @@ impl ExecutorEngine {
                 group_by,
                 aggregates,
             } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(HashAggregate::new(
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                let mut compiled_group = Vec::with_capacity(group_by.len());
+                for _ in group_by {
+                    compiled_group.push(Self::take_expr(exprs, cursor));
+                }
+                let mut compiled_aggs = Vec::with_capacity(aggregates.len());
+                for (agg, _) in aggregates {
+                    let mut args = Vec::with_capacity(agg.args.len());
+                    for _ in &agg.args {
+                        args.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_aggs.push(CompiledAggregate::from_parts(
+                        agg.name.clone(),
+                        args,
+                        agg.distinct,
+                        agg.separator.clone(),
+                    ));
+                }
+                Ok(Box::new(HashAggregate::from_compiled(
                     input_exec,
-                    group_by,
-                    aggregates,
+                    compiled_group,
+                    compiled_aggs,
+                    Arc::clone(params),
                     self.user_variables.clone(),
                 )))
             }
 
             PhysicalPlan::Sort { input, order_by } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(Sort::new(
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                let mut compiled = Vec::with_capacity(order_by.len());
+                for (_, asc) in order_by {
+                    compiled.push((Self::take_expr(exprs, cursor), *asc));
+                }
+                Ok(Box::new(Sort::from_compiled(
                     input_exec,
-                    order_by,
+                    compiled,
+                    Arc::clone(params),
                     self.user_variables.clone(),
                 )))
             }
@@ -691,29 +960,51 @@ impl ExecutorEngine {
                 limit,
                 offset,
             } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(Limit::new(input_exec, limit, offset)))
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                Ok(Box::new(Limit::new(input_exec, *limit, *offset)))
             }
 
             PhysicalPlan::HashDistinct { input } => {
-                let input_exec = self.build_node(*input)?;
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 Ok(Box::new(HashDistinct::new(input_exec)))
             }
 
             PhysicalPlan::Union { left, right, all } => {
-                let left_exec = self.build_node(*left)?;
-                let right_exec = self.build_node(*right)?;
-                Ok(Box::new(Union::new(left_exec, right_exec, all)))
+                let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
+                let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
+                Ok(Box::new(Union::new(left_exec, right_exec, *all)))
             }
 
             PhysicalPlan::Window {
                 input,
                 window_funcs,
             } => {
-                let input_exec = self.build_node(*input)?;
-                Ok(Box::new(crate::executor::window::Window::new(
+                let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
+                let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
+                for (_, name, args, partition_by, order_by, _) in window_funcs {
+                    let mut c_args = Vec::with_capacity(args.len());
+                    for _ in args {
+                        c_args.push(Self::take_expr(exprs, cursor));
+                    }
+                    let mut c_part = Vec::with_capacity(partition_by.len());
+                    for _ in partition_by {
+                        c_part.push(Self::take_expr(exprs, cursor));
+                    }
+                    let mut c_order = Vec::with_capacity(order_by.len());
+                    for (_, asc) in order_by {
+                        c_order.push((Self::take_expr(exprs, cursor), *asc));
+                    }
+                    compiled_wfs.push(CompiledWindowFunc {
+                        name: name.clone(),
+                        args: c_args,
+                        partition_by: c_part,
+                        order_by: c_order,
+                    });
+                }
+                Ok(Box::new(Window::from_compiled(
                     input_exec,
-                    window_funcs,
+                    compiled_wfs,
+                    Arc::clone(params),
                     self.user_variables.clone(),
                 )))
             }
@@ -726,19 +1017,34 @@ impl ExecutorEngine {
                 pk_column_indices,
                 ignore,
                 on_duplicate,
-            } => Ok(Box::new(Insert::new(
-                table.clone(),
-                self.table_layout(&table)?,
-                columns,
-                values,
-                self.txn_context.clone(),
-                auto_increment_indices,
-                pk_column_indices,
-                self.user_variables.clone(),
-                ignore,
-                on_duplicate,
-                Some(self.mvcc.clone()),
-            ))),
+            } => {
+                let mut compiled_values = Vec::with_capacity(values.len());
+                for row in values {
+                    let mut compiled_row = Vec::with_capacity(row.len());
+                    for _ in row {
+                        compiled_row.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_values.push(compiled_row);
+                }
+                let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
+                for (col_idx, _) in on_duplicate {
+                    compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                Ok(Box::new(Insert::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    columns.clone(),
+                    compiled_values,
+                    Arc::clone(params),
+                    self.txn_context.clone(),
+                    auto_increment_indices.clone(),
+                    pk_column_indices.clone(),
+                    self.user_variables.clone(),
+                    *ignore,
+                    compiled_on_dup,
+                    Some(self.mvcc.clone()),
+                )))
+            }
 
             PhysicalPlan::InsertSelect {
                 table,
@@ -749,17 +1055,17 @@ impl ExecutorEngine {
                 column_map,
                 ignore,
             } => {
-                let source_exec = self.build_node(*source)?;
+                let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 Ok(Box::new(InsertSelect::new(
                     table.clone(),
-                    self.table_layout(&table)?,
-                    columns,
+                    self.table_layout(table)?,
+                    columns.clone(),
                     source_exec,
                     self.txn_context.clone(),
-                    auto_increment_indices,
-                    pk_column_indices,
-                    column_map,
-                    ignore,
+                    auto_increment_indices.clone(),
+                    pk_column_indices.clone(),
+                    column_map.clone(),
+                    *ignore,
                     Some(self.mvcc.clone()),
                 )))
             }
@@ -770,43 +1076,89 @@ impl ExecutorEngine {
                 filter,
                 key_value,
                 key_type,
+                multi_keys,
+                multi_key_types,
                 order_by,
                 limit,
                 pk_column_indices,
-            } => Ok(Box::new(Update::new(UpdateParams {
-                layout: self.table_layout(&table)?,
-                table,
-                assignments,
-                filter,
-                key_value,
-                key_type,
-                order_by,
-                limit,
-                pk_column_indices,
-                mvcc: self.mvcc.clone(),
-                txn_context: self.txn_context.clone(),
-                user_variables: self.user_variables.clone(),
-            }))),
+            } => {
+                let mut compiled_assigns = Vec::with_capacity(assignments.len());
+                for (col, _) in assignments {
+                    compiled_assigns.push((col.clone(), Self::take_expr(exprs, cursor)));
+                }
+                let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let mut compiled_multi = Vec::with_capacity(multi_keys.len());
+                for tuple in multi_keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_multi.push(ct);
+                }
+                let mut compiled_order = Vec::with_capacity(order_by.len());
+                for (_, asc) in order_by {
+                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                }
+                Ok(Box::new(Update::from_compiled(CompiledUpdateParams {
+                    layout: self.table_layout(table)?,
+                    table: table.clone(),
+                    assignments: compiled_assigns,
+                    filter: compiled_filter,
+                    key_value: compiled_kv,
+                    key_type: key_type.clone(),
+                    multi_keys: compiled_multi,
+                    multi_key_types: multi_key_types.clone(),
+                    order_by: compiled_order,
+                    limit: *limit,
+                    pk_column_indices: pk_column_indices.clone(),
+                    params: Arc::clone(params),
+                    mvcc: self.mvcc.clone(),
+                    txn_context: self.txn_context.clone(),
+                    user_variables: self.user_variables.clone(),
+                })))
+            }
 
             PhysicalPlan::Delete {
                 table,
                 filter,
                 key_value,
                 key_type,
+                multi_keys,
+                multi_key_types,
                 order_by,
                 limit,
-            } => Ok(Box::new(Delete::new(DeleteParams {
-                layout: self.table_layout(&table)?,
-                table,
-                filter,
-                key_value,
-                key_type,
-                order_by,
-                limit,
-                mvcc: self.mvcc.clone(),
-                txn_context: self.txn_context.clone(),
-                user_variables: self.user_variables.clone(),
-            }))),
+            } => {
+                let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let mut compiled_multi = Vec::with_capacity(multi_keys.len());
+                for tuple in multi_keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_multi.push(ct);
+                }
+                let mut compiled_order = Vec::with_capacity(order_by.len());
+                for (_, asc) in order_by {
+                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                }
+                Ok(Box::new(Delete::from_compiled(CompiledDeleteParams {
+                    layout: self.table_layout(table)?,
+                    table: table.clone(),
+                    filter: compiled_filter,
+                    key_value: compiled_kv,
+                    key_type: key_type.clone(),
+                    multi_keys: compiled_multi,
+                    multi_key_types: multi_key_types.clone(),
+                    order_by: compiled_order,
+                    limit: *limit,
+                    params: Arc::clone(params),
+                    mvcc: self.mvcc.clone(),
+                    txn_context: self.txn_context.clone(),
+                    user_variables: self.user_variables.clone(),
+                })))
+            }
 
             PhysicalPlan::CreateTable {
                 name,
@@ -816,19 +1168,19 @@ impl ExecutorEngine {
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateTable::with_raft(
-                        name,
-                        columns,
-                        constraints,
-                        if_not_exists,
+                        name.clone(),
+                        columns.clone(),
+                        constraints.clone(),
+                        *if_not_exists,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
                     Ok(Box::new(CreateTable::new(
-                        name,
-                        columns,
-                        constraints,
-                        if_not_exists,
+                        name.clone(),
+                        columns.clone(),
+                        constraints.clone(),
+                        *if_not_exists,
                         self.catalog.clone(),
                     )))
                 }
@@ -841,12 +1193,12 @@ impl ExecutorEngine {
                 if_not_exists,
                 source,
             } => {
-                let source_exec = self.build_node(*source)?;
+                let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 Ok(Box::new(CreateTableAs::new(CreateTableAsParams {
-                    name,
-                    columns,
-                    constraints,
-                    if_not_exists,
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    constraints: constraints.clone(),
+                    if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
                     source: source_exec,
@@ -855,7 +1207,7 @@ impl ExecutorEngine {
             }
 
             PhysicalPlan::Materialize { input } => {
-                let inner = self.build_node(*input)?;
+                let inner = self.build_compiled_node(input, exprs, cursor, params)?;
                 Ok(Box::new(Materialize::new(inner)))
             }
 
@@ -870,16 +1222,16 @@ impl ExecutorEngine {
             PhysicalPlan::DropTable { name, if_exists } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropTable::with_raft(
-                        name,
-                        if_exists,
+                        name.clone(),
+                        *if_exists,
                         self.catalog.clone(),
                         raft_node.clone(),
                         self.mvcc.clone(),
                     )))
                 } else {
                     Ok(Box::new(DropTable::new(
-                        name,
-                        if_exists,
+                        name.clone(),
+                        *if_exists,
                         self.catalog.clone(),
                     )))
                 }
@@ -890,16 +1242,16 @@ impl ExecutorEngine {
                 for name in names {
                     if let Some(ref raft_node) = self.raft_node {
                         executors.push(Box::new(DropTable::with_raft(
-                            name,
-                            if_exists,
+                            name.clone(),
+                            *if_exists,
                             self.catalog.clone(),
                             raft_node.clone(),
                             self.mvcc.clone(),
                         )));
                     } else {
                         executors.push(Box::new(DropTable::new(
-                            name,
-                            if_exists,
+                            name.clone(),
+                            *if_exists,
                             self.catalog.clone(),
                         )));
                     }
@@ -915,19 +1267,19 @@ impl ExecutorEngine {
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateIndex::with_raft(
-                        name,
-                        table,
-                        columns,
-                        unique,
+                        name.clone(),
+                        table.clone(),
+                        columns.clone(),
+                        *unique,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
                     Ok(Box::new(CreateIndex::new(
-                        name,
-                        table,
-                        columns,
-                        unique,
+                        name.clone(),
+                        table.clone(),
+                        columns.clone(),
+                        *unique,
                         self.catalog.clone(),
                     )))
                 }
@@ -936,12 +1288,12 @@ impl ExecutorEngine {
             PhysicalPlan::DropIndex { name } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropIndex::with_raft(
-                        name,
+                        name.clone(),
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
-                    Ok(Box::new(DropIndex::new(name, self.catalog.clone())))
+                    Ok(Box::new(DropIndex::new(name.clone(), self.catalog.clone())))
                 }
             }
 
@@ -951,15 +1303,15 @@ impl ExecutorEngine {
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateDatabase::with_raft(
-                        name,
-                        if_not_exists,
+                        name.clone(),
+                        *if_not_exists,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
                     Ok(Box::new(CreateDatabase::new(
-                        name,
-                        if_not_exists,
+                        name.clone(),
+                        *if_not_exists,
                         self.catalog.clone(),
                     )))
                 }
@@ -968,16 +1320,16 @@ impl ExecutorEngine {
             PhysicalPlan::DropDatabase { name, if_exists } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropDatabase::with_raft(
-                        name,
-                        if_exists,
+                        name.clone(),
+                        *if_exists,
                         self.catalog.clone(),
                         raft_node.clone(),
                         self.mvcc.clone(),
                     )))
                 } else {
                     Ok(Box::new(DropDatabase::new(
-                        name,
-                        if_exists,
+                        name.clone(),
+                        *if_exists,
                         self.catalog.clone(),
                     )))
                 }
@@ -994,10 +1346,10 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(CreateUser::new(
-                    username,
-                    host,
-                    password,
-                    if_not_exists,
+                    username.clone(),
+                    host.clone(),
+                    password.clone(),
+                    *if_not_exists,
                     raft_node,
                     self.mvcc.inner().clone(),
                 )))
@@ -1012,9 +1364,9 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(DropUser::new(
-                    username,
-                    host,
-                    if_exists,
+                    username.clone(),
+                    host.clone(),
+                    *if_exists,
                     raft_node,
                     self.mvcc.inner().clone(),
                 )))
@@ -1031,11 +1383,11 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(Grant::new(
-                    privileges,
-                    object,
-                    grantee,
-                    grantee_host,
-                    with_grant_option,
+                    privileges.clone(),
+                    object.clone(),
+                    grantee.clone(),
+                    grantee_host.clone(),
+                    *with_grant_option,
                     raft_node,
                 )))
             }
@@ -1050,17 +1402,17 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(Revoke::new(
-                    privileges,
-                    object,
-                    grantee,
-                    grantee_host,
+                    privileges.clone(),
+                    object.clone(),
+                    grantee.clone(),
+                    grantee_host.clone(),
                     raft_node,
                     self.mvcc.inner().clone(),
                 )))
             }
 
             PhysicalPlan::ShowGrants { for_user } => Ok(Box::new(ShowGrants::new(
-                for_user,
+                for_user.clone(),
                 self.mvcc.inner().clone(),
             ))),
 
@@ -1073,9 +1425,9 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(AlterUser::new(
-                    username,
-                    host,
-                    password,
+                    username.clone(),
+                    host.clone(),
+                    password.clone(),
                     raft_node,
                     self.mvcc.inner().clone(),
                 )))
@@ -1090,9 +1442,9 @@ impl ExecutorEngine {
                     ExecutorError::Internal("Auth operations require Raft".to_string())
                 })?;
                 Ok(Box::new(SetPassword::new(
-                    username,
-                    host,
-                    password,
+                    username.clone(),
+                    host.clone(),
+                    password.clone(),
                     raft_node,
                     self.mvcc.inner().clone(),
                 )))
@@ -1103,14 +1455,16 @@ impl ExecutorEngine {
                     ExecutorError::Internal("ANALYZE TABLE requires Raft".to_string())
                 })?;
                 Ok(Box::new(AnalyzeTable::new(
-                    table,
+                    table.clone(),
                     self.mvcc.clone(),
                     self.catalog.clone(),
                     raft_node,
                 )))
             }
 
-            PhysicalPlan::Explain { inner } => Ok(Box::new(ExplainExecutor::new(*inner))),
+            PhysicalPlan::Explain { inner } => {
+                Ok(Box::new(ExplainExecutor::new((**inner).clone())))
+            }
         }
     }
 }
@@ -1293,15 +1647,16 @@ mod tests {
                 },
             ],
             filter: None,
+            required_cols: None,
         };
 
         let mut exec = engine.build(plan).unwrap();
         exec.open().await.unwrap();
 
-        let mut count = 0;
-        while exec.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 3);
 
         exec.close().await.unwrap();
@@ -1342,6 +1697,7 @@ mod tests {
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
                 result_type: DataType::Boolean,
             }),
+            required_cols: Some(vec![0]),
         };
 
         let project = PhysicalPlan::Project {
@@ -1363,10 +1719,12 @@ mod tests {
         let mut exec = engine.build(project).unwrap();
         exec.open().await.unwrap();
 
-        let mut ids = Vec::new();
-        while let Some(row) = exec.next().await.unwrap() {
-            ids.push(row.get(0).unwrap().as_int().unwrap());
-        }
+        let ids: Vec<_> = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap().as_int().unwrap())
+            .collect();
 
         assert_eq!(ids, vec![2, 3]);
 
@@ -1386,6 +1744,7 @@ mod tests {
                 nullable: false,
             }],
             filter: None,
+            required_cols: None,
         };
 
         let limit = PhysicalPlan::Limit {
@@ -1397,10 +1756,10 @@ mod tests {
         let mut exec = engine.build(limit).unwrap();
         exec.open().await.unwrap();
 
-        let mut count = 0;
-        while exec.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 2);
 
         exec.close().await.unwrap();

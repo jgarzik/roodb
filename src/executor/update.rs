@@ -17,7 +17,8 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -26,19 +27,24 @@ pub struct Update {
     /// Table name
     table: crate::catalog::TableName,
     layout: TableLayout,
-    /// Assignments: (column, new_value)
-    assignments: Vec<(ResolvedColumn, ResolvedExpr)>,
-    /// Optional filter predicate
-    filter: Option<ResolvedExpr>,
+    /// Assignments: (column, compiled new_value)
+    assignments: Vec<(ResolvedColumn, Arc<ExecExpr>)>,
+    /// Optional compiled filter predicate
+    filter: Option<Arc<ExecExpr>>,
     /// PK value for PointGet fast path (O(1) instead of full scan)
-    key_value: Option<ResolvedExpr>,
+    key_value: Option<Arc<ExecExpr>>,
     key_type: Option<crate::catalog::DataType>,
+    /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
+    multi_keys: Vec<Vec<Arc<ExecExpr>>>,
+    multi_key_types: Vec<crate::catalog::DataType>,
     /// ORDER BY expressions for UPDATE ... ORDER BY ... LIMIT
-    order_by: Vec<(ResolvedExpr, bool)>,
+    order_by: Vec<(Arc<ExecExpr>, bool)>,
     /// LIMIT for UPDATE ... LIMIT n
     limit: Option<usize>,
     /// Primary key column indices (positions in the full table row)
     pk_column_indices: Vec<usize>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context (for MVCC visibility and versioning)
@@ -69,9 +75,56 @@ pub struct UpdateParams {
     pub user_variables: UserVariables,
 }
 
+/// Parameters for creating an Update executor from precompiled expressions.
+pub struct CompiledUpdateParams {
+    pub table: crate::catalog::TableName,
+    pub layout: TableLayout,
+    pub assignments: Vec<(ResolvedColumn, Arc<ExecExpr>)>,
+    pub filter: Option<Arc<ExecExpr>>,
+    pub key_value: Option<Arc<ExecExpr>>,
+    pub key_type: Option<crate::catalog::DataType>,
+    pub multi_keys: Vec<Vec<Arc<ExecExpr>>>,
+    pub multi_key_types: Vec<crate::catalog::DataType>,
+    pub order_by: Vec<(Arc<ExecExpr>, bool)>,
+    pub limit: Option<usize>,
+    pub pk_column_indices: Vec<usize>,
+    pub params: Arc<[Datum]>,
+    pub mvcc: Arc<MvccStorage>,
+    pub txn_context: Option<TransactionContext>,
+    pub user_variables: UserVariables,
+}
+
 impl Update {
     /// Create a new update executor
     pub fn new(p: UpdateParams) -> Self {
+        Self::from_compiled(CompiledUpdateParams {
+            table: p.table,
+            layout: p.layout,
+            assignments: p
+                .assignments
+                .into_iter()
+                .map(|(c, e)| (c, ExecExpr::compile_arc(&e)))
+                .collect(),
+            filter: p.filter.as_ref().map(ExecExpr::compile_arc),
+            key_value: p.key_value.as_ref().map(ExecExpr::compile_arc),
+            key_type: p.key_type,
+            multi_keys: Vec::new(),
+            multi_key_types: Vec::new(),
+            order_by: p
+                .order_by
+                .iter()
+                .map(|(e, asc)| (ExecExpr::compile_arc(e), *asc))
+                .collect(),
+            limit: p.limit,
+            pk_column_indices: p.pk_column_indices,
+            params: empty_params(),
+            mvcc: p.mvcc,
+            txn_context: p.txn_context,
+            user_variables: p.user_variables,
+        })
+    }
+
+    pub fn from_compiled(p: CompiledUpdateParams) -> Self {
         Update {
             table: p.table,
             layout: p.layout,
@@ -79,9 +132,12 @@ impl Update {
             filter: p.filter,
             key_value: p.key_value,
             key_type: p.key_type,
+            multi_keys: p.multi_keys,
+            multi_key_types: p.multi_key_types,
             order_by: p.order_by,
             limit: p.limit,
             pk_column_indices: p.pk_column_indices,
+            params: p.params,
             mvcc: p.mvcc,
             txn_context: p.txn_context,
             rows_updated: 0,
@@ -101,7 +157,7 @@ impl Update {
         &mut self,
         old_key: Vec<u8>,
         row: &Row,
-        row_version: u64,
+        row_version: Option<u64>,
     ) -> ExecutorResult<()> {
         let new_value = self.layout.encode(row)?;
 
@@ -140,17 +196,21 @@ impl Update {
                 )));
             }
             // Delete old key, insert at new key
-            ctx.add_change(RowChange::delete_with_version(old_key.clone(), row_version));
+            let del = match row_version {
+                Some(v) => RowChange::delete_with_version(old_key.clone(), v),
+                None => RowChange::delete(old_key.clone()),
+            };
+            ctx.add_change(del);
             ctx.buffer_delete(old_key);
             ctx.add_change(RowChange::insert(new_key.clone(), new_value.clone()));
             ctx.buffer_write(new_key, new_value);
         } else {
             // Same key: normal update
-            ctx.add_change(RowChange::update_with_version(
-                old_key.clone(),
-                new_value.clone(),
-                row_version,
-            ));
+            let upd = match row_version {
+                Some(v) => RowChange::update_with_version(old_key.clone(), new_value.clone(), v),
+                None => RowChange::update(old_key.clone(), new_value.clone()),
+            };
+            ctx.add_change(upd);
             ctx.buffer_write(old_key, new_value);
         }
 
@@ -160,8 +220,11 @@ impl Update {
 
     /// PointGet fast path: O(1) single-key lookup + update
     async fn next_point_get(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
         let key_expr = self.key_value.as_ref().unwrap();
-        let key_datum = evaluate(key_expr, &Row::empty(), &self.user_variables)?;
+        let empty_row = Row::empty();
+        let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+        let key_datum = evaluate(key_expr, &key_ctx)?;
         // In the key column's type. A value the column cannot hold is the
         // key of no row: nothing to change, and nothing to lock.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
@@ -173,13 +236,19 @@ impl Update {
             super::error::ExecutorError::Internal("UPDATE requires transaction context".to_string())
         })?;
 
-        // Always read from MVCC storage (not write buffer) to get the correct
-        // OCC version. The full-scan path also reads from MVCC, not the buffer.
-        // The write buffer is for SELECT read-your-writes, not DML OCC checks.
+        // Read from MVCC storage first to get the stored OCC version (if the
+        // row already exists in storage), then overlay this transaction's write
+        // buffer via `with_own_change`:
+        // - stored row + own update -> buffered bytes with `Some(stored_version)`
+        // - own uncommitted insert (not yet in storage) -> buffered bytes with
+        //   `None` version (no OCC version check at Raft apply)
+        // - own delete -> `None`
         //
         // With row locking the row is locked first and then read as it
         // stands now: whoever held it before has finished, and what they
-        // left is what this statement changes.
+        // left is what this statement changes. If the key is only in this
+        // transaction's write buffer, keep the record lock rather than
+        // downgrading to a gap lock.
         let result = if ctx.locks_rows() {
             let new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
             let current = self.mvcc.get_current(&storage_key).await?;
@@ -213,13 +282,17 @@ impl Update {
         if let Some((data, row_version)) = result {
             let mut row = self.layout.decode(&data)?;
             if let Some(filter) = &self.filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let result = evaluate(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
                     return Ok(());
                 }
             }
             for (col, expr) in &self.assignments {
-                let mut new_value = evaluate(expr, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut new_value = evaluate(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -232,8 +305,76 @@ impl Update {
         Ok(())
     }
 
+    /// Batched MultiGet fast path: deadlock-safe sorted locking + multi_get
+    async fn next_multi_get(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let empty_row = Row::empty();
+        let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+
+        let mut storage_keys = Vec::with_capacity(self.multi_keys.len());
+        let mut tuple_vals = Vec::with_capacity(self.multi_key_types.len());
+        for tuple_exprs in &self.multi_keys {
+            tuple_vals.clear();
+            let mut valid = true;
+            for (expr, kt) in tuple_exprs.iter().zip(self.multi_key_types.iter()) {
+                let d = evaluate(expr, &key_ctx)?;
+                match super::key::for_point(d, Some(kt)) {
+                    Some(v) => tuple_vals.push(v),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                storage_keys.push(encode_pk_key(self.layout.id, &tuple_vals));
+            }
+        }
+        if storage_keys.is_empty() {
+            return Ok(());
+        }
+
+        let ctx = self.txn_context.as_ref().ok_or_else(|| {
+            super::error::ExecutorError::Internal("UPDATE requires transaction context".to_string())
+        })?;
+        let prefix = table_key_prefix(self.layout.id);
+        let end = table_key_end(self.layout.id);
+        let fetched = ctx
+            .locked_multi_get_dml(&self.mvcc, &storage_keys, &prefix, &end)
+            .await?;
+
+        for (storage_key, data, row_version, new_lock) in fetched {
+            let mut row = self.layout.decode(&data)?;
+            if let Some(filter) = &self.filter {
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                if !evaluate(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
+                    if let Some(ctx) = &self.txn_context {
+                        if new_lock && !ctx.locks_gaps() {
+                            ctx.unlock_record(&storage_key);
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (col, expr) in &self.assignments {
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut new_value = evaluate(expr, &eval_ctx)?;
+                if new_value.is_null() && !col.nullable {
+                    new_value = super::datum::Datum::default_for_type(&col.data_type);
+                }
+                new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
+                row.set(col.index, new_value)?;
+            }
+            self.emit_row_change(storage_key, &row, row_version).await?;
+        }
+        Ok(())
+    }
+
     /// Full scan path: scan all rows in the table
     async fn next_full_scan(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
         let prefix = table_key_prefix(self.layout.id);
         let end = table_key_end(self.layout.id);
         // The scan reads the whole table, so the whole table is what must
@@ -244,79 +385,235 @@ impl Update {
                 ctx.lock_gap(&prefix, &end);
             }
         }
-        let kv_pairs = if let Some(ref ctx) = self.txn_context {
+        use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
+        use std::collections::VecDeque;
+
+        enum UpdateScanSource {
+            Locking {
+                raw: Box<dyn crate::storage::StorageScan>,
+                extra_keys: VecDeque<Vec<u8>>,
+                raw_done: bool,
+            },
+            Versioned {
+                scan: crate::txn::MvccVersionedScan,
+                own_buffered: VecDeque<(Vec<u8>, Vec<u8>)>,
+                scan_done: bool,
+            },
+            Raw(Box<dyn crate::storage::StorageScan>),
+        }
+
+        let mut source = if let Some(ref ctx) = self.txn_context {
             if ctx.locks_rows() {
-                // Which rows there are is taken as things stand now, after
-                // the gap lock: each is then locked and read again, so the
-                // values here do not matter.
-                let mut keys: Vec<Vec<u8>> = self
+                let mut extra = ctx.keys_being_inserted_in(&prefix, &end);
+                for (k, v) in ctx.get_buffered_for_range(&prefix, &end) {
+                    if v.is_some() {
+                        extra.push(k.clone());
+                    }
+                }
+                extra.sort();
+                extra.dedup();
+                let raw = self
                     .mvcc
                     .inner()
-                    .scan(Some(&prefix), Some(&end))
-                    .await?
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .collect();
-                ctx.add_keys_being_inserted(&mut keys, &prefix, &end);
-                keys.into_iter().map(|k| (k, Vec::new(), 0u64)).collect()
+                    .open_scan(Some(prefix.clone()), Some(end.clone()))
+                    .await?;
+                UpdateScanSource::Locking {
+                    raw,
+                    extra_keys: extra.into(),
+                    raw_done: false,
+                }
             } else {
-                self.mvcc
-                    .scan_with_versions(Some(&prefix), Some(&end), &ctx.read_view)
-                    .await?
+                let own_buffered: VecDeque<(Vec<u8>, Vec<u8>)> = ctx
+                    .get_buffered_for_range(&prefix, &end)
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|val| (k.clone(), val.clone())))
+                    .collect();
+                UpdateScanSource::Versioned {
+                    scan: self
+                        .mvcc
+                        .open_scan_with_versions(
+                            Some(prefix.clone()),
+                            Some(end.clone()),
+                            ctx.read_view.clone(),
+                        )
+                        .await?,
+                    own_buffered,
+                    scan_done: false,
+                }
             }
         } else {
-            self.mvcc
-                .inner()
-                .scan(Some(&prefix), Some(&end))
-                .await?
-                .into_iter()
-                .map(|(k, v)| (k, v, 0u64))
-                .collect()
+            UpdateScanSource::Raw(
+                self.mvcc
+                    .inner()
+                    .open_scan(Some(prefix.clone()), Some(end.clone()))
+                    .await?,
+            )
         };
 
-        // Collect matching rows (with keys for later update)
-        let mut matching: Vec<(Vec<u8>, Vec<u8>, u64, Row)> = Vec::new();
-        for (key, value, row_version) in kv_pairs {
-            // Lock each row the scan passes, then look at it as it stands
-            // now (it may have changed, or gone, while we waited).
-            let mut new_lock = false;
-            let (value, row_version) = match &self.txn_context {
-                Some(ctx) => {
-                    let stored = if ctx.locks_rows() {
-                        new_lock = ctx.lock_record(&key, LockMode::Exclusive).await?;
-                        self.mvcc.get_current(&key).await?
+        // Collect matching rows (with keys for later update), streaming storage chunks
+        type MatchedUpdateRow = (Vec<u8>, Vec<u8>, Option<u64>, Row);
+        let mut matching: Vec<MatchedUpdateRow> = Vec::new();
+        let early_limit = if self.order_by.is_empty() {
+            self.limit
+        } else {
+            None
+        };
+
+        let mut scanned = 0usize;
+        'scan: loop {
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            let chunk: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = match &mut source {
+                UpdateScanSource::Locking {
+                    raw,
+                    extra_keys,
+                    raw_done,
+                } => {
+                    let raw_chunk = if *raw_done {
+                        Vec::new()
                     } else {
-                        Some((value, row_version))
+                        let c = raw.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+                        if c.is_empty() {
+                            *raw_done = true;
+                        }
+                        c
                     };
-                    match ctx.with_own_change(&key, stored) {
-                        Some(current) => current,
-                        None => {
-                            // Deleted: there is no row to keep a lock on.
-                            if new_lock {
+                    if raw_chunk.is_empty() && extra_keys.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut merged = Vec::with_capacity(raw_chunk.len());
+                        for (sk, _) in raw_chunk {
+                            while let Some(ok) = extra_keys.front() {
+                                match ok.cmp(&sk) {
+                                    std::cmp::Ordering::Less => {
+                                        merged.push((
+                                            extra_keys.pop_front().unwrap(),
+                                            Vec::new(),
+                                            None,
+                                        ));
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        extra_keys.pop_front();
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Greater => break,
+                                }
+                            }
+                            merged.push((sk, Vec::new(), None));
+                        }
+                        if *raw_done {
+                            while let Some(ok) = extra_keys.pop_front() {
+                                merged.push((ok, Vec::new(), None));
+                            }
+                        }
+                        merged
+                    }
+                }
+                UpdateScanSource::Versioned {
+                    scan,
+                    own_buffered,
+                    scan_done,
+                } => {
+                    let scan_chunk = if *scan_done {
+                        Vec::new()
+                    } else {
+                        let c = scan.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+                        if c.is_empty() {
+                            *scan_done = true;
+                        }
+                        c
+                    };
+                    if scan_chunk.is_empty() && own_buffered.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut merged = Vec::with_capacity(scan_chunk.len());
+                        for (sk, sv, ver) in scan_chunk {
+                            while let Some((bk, _)) = own_buffered.front() {
+                                match bk.cmp(&sk) {
+                                    std::cmp::Ordering::Less => {
+                                        let (bk, bv) = own_buffered.pop_front().unwrap();
+                                        merged.push((bk, bv, None));
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        own_buffered.pop_front();
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Greater => break,
+                                }
+                            }
+                            merged.push((sk, sv, Some(ver)));
+                        }
+                        if *scan_done {
+                            while let Some((bk, bv)) = own_buffered.pop_front() {
+                                merged.push((bk, bv, None));
+                            }
+                        }
+                        merged
+                    }
+                }
+                UpdateScanSource::Raw(scan) => scan
+                    .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
+                    .await?
+                    .into_iter()
+                    .map(|(k, v)| (k, v, None))
+                    .collect(),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+
+            for (key, value, row_version) in chunk {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
+                // Lock each row the scan passes, then look at it as it stands
+                // now (it may have changed, or gone, while we waited).
+                let mut new_lock = false;
+                let (value, row_version) = match &self.txn_context {
+                    Some(ctx) => {
+                        let stored = if ctx.locks_rows() {
+                            new_lock = ctx.lock_record(&key, LockMode::Exclusive).await?;
+                            self.mvcc.get_current(&key).await?
+                        } else {
+                            row_version.map(|v| (value, v))
+                        };
+                        match ctx.with_own_change(&key, stored) {
+                            Some(current) => current,
+                            None => {
+                                // Deleted: there is no row to keep a lock on.
+                                if new_lock {
+                                    ctx.unlock_record(&key);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => (value, row_version),
+                };
+                let row = self.layout.decode(&value)?;
+                if let Some(filter) = &self.filter {
+                    let eval_ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    let result = evaluate(filter, &eval_ctx)?;
+                    if !result.as_bool().unwrap_or(false) {
+                        // READ COMMITTED keeps locks only on the rows it
+                        // changes. (REPEATABLE READ keeps every row it read as
+                        // it was, so it keeps them all.)
+                        if let Some(ctx) = &self.txn_context {
+                            if new_lock && !ctx.locks_gaps() {
                                 ctx.unlock_record(&key);
                             }
-                            continue;
                         }
+                        continue;
                     }
                 }
-                None => (value, row_version),
-            };
-            let row = self.layout.decode(&value)?;
-            if let Some(filter) = &self.filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
-                if !result.as_bool().unwrap_or(false) {
-                    // READ COMMITTED keeps locks only on the rows it
-                    // changes. (REPEATABLE READ keeps every row it read as
-                    // it was, so it keeps them all.)
-                    if let Some(ctx) = &self.txn_context {
-                        if new_lock && !ctx.locks_gaps() {
-                            ctx.unlock_record(&key);
-                        }
-                    }
-                    continue;
+                matching.push((key, value, row_version, row));
+                if early_limit.is_some_and(|lim| matching.len() >= lim) {
+                    break 'scan;
                 }
             }
-            matching.push((key, value, row_version, row));
         }
 
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors
@@ -325,9 +622,10 @@ impl Update {
             let user_vars = &self.user_variables;
             let mut sort_keys: Vec<Vec<Datum>> = Vec::with_capacity(matching.len());
             for (_key, _val, _ver, row) in &matching {
+                let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
                 for (expr, _asc) in order_by {
-                    keys.push(evaluate(expr, row, user_vars)?);
+                    keys.push(evaluate(expr, &eval_ctx)?);
                 }
                 sort_keys.push(keys);
             }
@@ -355,7 +653,9 @@ impl Update {
         // Perform the updates
         for (key, _value, row_version, mut row) in matching {
             for (col, expr) in &self.assignments {
-                let mut new_value = evaluate(expr, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut new_value = evaluate(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -377,25 +677,33 @@ impl Executor for Update {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
         // RAII guard: strict DML context cleared on drop (even on early return/error)
         let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
 
-        if self.key_value.is_some() {
+        if matches!(
+            self.filter.as_deref(),
+            Some(ExecExpr::Literal(Datum::Bool(false)))
+        ) {
+            // Proven impossible WHERE: 0 rows updated, zero storage I/O.
+        } else if self.key_value.is_some() {
             self.next_point_get().await?;
+        } else if !self.multi_keys.is_empty() {
+            self.next_multi_get().await?;
         } else {
             self.next_full_scan().await?;
         }
 
         self.done = true;
 
-        Ok(Some(Row::new(vec![super::datum::Datum::Int(
+        out.push(Row::new(vec![super::datum::Datum::Int(
             self.rows_updated as i64,
-        )])))
+        )]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -616,7 +924,10 @@ mod tests {
         });
         update.open().await.unwrap();
 
-        let result = update.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut update)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row updated
 
         update.close().await.unwrap();
@@ -695,7 +1006,10 @@ mod tests {
         });
         update.open().await.unwrap();
 
-        let result = update.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut update)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row updated
 
         update.close().await.unwrap();

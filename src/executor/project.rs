@@ -2,14 +2,18 @@
 //!
 //! Projects (transforms) rows by evaluating expressions.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
+use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -17,10 +21,14 @@ use super::Executor;
 pub struct Project {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Expressions to evaluate (with aliases)
-    expressions: Vec<(ResolvedExpr, String)>,
+    /// Compiled expressions to evaluate
+    expressions: Vec<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// User variables
     user_variables: UserVariables,
+    /// Reusable input batch buffer
+    in_batch: Vec<Row>,
 }
 
 impl Project {
@@ -30,10 +38,26 @@ impl Project {
         expressions: Vec<(ResolvedExpr, String)>,
         user_variables: UserVariables,
     ) -> Self {
+        let compiled = expressions
+            .iter()
+            .map(|(expr, _)| ExecExpr::compile_arc(expr))
+            .collect();
+        Self::from_compiled(input, compiled, empty_params(), user_variables)
+    }
+
+    /// Create a project executor from precompiled expressions and parameters.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        expressions: Vec<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         Project {
             input,
             expressions,
+            params,
             user_variables,
+            in_batch: Vec::new(),
         }
     }
 }
@@ -41,24 +65,31 @@ impl Project {
 #[async_trait]
 impl Executor for Project {
     async fn open(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        match self.input.next().await? {
-            Some(input_row) => {
-                let mut values = Vec::with_capacity(self.expressions.len());
-                for (expr, _alias) in &self.expressions {
-                    let datum = evaluate(expr, &input_row, &self.user_variables)?;
-                    values.push(datum);
-                }
-                Ok(Some(Row::new(values)))
-            }
-            None => Ok(None),
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        self.in_batch.clear();
+        self.input.next_batch(&mut self.in_batch).await?;
+        if self.in_batch.is_empty() {
+            return Ok(());
         }
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        out.reserve(self.in_batch.len());
+        for input_row in self.in_batch.drain(..) {
+            let ctx = EvalCtx::with_strict(&input_row, &self.params, &self.user_variables, strict);
+            let mut values = Vec::with_capacity(self.expressions.len());
+            for expr in &self.expressions {
+                values.push(evaluate(expr, &ctx)?);
+            }
+            out.push(Row::new(values));
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.close().await
     }
 }
@@ -82,13 +113,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -158,14 +188,13 @@ mod tests {
         let mut project = Project::new(input, expressions, empty_vars());
         project.open().await.unwrap();
 
-        let r1 = project.next().await.unwrap().unwrap();
-        assert_eq!(r1.len(), 2);
-        assert_eq!(r1.get(0).unwrap().as_int(), Some(1));
-        assert_eq!(r1.get(1).unwrap().as_int(), Some(11));
-
-        let r2 = project.next().await.unwrap().unwrap();
-        assert_eq!(r2.get(0).unwrap().as_int(), Some(2));
-        assert_eq!(r2.get(1).unwrap().as_int(), Some(22));
+        let rows = crate::executor::collect_rows(&mut project).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[0].get(0).unwrap().as_int(), Some(1));
+        assert_eq!(rows[0].get(1).unwrap().as_int(), Some(11));
+        assert_eq!(rows[1].get(0).unwrap().as_int(), Some(2));
+        assert_eq!(rows[1].get(1).unwrap().as_int(), Some(22));
 
         project.close().await.unwrap();
     }

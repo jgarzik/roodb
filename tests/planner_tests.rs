@@ -262,10 +262,30 @@ fn test_plan_update() {
         } => {
             assert_eq!(table.table, "users");
             assert_eq!(assignments.len(), 1);
-            assert!(filter.is_some());
+            assert!(
+                filter.is_none(),
+                "Proven PK equality WHERE id = 1 should eliminate residual filter"
+            );
             assert!(
                 key_value.is_some(),
                 "WHERE id=1 should extract PointGet key"
+            );
+        }
+        _ => panic!("Expected Update"),
+    }
+
+    let physical_residual = plan_query(
+        &catalog,
+        "UPDATE users SET name = 'Bob' WHERE id = 1 AND name = 'Alice'",
+    );
+    match physical_residual {
+        PhysicalPlan::Update {
+            filter, key_value, ..
+        } => {
+            assert!(key_value.is_some());
+            assert!(
+                filter.is_some(),
+                "Non-PK conjunct must remain in residual filter"
             );
         }
         _ => panic!("Expected Update"),
@@ -285,10 +305,30 @@ fn test_plan_delete() {
             ..
         } => {
             assert_eq!(table.table, "users");
-            assert!(filter.is_some());
+            assert!(
+                filter.is_none(),
+                "Proven PK equality WHERE id = 1 should eliminate residual filter"
+            );
             assert!(
                 key_value.is_some(),
                 "WHERE id=1 should extract PointGet key"
+            );
+        }
+        _ => panic!("Expected Delete"),
+    }
+
+    let physical_residual = plan_query(
+        &catalog,
+        "DELETE FROM users WHERE id = 1 AND name = 'Alice'",
+    );
+    match physical_residual {
+        PhysicalPlan::Delete {
+            filter, key_value, ..
+        } => {
+            assert!(key_value.is_some());
+            assert!(
+                filter.is_some(),
+                "Non-PK conjunct must remain in residual filter"
             );
         }
         _ => panic!("Expected Delete"),

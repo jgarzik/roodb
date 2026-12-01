@@ -3,7 +3,8 @@
 //! Builds a hash table from the right (build) side, then probes with each
 //! left (probe) row for O(n+m) equi-join performance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -13,7 +14,9 @@ use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::key::{Binary, CanonicalKey, KeyDomain};
 use super::row::Row;
 use super::Executor;
 
@@ -32,14 +35,23 @@ pub struct HashJoin {
     left_keys: Vec<usize>,
     /// Column indices in right input that form the equi-join key
     right_keys: Vec<usize>,
+    /// Per-key-part flag: true when either join key column is Float/Double (or
+    /// yields a runtime `Datum::Float`) so both build and probe keys use
+    /// `KeyDomain::Float` (matching `Datum::sql_eq`).
+    float_keys: Vec<bool>,
+    /// True if any entry in `float_keys` is true (fast-path guard for
+    /// `Datum::sql_eq` verification on float-domain candidates).
+    has_float_keys: bool,
     /// Remaining non-equi condition (evaluated on combined row)
-    condition: Option<ResolvedExpr>,
+    condition: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     left_width: usize,
     right_width: usize,
 
     // Build side
-    /// Hash table: equi-key → indices into right_rows
-    hash_table: HashMap<Vec<Datum>, Vec<usize>>,
+    /// Hash table: canonical equi-key → indices into right_rows
+    hash_table: HashMap<Vec<CanonicalKey>, Vec<usize>>,
     /// All right-side rows
     right_rows: Vec<Row>,
     /// Tracks which right rows have been matched (for right/full outer join)
@@ -47,6 +59,8 @@ pub struct HashJoin {
 
     // Probe state
     current_left: Option<Row>,
+    left_batch: VecDeque<Row>,
+    left_buf: Vec<Row>,
     /// Indices into right_rows that match current left key
     current_matches: Vec<usize>,
     match_pos: usize,
@@ -73,19 +87,52 @@ impl HashJoin {
         right_width: usize,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            condition.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
+            left_width,
+            right_width,
+            user_variables,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        condition: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        left_width: usize,
+        right_width: usize,
+        user_variables: UserVariables,
+    ) -> Self {
+        let key_len = left_keys.len();
         HashJoin {
             left,
             right,
             join_type,
             left_keys,
             right_keys,
+            float_keys: vec![false; key_len],
+            has_float_keys: false,
             condition,
+            params,
             left_width,
             right_width,
             hash_table: HashMap::new(),
             right_rows: Vec::new(),
             right_matched: Vec::new(),
             current_left: None,
+            left_batch: VecDeque::new(),
+            left_buf: Vec::new(),
             current_matches: Vec::new(),
             match_pos: 0,
             left_matched: false,
@@ -95,18 +142,69 @@ impl HashJoin {
         }
     }
 
-    /// Extract equi-join key from a row using the given column indices
-    fn extract_key(row: &Row, key_indices: &[usize]) -> Vec<Datum> {
+    /// Configure which join-key positions promote to `KeyDomain::Float`
+    /// (true whenever either the left or right join key column is Float/Double).
+    pub fn with_float_keys(mut self, float_keys: Vec<bool>) -> Self {
+        self.has_float_keys = float_keys.iter().any(|&f| f);
+        self.float_keys = float_keys;
+        self
+    }
+
+    /// Populate (or rebuild) `self.hash_table` from `self.right_rows` using
+    /// the current `self.float_keys` domain configuration.
+    fn rebuild_hash_table(&mut self) {
+        self.hash_table.clear();
+        for (idx, row) in self.right_rows.iter().enumerate() {
+            let key = Self::extract_key(row, &self.right_keys, &self.float_keys);
+            // SQL: NULL keys never match, so skip indexing them
+            if !Self::key_has_null(&key) {
+                self.hash_table.entry(key).or_default().push(idx);
+            }
+        }
+    }
+
+    /// Verify float-domain join key pairs with `Datum::sql_eq` so that
+    /// promoting a key column to `KeyDomain::Float` never causes false
+    /// positives between exact non-float datums that round to the same `f64`
+    /// (e.g., two distinct large `BIGINT`s above 2^53).
+    fn verify_float_keys(&self, left_row: &Row, right_row: &Row) -> bool {
+        for (pos, (&lk, &rk)) in self
+            .left_keys
+            .iter()
+            .zip(self.right_keys.iter())
+            .enumerate()
+        {
+            if self.float_keys.get(pos).copied().unwrap_or(false) {
+                match (left_row.get(lk), right_row.get(rk)) {
+                    (Ok(l), Ok(r)) if !l.is_null() && !r.is_null() && l.sql_eq(r) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Extract canonical equi-join key from a row using the given column indices
+    fn extract_key(row: &Row, key_indices: &[usize], float_keys: &[bool]) -> Vec<CanonicalKey> {
         key_indices
             .iter()
-            .map(|&idx| row.get(idx).cloned().unwrap_or(Datum::Null))
+            .enumerate()
+            .map(|(pos, &idx)| {
+                let d = row.get(idx).unwrap_or(&Datum::Null);
+                if float_keys.get(pos).copied().unwrap_or(false) {
+                    CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
+                        .unwrap_or_else(|| CanonicalKey::from_datum(d, &Binary))
+                } else {
+                    CanonicalKey::from_datum(d, &Binary)
+                }
+            })
             .collect()
     }
 
-    /// Returns true if any datum in the key is NULL.
+    /// Returns true if any key part is NULL.
     /// Per SQL semantics, NULL keys must never match in joins.
-    fn key_has_null(key: &[Datum]) -> bool {
-        key.iter().any(|d| matches!(d, Datum::Null))
+    fn key_has_null(key: &[CanonicalKey]) -> bool {
+        key.iter().any(CanonicalKey::is_null)
     }
 
     fn null_row(width: usize) -> Row {
@@ -117,11 +215,48 @@ impl HashJoin {
     fn check_condition(&self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
-                let result = evaluate(cond, combined, &self.user_variables)?;
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
+                let result = evaluate(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true),
         }
+    }
+    async fn advance_left(&mut self) -> ExecutorResult<()> {
+        if self.left_batch.is_empty() {
+            self.left_buf.clear();
+            self.left.next_batch(&mut self.left_buf).await?;
+            self.left_batch.extend(self.left_buf.drain(..));
+        }
+        self.current_left = self.left_batch.pop_front();
+        if let Some(ref lr) = self.current_left {
+            let mut promoted = false;
+            for (pos, &lk) in self.left_keys.iter().enumerate() {
+                if !self.float_keys[pos] && matches!(lr.get(lk), Ok(Datum::Float(_))) {
+                    self.float_keys[pos] = true;
+                    promoted = true;
+                }
+            }
+            if promoted {
+                self.has_float_keys = true;
+                self.rebuild_hash_table();
+            }
+        }
+        if let Some(ref lr) = self.current_left {
+            let key = Self::extract_key(lr, &self.left_keys, &self.float_keys);
+            self.current_matches = if Self::key_has_null(&key) {
+                Vec::new()
+            } else {
+                self.hash_table.get(&key).cloned().unwrap_or_default()
+            };
+        } else {
+            self.current_matches.clear();
+        }
+        self.match_pos = 0;
+        self.left_matched = false;
+        Ok(())
     }
 }
 
@@ -131,42 +266,54 @@ impl Executor for HashJoin {
         self.left.open().await?;
         self.right.open().await?;
 
-        // Build phase: materialize right side into hash table
+        // Build phase: materialize right side in batches, detecting any runtime
+        // Float keys on the build side before hashing into the hash table.
         self.right_rows.clear();
         self.hash_table.clear();
-
-        while let Some(row) = self.right.next().await? {
-            let key = Self::extract_key(&row, &self.right_keys);
-            let idx = self.right_rows.len();
-            self.right_rows.push(row);
-            // SQL: NULL keys never match, so skip indexing them
-            if !Self::key_has_null(&key) {
-                self.hash_table.entry(key).or_default().push(idx);
-            }
+        let key_len = self.left_keys.len().max(self.right_keys.len());
+        if self.float_keys.len() < key_len {
+            self.float_keys.resize(key_len, false);
         }
+
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.right.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            for row in buf.drain(..) {
+                for (pos, &rk) in self.right_keys.iter().enumerate() {
+                    if !self.float_keys[pos] && matches!(row.get(rk), Ok(Datum::Float(_))) {
+                        self.float_keys[pos] = true;
+                    }
+                }
+                self.right_rows.push(row);
+            }
+            batches += 1;
+        }
+
+        self.has_float_keys = self.float_keys.iter().any(|&f| f);
+        self.rebuild_hash_table();
 
         self.right_matched = vec![false; self.right_rows.len()];
+        self.left_batch.clear();
+        self.left_buf.clear();
 
         // Start probe phase
-        self.current_left = self.left.next().await?;
-        if let Some(ref left_row) = self.current_left {
-            let key = Self::extract_key(left_row, &self.left_keys);
-            // SQL: NULL keys never match
-            self.current_matches = if Self::key_has_null(&key) {
-                Vec::new()
-            } else {
-                self.hash_table.get(&key).cloned().unwrap_or_default()
-            };
-        }
-        self.match_pos = 0;
-        self.left_matched = false;
+        self.advance_left().await?;
         self.main_loop_done = false;
         self.unmatched_right_pos = 0;
 
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let mut work = 0usize;
         if !self.main_loop_done {
             loop {
                 let left_row = match &self.current_left {
@@ -177,12 +324,19 @@ impl Executor for HashJoin {
                     }
                 };
 
-                // Try remaining matches for current left row
                 while self.match_pos < self.current_matches.len() {
+                    if work > 0 && work.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                        super::cancel::yield_checkpoint().await?;
+                    }
+                    work += 1;
+
                     let right_idx = self.current_matches[self.match_pos];
                     self.match_pos += 1;
 
                     let right_row = &self.right_rows[right_idx];
+                    if self.has_float_keys && !self.verify_float_keys(&left_row, right_row) {
+                        continue;
+                    }
                     let combined = Row::concat_ref(&left_row, right_row);
 
                     if self.check_condition(&combined)? {
@@ -190,44 +344,28 @@ impl Executor for HashJoin {
                         if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                             self.right_matched[right_idx] = true;
                         }
-                        return Ok(Some(combined));
+                        out.push(combined);
+                        if out.len() >= super::DEFAULT_BATCH_SIZE {
+                            return Ok(());
+                        }
                     }
                 }
 
                 // No more matches for this left row
-                // For left/full outer join, emit unmatched left row with NULL right
                 if !self.left_matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
                     let null_right = Self::null_row(self.right_width);
-                    let combined = Row::concat_ref(&left_row, &null_right);
-
-                    // Advance to next left row before returning
-                    self.current_left = self.left.next().await?;
-                    if let Some(ref lr) = self.current_left {
-                        let key = Self::extract_key(lr, &self.left_keys);
-                        self.current_matches = if Self::key_has_null(&key) {
-                            Vec::new()
-                        } else {
-                            self.hash_table.get(&key).cloned().unwrap_or_default()
-                        };
-                    }
-                    self.match_pos = 0;
-                    self.left_matched = false;
-
-                    return Ok(Some(combined));
+                    out.push(Row::concat_ref(&left_row, &null_right));
                 }
 
-                // Advance to next left row
-                self.current_left = self.left.next().await?;
-                if let Some(ref lr) = self.current_left {
-                    let key = Self::extract_key(lr, &self.left_keys);
-                    self.current_matches = if Self::key_has_null(&key) {
-                        Vec::new()
-                    } else {
-                        self.hash_table.get(&key).cloned().unwrap_or_default()
-                    };
+                self.advance_left().await?;
+                if work > 0 && work.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
                 }
-                self.match_pos = 0;
-                self.left_matched = false;
+                work += 1;
+
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
             }
         }
 
@@ -240,12 +378,15 @@ impl Executor for HashJoin {
                 if !self.right_matched[pos] {
                     let null_left = Self::null_row(self.left_width);
                     let right_row = self.right_rows[pos].clone();
-                    return Ok(Some(null_left.concat(right_row)));
+                    out.push(null_left.concat(right_row));
+                    if out.len() >= super::DEFAULT_BATCH_SIZE {
+                        return Ok(());
+                    }
                 }
             }
         }
 
-        Ok(None)
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -253,6 +394,8 @@ impl Executor for HashJoin {
         self.right_rows.clear();
         self.right_matched.clear();
         self.current_left = None;
+        self.left_batch.clear();
+        self.left_buf.clear();
         self.current_matches.clear();
         self.left.close().await?;
         self.right.close().await
@@ -284,13 +427,12 @@ mod tests {
             self.position = 0;
             Ok(())
         }
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
         async fn close(&mut self) -> ExecutorResult<()> {
             Ok(())
@@ -329,10 +471,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // alice matches 2, bob matches 1, carol matches 0
         assert_eq!(results.len(), 3);
@@ -364,10 +503,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 3); // 1→a, 2→b, 3→NULL,NULL
 
@@ -404,10 +540,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 2); // 1→a, NULL→c
         join.close().await.unwrap();
@@ -437,10 +570,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // 1→a, 3→NULL,NULL, NULL→2,b
         assert_eq!(results.len(), 3);
@@ -494,10 +624,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Only (1,10) matches because 10 > 7, (1,5) fails because 5 > 7 is false
         assert_eq!(results.len(), 1);
@@ -524,10 +651,10 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut count = 0;
-        while join.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(&mut join)
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 0);
         join.close().await.unwrap();
     }
@@ -550,10 +677,10 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut count = 0;
-        while join.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(&mut join)
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 0);
         join.close().await.unwrap();
     }
@@ -591,10 +718,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 2);
         // (1,"a") matches (1,"a",100)
@@ -631,10 +755,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Only Int(1) matches; NULL keys must not join
         assert_eq!(results.len(), 1);
@@ -667,10 +788,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Both left rows appear; NULL-keyed left row gets NULL right columns
         assert_eq!(results.len(), 2);
@@ -711,10 +829,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // 3 rows: joined(1,1), unmatched left(NULL), unmatched right(NULL)
         assert_eq!(results.len(), 3);
@@ -764,5 +879,163 @@ mod tests {
         assert!(saw_left_null, "missing unmatched left NULL-key row");
         assert!(saw_right_null, "missing unmatched right NULL-key row");
         join.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hash_join_decimal_and_double_keys_match() {
+        // Table d(k, x DECIMAL(10,2), f DOUBLE) with (1, 0.10, 0.1), (2, 0.50, 0.5), (3, 1.00, 1.0)
+        // SELECT a.k FROM d a JOIN d b ON a.x = b.f -> must match all 3 rows (1, 2, 3)
+        let rows = vec![
+            Row::new(vec![
+                Datum::Int(1),
+                Datum::Decimal {
+                    value: 10,
+                    scale: 2,
+                },
+                Datum::Float(0.1),
+            ]),
+            Row::new(vec![
+                Datum::Int(2),
+                Datum::Decimal {
+                    value: 50,
+                    scale: 2,
+                },
+                Datum::Float(0.5),
+            ]),
+            Row::new(vec![
+                Datum::Int(3),
+                Datum::Decimal {
+                    value: 100,
+                    scale: 2,
+                },
+                Datum::Float(1.0),
+            ]),
+        ];
+        let left = mock(rows.clone());
+        let right = mock(rows.clone());
+        let mut join = HashJoin::new(
+            left,
+            right,
+            JoinType::Inner,
+            vec![1], // a.x (DECIMAL)
+            vec![2], // b.f (DOUBLE)
+            None,
+            3,
+            3,
+            empty_vars(),
+        );
+        join.open().await.unwrap();
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
+        join.close().await.unwrap();
+        let mut matched_ks: Vec<i64> = results
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        matched_ks.sort();
+        assert_eq!(
+            matched_ks,
+            vec![1, 2, 3],
+            "DECIMAL(0.10/0.50/1.00) JOIN DOUBLE(0.1/0.5/1.0) must match all 3 rows"
+        );
+
+        // Also test the reversed direction: DOUBLE on left (probe), DECIMAL on right (build)
+        // with schema-driven float_keys.
+        let mut join_rev = HashJoin::new(
+            mock(rows.clone()),
+            mock(rows),
+            JoinType::Inner,
+            vec![2], // a.f (DOUBLE)
+            vec![1], // b.x (DECIMAL)
+            None,
+            3,
+            3,
+            empty_vars(),
+        )
+        .with_float_keys(vec![true]);
+        join_rev.open().await.unwrap();
+        let rev_results = crate::executor::collect_rows(&mut join_rev).await.unwrap();
+        join_rev.close().await.unwrap();
+        let mut rev_ks: Vec<i64> = rev_results
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        rev_ks.sort();
+        assert_eq!(
+            rev_ks,
+            vec![1, 2, 3],
+            "DOUBLE(0.1/0.5/1.0) JOIN DECIMAL(0.10/0.50/1.00) must match all 3 rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hash_join_probe_runtime_float_against_decimal_without_float_keys() {
+        // Probe (left) produces Datum::Float at runtime while float_keys is NOT
+        // pre-set from schema (e.g. expression/derived column whose planned type
+        // was not Float/Double). Build (right) has DECIMAL values 0.10, 0.50, 1.00.
+        let left_rows = vec![
+            Row::new(vec![Datum::Int(1), Datum::Float(0.1)]),
+            Row::new(vec![Datum::Int(2), Datum::Float(0.5)]),
+            Row::new(vec![Datum::Int(3), Datum::Float(1.0)]),
+            // Also include an exact large Int that shares an f64 rounding bucket
+            // with 9007199254740993 so we verify float promotion does not cause
+            // false-positive Int-vs-Int matches.
+            Row::new(vec![Datum::Int(4), Datum::Int(9_007_199_254_740_992)]),
+        ];
+        let right_rows = vec![
+            Row::new(vec![
+                Datum::Int(10),
+                Datum::Decimal {
+                    value: 10,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![
+                Datum::Int(20),
+                Datum::Decimal {
+                    value: 50,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![
+                Datum::Int(30),
+                Datum::Decimal {
+                    value: 100,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![Datum::Int(40), Datum::Int(9_007_199_254_740_993)]),
+        ];
+
+        // Deliberately omit `.with_float_keys(...)` so float_keys starts as [false].
+        let mut join = HashJoin::new(
+            mock(left_rows),
+            mock(right_rows),
+            JoinType::Inner,
+            vec![1],
+            vec![1],
+            None,
+            2,
+            2,
+            empty_vars(),
+        );
+        join.open().await.unwrap();
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
+        join.close().await.unwrap();
+
+        let mut pairs: Vec<(i64, i64)> = results
+            .iter()
+            .map(|r| {
+                (
+                    r.get(0).unwrap().as_int().unwrap(),
+                    r.get(2).unwrap().as_int().unwrap(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![(1, 10), (2, 20), (3, 30)],
+            "probe-side runtime Float must match build-side Decimal without false Int-vs-Int matches"
+        );
     }
 }

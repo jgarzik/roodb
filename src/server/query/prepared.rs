@@ -1,35 +1,37 @@
 //! Prepared statements: parse once, plan once, bind parameters per execution.
 //!
 //! The SQL is parsed into an AST at prepare time. On first execution the
-//! plan is built with `?` placeholders left in place and cached; each
-//! execution substitutes the bound values into a copy of that plan.
+//! plan is compiled once with `?` parameter slots left in place and cached
+//! behind `Arc<CompiledPlan>`; each execution binds the parameter slice
+//! directly without cloning the plan or its expressions.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use sqlparser::ast::{self as sp, Expr, Statement, Value};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
-use crate::planner::physical::PhysicalPlan;
+use crate::executor::exec_expr::CompiledPlan;
 use crate::sql::privileges::RequiredPrivilege;
 
 use super::error::{ProtocolError, ProtocolResult};
 
 // ── CachedPlan ──────────────────────────────────────────────────────
 
-/// A cached physical plan from a previous execution of this prepared statement.
+/// A cached compiled plan from a previous execution of this prepared statement.
 #[derive(Debug, Clone)]
 pub struct CachedPlan {
-    /// The physical plan (with Placeholder literals for parameters)
-    pub physical: PhysicalPlan,
+    /// Compiled physical plan and expressions (shared read-only across executions)
+    pub compiled: Arc<CompiledPlan>,
     /// Required privileges for authorization
-    pub required_privileges: Vec<RequiredPrivilege>,
+    pub required_privileges: Arc<[RequiredPrivilege]>,
     /// Schema version when this plan was cached (invalidate on DDL)
     pub schema_version: u64,
     /// The stored tables and the views the statement uses, each as it was
     /// when the plan was made: what it locks before it runs, and checks.
-    pub used: Vec<(crate::catalog::TableName, crate::catalog::ObjectStamp)>,
+    pub used: Arc<[(crate::catalog::TableName, crate::catalog::ObjectStamp)]>,
 }
 
 // ── PreparedStatement ───────────────────────────────────────────────

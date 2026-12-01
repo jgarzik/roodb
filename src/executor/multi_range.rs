@@ -1,0 +1,233 @@
+//! MultiRange executor — bounded streaming scan over multiple disjoint key spans.
+//!
+//! Encodes a [`RangeSet`] against a [`KeySchema`] into merged storage
+//! [`KeyRange`]s, opens a single shared-snapshot [`RowStream`] via
+//! `TransactionContext::open_multi_range_stream` (or `StorageEngine::open_multi_range`),
+//! and applies filter-before-decode in chunked row batches.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::planner::key_span::{KeySchema, RangeSet};
+use crate::server::session::UserVariables;
+use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
+use crate::txn::MvccStorage;
+
+use super::context::{RowStream, TransactionContext};
+use super::datum::Datum;
+use super::encoding::{table_key_end, table_key_prefix};
+use super::error::ExecutorResult;
+use super::eval::StrictFlags;
+use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::row::Row;
+use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
+use super::Executor;
+
+/// Streaming multi-range scan executor.
+pub struct MultiRange {
+    table: crate::catalog::TableName,
+    layout: TableLayout,
+    range_set: RangeSet,
+    key_schema: KeySchema,
+    remaining_filter: Option<Arc<ExecExpr>>,
+    params: Arc<[Datum]>,
+    mvcc: Arc<MvccStorage>,
+    txn_context: Option<TransactionContext>,
+    user_variables: UserVariables,
+    required_cols: Option<Vec<usize>>,
+    stream: Option<RowStream>,
+    raw_pairs: Vec<Vec<u8>>,
+    position: usize,
+    decoder: Option<SelectiveDecoder>,
+    scratch: Row,
+}
+
+impl MultiRange {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        range_set: RangeSet,
+        key_schema: KeySchema,
+        remaining_filter: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+        required_cols: Option<Vec<usize>>,
+    ) -> Self {
+        Self {
+            table,
+            layout,
+            range_set,
+            key_schema,
+            remaining_filter,
+            params,
+            mvcc,
+            txn_context,
+            user_variables,
+            required_cols,
+            stream: None,
+            raw_pairs: Vec::new(),
+            position: 0,
+            decoder: None,
+            scratch: Row::empty(),
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for MultiRange {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.raw_pairs.clear();
+        self.position = 0;
+
+        let prefix = table_key_prefix(self.layout.id);
+        let end = table_key_end(self.layout.id);
+        let storage_ranges = self
+            .range_set
+            .to_storage_ranges(&prefix, &end, &self.key_schema);
+
+        if storage_ranges.is_empty() {
+            self.stream = None;
+            return Ok(());
+        }
+
+        let stream = if let Some(ref ctx) = self.txn_context {
+            ctx.open_multi_range_stream(&self.table, &self.mvcc, storage_ranges, &prefix, &end)
+                .await?
+        } else {
+            let scan = self.mvcc.inner().open_multi_range(storage_ranges).await?;
+            RowStream::from_raw(scan)
+        };
+
+        let filter_cols: Option<Vec<usize>> = self.remaining_filter.as_ref().map(|f| {
+            let mut cols = std::collections::BTreeSet::new();
+            f.collect_columns(&mut cols);
+            cols.into_iter().collect()
+        });
+        let decoder = SelectiveDecoder::new(
+            &self.layout,
+            self.layout.shape.len(),
+            self.required_cols.as_deref(),
+            filter_cols.as_deref(),
+        )?;
+        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) {
+            self.scratch = decoder.make_scratch(&[]);
+        }
+        self.decoder = Some(decoder);
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let strict = if self.remaining_filter.is_some() {
+            StrictFlags::from_vars(&self.user_variables)
+        } else {
+            StrictFlags::default()
+        };
+        let mut scanned = 0usize;
+
+        loop {
+            while self.position < self.raw_pairs.len() {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
+
+                let raw = &self.raw_pairs[self.position];
+                self.position += 1;
+
+                let row = match (self.decoder.as_ref(), self.remaining_filter.as_ref()) {
+                    (Some(decoder), Some(filter))
+                        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) =>
+                    {
+                        let DecodeMode::FilterBeforeDecode { filter_proj, .. } = decoder.mode()
+                        else {
+                            unreachable!()
+                        };
+                        decode_into(
+                            &self.layout.shape,
+                            raw,
+                            filter_proj,
+                            self.scratch.values_mut(),
+                        )?;
+                        let ctx = EvalCtx::with_strict(
+                            &self.scratch,
+                            &self.params,
+                            &self.user_variables,
+                            strict,
+                        );
+                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            continue;
+                        }
+                        decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
+                    }
+                    (Some(decoder), filter_opt) => {
+                        let row = decoder.decode_direct(&self.layout.shape, raw, &[])?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                    (None, filter_opt) => {
+                        let row = self.layout.decode(raw)?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                };
+
+                out.push(row);
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
+            }
+
+            if !out.is_empty() {
+                return Ok(());
+            }
+
+            let Some(ref mut stream) = self.stream else {
+                return Ok(());
+            };
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            if chunk.is_empty() {
+                self.stream = None;
+                self.raw_pairs.clear();
+                self.position = 0;
+                return Ok(());
+            }
+            self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            self.position = 0;
+        }
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        self.stream = None;
+        self.raw_pairs.clear();
+        self.position = 0;
+        Ok(())
+    }
+}

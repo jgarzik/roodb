@@ -3,51 +3,64 @@
 //! Scans a range of rows by primary key bounds using storage scan() with
 //! tight byte-range bounds instead of full table scan.
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
+use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::TransactionContext;
+use super::context::{RowStream, TransactionContext};
+use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
-/// Range scan executor — scans only the PK range instead of the full table.
+/// Range scan executor — scans only the PK range in bounded streaming chunks.
 pub struct RangeScan {
     /// Table name
     table: crate::catalog::TableName,
     /// The table's ID: what its keys begin with
     layout: TableLayout,
     /// Start PK bound expression (None = table start)
-    start_expr: Option<ResolvedExpr>,
+    start_expr: Option<Arc<ExecExpr>>,
     /// End PK bound expression (None = table end)
-    end_expr: Option<ResolvedExpr>,
+    end_expr: Option<Arc<ExecExpr>>,
     /// Whether start bound is inclusive
     inclusive_start: bool,
     /// Whether end bound is inclusive
     inclusive_end: bool,
     /// Remaining filter predicate not pushed to storage bounds
-    remaining_filter: Option<ResolvedExpr>,
+    remaining_filter: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// The key column's type, if known.
     key_type: Option<crate::catalog::DataType>,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context
     txn_context: Option<TransactionContext>,
-    /// Raw values from storage (decoded lazily in next())
+    /// Streaming storage/MVCC/locking source (opened in open())
+    stream: Option<RowStream>,
+    /// Current chunk of raw values (decoded lazily in next())
     raw_pairs: Vec<Vec<u8>>,
     /// Current position in raw_pairs
     position: usize,
     /// User variables
     user_variables: UserVariables,
+    /// Subset of column positions required by ancestors (`None` = all)
+    required_cols: Option<Vec<usize>>,
+    /// Precomputed selective / filter-before-decode plan (initialized in `open()`)
+    decoder: Option<SelectiveDecoder>,
+    /// Reused sparse row buffer for filter-before-decode
+    scratch: Row,
 }
 
 /// Configuration for a range scan's bounds
@@ -61,11 +74,50 @@ pub struct RangeScanBounds {
     pub key_type: Option<crate::catalog::DataType>,
 }
 
+/// Compiled configuration for a range scan's bounds.
+pub struct CompiledRangeScanBounds {
+    pub start_expr: Option<Arc<ExecExpr>>,
+    pub end_expr: Option<Arc<ExecExpr>>,
+    pub inclusive_start: bool,
+    pub inclusive_end: bool,
+    pub remaining_filter: Option<Arc<ExecExpr>>,
+    pub key_type: Option<crate::catalog::DataType>,
+    pub required_cols: Option<Vec<usize>>,
+}
+
 impl RangeScan {
     pub fn new(
         table: crate::catalog::TableName,
         layout: TableLayout,
         bounds: RangeScanBounds,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+    ) -> Self {
+        Self::from_compiled(
+            table,
+            layout,
+            CompiledRangeScanBounds {
+                start_expr: bounds.start_expr.as_ref().map(ExecExpr::compile_arc),
+                end_expr: bounds.end_expr.as_ref().map(ExecExpr::compile_arc),
+                inclusive_start: bounds.inclusive_start,
+                inclusive_end: bounds.inclusive_end,
+                remaining_filter: bounds.remaining_filter.as_ref().map(ExecExpr::compile_arc),
+                key_type: bounds.key_type,
+                required_cols: None,
+            },
+            empty_params(),
+            mvcc,
+            txn_context,
+            user_variables,
+        )
+    }
+
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        bounds: CompiledRangeScanBounds,
+        params: Arc<[Datum]>,
         mvcc: Arc<MvccStorage>,
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
@@ -78,12 +130,17 @@ impl RangeScan {
             inclusive_start: bounds.inclusive_start,
             inclusive_end: bounds.inclusive_end,
             remaining_filter: bounds.remaining_filter,
+            params,
             key_type: bounds.key_type,
             mvcc,
             txn_context,
+            stream: None,
             raw_pairs: Vec::new(),
             position: 0,
             user_variables,
+            required_cols: bounds.required_cols,
+            decoder: None,
+            scratch: Row::empty(),
         }
     }
 
@@ -100,6 +157,9 @@ impl RangeScan {
 impl Executor for RangeScan {
     async fn open(&mut self) -> ExecutorResult<()> {
         let empty_row = Row::empty();
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let bound_ctx =
+            EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
 
         use super::key::{for_bound, Bound};
         let key_type = self.key_type.as_ref();
@@ -107,7 +167,7 @@ impl Executor for RangeScan {
         // Compute start bound, in the key column's type
         let mut empty = false;
         let start_key = if let Some(ref expr) = self.start_expr {
-            let datum = evaluate(expr, &empty_row, &self.user_variables)?;
+            let datum = evaluate(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_start, key_type, true) {
                 Bound::At { value, inclusive } => {
                     let key = encode_pk_key(self.layout.id, &[value]);
@@ -130,7 +190,7 @@ impl Executor for RangeScan {
 
         // Compute end bound (storage scan end is always exclusive)
         let end_key = if let Some(ref expr) = self.end_expr {
-            let datum = evaluate(expr, &empty_row, &self.user_variables)?;
+            let datum = evaluate(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_end, key_type, false) {
                 Bound::At { value, inclusive } => {
                     let key = encode_pk_key(self.layout.id, &[value]);
@@ -154,86 +214,157 @@ impl Executor for RangeScan {
         // the range extends from: no row is in the range, and nothing is
         // read or locked.
         if empty || start_key >= end_key {
-            self.raw_pairs = Vec::new();
+            self.stream = None;
+            self.raw_pairs.clear();
             self.position = 0;
             return Ok(());
         }
 
-        // MVCC scan with tight bounds
-        let kv_pairs = if let Some(ref ctx) = self.txn_context {
-            if ctx.read_locks(&self.table) {
-                // SELECT ... FOR UPDATE / FOR SHARE: lock what is read.
-                ctx.locking_scan(
-                    &self.mvcc,
-                    &start_key,
-                    &end_key,
-                    &table_key_prefix(self.layout.id),
-                    &table_key_end(self.layout.id),
-                )
-                .await?
-            } else {
-                self.mvcc
-                    .scan(Some(&start_key), Some(&end_key), &ctx.read_view)
-                    .await?
-            }
+        let stream = if let Some(ref ctx) = self.txn_context {
+            ctx.open_row_stream(
+                &self.table,
+                &self.mvcc,
+                start_key,
+                end_key,
+                &table_key_prefix(self.layout.id),
+                &table_key_end(self.layout.id),
+            )
+            .await?
         } else {
-            self.mvcc
+            let scan = self
+                .mvcc
                 .inner()
-                .scan(Some(&start_key), Some(&end_key))
-                .await?
+                .open_scan(Some(start_key), Some(end_key))
+                .await?;
+            RowStream::from_raw(scan)
         };
 
-        // Collect keys that are buffered (for read-your-writes merge)
-        let buffered_entries = if let Some(ref ctx) = self.txn_context {
-            // Only get buffered entries in our range
-            ctx.get_buffered_for_range(&start_key, &end_key)
-        } else {
-            Vec::new()
-        };
+        let filter_cols: Option<Vec<usize>> = self.remaining_filter.as_ref().map(|f| {
+            let mut cols = std::collections::BTreeSet::new();
+            f.collect_columns(&mut cols);
+            cols.into_iter().collect()
+        });
+        let decoder = SelectiveDecoder::new(
+            &self.layout,
+            self.layout.shape.len(),
+            self.required_cols.as_deref(),
+            filter_cols.as_deref(),
+        )?;
+        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) {
+            self.scratch = decoder.make_scratch(&[]);
+        }
+        self.decoder = Some(decoder);
 
-        // Build a set of buffered keys for quick lookup
-        use std::collections::HashSet;
-        let buffered_keys: HashSet<&[u8]> =
-            buffered_entries.iter().map(|(k, _)| k.as_slice()).collect();
-
-        // Collect raw values — skip keys overridden by buffer
+        self.stream = Some(stream);
         self.raw_pairs.clear();
-        for (key, value) in kv_pairs {
-            if buffered_keys.contains(key.as_slice()) {
-                continue;
-            }
-            self.raw_pairs.push(value);
-        }
-
-        // Append buffered writes (uncommitted inserts/updates, skip deletes)
-        for (_key, value_opt) in buffered_entries {
-            if let Some(value) = value_opt {
-                self.raw_pairs.push(value.to_vec());
-            }
-        }
-
         self.position = 0;
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        while self.position < self.raw_pairs.len() {
-            let row = self.layout.decode(&self.raw_pairs[self.position])?;
-            self.position += 1;
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let strict = if self.remaining_filter.is_some() {
+            StrictFlags::from_vars(&self.user_variables)
+        } else {
+            StrictFlags::default()
+        };
+        let mut scanned = 0usize;
+        loop {
+            while self.position < self.raw_pairs.len() {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
 
-            if let Some(filter) = &self.remaining_filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
-                if !result.as_bool().unwrap_or(false) {
-                    continue;
+                let raw = &self.raw_pairs[self.position];
+                self.position += 1;
+
+                let row = match (self.decoder.as_ref(), self.remaining_filter.as_ref()) {
+                    (Some(decoder), Some(filter))
+                        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) =>
+                    {
+                        let DecodeMode::FilterBeforeDecode { filter_proj, .. } = decoder.mode()
+                        else {
+                            unreachable!()
+                        };
+                        decode_into(
+                            &self.layout.shape,
+                            raw,
+                            filter_proj,
+                            self.scratch.values_mut(),
+                        )?;
+                        let ctx = EvalCtx::with_strict(
+                            &self.scratch,
+                            &self.params,
+                            &self.user_variables,
+                            strict,
+                        );
+                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            continue;
+                        }
+                        decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
+                    }
+                    (Some(decoder), filter_opt) => {
+                        let row = decoder.decode_direct(&self.layout.shape, raw, &[])?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                    (None, filter_opt) => {
+                        let row = self.layout.decode(raw)?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                };
+
+                out.push(row);
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
                 }
             }
 
-            return Ok(Some(row));
+            if !out.is_empty() {
+                return Ok(());
+            }
+
+            let Some(ref mut stream) = self.stream else {
+                return Ok(());
+            };
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            if chunk.is_empty() {
+                self.stream = None;
+                self.raw_pairs.clear();
+                self.position = 0;
+                return Ok(());
+            }
+            self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            self.position = 0;
         }
-        Ok(None)
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.stream = None;
         self.raw_pairs.clear();
         self.position = 0;
         Ok(())

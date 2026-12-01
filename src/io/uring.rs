@@ -33,8 +33,32 @@ const MAX_INFLIGHT: usize = 4096;
 /// each can be a megabyte or more, and once requests are in the device's
 /// queue the order they were submitted in no longer protects anyone.
 const MAX_BACKGROUND: usize = 16;
-/// Size of each ring's fixed file table.
+/// Size of each ring's fixed file table (capped at `RLIMIT_NOFILE`).
 const FIXED_FILES: u32 = 4096;
+
+/// Maximum fixed-file table size allowed by the process's `RLIMIT_NOFILE`
+/// soft limit, capped at [`FIXED_FILES`].
+///
+/// Linux's `IORING_REGISTER_FILES` / `IORING_REGISTER_FILES2` rejects tables
+/// larger than `RLIMIT_NOFILE` with `EMFILE`; clamping to the soft limit
+/// keeps fixed-file registration active on hosts with default `ulimit -n`
+/// (commonly 1024) instead of silently disabling it.
+fn fixed_file_capacity() -> u32 {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid out-pointer to a `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        if lim.rlim_cur == libc::RLIM_INFINITY {
+            FIXED_FILES
+        } else {
+            lim.rlim_cur.min(u64::from(FIXED_FILES)) as u32
+        }
+    } else {
+        FIXED_FILES
+    }
+}
 /// Largest single transfer handed to the kernel; longer requests continue
 /// where the previous transfer stopped.
 const MAX_TRANSFER: usize = 1 << 30;
@@ -245,6 +269,7 @@ struct Reactor {
     inflight: usize,
     background_inflight: usize,
     fixed_enabled: bool,
+    fixed_capacity: u32,
     free_fixed: Vec<u32>,
     next_fixed: u32,
     wake_buf: Box<u64>,
@@ -271,7 +296,12 @@ impl Reactor {
                     .setup_cqsize(MAX_INFLIGHT as u32)
                     .build(RING_ENTRIES)
             })?;
-        let fixed_enabled = ring.submitter().register_files_sparse(FIXED_FILES).is_ok();
+        let fixed_capacity = fixed_file_capacity();
+        let fixed_enabled = fixed_capacity > 0
+            && ring
+                .submitter()
+                .register_files_sparse(fixed_capacity)
+                .is_ok();
         Ok(Self {
             ring,
             rx,
@@ -284,6 +314,7 @@ impl Reactor {
             inflight: 0,
             background_inflight: 0,
             fixed_enabled,
+            fixed_capacity,
             free_fixed: Vec::new(),
             next_fixed: 0,
             wake_buf: Box::new(0),
@@ -371,6 +402,9 @@ impl Reactor {
         match msg {
             Msg::Op(op) => self.pending[op.urgency as usize].push_back(op),
             Msg::Register { fd, shared, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let fixed = self.register(fd);
                 // The opener may have gone away while we registered its
                 // file, or may go away before it takes the answer. In both
@@ -397,7 +431,7 @@ impl Reactor {
         }
         let (slot, fresh) = match self.free_fixed.pop() {
             Some(slot) => (slot, false),
-            None if self.next_fixed < FIXED_FILES => (self.next_fixed, true),
+            None if self.next_fixed < self.fixed_capacity => (self.next_fixed, true),
             None => return None,
         };
         match self.ring.submitter().register_files_update(slot, &[fd]) {

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::{ReadView, TransactionManager, TransactionResult, UndoType};
-use crate::storage::{StorageEngine, StorageResult};
+use crate::storage::{KeyRange, StorageEngine, StorageResult, StorageScan};
 
 /// A key-value pair for scan results
 type KeyValue = (Vec<u8>, Vec<u8>);
@@ -176,7 +176,7 @@ impl MvccStorage {
             None => return Ok(None),
         };
 
-        self.find_visible_version_owned(encoded, read_view).await
+        Ok(self.resolve_visible_owned(encoded, read_view))
     }
 
     /// Get a row with its version (txn_id) for OCC conflict detection.
@@ -193,72 +193,130 @@ impl MvccStorage {
             None => return Ok(None),
         };
 
-        self.find_visible_version_with_txn_id(&encoded, read_view)
-            .await
+        Ok(self.resolve_visible_with_version(&encoded, read_view))
     }
 
-    /// Find visible version, taking ownership of the encoded bytes to avoid copying
-    async fn find_visible_version_owned(
+    /// Batched MVCC point lookup returning visible versions in input key order.
+    pub async fn multi_get(
+        &self,
+        keys: &[Vec<u8>],
+        read_view: &ReadView,
+    ) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| opt.and_then(|enc| self.resolve_visible_owned(enc, read_view)))
+            .collect())
+    }
+
+    /// Batched MVCC point lookup returning `(data, txn_id)` in input key order.
+    pub async fn multi_get_with_versions(
+        &self,
+        keys: &[Vec<u8>],
+        read_view: &ReadView,
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| opt.and_then(|enc| self.resolve_visible_with_version(&enc, read_view)))
+            .collect())
+    }
+
+    /// Batched lookup of latest committed non-deleted `(data, txn_id)` per key,
+    /// ignoring any `ReadView` (used by locking reads and DML after locking).
+    pub async fn multi_get_current(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| {
+                let encoded = opt?;
+                match Self::decode_row(&encoded) {
+                    Some((_, _, true, _)) => None,
+                    Some((txn_id, _, false, data)) => Some((data.to_vec(), txn_id)),
+                    None => Some((encoded, 0)),
+                }
+            })
+            .collect())
+    }
+
+    /// Resolve visible version synchronously and iteratively, taking ownership
+    /// of the encoded bytes to strip the MVCC header in-place without copying.
+    pub(crate) fn resolve_visible_owned(
         &self,
         mut encoded: Vec<u8>,
         read_view: &ReadView,
-    ) -> StorageResult<Option<Vec<u8>>> {
-        let (txn_id, roll_ptr, deleted) = match Self::decode_row(&encoded) {
+    ) -> Option<Vec<u8>> {
+        let (txn_id, mut roll_ptr, deleted) = match Self::decode_row(&encoded) {
             Some((tid, rp, del, _data)) => (tid, rp, del),
             None => {
                 // Legacy row without MVCC header - treat as always visible
-                return Ok(Some(encoded));
+                return Some(encoded);
             }
         };
 
         if read_view.is_visible(txn_id) {
             if deleted {
-                return Ok(None);
+                return None;
             }
             // Strip MVCC header in-place — zero copy
             encoded.drain(..ROW_HEADER_SIZE);
-            return Ok(Some(encoded));
+            return Some(encoded);
         }
 
-        self.find_older_visible_version(roll_ptr, read_view).await
+        let undo_log = self.txn_manager.undo_log();
+        while roll_ptr != 0 {
+            let undo_record = undo_log.get_by_roll_ptr(roll_ptr)?;
+            if read_view.is_visible(undo_record.old_trx_id) {
+                return match undo_record.undo_type {
+                    UndoType::Insert => None,
+                    UndoType::Update | UndoType::Delete => undo_record.old_data.clone(),
+                };
+            }
+            roll_ptr = undo_record.old_roll_ptr;
+        }
+        None
     }
 
-    /// Traverse the undo log version chain to find a visible version
-    async fn find_older_visible_version(
+    /// Resolve visible version synchronously and iteratively, returning both
+    /// row bytes and `txn_id` for OCC conflict detection.
+    pub(crate) fn resolve_visible_with_version(
         &self,
-        roll_ptr: u64,
+        encoded: &[u8],
         read_view: &ReadView,
-    ) -> StorageResult<Option<Vec<u8>>> {
-        if roll_ptr == 0 {
-            // End of version chain - no visible version
-            return Ok(None);
-        }
-
-        // Get the undo record
-        let undo_record = match self.txn_manager.undo_log().get_by_roll_ptr(roll_ptr) {
-            Some(record) => record,
+    ) -> Option<(Vec<u8>, u64)> {
+        let (txn_id, mut roll_ptr, deleted, data) = match Self::decode_row(encoded) {
+            Some(decoded) => decoded,
             None => {
-                // Undo record was purged - no older versions available
-                return Ok(None);
+                // Legacy row without MVCC header - treat as always visible with txn_id 0
+                return Some((encoded.to_vec(), 0));
             }
         };
 
-        // Check if this older version is visible
-        if read_view.is_visible(undo_record.old_trx_id) {
-            match undo_record.undo_type {
-                UndoType::Insert => {
-                    // Row didn't exist before this insert
-                    return Ok(None);
-                }
-                UndoType::Update | UndoType::Delete => {
-                    // Return the old data
-                    return Ok(undo_record.old_data.clone());
-                }
+        if read_view.is_visible(txn_id) {
+            if deleted {
+                return None;
             }
+            return Some((data.to_vec(), txn_id));
         }
 
-        // This version also not visible, continue traversing
-        Box::pin(self.find_older_visible_version(undo_record.old_roll_ptr, read_view)).await
+        let undo_log = self.txn_manager.undo_log();
+        while roll_ptr != 0 {
+            let undo_record = undo_log.get_by_roll_ptr(roll_ptr)?;
+            if read_view.is_visible(undo_record.old_trx_id) {
+                return match undo_record.undo_type {
+                    UndoType::Insert => None,
+                    UndoType::Update | UndoType::Delete => undo_record
+                        .old_data
+                        .clone()
+                        .map(|d| (d, undo_record.old_trx_id)),
+                };
+            }
+            roll_ptr = undo_record.old_roll_ptr;
+        }
+        None
     }
 
     /// Put a row with MVCC tracking
@@ -352,12 +410,68 @@ impl MvccStorage {
 
         let mut visible_rows = Vec::with_capacity(all_rows.len());
         for (key, value) in all_rows {
-            if let Some(data) = self.find_visible_version_owned(value, read_view).await? {
+            if let Some(data) = self.resolve_visible_owned(value, read_view) {
                 visible_rows.push((key, data));
             }
         }
 
         Ok(visible_rows)
+    }
+
+    /// Open a bounded streaming MVCC scan over `[start, end)` visible to `read_view`.
+    pub async fn open_scan(
+        self: &Arc<Self>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccScan> {
+        let inner = self.inner.open_scan(start, end).await?;
+        Ok(MvccScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
+    }
+
+    /// Open a bounded streaming MVCC scan returning `(key, value, txn_id)` triples.
+    pub async fn open_scan_with_versions(
+        self: &Arc<Self>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccVersionedScan> {
+        let inner = self.inner.open_scan(start, end).await?;
+        Ok(MvccVersionedScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
+    }
+
+    /// Open a bounded streaming raw scan without MVCC filtering.
+    pub async fn open_scan_raw(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_scan(Some(start), Some(end)).await
+    }
+
+    /// Open a bounded streaming MVCC scan over multiple ranges visible to `read_view`.
+    pub async fn open_multi_range(
+        self: &Arc<Self>,
+        ranges: Vec<KeyRange>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccScan> {
+        let inner = self.inner.open_multi_range(ranges).await?;
+        Ok(MvccScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
     }
 
     /// Scan a range with version tracking for OCC conflict detection
@@ -375,74 +489,12 @@ impl MvccStorage {
 
         let mut visible_rows = Vec::new();
         for (key, value) in all_rows {
-            if let Some((data, txn_id)) = self
-                .find_visible_version_with_txn_id(&value, read_view)
-                .await?
-            {
+            if let Some((data, txn_id)) = self.resolve_visible_with_version(&value, read_view) {
                 visible_rows.push((key, data, txn_id));
             }
         }
 
         Ok(visible_rows)
-    }
-
-    /// Find visible version and return both data and txn_id for OCC
-    async fn find_visible_version_with_txn_id(
-        &self,
-        encoded: &[u8],
-        read_view: &ReadView,
-    ) -> StorageResult<Option<(Vec<u8>, u64)>> {
-        let (txn_id, roll_ptr, deleted, data) = match Self::decode_row(encoded) {
-            Some(decoded) => decoded,
-            None => {
-                // Legacy row without MVCC header - treat as always visible with txn_id 0
-                return Ok(Some((encoded.to_vec(), 0)));
-            }
-        };
-
-        // Check if this version is visible
-        if read_view.is_visible(txn_id) {
-            // If visible and deleted, the row doesn't exist for this transaction's view
-            if deleted {
-                return Ok(None);
-            }
-            return Ok(Some((data.to_vec(), txn_id)));
-        }
-
-        // This version is not visible, traverse the version chain
-        self.find_older_visible_version_with_txn_id(roll_ptr, read_view)
-            .await
-    }
-
-    /// Traverse undo log to find visible version, returning both data and txn_id
-    async fn find_older_visible_version_with_txn_id(
-        &self,
-        roll_ptr: u64,
-        read_view: &ReadView,
-    ) -> StorageResult<Option<(Vec<u8>, u64)>> {
-        if roll_ptr == 0 {
-            return Ok(None);
-        }
-
-        let undo_record = match self.txn_manager.undo_log().get_by_roll_ptr(roll_ptr) {
-            Some(record) => record,
-            None => return Ok(None),
-        };
-
-        if read_view.is_visible(undo_record.old_trx_id) {
-            match undo_record.undo_type {
-                UndoType::Insert => Ok(None),
-                UndoType::Update | UndoType::Delete => Ok(undo_record
-                    .old_data
-                    .clone()
-                    .map(|d| (d, undo_record.old_trx_id))),
-            }
-        } else {
-            Box::pin(
-                self.find_older_visible_version_with_txn_id(undo_record.old_roll_ptr, read_view),
-            )
-            .await
-        }
     }
 
     /// Put a row without MVCC tracking (for bootstrap/system tables)
@@ -465,6 +517,79 @@ impl MvccStorage {
     /// Flush to storage
     pub async fn flush(&self) -> StorageResult<()> {
         self.inner.flush().await
+    }
+}
+
+/// Bounded streaming scan over [`MvccStorage`], resolving MVCC visibility
+/// chunk-by-chunk and skipping stretches that are entirely deleted or invisible.
+pub struct MvccScan {
+    mvcc: Arc<MvccStorage>,
+    inner: Box<dyn StorageScan>,
+    read_view: ReadView,
+    done: bool,
+}
+
+impl MvccScan {
+    /// Fetch the next chunk of visible `(key, value)` pairs. Empty signals EOF.
+    pub async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        loop {
+            let raw = self.inner.next_chunk(max_bytes).await?;
+            if raw.is_empty() {
+                self.done = true;
+                return Ok(Vec::new());
+            }
+            let mut visible = Vec::with_capacity(raw.len());
+            for (key, value) in raw {
+                if let Some(data) = self.mvcc.resolve_visible_owned(value, &self.read_view) {
+                    visible.push((key, data));
+                }
+            }
+            if !visible.is_empty() {
+                return Ok(visible);
+            }
+        }
+    }
+}
+
+/// Bounded streaming MVCC scan returning `(key, value, txn_id)` triples for OCC.
+pub struct MvccVersionedScan {
+    mvcc: Arc<MvccStorage>,
+    inner: Box<dyn StorageScan>,
+    read_view: ReadView,
+    done: bool,
+}
+
+impl MvccVersionedScan {
+    /// Fetch the next chunk of visible `(key, value, txn_id)` triples. Empty signals EOF.
+    pub async fn next_chunk(
+        &mut self,
+        max_bytes: usize,
+    ) -> StorageResult<Vec<(Vec<u8>, Vec<u8>, u64)>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        loop {
+            let raw = self.inner.next_chunk(max_bytes).await?;
+            if raw.is_empty() {
+                self.done = true;
+                return Ok(Vec::new());
+            }
+            let mut visible = Vec::with_capacity(raw.len());
+            for (key, value) in raw {
+                if let Some((data, txn_id)) = self
+                    .mvcc
+                    .resolve_visible_with_version(&value, &self.read_view)
+                {
+                    visible.push((key, data, txn_id));
+                }
+            }
+            if !visible.is_empty() {
+                return Ok(visible);
+            }
+        }
     }
 }
 

@@ -318,3 +318,28 @@ async fn test_join_empty_table() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_hash_join_decimal_vs_double() {
+    let server = TestServer::start("join_dec_dbl").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE join_dec_dbl (k INT PRIMARY KEY, x DECIMAL(10,2), f DOUBLE)")
+        .await
+        .expect("CREATE TABLE failed");
+    conn.query_drop(
+        "INSERT INTO join_dec_dbl VALUES (1, 0.10, 0.1), (2, 0.50, 0.5), (3, 1.00, 1.0)",
+    )
+    .await
+    .expect("INSERT failed");
+
+    let rows: Vec<i32> = conn
+        .query("SELECT a.k FROM join_dec_dbl a JOIN join_dec_dbl b ON a.x = b.f ORDER BY a.k")
+        .await
+        .expect("JOIN DECIMAL = DOUBLE failed");
+    assert_eq!(rows, vec![1, 2, 3]);
+
+    conn.query_drop("DROP TABLE join_dec_dbl").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

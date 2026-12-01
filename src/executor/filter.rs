@@ -2,14 +2,18 @@
 //!
 //! Filters rows based on a predicate expression.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
+use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -17,10 +21,14 @@ use super::Executor;
 pub struct Filter {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Filter predicate
-    predicate: ResolvedExpr,
+    /// Compiled filter predicate
+    predicate: Arc<ExecExpr>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// User variables
     user_variables: UserVariables,
+    /// Reusable input batch buffer
+    in_batch: Vec<Row>,
 }
 
 impl Filter {
@@ -30,10 +38,27 @@ impl Filter {
         predicate: ResolvedExpr,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            input,
+            ExecExpr::compile_arc(&predicate),
+            empty_params(),
+            user_variables,
+        )
+    }
+
+    /// Create a filter executor from a precompiled expression and parameter slice.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        predicate: Arc<ExecExpr>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         Filter {
             input,
             predicate,
+            params,
             user_variables,
+            in_batch: Vec::new(),
         }
     }
 }
@@ -41,25 +66,38 @@ impl Filter {
 #[async_trait]
 impl Executor for Filter {
     async fn open(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let mut pulls = 0usize;
         loop {
-            match self.input.next().await? {
-                Some(row) => {
-                    let result = evaluate(&self.predicate, &row, &self.user_variables)?;
-                    if result.as_bool().unwrap_or(false) {
-                        return Ok(Some(row));
-                    }
-                    // Row didn't match, continue to next
+            if pulls > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            self.in_batch.clear();
+            self.input.next_batch(&mut self.in_batch).await?;
+            if self.in_batch.is_empty() {
+                return Ok(());
+            }
+            pulls += 1;
+            for row in self.in_batch.drain(..) {
+                let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let result = evaluate(&self.predicate, &ctx)?;
+                if result.as_bool().unwrap_or(false) {
+                    out.push(row);
                 }
-                None => return Ok(None),
+            }
+            if !out.is_empty() {
+                return Ok(());
             }
         }
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.close().await
     }
 }
@@ -91,13 +129,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -135,14 +172,10 @@ mod tests {
         filter.open().await.unwrap();
 
         // Should get 2 and 3 only
-        let r1 = filter.next().await.unwrap();
-        assert_eq!(r1.unwrap().get(0).unwrap().as_int(), Some(2));
-
-        let r2 = filter.next().await.unwrap();
-        assert_eq!(r2.unwrap().get(0).unwrap().as_int(), Some(3));
-
-        let r3 = filter.next().await.unwrap();
-        assert!(r3.is_none());
+        let rows = crate::executor::collect_rows(&mut filter).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get(0).unwrap().as_int(), Some(2));
+        assert_eq!(rows[1].get(0).unwrap().as_int(), Some(3));
 
         filter.close().await.unwrap();
     }

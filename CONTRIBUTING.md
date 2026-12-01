@@ -219,14 +219,21 @@ ROODB_IO_BACKEND=posix cargo test --release
 
 ## Benchmarks
 
-`bench/run.sh` runs sysbench OLTP workloads (`oltp_point_select`,
-`oltp_read_only`, `oltp_read_write`, `oltp_write_only`) against RooDB and
-against MySQL 8.0 in Docker, and writes a JSON result file under
-`bench/results/`. It needs `sysbench`, `openssl` and, for the MySQL side,
-`docker`. `bench/compare.sh a.json b.json` compares two result files and
-needs `jq`. The server's data directory for a run is created under
-`$TMPDIR` (default `/tmp`) and removed afterwards; the tests put their data
-there too, so point `TMPDIR` at a volume with room.
+`bench/run.sh` is the unified benchmark runner against RooDB and MySQL 8.0
+in Docker, writing one JSON result file under `bench/results/`. It invokes
+modular `bench/oltp.py` (sysbench OLTP workloads: `oltp_point_select`,
+`oltp_read_only`, `oltp_read_write`, `oltp_write_only`) and
+`bench/predicates.py` (equivalent `OR` vs `IN`,
+constant `IN` lists of 1–100,000 values, sparse vs dense PK membership,
+overlapping ranges, wide-row selective filters, binary prepared statements,
+NULL/coercion edge cases, and concurrent pathological queries with p99
+point-select tail latency). Pass `--suite=all|oltp|predicates` to select
+suites. It needs `sysbench`, `openssl`, `python3`, `python3-mysqldb` and,
+for the MySQL side, `docker`. `bench/compare.sh a.json b.json` compares
+both OLTP and predicate results between two JSON files and needs `jq`. The
+server's data directory for a run is created under `$TMPDIR` (default
+`/tmp`) and removed afterwards; the tests put their data there too, so
+point `TMPDIR` at a volume with room.
 
 ```bash
 bench/run.sh --table-size=100000 --duration=30

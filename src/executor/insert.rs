@@ -16,9 +16,11 @@ use crate::txn::MvccStorage;
 use crate::server::session::UserVariables;
 
 use super::context::TransactionContext;
+use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -34,8 +36,10 @@ pub struct Insert {
     layout: TableLayout,
     /// Target columns
     columns: Vec<ResolvedColumn>,
-    /// Values to insert (each inner vec is one row)
-    values: Vec<Vec<ResolvedExpr>>,
+    /// Compiled values to insert (each inner vec is one row)
+    values: Vec<Vec<Arc<ExecExpr>>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// Transaction context (for MVCC versioning)
     txn_context: Option<TransactionContext>,
     /// Number of rows inserted
@@ -56,8 +60,8 @@ pub struct Insert {
     user_variables: UserVariables,
     /// IGNORE modifier — suppress errors, skip bad rows
     ignore: bool,
-    /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
-    on_duplicate: Vec<(usize, ResolvedExpr)>,
+    /// ON DUPLICATE KEY UPDATE assignments: (column_index, compiled_expr)
+    on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
     /// MVCC storage for reading existing rows on duplicate (None in tests)
     mvcc: Option<Arc<MvccStorage>>,
 }
@@ -78,11 +82,51 @@ impl Insert {
         on_duplicate: Vec<(usize, ResolvedExpr)>,
         mvcc: Option<Arc<MvccStorage>>,
     ) -> Self {
+        let compiled_values = values
+            .iter()
+            .map(|row| row.iter().map(ExecExpr::compile_arc).collect())
+            .collect();
+        let compiled_on_dup = on_duplicate
+            .iter()
+            .map(|(idx, expr)| (*idx, ExecExpr::compile_arc(expr)))
+            .collect();
+        Self::from_compiled(
+            table,
+            layout,
+            columns,
+            compiled_values,
+            empty_params(),
+            txn_context,
+            auto_increment_indices,
+            pk_column_indices,
+            user_variables,
+            ignore,
+            compiled_on_dup,
+            mvcc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        columns: Vec<ResolvedColumn>,
+        values: Vec<Vec<Arc<ExecExpr>>>,
+        params: Arc<[Datum]>,
+        txn_context: Option<TransactionContext>,
+        auto_increment_indices: Vec<usize>,
+        pk_column_indices: Vec<usize>,
+        user_variables: UserVariables,
+        ignore: bool,
+        on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
+        mvcc: Option<Arc<MvccStorage>>,
+    ) -> Self {
         Insert {
             table,
             layout,
             columns,
             values,
+            params,
             txn_context,
             rows_inserted: 0,
             done: false,
@@ -121,9 +165,9 @@ impl Executor for Insert {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
         // Row IDs are allocated in open()
@@ -138,13 +182,19 @@ impl Executor for Insert {
 
         // RAII guard: strict DML context cleared on drop (even on early return/error)
         let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
+        let strict = StrictFlags::from_vars(&self.user_variables);
 
-        'row_loop: for value_row in &self.values {
+        'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
+            if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                super::cancel::yield_checkpoint().await?;
+            }
             // Evaluate expressions to get datum values
             let mut datums = Vec::with_capacity(value_row.len());
             let mut skip_row = false;
+            let eval_ctx =
+                EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
             for (col_idx, expr) in value_row.iter().enumerate() {
-                let datum = match evaluate(expr, &empty_row, &self.user_variables) {
+                let datum = match evaluate(expr, &eval_ctx) {
                     Ok(d) => d,
                     Err(_) if self.ignore => {
                         skip_row = true;
@@ -160,7 +210,7 @@ impl Executor for Insert {
                     match super::eval::coerce_to_column_type(datum.clone(), col_type) {
                         Ok(d) => d,
                         Err(super::error::ExecutorError::DataOutOfRange(_))
-                            if !super::eval::is_strict_trans_tables(&self.user_variables) =>
+                            if !strict.strict_trans_tables =>
                         {
                             // Non-strict mode: clamp overflow to type boundary
                             super::eval::clamp_to_type_boundary(&datum, col_type)
@@ -332,7 +382,13 @@ impl Executor for Insert {
                     if let Ok(mut existing_row) = self.layout.decode(&data) {
                         // Apply each ON DUPLICATE KEY UPDATE assignment
                         for (col_idx, expr) in &self.on_duplicate {
-                            let new_val = evaluate(expr, &existing_row, &self.user_variables)?;
+                            let dup_ctx = EvalCtx::with_strict(
+                                &existing_row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            let new_val = evaluate(expr, &dup_ctx)?;
                             if *col_idx < existing_row.len() {
                                 existing_row.set(*col_idx, new_val)?;
                             }
@@ -364,10 +420,11 @@ impl Executor for Insert {
         self.done = true;
 
         // Return a row indicating number of rows inserted and last auto-generated ID
-        Ok(Some(Row::new(vec![
+        out.push(Row::new(vec![
             super::datum::Datum::Int(self.rows_inserted as i64),
             super::datum::Datum::Int(self.last_insert_id as i64),
-        ])))
+        ]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -461,7 +518,10 @@ mod tests {
         );
         insert.open().await.unwrap();
 
-        let result = insert.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut insert)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row inserted
 
         insert.close().await.unwrap();

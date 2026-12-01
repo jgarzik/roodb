@@ -98,160 +98,176 @@ impl Executor for InsertSelect {
         self.source.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
-        // Stream rows from source — insert each row as it arrives to avoid
-        // buffering the entire result set in memory.
-        while let Some(source_row) = self.source.next().await? {
-            // Build a full-width row with NULLs for all table columns
-            let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
-
-            if let Some(ref col_map) = self.column_map {
-                // Partial column list: map source values to target positions
-                for (src_idx, &target_idx) in col_map.iter().enumerate() {
-                    let d = if src_idx < source_row.len() {
-                        source_row.get(src_idx).cloned().unwrap_or(Datum::Null)
-                    } else {
-                        Datum::Null
-                    };
-                    if target_idx < self.columns.len() {
-                        datums[target_idx] = super::eval::coerce_to_column_type(
-                            d,
-                            &self.columns[target_idx].data_type,
-                        )?;
-                    }
-                }
-            } else {
-                // All columns targeted: 1:1 positional mapping
-                for (col_idx, col) in self.columns.iter().enumerate() {
-                    let d = if col_idx < source_row.len() {
-                        source_row.get(col_idx).cloned().unwrap_or(Datum::Null)
-                    } else {
-                        Datum::Null
-                    };
-                    datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
-                }
+        // Stream rows from source in batches with cooperative yielding
+        let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
             }
-
-            // Apply column DEFAULT values for unmapped columns that are still NULL.
-            // When column_map is present, only mapped columns get source values;
-            // the rest should get their DEFAULT value if one is defined.
-            if self.column_map.is_some() {
-                for (col_idx, datum) in datums.iter_mut().enumerate() {
-                    if !self.mapped_targets.contains(&col_idx)
-                        && datum.is_null()
-                        && col_idx < self.columns.len()
-                    {
-                        if let Some(ref default_expr) = self.columns[col_idx].default_value {
-                            let lit = parse_default_value(default_expr);
-                            *datum = Datum::from_literal(&lit);
-                        }
-                    }
-                }
+            src_batch.clear();
+            self.source.next_batch(&mut src_batch).await?;
+            if src_batch.is_empty() {
+                break;
             }
+            batches += 1;
+            for source_row in src_batch.drain(..) {
+                // Build a full-width row with NULLs for all table columns
+                let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
 
-            // Allocate row ID per-row
-            let local_id = allocate_row_id_batch(1);
-            let row_id = local_id;
-
-            // AUTO_INCREMENT, as for INSERT ... VALUES: NULL and 0 ask for
-            // the table's next value; a value given moves the counter.
-            let mut auto_next: Option<u64> = None;
-            for &idx in &self.auto_increment_indices {
-                if idx >= datums.len() {
-                    continue;
-                }
-                if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
-                    let value = match &self.mvcc {
-                        Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
-                        None => row_id & 0x0000_FFFF_FFFF_FFFF,
-                    };
-                    datums[idx] = Datum::Int(value as i64);
-                    if self.last_insert_id == 0 {
-                        self.last_insert_id = value;
-                    }
-                    auto_next = Some(value + 1);
-                } else if let Datum::Int(given) = datums[idx] {
-                    if given > 0 {
-                        if let Some(mvcc) = &self.mvcc {
-                            mvcc.observe_auto_increment(self.layout.id, given as u64)
-                                .await?;
-                        }
-                        auto_next = Some(given as u64 + 1);
-                    }
-                }
-            }
-
-            // Validate NOT NULL constraints
-            for (col_idx, datum) in datums.iter_mut().enumerate() {
-                if col_idx < self.columns.len()
-                    && !self.columns[col_idx].nullable
-                    && datum.is_null()
-                {
-                    if self.ignore {
-                        // Prefer column DEFAULT, fall back to type default
-                        *datum = if let Some(ref default_expr) = self.columns[col_idx].default_value
-                        {
-                            Datum::from_literal(&parse_default_value(default_expr))
+                if let Some(ref col_map) = self.column_map {
+                    // Partial column list: map source values to target positions
+                    for (src_idx, &target_idx) in col_map.iter().enumerate() {
+                        let d = if src_idx < source_row.len() {
+                            source_row.get(src_idx).cloned().unwrap_or(Datum::Null)
                         } else {
-                            Datum::default_for_type(&self.columns[col_idx].data_type)
+                            Datum::Null
                         };
-                    } else {
-                        return Err(super::error::ExecutorError::NullValue(format!(
-                            "Column '{}' cannot be null",
-                            self.columns[col_idx].name
-                        )));
+                        if target_idx < self.columns.len() {
+                            datums[target_idx] = super::eval::coerce_to_column_type(
+                                d,
+                                &self.columns[target_idx].data_type,
+                            )?;
+                        }
+                    }
+                } else {
+                    // All columns targeted: 1:1 positional mapping
+                    for (col_idx, col) in self.columns.iter().enumerate() {
+                        let d = if col_idx < source_row.len() {
+                            source_row.get(col_idx).cloned().unwrap_or(Datum::Null)
+                        } else {
+                            Datum::Null
+                        };
+                        datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
                     }
                 }
-            }
 
-            let row = Row::new(datums);
-
-            // Build storage key
-            let key = if !self.pk_column_indices.is_empty() {
-                let pk_values: Vec<_> = self
-                    .pk_column_indices
-                    .iter()
-                    .map(|&idx| row.get(idx).unwrap().clone())
-                    .collect();
-                encode_pk_key(self.layout.id, &pk_values)
-            } else {
-                encode_row_key(self.layout.id, row_id)
-            };
-            let value = self.layout.encode(&row)?;
-
-            let ctx = self.txn_context.as_mut().ok_or_else(|| {
-                super::error::ExecutorError::Internal(
-                    "INSERT requires transaction context".to_string(),
-                )
-            })?;
-
-            // Intra-batch duplicate check: if this PK key was already inserted
-            // in this same INSERT ... SELECT statement, it's a duplicate.
-            if !self.pk_column_indices.is_empty() && ctx.has_buffered_key(&key) {
-                if self.ignore {
-                    continue;
+                // Apply column DEFAULT values for unmapped columns that are still NULL.
+                // When column_map is present, only mapped columns get source values;
+                // the rest should get their DEFAULT value if one is defined.
+                if self.column_map.is_some() {
+                    for (col_idx, datum) in datums.iter_mut().enumerate() {
+                        if !self.mapped_targets.contains(&col_idx)
+                            && datum.is_null()
+                            && col_idx < self.columns.len()
+                        {
+                            if let Some(ref default_expr) = self.columns[col_idx].default_value {
+                                let lit = parse_default_value(default_expr);
+                                *datum = Datum::from_literal(&lit);
+                            }
+                        }
+                    }
                 }
-                return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry for key 'PRIMARY' in table '{}'",
-                    self.table
-                )));
-            }
 
-            ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
-            ctx.buffer_write(key, value);
-            self.rows_inserted += 1;
+                // Allocate row ID per-row
+                let local_id = allocate_row_id_batch(1);
+                let row_id = local_id;
+
+                // AUTO_INCREMENT, as for INSERT ... VALUES: NULL and 0 ask for
+                // the table's next value; a value given moves the counter.
+                let mut auto_next: Option<u64> = None;
+                for &idx in &self.auto_increment_indices {
+                    if idx >= datums.len() {
+                        continue;
+                    }
+                    if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
+                        let value = match &self.mvcc {
+                            Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
+                            None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                        };
+                        datums[idx] = Datum::Int(value as i64);
+                        if self.last_insert_id == 0 {
+                            self.last_insert_id = value;
+                        }
+                        auto_next = Some(value + 1);
+                    } else if let Datum::Int(given) = datums[idx] {
+                        if given > 0 {
+                            if let Some(mvcc) = &self.mvcc {
+                                mvcc.observe_auto_increment(self.layout.id, given as u64)
+                                    .await?;
+                            }
+                            auto_next = Some(given as u64 + 1);
+                        }
+                    }
+                }
+
+                // Validate NOT NULL constraints
+                for (col_idx, datum) in datums.iter_mut().enumerate() {
+                    if col_idx < self.columns.len()
+                        && !self.columns[col_idx].nullable
+                        && datum.is_null()
+                    {
+                        if self.ignore {
+                            // Prefer column DEFAULT, fall back to type default
+                            *datum = if let Some(ref default_expr) =
+                                self.columns[col_idx].default_value
+                            {
+                                Datum::from_literal(&parse_default_value(default_expr))
+                            } else {
+                                Datum::default_for_type(&self.columns[col_idx].data_type)
+                            };
+                        } else {
+                            return Err(super::error::ExecutorError::NullValue(format!(
+                                "Column '{}' cannot be null",
+                                self.columns[col_idx].name
+                            )));
+                        }
+                    }
+                }
+
+                let row = Row::new(datums);
+
+                // Build storage key
+                let key = if !self.pk_column_indices.is_empty() {
+                    let pk_values: Vec<_> = self
+                        .pk_column_indices
+                        .iter()
+                        .map(|&idx| row.get(idx).unwrap().clone())
+                        .collect();
+                    encode_pk_key(self.layout.id, &pk_values)
+                } else {
+                    encode_row_key(self.layout.id, row_id)
+                };
+                let value = self.layout.encode(&row)?;
+
+                let ctx = self.txn_context.as_mut().ok_or_else(|| {
+                    super::error::ExecutorError::Internal(
+                        "INSERT requires transaction context".to_string(),
+                    )
+                })?;
+
+                // Intra-batch duplicate check: if this PK key was already inserted
+                // in this same INSERT ... SELECT statement, it's a duplicate.
+                if !self.pk_column_indices.is_empty() && ctx.has_buffered_key(&key) {
+                    if self.ignore {
+                        continue;
+                    }
+                    return Err(super::error::ExecutorError::DuplicateKey(format!(
+                        "Duplicate entry for key 'PRIMARY' in table '{}'",
+                        self.table
+                    )));
+                }
+
+                ctx.add_change(
+                    RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next),
+                );
+                ctx.buffer_write(key, value);
+                self.rows_inserted += 1;
+            }
         }
 
         self.done = true;
 
-        Ok(Some(Row::new(vec![
+        out.push(Row::new(vec![
             Datum::Int(self.rows_inserted as i64),
             Datum::Int(self.last_insert_id as i64),
-        ])))
+        ]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

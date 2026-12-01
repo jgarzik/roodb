@@ -24,6 +24,7 @@
 pub mod cost;
 pub mod error;
 pub mod explain;
+pub mod key_span;
 pub mod logical;
 pub mod optimizer;
 pub mod physical;

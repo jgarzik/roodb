@@ -6,7 +6,8 @@
 use crate::catalog::TableName;
 use crate::catalog::{Catalog, ColumnDef, Constraint, DataType};
 use crate::executor::datum::Datum;
-use crate::planner::error::{PlannerError, PlannerResult};
+use crate::planner::error::PlannerResult;
+use crate::planner::key_span::{extract_access_path, BoundVal, KeyColumnSpec, KeySchema, RangeSet};
 use crate::planner::logical::expr::{AggregateFunc, OutputColumn};
 use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
 use crate::planner::logical::{Literal, LogicalPlan};
@@ -21,6 +22,8 @@ pub enum PhysicalPlan {
         columns: Vec<OutputColumn>,
         /// Optional filter to apply during scan
         filter: Option<ResolvedExpr>,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
 
     /// Point lookup by primary key (O(log n) instead of O(n) scan)
@@ -32,6 +35,24 @@ pub enum PhysicalPlan {
         /// The key column's type: the value is put in it before it is
         /// looked up.
         key_type: DataType,
+        /// Residual filter predicates not proven by the PK lookup itself
+        remaining_filter: Option<ResolvedExpr>,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
+    },
+
+    /// Batched multi-key primary key lookup (single-column or composite PKs)
+    MultiGet {
+        table: TableName,
+        columns: Vec<OutputColumn>,
+        /// Key tuples to look up (each inner vec has length `key_types.len()`)
+        keys: Vec<Vec<ResolvedExpr>>,
+        /// Declared column types for each PK part
+        key_types: Vec<DataType>,
+        /// Residual filter predicates not proven by the key lookups
+        remaining_filter: Option<ResolvedExpr>,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
 
     /// Range scan by primary key bounds (scans only matching PK range instead of full table)
@@ -50,7 +71,26 @@ pub enum PhysicalPlan {
         remaining_filter: Option<ResolvedExpr>,
         /// The key column's type: the bounds are put in it.
         key_type: DataType,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
+
+    /// Multi-range streaming scan over disjoint/composite key spans
+    MultiRange {
+        table: TableName,
+        columns: Vec<OutputColumn>,
+        /// Disjoint, coalesced key spans
+        range_set: RangeSet,
+        /// Key schema used to encode `range_set` into storage byte ranges
+        key_schema: KeySchema,
+        /// Residual filter predicates not proven by `range_set`
+        remaining_filter: Option<ResolvedExpr>,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
+    },
+
+    /// Proven-empty result set (0 rows, zero storage I/O)
+    Empty { columns: Vec<OutputColumn> },
 
     /// Filter rows based on a predicate
     Filter {
@@ -169,6 +209,10 @@ pub enum PhysicalPlan {
         key_value: Option<ResolvedExpr>,
         /// The key column's type, where `key_value` is set.
         key_type: Option<DataType>,
+        /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
+        multi_keys: Vec<Vec<ResolvedExpr>>,
+        /// PK column types where `multi_keys` is non-empty
+        multi_key_types: Vec<DataType>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         /// Primary key column indices (positions in the full table row)
@@ -183,6 +227,10 @@ pub enum PhysicalPlan {
         key_value: Option<ResolvedExpr>,
         /// The key column's type, where `key_value` is set.
         key_type: Option<DataType>,
+        /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
+        multi_keys: Vec<Vec<ResolvedExpr>>,
+        /// PK column types where `multi_keys` is non-empty
+        multi_key_types: Vec<DataType>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
     },
@@ -307,11 +355,12 @@ impl PhysicalPlan {
     /// Get the output columns of this plan node
     pub fn output_columns(&self) -> Vec<OutputColumn> {
         match self {
-            PhysicalPlan::TableScan { columns, .. } => columns.clone(),
-
-            PhysicalPlan::PointGet { columns, .. } => columns.clone(),
-
-            PhysicalPlan::RangeScan { columns, .. } => columns.clone(),
+            PhysicalPlan::TableScan { columns, .. }
+            | PhysicalPlan::PointGet { columns, .. }
+            | PhysicalPlan::MultiGet { columns, .. }
+            | PhysicalPlan::RangeScan { columns, .. }
+            | PhysicalPlan::MultiRange { columns, .. }
+            | PhysicalPlan::Empty { columns } => columns.clone(),
 
             PhysicalPlan::Filter { input, .. } => input.output_columns(),
 
@@ -479,301 +528,6 @@ impl PhysicalPlan {
                 | PhysicalPlan::Delete { .. }
         )
     }
-
-    /// Substitute `Literal::Placeholder(n)` with concrete values from `params`.
-    /// Used for prepared statement plan caching — clone the cached plan, then substitute.
-    pub fn substitute_params(&mut self, params: &[Datum]) -> PlannerResult<()> {
-        match self {
-            PhysicalPlan::TableScan { filter, .. } => {
-                if let Some(f) = filter {
-                    substitute_expr(f, params)?;
-                }
-            }
-            PhysicalPlan::PointGet { key_value, .. } => {
-                substitute_expr(key_value, params)?;
-            }
-            PhysicalPlan::RangeScan {
-                start_key,
-                end_key,
-                remaining_filter,
-                ..
-            } => {
-                if let Some(sk) = start_key {
-                    substitute_expr(sk, params)?;
-                }
-                if let Some(ek) = end_key {
-                    substitute_expr(ek, params)?;
-                }
-                if let Some(rf) = remaining_filter {
-                    substitute_expr(rf, params)?;
-                }
-            }
-            PhysicalPlan::Filter { input, predicate } => {
-                input.substitute_params(params)?;
-                substitute_expr(predicate, params)?;
-            }
-            PhysicalPlan::Project {
-                input, expressions, ..
-            } => {
-                input.substitute_params(params)?;
-                for (expr, _) in expressions {
-                    substitute_expr(expr, params)?;
-                }
-            }
-            PhysicalPlan::NestedLoopJoin {
-                left,
-                right,
-                condition,
-                ..
-            }
-            | PhysicalPlan::HashJoin {
-                left,
-                right,
-                condition,
-                ..
-            } => {
-                left.substitute_params(params)?;
-                right.substitute_params(params)?;
-                if let Some(c) = condition {
-                    substitute_expr(c, params)?;
-                }
-            }
-            PhysicalPlan::HashAggregate {
-                input, group_by, ..
-            } => {
-                input.substitute_params(params)?;
-                for expr in group_by {
-                    substitute_expr(expr, params)?;
-                }
-            }
-            PhysicalPlan::Sort {
-                input, order_by, ..
-            } => {
-                input.substitute_params(params)?;
-                for (expr, _) in order_by {
-                    substitute_expr(expr, params)?;
-                }
-            }
-            PhysicalPlan::Limit { input, .. } => {
-                input.substitute_params(params)?;
-            }
-            PhysicalPlan::HashDistinct { input } => {
-                input.substitute_params(params)?;
-            }
-            PhysicalPlan::Union { left, right, .. } => {
-                left.substitute_params(params)?;
-                right.substitute_params(params)?;
-            }
-            PhysicalPlan::Insert { values, .. } => {
-                for row in values {
-                    for expr in row {
-                        substitute_expr(expr, params)?;
-                    }
-                }
-            }
-            PhysicalPlan::InsertSelect { source, .. } => {
-                source.substitute_params(params)?;
-            }
-            PhysicalPlan::Update {
-                assignments,
-                filter,
-                key_value,
-                order_by,
-                ..
-            } => {
-                for (_, expr) in assignments {
-                    substitute_expr(expr, params)?;
-                }
-                if let Some(f) = filter {
-                    substitute_expr(f, params)?;
-                }
-                if let Some(kv) = key_value {
-                    substitute_expr(kv, params)?;
-                }
-                for (expr, _) in order_by {
-                    substitute_expr(expr, params)?;
-                }
-            }
-            PhysicalPlan::Delete {
-                filter,
-                key_value,
-                order_by,
-                ..
-            } => {
-                if let Some(f) = filter {
-                    substitute_expr(f, params)?;
-                }
-                if let Some(kv) = key_value {
-                    substitute_expr(kv, params)?;
-                }
-                for (expr, _) in order_by {
-                    substitute_expr(expr, params)?;
-                }
-            }
-            PhysicalPlan::Explain { inner } => {
-                inner.substitute_params(params)?;
-            }
-            PhysicalPlan::CreateTableAs { source, .. } => {
-                source.substitute_params(params)?;
-            }
-            PhysicalPlan::Materialize { input } => {
-                input.substitute_params(params)?;
-            }
-            PhysicalPlan::Window {
-                input,
-                window_funcs,
-            } => {
-                input.substitute_params(params)?;
-                for (_, _, args, partition_by, order_by, _) in window_funcs {
-                    for arg in args {
-                        substitute_expr(arg, params)?;
-                    }
-                    for expr in partition_by {
-                        substitute_expr(expr, params)?;
-                    }
-                    for (expr, _) in order_by {
-                        substitute_expr(expr, params)?;
-                    }
-                }
-            }
-            // DDL/Auth operations have no expression parameters
-            PhysicalPlan::SingleRow
-            | PhysicalPlan::CreateTable { .. }
-            | PhysicalPlan::CreateView { .. }
-            | PhysicalPlan::DropView { .. }
-            | PhysicalPlan::DropTable { .. }
-            | PhysicalPlan::DropMultipleTables { .. }
-            | PhysicalPlan::CreateIndex { .. }
-            | PhysicalPlan::DropIndex { .. }
-            | PhysicalPlan::CreateDatabase { .. }
-            | PhysicalPlan::DropDatabase { .. }
-            | PhysicalPlan::CreateUser { .. }
-            | PhysicalPlan::DropUser { .. }
-            | PhysicalPlan::AlterUser { .. }
-            | PhysicalPlan::SetPassword { .. }
-            | PhysicalPlan::Grant { .. }
-            | PhysicalPlan::Revoke { .. }
-            | PhysicalPlan::ShowGrants { .. }
-            | PhysicalPlan::AnalyzeTable { .. } => {}
-        }
-        Ok(())
-    }
-}
-
-/// Replace `Literal::Placeholder(n)` in a `ResolvedExpr` with concrete values.
-fn substitute_expr(expr: &mut ResolvedExpr, params: &[Datum]) -> PlannerResult<()> {
-    match expr {
-        ResolvedExpr::Literal(lit) => {
-            if let Literal::Placeholder(idx) = lit {
-                if *idx >= params.len() {
-                    return Err(PlannerError::InvalidPlan(format!(
-                        "placeholder index {} out of range for {} parameters",
-                        idx,
-                        params.len()
-                    )));
-                }
-                *lit = datum_to_literal(&params[*idx]);
-            }
-        }
-        ResolvedExpr::BinaryOp { left, right, .. } => {
-            substitute_expr(left, params)?;
-            substitute_expr(right, params)?;
-        }
-        ResolvedExpr::UnaryOp { expr: inner, .. } => {
-            substitute_expr(inner, params)?;
-        }
-        ResolvedExpr::Function { args, .. } => {
-            for arg in args {
-                substitute_expr(arg, params)?;
-            }
-        }
-        ResolvedExpr::IsNull { expr: inner, .. } => {
-            substitute_expr(inner, params)?;
-        }
-        ResolvedExpr::InList { expr, list, .. } => {
-            substitute_expr(expr, params)?;
-            for item in list {
-                substitute_expr(item, params)?;
-            }
-        }
-        ResolvedExpr::Between {
-            expr, low, high, ..
-        } => {
-            substitute_expr(expr, params)?;
-            substitute_expr(low, params)?;
-            substitute_expr(high, params)?;
-        }
-        ResolvedExpr::Column(_) => {}
-        ResolvedExpr::UserVariable { .. } => {}
-        ResolvedExpr::BooleanTest { expr: inner, .. } => {
-            substitute_expr(inner, params)?;
-        }
-        ResolvedExpr::Cast { expr: inner, .. } => {
-            substitute_expr(inner, params)?;
-        }
-        ResolvedExpr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            if let Some(op) = operand {
-                substitute_expr(op, params)?;
-            }
-            for cond in conditions {
-                substitute_expr(cond, params)?;
-            }
-            for result in results {
-                substitute_expr(result, params)?;
-            }
-            if let Some(e) = else_result {
-                substitute_expr(e, params)?;
-            }
-        }
-        // Subqueries are self-contained plans, no placeholder substitution needed
-        ResolvedExpr::ScalarSubquery { .. } => {}
-        ResolvedExpr::InSubquery { expr, .. } => {
-            substitute_expr(expr, params)?;
-        }
-        // EXISTS subqueries are self-contained, no placeholder substitution needed
-        ResolvedExpr::ExistsSubquery { .. } => {}
-        // Window functions: substitute in args, partition_by, order_by
-        ResolvedExpr::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            for arg in args {
-                substitute_expr(arg, params)?;
-            }
-            for expr in partition_by {
-                substitute_expr(expr, params)?;
-            }
-            for (expr, _) in order_by {
-                substitute_expr(expr, params)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Convert a Datum to a Literal for plan substitution.
-pub fn datum_to_literal(datum: &Datum) -> Literal {
-    match datum {
-        Datum::Null => Literal::Null,
-        Datum::Bool(b) => Literal::Boolean(*b),
-        Datum::Int(i) => Literal::Integer(*i),
-        Datum::UnsignedInt(u) => Literal::Integer(*u as i64),
-        Datum::Float(f) => Literal::Float(*f),
-        Datum::String(s) => Literal::String(s.clone()),
-        Datum::Bytes(b) | Datum::Geometry(b) => Literal::Blob(b.clone()),
-        Datum::Bit { value, .. } => Literal::Integer(*value as i64),
-        Datum::Timestamp(t) => Literal::Integer(*t),
-        Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
-        Datum::Json(v) => Literal::String(serde_json::to_string(v).unwrap_or_default()),
-    }
 }
 
 /// Extract equi-join key pairs from a join condition.
@@ -912,7 +666,225 @@ impl PhysicalPlanner {
 
     /// Convert a logical plan to a physical plan
     pub fn plan(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
-        Self::plan_node(logical, catalog)
+        Self::plan_node(logical, catalog, None)
+    }
+
+    /// Build a [`KeySchema`] for `table_name`'s primary key (single or composite).
+    fn pk_key_schema(table_name: &TableName, catalog: &Catalog) -> Option<KeySchema> {
+        let table_def = catalog.get_table(table_name)?;
+        let pk_cols = table_def.primary_key()?;
+        if pk_cols.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(pk_cols.len());
+        for col_name in pk_cols {
+            let idx = table_def.get_column_index(col_name)?;
+            let dt = table_def.columns[idx].data_type.clone();
+            parts.push(KeyColumnSpec::plain(idx, dt));
+        }
+        Some(KeySchema::new(parts, true))
+    }
+
+    /// Convert a coerced key [`Datum`] into an exact [`ResolvedExpr::Literal`].
+    fn datum_to_key_expr(d: &Datum) -> Option<ResolvedExpr> {
+        let lit = match d {
+            Datum::Null => Literal::Null,
+            Datum::Bool(b) => Literal::Boolean(*b),
+            Datum::Int(i) => Literal::Integer(*i),
+            Datum::UnsignedInt(u) => Literal::UnsignedInteger(*u),
+            Datum::Float(f) => Literal::Float(*f),
+            Datum::String(s) => Literal::String(s.clone()),
+            Datum::Bytes(b) => Literal::Blob(b.clone()),
+            Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
+            _ => return None,
+        };
+        Some(ResolvedExpr::Literal(lit))
+    }
+
+    fn combine_and(parts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
+        parts
+            .into_iter()
+            .reduce(|acc, expr| ResolvedExpr::BinaryOp {
+                left: Box::new(acc),
+                op: BinaryOp::And,
+                right: Box::new(expr),
+                result_type: DataType::Boolean,
+            })
+    }
+
+    /// Extract a single-column PK equality (including `?` placeholders) plus
+    /// any remaining conjuncts from a filter expression.
+    fn extract_point_get_with_residual(
+        table_name: &TableName,
+        filter: &ResolvedExpr,
+        catalog: &Catalog,
+    ) -> Option<(ResolvedExpr, Option<ResolvedExpr>)> {
+        let table_def = catalog.get_table(table_name)?;
+        let pk_cols = table_def.primary_key()?;
+        if pk_cols.len() != 1 {
+            return None;
+        }
+        let pk_col_index = table_def.get_column_index(&pk_cols[0])?;
+
+        let mut conjuncts = Vec::new();
+        Self::flatten_and(filter, &mut conjuncts);
+
+        let mut found: Option<ResolvedExpr> = None;
+        let mut residual = Vec::new();
+        for part in conjuncts {
+            if found.is_none() {
+                if let ResolvedExpr::BinaryOp {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                    ..
+                } = part
+                {
+                    if let ResolvedExpr::Column(col) = left.as_ref() {
+                        if !col.is_outer_ref
+                            && col.index == pk_col_index
+                            && matches!(right.as_ref(), ResolvedExpr::Literal(_))
+                        {
+                            found = Some(right.as_ref().clone());
+                            continue;
+                        }
+                    }
+                    if let ResolvedExpr::Column(col) = right.as_ref() {
+                        if !col.is_outer_ref
+                            && col.index == pk_col_index
+                            && matches!(left.as_ref(), ResolvedExpr::Literal(_))
+                        {
+                            found = Some(left.as_ref().clone());
+                            continue;
+                        }
+                    }
+                }
+            }
+            residual.push(part.clone());
+        }
+        found.map(|kv| (kv, Self::combine_and(residual)))
+    }
+
+    /// Extract a single-column PK `IN (?, ?, ...)` (with literals and/or `?`
+    /// placeholders) plus any remaining conjuncts.
+    fn extract_multi_get_params(
+        table_name: &TableName,
+        filter: &ResolvedExpr,
+        catalog: &Catalog,
+    ) -> Option<(Vec<Vec<ResolvedExpr>>, Option<ResolvedExpr>)> {
+        let table_def = catalog.get_table(table_name)?;
+        let pk_cols = table_def.primary_key()?;
+        if pk_cols.len() != 1 {
+            return None;
+        }
+        let pk_col_index = table_def.get_column_index(&pk_cols[0])?;
+
+        let mut conjuncts = Vec::new();
+        Self::flatten_and(filter, &mut conjuncts);
+
+        let mut found: Option<Vec<Vec<ResolvedExpr>>> = None;
+        let mut residual = Vec::new();
+        for part in conjuncts {
+            if found.is_none() {
+                if let ResolvedExpr::InList {
+                    expr,
+                    list,
+                    negated: false,
+                } = part
+                {
+                    if let ResolvedExpr::Column(col) = expr.as_ref() {
+                        if !col.is_outer_ref
+                            && col.index == pk_col_index
+                            && !list.is_empty()
+                            && list.iter().all(Self::is_safe_constant_bound)
+                        {
+                            found = Some(list.iter().map(|e| vec![e.clone()]).collect());
+                            continue;
+                        }
+                    }
+                }
+            }
+            residual.push(part.clone());
+        }
+        found.map(|keys| (keys, Self::combine_and(residual)))
+    }
+
+    /// Extract PK point or multi-get access path for `UPDATE` / `DELETE` (when
+    /// no `ORDER BY` or `LIMIT` is present), returning `(key_value, key_type,
+    /// multi_keys, multi_key_types, residual_filter)`.
+    #[allow(clippy::type_complexity)]
+    fn extract_dml_access(
+        table: &TableName,
+        filter: Option<ResolvedExpr>,
+        catalog: &Catalog,
+    ) -> (
+        Option<ResolvedExpr>,
+        Option<DataType>,
+        Vec<Vec<ResolvedExpr>>,
+        Vec<DataType>,
+        Option<ResolvedExpr>,
+    ) {
+        let Some(f) = filter else {
+            return (None, None, Vec::new(), Vec::new(), None);
+        };
+        if let Some(pk_schema) = Self::pk_key_schema(table, catalog) {
+            let ext = extract_access_path(&f, &pk_schema);
+            if ext.narrowed {
+                if ext.range_set.is_empty() {
+                    return (
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        Some(ResolvedExpr::Literal(Literal::Boolean(false))),
+                    );
+                }
+                if let Some(points) = ext.range_set.all_full_points(&pk_schema) {
+                    if points.len() == 1 && pk_schema.len() == 1 {
+                        if let Some(kv) = Self::datum_to_key_expr(&points[0][0]) {
+                            return (
+                                Some(kv),
+                                Some(pk_schema.parts[0].data_type.clone()),
+                                Vec::new(),
+                                Vec::new(),
+                                Self::combine_and(ext.residual),
+                            );
+                        }
+                    } else {
+                        let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                            .iter()
+                            .map(|tuple| {
+                                tuple
+                                    .iter()
+                                    .map(Self::datum_to_key_expr)
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .collect();
+                        if let Some(keys) = maybe_keys {
+                            let key_types = pk_schema
+                                .parts
+                                .iter()
+                                .map(|p| p.data_type.clone())
+                                .collect();
+                            return (None, None, keys, key_types, Self::combine_and(ext.residual));
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some((kv, rem)), Some(kt)) = (
+            Self::extract_point_get_with_residual(table, &f, catalog),
+            Self::single_key_type(table, catalog),
+        ) {
+            return (Some(kv), Some(kt), Vec::new(), Vec::new(), rem);
+        }
+        if let (Some((keys, rem)), Some(kt)) = (
+            Self::extract_multi_get_params(table, &f, catalog),
+            Self::single_key_type(table, catalog),
+        ) {
+            return (None, None, keys, vec![kt], rem);
+        }
+        (None, None, Vec::new(), Vec::new(), Some(f))
     }
 
     /// The type of the table's primary key column, if the key is a single
@@ -954,19 +926,213 @@ impl PhysicalPlanner {
         {
             // Check Column = Literal
             if let ResolvedExpr::Column(col) = left.as_ref() {
-                if col.index == pk_col_index && matches!(right.as_ref(), ResolvedExpr::Literal(_)) {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && matches!(right.as_ref(), ResolvedExpr::Literal(_))
+                {
                     return Some(right.as_ref().clone());
                 }
             }
             // Check Literal = Column
             if let ResolvedExpr::Column(col) = right.as_ref() {
-                if col.index == pk_col_index && matches!(left.as_ref(), ResolvedExpr::Literal(_)) {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && matches!(left.as_ref(), ResolvedExpr::Literal(_))
+                {
                     return Some(left.as_ref().clone());
                 }
             }
         }
 
         None
+    }
+
+    /// Returns `true` if `expr` can safely be evaluated once in `RangeScan::open`
+    /// against `Row::empty()` (no column references, user variables, assignments,
+    /// subqueries, window functions, or volatile/nondeterministic functions).
+    /// `Literal::Placeholder` is allowed so prepared statements still use range scans.
+    fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                ResolvedExpr::Literal(_) => {}
+                ResolvedExpr::Column(_)
+                | ResolvedExpr::UserVariable { .. }
+                | ResolvedExpr::ScalarSubquery { .. }
+                | ResolvedExpr::InSubquery { .. }
+                | ResolvedExpr::ExistsSubquery { .. }
+                | ResolvedExpr::WindowFunction { .. } => return false,
+                ResolvedExpr::UnaryOp { expr, .. }
+                | ResolvedExpr::Cast { expr, .. }
+                | ResolvedExpr::IsNull { expr, .. }
+                | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
+                ResolvedExpr::BinaryOp {
+                    left, op, right, ..
+                } => {
+                    if matches!(op, BinaryOp::Assign) {
+                        return false;
+                    }
+                    stack.push(left);
+                    stack.push(right);
+                }
+                ResolvedExpr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                ResolvedExpr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    for item in list {
+                        stack.push(item);
+                    }
+                }
+                ResolvedExpr::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for c in conditions {
+                        stack.push(c);
+                    }
+                    for r in results {
+                        stack.push(r);
+                    }
+                    if let Some(e) = else_result {
+                        stack.push(e);
+                    }
+                }
+                ResolvedExpr::Function { name, args, .. } => {
+                    if Self::is_volatile_function(name) {
+                        return false;
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn is_volatile_function(name: &str) -> bool {
+        matches!(
+            name.to_ascii_uppercase().as_str(),
+            "RAND"
+                | "UUID"
+                | "UUID_SHORT"
+                | "RANDOM_BYTES"
+                | "NOW"
+                | "CURRENT_TIMESTAMP"
+                | "SYSDATE"
+                | "LOCALTIME"
+                | "LOCALTIMESTAMP"
+                | "CURDATE"
+                | "CURRENT_DATE"
+                | "CURTIME"
+                | "CURRENT_TIME"
+                | "UTC_DATE"
+                | "UTC_TIME"
+                | "UTC_TIMESTAMP"
+                | "UNIX_TIMESTAMP"
+                | "CONNECTION_ID"
+                | "LAST_INSERT_ID"
+                | "FOUND_ROWS"
+                | "ROW_COUNT"
+                | "GET_LOCK"
+                | "RELEASE_LOCK"
+                | "IS_FREE_LOCK"
+                | "IS_USED_LOCK"
+                | "SLEEP"
+                | "BENCHMARK"
+        )
+    }
+
+    /// Evaluate a literal-only bound expression (without placeholders) to a `Datum`.
+    fn eval_static_bound(expr: &ResolvedExpr) -> Option<crate::executor::datum::Datum> {
+        use crate::executor::datum::Datum;
+        match expr {
+            ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
+            ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
+            ResolvedExpr::UnaryOp {
+                op: super::logical::UnaryOp::Neg,
+                expr,
+                ..
+            } => Self::eval_static_bound(expr)?.negate(),
+            ResolvedExpr::UnaryOp {
+                op: super::logical::UnaryOp::Plus,
+                expr,
+                ..
+            } => Self::eval_static_bound(expr),
+            _ => None,
+        }
+    }
+
+    /// Compare two same-side bounds (both lower or both upper) in `pk_type`.
+    /// Returns `Some(true)` if `candidate` is strictly tighter than or equal to
+    /// `current` (so `candidate` replaces `current`), `Some(false)` if `current`
+    /// is strictly tighter (so `candidate` is redundant), or `None` if they
+    /// cannot be statically compared (e.g. placeholders) and both must be kept.
+    fn is_bound_tighter(
+        current: (&ResolvedExpr, bool),
+        candidate: (&ResolvedExpr, bool),
+        pk_type: &DataType,
+        lower: bool,
+    ) -> Option<bool> {
+        use crate::executor::key::{for_bound, Bound};
+        let cur_val = Self::eval_static_bound(current.0)?;
+        let cand_val = Self::eval_static_bound(candidate.0)?;
+        let cur_b = for_bound(cur_val, current.1, Some(pk_type), lower);
+        let cand_b = for_bound(cand_val, candidate.1, Some(pk_type), lower);
+        match (cur_b, cand_b) {
+            (_, Bound::Nothing) => Some(true),
+            (Bound::Nothing, _) => Some(false),
+            (Bound::Open, _) => Some(true),
+            (_, Bound::Open) => Some(false),
+            (
+                Bound::At {
+                    value: cv,
+                    inclusive: ci,
+                },
+                Bound::At {
+                    value: nv,
+                    inclusive: ni,
+                },
+            ) => {
+                let ord = nv.cmp(&cv);
+                let tighter = if lower {
+                    ord.is_gt() || (ord.is_eq() && (!ni || ci))
+                } else {
+                    ord.is_lt() || (ord.is_eq() && (!ni || ci))
+                };
+                Some(tighter)
+            }
+        }
+    }
+
+    /// Flatten nested `AND` expressions iteratively, left-to-right.
+    fn flatten_and<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            if let ResolvedExpr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } = node
+            {
+                stack.push(right);
+                stack.push(left);
+            } else {
+                out.push(node);
+            }
+        }
     }
 
     /// Check if a filter expression is a range scan on the primary key.
@@ -983,173 +1149,177 @@ impl PhysicalPlanner {
         }
         let pk_col_name = &pk_cols[0];
         let pk_col_index = table_def.get_column_index(pk_col_name)?;
+        let pk_type = table_def.columns[pk_col_index].data_type.clone();
 
-        // Match BETWEEN: Column(pk) BETWEEN low AND high
-        if let ResolvedExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } = filter
-        {
-            if *negated {
-                return None;
-            }
-            if let ResolvedExpr::Column(col) = expr.as_ref() {
-                if col.index == pk_col_index {
-                    return Some(RangeBounds {
-                        start_key: Some(low.as_ref().clone()),
-                        end_key: Some(high.as_ref().clone()),
-                        inclusive_start: true,
-                        inclusive_end: true,
-                        remaining_filter: None,
-                    });
-                }
-            }
-        }
+        let mut conjuncts = Vec::new();
+        Self::flatten_and(filter, &mut conjuncts);
 
-        // Match AND of two comparisons on PK
-        if let ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } = filter
-        {
-            let mut start_key = None;
-            let mut end_key = None;
-            let mut inclusive_start = false;
-            let mut inclusive_end = false;
-            let mut remaining_parts = Vec::new();
+        let mut start: Option<(ResolvedExpr, bool)> = None;
+        let mut end: Option<(ResolvedExpr, bool)> = None;
+        let mut remaining_parts = Vec::new();
 
-            for part in [left.as_ref(), right.as_ref()] {
-                if let Some(bound_type) = Self::extract_pk_bound(part, pk_col_index) {
-                    match bound_type {
-                        BoundType::GtEq(v) => {
-                            start_key = Some(v);
-                            inclusive_start = true;
+        let merge_bound = |slot: &mut Option<(ResolvedExpr, bool)>,
+                           cand_expr: ResolvedExpr,
+                           cand_inc: bool,
+                           lower: bool,
+                           original_part: &ResolvedExpr,
+                           remaining: &mut Vec<ResolvedExpr>| {
+            match slot {
+                None => *slot = Some((cand_expr, cand_inc)),
+                Some((cur_expr, cur_inc)) => {
+                    match Self::is_bound_tighter(
+                        (cur_expr, *cur_inc),
+                        (&cand_expr, cand_inc),
+                        &pk_type,
+                        lower,
+                    ) {
+                        Some(true) => {
+                            *cur_expr = cand_expr;
+                            *cur_inc = cand_inc;
                         }
-                        BoundType::Gt(v) => {
-                            start_key = Some(v);
-                            inclusive_start = false;
+                        Some(false) => {
+                            // Existing bound already implies candidate.
                         }
-                        BoundType::LtEq(v) => {
-                            end_key = Some(v);
-                            inclusive_end = true;
-                        }
-                        BoundType::Lt(v) => {
-                            end_key = Some(v);
-                            inclusive_end = false;
+                        None => {
+                            // Cannot statically compare (e.g. placeholders): keep
+                            // existing scan bound and retain candidate as residual.
+                            remaining.push(original_part.clone());
                         }
                     }
-                } else {
-                    remaining_parts.push(part.clone());
+                }
+            }
+        };
+
+        for part in conjuncts {
+            if let ResolvedExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } = part
+            {
+                if let ResolvedExpr::Column(col) = expr.as_ref() {
+                    if !col.is_outer_ref
+                        && col.index == pk_col_index
+                        && Self::is_safe_constant_bound(low)
+                        && Self::is_safe_constant_bound(high)
+                    {
+                        let low_pred = ResolvedExpr::BinaryOp {
+                            left: expr.clone(),
+                            op: BinaryOp::GtEq,
+                            right: low.clone(),
+                            result_type: DataType::Boolean,
+                        };
+                        let high_pred = ResolvedExpr::BinaryOp {
+                            left: expr.clone(),
+                            op: BinaryOp::LtEq,
+                            right: high.clone(),
+                            result_type: DataType::Boolean,
+                        };
+                        merge_bound(
+                            &mut start,
+                            low.as_ref().clone(),
+                            true,
+                            true,
+                            &low_pred,
+                            &mut remaining_parts,
+                        );
+                        merge_bound(
+                            &mut end,
+                            high.as_ref().clone(),
+                            true,
+                            false,
+                            &high_pred,
+                            &mut remaining_parts,
+                        );
+                        continue;
+                    }
                 }
             }
 
-            if start_key.is_some() || end_key.is_some() {
-                let remaining_filter = if remaining_parts.is_empty() {
-                    None
-                } else if remaining_parts.len() == 1 {
-                    Some(remaining_parts.remove(0))
-                } else {
-                    Some(ResolvedExpr::BinaryOp {
-                        left: Box::new(remaining_parts.remove(0)),
-                        op: BinaryOp::And,
-                        right: Box::new(remaining_parts.remove(0)),
-                        result_type: DataType::Boolean,
-                    })
-                };
-                return Some(RangeBounds {
-                    start_key,
-                    end_key,
-                    inclusive_start,
-                    inclusive_end,
-                    remaining_filter,
-                });
+            if let Some(bound_type) = Self::extract_pk_bound(part, pk_col_index) {
+                match bound_type {
+                    BoundType::GtEq(v) => {
+                        merge_bound(&mut start, v, true, true, part, &mut remaining_parts)
+                    }
+                    BoundType::Gt(v) => {
+                        merge_bound(&mut start, v, false, true, part, &mut remaining_parts)
+                    }
+                    BoundType::LtEq(v) => {
+                        merge_bound(&mut end, v, true, false, part, &mut remaining_parts)
+                    }
+                    BoundType::Lt(v) => {
+                        merge_bound(&mut end, v, false, false, part, &mut remaining_parts)
+                    }
+                }
+            } else {
+                remaining_parts.push(part.clone());
             }
         }
 
-        // Match single comparison on PK (half-bounded range)
-        if let Some(bound_type) = Self::extract_pk_bound(filter, pk_col_index) {
-            let rb = match bound_type {
-                BoundType::GtEq(v) => RangeBounds {
-                    start_key: Some(v),
-                    end_key: None,
-                    inclusive_start: true,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-                BoundType::Gt(v) => RangeBounds {
-                    start_key: Some(v),
-                    end_key: None,
-                    inclusive_start: false,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-                BoundType::LtEq(v) => RangeBounds {
-                    start_key: None,
-                    end_key: Some(v),
-                    inclusive_start: false,
-                    inclusive_end: true,
-                    remaining_filter: None,
-                },
-                BoundType::Lt(v) => RangeBounds {
-                    start_key: None,
-                    end_key: Some(v),
-                    inclusive_start: false,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-            };
-            return Some(rb);
+        if start.is_none() && end.is_none() {
+            return None;
         }
 
-        None
+        let (start_key, inclusive_start) = match start {
+            Some((k, inc)) => (Some(k), inc),
+            None => (None, false),
+        };
+        let (end_key, inclusive_end) = match end {
+            Some((k, inc)) => (Some(k), inc),
+            None => (None, false),
+        };
+        let remaining_filter =
+            remaining_parts
+                .into_iter()
+                .reduce(|acc, expr| ResolvedExpr::BinaryOp {
+                    left: Box::new(acc),
+                    op: BinaryOp::And,
+                    right: Box::new(expr),
+                    result_type: DataType::Boolean,
+                });
+
+        Some(RangeBounds {
+            start_key,
+            end_key,
+            inclusive_start,
+            inclusive_end,
+            remaining_filter,
+        })
     }
 
-    /// Extract a PK bound from a comparison expression
+    /// Extract a constant PK bound from a comparison expression.
     fn extract_pk_bound(expr: &ResolvedExpr, pk_col_index: usize) -> Option<BoundType> {
         if let ResolvedExpr::BinaryOp {
             left, op, right, ..
         } = expr
         {
-            // Column op Literal
+            // Column op Constant
             if let ResolvedExpr::Column(col) = left.as_ref() {
-                if col.index == pk_col_index {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && Self::is_safe_constant_bound(right)
+                {
                     match op {
-                        BinaryOp::GtEq => {
-                            return Some(BoundType::GtEq(right.as_ref().clone()));
-                        }
-                        BinaryOp::Gt => {
-                            return Some(BoundType::Gt(right.as_ref().clone()));
-                        }
-                        BinaryOp::LtEq => {
-                            return Some(BoundType::LtEq(right.as_ref().clone()));
-                        }
-                        BinaryOp::Lt => {
-                            return Some(BoundType::Lt(right.as_ref().clone()));
-                        }
+                        BinaryOp::GtEq => return Some(BoundType::GtEq(right.as_ref().clone())),
+                        BinaryOp::Gt => return Some(BoundType::Gt(right.as_ref().clone())),
+                        BinaryOp::LtEq => return Some(BoundType::LtEq(right.as_ref().clone())),
+                        BinaryOp::Lt => return Some(BoundType::Lt(right.as_ref().clone())),
                         _ => {}
                     }
                 }
             }
-            // Literal op Column (reversed)
+            // Constant op Column (reversed)
             if let ResolvedExpr::Column(col) = right.as_ref() {
-                if col.index == pk_col_index {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && Self::is_safe_constant_bound(left)
+                {
                     match op {
-                        BinaryOp::GtEq => {
-                            return Some(BoundType::LtEq(left.as_ref().clone()));
-                        }
-                        BinaryOp::Gt => {
-                            return Some(BoundType::Lt(left.as_ref().clone()));
-                        }
-                        BinaryOp::LtEq => {
-                            return Some(BoundType::GtEq(left.as_ref().clone()));
-                        }
-                        BinaryOp::Lt => {
-                            return Some(BoundType::Gt(left.as_ref().clone()));
-                        }
+                        BinaryOp::GtEq => return Some(BoundType::LtEq(left.as_ref().clone())),
+                        BinaryOp::Gt => return Some(BoundType::Lt(left.as_ref().clone())),
+                        BinaryOp::LtEq => return Some(BoundType::GtEq(left.as_ref().clone())),
+                        BinaryOp::Lt => return Some(BoundType::Gt(left.as_ref().clone())),
                         _ => {}
                     }
                 }
@@ -1158,34 +1328,167 @@ impl PhysicalPlanner {
         None
     }
 
-    /// Plan a single logical node
-    fn plan_node(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
+    /// Plan a single logical node, propagating the set of output column
+    /// indices required by ancestor operators (`None` = all columns required).
+    fn plan_node(
+        logical: LogicalPlan,
+        catalog: &Catalog,
+        needed: Option<std::collections::BTreeSet<usize>>,
+    ) -> PlannerResult<PhysicalPlan> {
+        use crate::executor::exec_expr::collect_resolved_expr_columns;
+        use std::collections::BTreeSet;
+
         match logical {
             LogicalPlan::Scan {
                 table,
                 columns,
                 filter,
             } => {
-                // Try to convert to PointGet if filter is PK equality lookup
+                let required_cols = needed.and_then(|set| {
+                    let cols: Vec<usize> =
+                        set.into_iter().filter(|&idx| idx < columns.len()).collect();
+                    if cols.len() < columns.len() {
+                        Some(cols)
+                    } else {
+                        None
+                    }
+                });
+
                 if let Some(ref f) = filter {
+                    // Proven contradiction (even without a PK) -> zero-I/O Empty plan.
+                    if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
+                        return Ok(PhysicalPlan::Empty { columns });
+                    }
+
+                    // 1. Generalized KeySpan extraction (handles 1-col & composite PKs,
+                    //    constants, IN lists, folded OR chains, disjoint/overlapping ranges,
+                    //    discrete integer coalescing, and proof-based residual elimination).
+                    if let Some(pk_schema) = Self::pk_key_schema(&table, catalog) {
+                        let ext = extract_access_path(f, &pk_schema);
+                        if ext.narrowed {
+                            if ext.range_set.is_empty() {
+                                return Ok(PhysicalPlan::Empty { columns });
+                            }
+                            let remaining_filter = Self::combine_and(ext.residual);
+
+                            if let Some(points) = ext.range_set.all_full_points(&pk_schema) {
+                                if points.len() == 1 && pk_schema.len() == 1 {
+                                    if let Some(kv) = Self::datum_to_key_expr(&points[0][0]) {
+                                        return Ok(PhysicalPlan::PointGet {
+                                            table,
+                                            columns,
+                                            key_value: kv,
+                                            key_type: pk_schema.parts[0].data_type.clone(),
+                                            remaining_filter,
+                                            required_cols,
+                                        });
+                                    }
+                                }
+                                let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                                    .iter()
+                                    .map(|tuple| {
+                                        tuple
+                                            .iter()
+                                            .map(Self::datum_to_key_expr)
+                                            .collect::<Option<Vec<_>>>()
+                                    })
+                                    .collect();
+                                if let Some(keys) = maybe_keys {
+                                    let key_types = pk_schema
+                                        .parts
+                                        .iter()
+                                        .map(|p| p.data_type.clone())
+                                        .collect();
+                                    return Ok(PhysicalPlan::MultiGet {
+                                        table,
+                                        columns,
+                                        keys,
+                                        key_types,
+                                        remaining_filter,
+                                        required_cols,
+                                    });
+                                }
+                            }
+
+                            // Single contiguous range on a single-column PK -> RangeScan.
+                            if ext.range_set.spans.len() == 1 && pk_schema.len() == 1 {
+                                if let Some(ref tail) = ext.range_set.spans[0].tail {
+                                    let (start_key, inclusive_start) = match &tail.low {
+                                        BoundVal::Unbounded => (None, false),
+                                        BoundVal::Included(d) => (Self::datum_to_key_expr(d), true),
+                                        BoundVal::Excluded(d) => {
+                                            (Self::datum_to_key_expr(d), false)
+                                        }
+                                    };
+                                    let (end_key, inclusive_end) = match &tail.high {
+                                        BoundVal::Unbounded => (None, false),
+                                        BoundVal::Included(d) => (Self::datum_to_key_expr(d), true),
+                                        BoundVal::Excluded(d) => {
+                                            (Self::datum_to_key_expr(d), false)
+                                        }
+                                    };
+                                    if start_key.is_some() || end_key.is_some() {
+                                        return Ok(PhysicalPlan::RangeScan {
+                                            key_type: pk_schema.parts[0].data_type.clone(),
+                                            table,
+                                            columns,
+                                            start_key,
+                                            end_key,
+                                            inclusive_start,
+                                            inclusive_end,
+                                            remaining_filter,
+                                            required_cols,
+                                        });
+                                    }
+                                }
+                            }
+
+                            // Multiple disjoint ranges or composite key range -> MultiRange.
+                            return Ok(PhysicalPlan::MultiRange {
+                                table,
+                                columns,
+                                range_set: ext.range_set,
+                                key_schema: pk_schema,
+                                remaining_filter,
+                                required_cols,
+                            });
+                        }
+                    }
+
+                    // 2. Placeholder-aware fallback (e.g. prepared `id = ?`, `id IN (?, ?)`,
+                    //    `id BETWEEN ? AND ?`).
                     let key_type = Self::single_key_type(&table, catalog);
-                    if let (Some(key_value), Some(key_type)) = (
-                        Self::extract_point_get(&table, f, catalog),
+                    if let (Some((key_value, remaining_filter)), Some(kt)) = (
+                        Self::extract_point_get_with_residual(&table, f, catalog),
                         key_type.clone(),
                     ) {
                         return Ok(PhysicalPlan::PointGet {
                             table,
                             columns,
                             key_value,
-                            key_type,
+                            key_type: kt,
+                            remaining_filter,
+                            required_cols,
                         });
                     }
-                    // Try to convert to RangeScan if filter is PK range
-                    if let (Some(rb), Some(key_type)) =
+                    if let (Some((keys, remaining_filter)), Some(kt)) = (
+                        Self::extract_multi_get_params(&table, f, catalog),
+                        key_type.clone(),
+                    ) {
+                        return Ok(PhysicalPlan::MultiGet {
+                            table,
+                            columns,
+                            keys,
+                            key_types: vec![kt],
+                            remaining_filter,
+                            required_cols,
+                        });
+                    }
+                    if let (Some(rb), Some(kt)) =
                         (Self::extract_range_scan(&table, f, catalog), key_type)
                     {
                         return Ok(PhysicalPlan::RangeScan {
-                            key_type,
+                            key_type: kt,
                             table,
                             columns,
                             start_key: rb.start_key,
@@ -1193,6 +1496,7 @@ impl PhysicalPlanner {
                             inclusive_start: rb.inclusive_start,
                             inclusive_end: rb.inclusive_end,
                             remaining_filter: rb.remaining_filter,
+                            required_cols,
                         });
                     }
                 }
@@ -1200,18 +1504,31 @@ impl PhysicalPlanner {
                     table,
                     columns,
                     filter,
+                    required_cols,
                 })
             }
 
-            LogicalPlan::Filter { input, predicate } => Ok(PhysicalPlan::Filter {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                predicate,
-            }),
+            LogicalPlan::Filter { input, predicate } => {
+                let child_needed = needed.map(|mut set| {
+                    collect_resolved_expr_columns(&predicate, &mut set);
+                    set
+                });
+                Ok(PhysicalPlan::Filter {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    predicate,
+                })
+            }
 
-            LogicalPlan::Project { input, expressions } => Ok(PhysicalPlan::Project {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                expressions,
-            }),
+            LogicalPlan::Project { input, expressions } => {
+                let mut child_needed = BTreeSet::new();
+                for (expr, _) in &expressions {
+                    collect_resolved_expr_columns(expr, &mut child_needed);
+                }
+                Ok(PhysicalPlan::Project {
+                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    expressions,
+                })
+            }
 
             LogicalPlan::Join {
                 left,
@@ -1219,9 +1536,36 @@ impl PhysicalPlanner {
                 join_type,
                 condition,
             } => {
-                let left_plan = Box::new(Self::plan_node(*left, catalog)?);
-                let right_plan = Box::new(Self::plan_node(*right, catalog)?);
-                let left_width = left_plan.output_columns().len();
+                let left_width = left.output_columns().len();
+                let (left_needed, right_needed) = match needed {
+                    Some(set) => {
+                        let mut ln = BTreeSet::new();
+                        let mut rn = BTreeSet::new();
+                        for idx in set {
+                            if idx < left_width {
+                                ln.insert(idx);
+                            } else {
+                                rn.insert(idx - left_width);
+                            }
+                        }
+                        if let Some(ref cond) = condition {
+                            let mut cond_cols = BTreeSet::new();
+                            collect_resolved_expr_columns(cond, &mut cond_cols);
+                            for idx in cond_cols {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                } else {
+                                    rn.insert(idx - left_width);
+                                }
+                            }
+                        }
+                        (Some(ln), Some(rn))
+                    }
+                    None => (None, None),
+                };
+
+                let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed)?);
+                let right_plan = Box::new(Self::plan_node(*right, catalog, right_needed)?);
 
                 // Try to extract equi-join keys for hash join
                 if join_type != JoinType::Cross {
@@ -1255,43 +1599,84 @@ impl PhysicalPlanner {
                 input,
                 group_by,
                 aggregates,
-            } => Ok(PhysicalPlan::HashAggregate {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                group_by,
-                aggregates,
-            }),
+            } => {
+                let mut child_needed = BTreeSet::new();
+                for g in &group_by {
+                    collect_resolved_expr_columns(g, &mut child_needed);
+                }
+                for (agg, _) in &aggregates {
+                    for arg in &agg.args {
+                        collect_resolved_expr_columns(arg, &mut child_needed);
+                    }
+                }
+                Ok(PhysicalPlan::HashAggregate {
+                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    group_by,
+                    aggregates,
+                })
+            }
 
-            LogicalPlan::Sort { input, order_by } => Ok(PhysicalPlan::Sort {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                order_by,
-            }),
+            LogicalPlan::Sort { input, order_by } => {
+                let child_needed = needed.map(|mut set| {
+                    for (expr, _) in &order_by {
+                        collect_resolved_expr_columns(expr, &mut set);
+                    }
+                    set
+                });
+                Ok(PhysicalPlan::Sort {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    order_by,
+                })
+            }
 
             LogicalPlan::Limit {
                 input,
                 limit,
                 offset,
             } => Ok(PhysicalPlan::Limit {
-                input: Box::new(Self::plan_node(*input, catalog)?),
+                input: Box::new(Self::plan_node(*input, catalog, needed)?),
                 limit,
                 offset,
             }),
 
             LogicalPlan::Distinct { input } => Ok(PhysicalPlan::HashDistinct {
-                input: Box::new(Self::plan_node(*input, catalog)?),
+                input: Box::new(Self::plan_node(*input, catalog, None)?),
             }),
 
             LogicalPlan::Window {
                 input,
                 window_funcs,
-            } => Ok(PhysicalPlan::Window {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                window_funcs,
-            }),
-            LogicalPlan::Union { left, right, all } => Ok(PhysicalPlan::Union {
-                left: Box::new(Self::plan_node(*left, catalog)?),
-                right: Box::new(Self::plan_node(*right, catalog)?),
-                all,
-            }),
+            } => {
+                let input_width = input.output_columns().len();
+                let child_needed = needed.map(|set| {
+                    let mut cn: BTreeSet<usize> =
+                        set.into_iter().filter(|&i| i < input_width).collect();
+                    for (_, _, args, partition_by, order_by, _) in &window_funcs {
+                        for a in args {
+                            collect_resolved_expr_columns(a, &mut cn);
+                        }
+                        for p in partition_by {
+                            collect_resolved_expr_columns(p, &mut cn);
+                        }
+                        for (o, _) in order_by {
+                            collect_resolved_expr_columns(o, &mut cn);
+                        }
+                    }
+                    cn
+                });
+                Ok(PhysicalPlan::Window {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    window_funcs,
+                })
+            }
+            LogicalPlan::Union { left, right, all } => {
+                let branch_needed = if all { needed } else { None };
+                Ok(PhysicalPlan::Union {
+                    left: Box::new(Self::plan_node(*left, catalog, branch_needed.clone())?),
+                    right: Box::new(Self::plan_node(*right, catalog, branch_needed)?),
+                    all,
+                })
+            }
 
             LogicalPlan::SingleRow => Ok(PhysicalPlan::SingleRow),
 
@@ -1323,7 +1708,7 @@ impl PhysicalPlanner {
                 column_map,
                 ignore,
             } => {
-                let source_plan = Self::plan_node(*source, catalog)?;
+                let source_plan = Self::plan_node(*source, catalog, None)?;
                 let (auto_increment_indices, pk_column_indices) =
                     Self::lookup_insert_metadata(&table, &columns, catalog);
                 Ok(PhysicalPlan::InsertSelect {
@@ -1344,15 +1729,14 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
             } => {
-                // Suppress PointGet when ORDER BY or LIMIT is present:
+                // Suppress PointGet/MultiGet when ORDER BY or LIMIT is present:
                 // ORDER BY requires full-scan sorting; LIMIT 0 must update 0 rows.
-                let key_value = if order_by.is_empty() && limit.is_none() {
-                    filter
-                        .as_ref()
-                        .and_then(|f| Self::extract_point_get(&table, f, catalog))
-                } else {
-                    None
-                };
+                let (key_value, key_type, multi_keys, multi_key_types, effective_filter) =
+                    if order_by.is_empty() && limit.is_none() {
+                        Self::extract_dml_access(&table, filter, catalog)
+                    } else {
+                        (None, None, Vec::new(), Vec::new(), filter)
+                    };
                 // Look up PK column indices so the executor can detect PK changes
                 let pk_column_indices = if let Some(table_def) = catalog.get_table(&table) {
                     if let Some(pk_cols) = table_def.primary_key() {
@@ -1371,15 +1755,14 @@ impl PhysicalPlanner {
                 } else {
                     vec![]
                 };
-                let key_type = key_value
-                    .as_ref()
-                    .and_then(|_| Self::single_key_type(&table, catalog));
                 Ok(PhysicalPlan::Update {
                     table,
                     assignments,
-                    filter,
+                    filter: effective_filter,
                     key_value,
                     key_type,
+                    multi_keys,
+                    multi_key_types,
                     order_by,
                     limit,
                     pk_column_indices,
@@ -1392,21 +1775,19 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
             } => {
-                let key_value = if order_by.is_empty() && limit.is_none() {
-                    filter
-                        .as_ref()
-                        .and_then(|f| Self::extract_point_get(&table, f, catalog))
-                } else {
-                    None
-                };
-                let key_type = key_value
-                    .as_ref()
-                    .and_then(|_| Self::single_key_type(&table, catalog));
+                let (key_value, key_type, multi_keys, multi_key_types, effective_filter) =
+                    if order_by.is_empty() && limit.is_none() {
+                        Self::extract_dml_access(&table, filter, catalog)
+                    } else {
+                        (None, None, Vec::new(), Vec::new(), filter)
+                    };
                 Ok(PhysicalPlan::Delete {
                     table,
-                    filter,
+                    filter: effective_filter,
                     key_value,
                     key_type,
+                    multi_keys,
+                    multi_key_types,
                     order_by,
                     limit,
                 })
@@ -1432,7 +1813,7 @@ impl PhysicalPlanner {
                 if_not_exists,
                 source,
             } => {
-                let source_plan = Self::plan_node(*source, catalog)?;
+                let source_plan = Self::plan_node(*source, catalog, None)?;
                 Ok(PhysicalPlan::CreateTableAs {
                     name,
                     columns,
@@ -1443,7 +1824,7 @@ impl PhysicalPlanner {
             }
 
             LogicalPlan::DerivedTable { input, .. } => {
-                let inner = Self::plan_node(*input, catalog)?;
+                let inner = Self::plan_node(*input, catalog, needed)?;
                 Ok(PhysicalPlan::Materialize {
                     input: Box::new(inner),
                 })
@@ -1566,7 +1947,7 @@ impl PhysicalPlanner {
             LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
 
             LogicalPlan::Explain { inner } => {
-                let inner_plan = Self::plan_node(*inner, catalog)?;
+                let inner_plan = Self::plan_node(*inner, catalog, None)?;
                 Ok(PhysicalPlan::Explain {
                     inner: Box::new(inner_plan),
                 })
@@ -1651,21 +2032,29 @@ mod tests {
         let catalog = test_catalog();
         let physical = plan_sql(&catalog, "SELECT id FROM users WHERE id >= 5 AND id < 15");
 
-        // Should produce: Project -> RangeScan (comparisons on PK)
+        // Integer PK: `id >= 5 AND id < 15` canonicalizes to `[5, 14]`.
         match physical {
-            PhysicalPlan::Project { input, .. } => {
-                match *input {
-                    PhysicalPlan::RangeScan {
-                        inclusive_start,
-                        inclusive_end,
-                        ..
-                    } => {
-                        assert!(inclusive_start); // >= is inclusive
-                        assert!(!inclusive_end); // < is exclusive
-                    }
-                    _ => panic!("Expected RangeScan, got {:?}", *input),
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    start_key,
+                    end_key,
+                    inclusive_start,
+                    inclusive_end,
+                    ..
+                } => {
+                    assert!(matches!(
+                        start_key,
+                        Some(ResolvedExpr::Literal(Literal::Integer(5)))
+                    ));
+                    assert!(matches!(
+                        end_key,
+                        Some(ResolvedExpr::Literal(Literal::Integer(14)))
+                    ));
+                    assert!(inclusive_start);
+                    assert!(inclusive_end);
                 }
-            }
+                _ => panic!("Expected RangeScan, got {:?}", *input),
+            },
             _ => panic!("Expected Project"),
         }
     }
@@ -1700,5 +2089,372 @@ mod tests {
         let physical = PhysicalPlanner::plan(logical, &catalog).unwrap();
 
         assert!(matches!(physical, PhysicalPlan::Insert { .. }));
+    }
+
+    #[test]
+    fn test_extract_range_scan_repeated_bounds_tighten() {
+        let catalog = test_catalog();
+        // Both orders: id > 100 AND id > 10, and id > 10 AND id > 100
+        // Discrete integer canonicalization turns `> 100` into `>= 101`.
+        for sql in [
+            "SELECT id FROM users WHERE id > 100 AND id > 10",
+            "SELECT id FROM users WHERE id > 10 AND id > 100",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => match *input {
+                    PhysicalPlan::RangeScan {
+                        start_key,
+                        inclusive_start,
+                        ..
+                    } => {
+                        assert!(
+                            matches!(
+                                start_key,
+                                Some(ResolvedExpr::Literal(Literal::Integer(101)))
+                            ),
+                            "tighter lower bound > 100 (>= 101) must win for `{sql}`, got {start_key:?}"
+                        );
+                        assert!(inclusive_start);
+                    }
+                    other => panic!("Expected RangeScan for `{sql}`, got {other:?}"),
+                },
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+
+        // id >= 10 AND id > 10 -> strict > 10 (>= 11) wins
+        let physical = plan_sql(&catalog, "SELECT id FROM users WHERE id >= 10 AND id > 10");
+        match physical {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    start_key,
+                    inclusive_start,
+                    ..
+                } => {
+                    assert!(matches!(
+                        start_key,
+                        Some(ResolvedExpr::Literal(Literal::Integer(11)))
+                    ));
+                    assert!(inclusive_start, "strict `> 10` canonicalizes to `>= 11`");
+                }
+                other => panic!("Expected RangeScan, got {other:?}"),
+            },
+            other => panic!("Expected Project, got {other:?}"),
+        }
+
+        // id < 10 AND id < 20 -> tighter < 10 (<= 9) wins
+        let physical = plan_sql(&catalog, "SELECT id FROM users WHERE id < 10 AND id < 20");
+        match physical {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    end_key,
+                    inclusive_end,
+                    ..
+                } => {
+                    assert!(
+                        matches!(end_key, Some(ResolvedExpr::Literal(Literal::Integer(9)))),
+                        "tighter upper bound < 10 (<= 9) must win, got {end_key:?}"
+                    );
+                    assert!(inclusive_end);
+                }
+                other => panic!("Expected RangeScan, got {other:?}"),
+            },
+            other => panic!("Expected Project, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_range_scan_flattened_and_and_between() {
+        let catalog = test_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id >= 10 AND id <= 20 AND age > 5",
+            "SELECT id FROM users WHERE id BETWEEN 10 AND 20 AND age > 5",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => match *input {
+                    PhysicalPlan::RangeScan {
+                        start_key,
+                        end_key,
+                        inclusive_start,
+                        inclusive_end,
+                        remaining_filter,
+                        ..
+                    } => {
+                        assert!(matches!(
+                            start_key,
+                            Some(ResolvedExpr::Literal(Literal::Integer(10)))
+                        ));
+                        assert!(matches!(
+                            end_key,
+                            Some(ResolvedExpr::Literal(Literal::Integer(20)))
+                        ));
+                        assert!(inclusive_start);
+                        assert!(inclusive_end);
+                        assert!(
+                            remaining_filter.is_some(),
+                            "age > 5 must remain in remaining_filter for `{sql}`"
+                        );
+                    }
+                    other => panic!("Expected RangeScan for `{sql}`, got {other:?}"),
+                },
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_range_scan_rejects_non_constant_and_outer_ref() {
+        let catalog = test_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id > age",
+            "SELECT id FROM users WHERE id BETWEEN age AND 100",
+            "SELECT id FROM users WHERE id > RAND()",
+            "SELECT id FROM users WHERE id > (@x := @x + 1)",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => {
+                    assert!(
+                        matches!(*input, PhysicalPlan::TableScan { .. }),
+                        "Non-constant RHS in `{sql}` must stay TableScan, got {input:?}"
+                    );
+                }
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+
+        // Outer-ref column with index == pk_col_index must NOT match PointGet or RangeScan
+        let outer_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "outer_t".into(),
+            name: "id".into(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: true,
+        });
+        let eq_filter = ResolvedExpr::BinaryOp {
+            left: Box::new(outer_col.clone()),
+            op: BinaryOp::Eq,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+            result_type: DataType::Boolean,
+        };
+        let gt_filter = ResolvedExpr::BinaryOp {
+            left: Box::new(outer_col),
+            op: BinaryOp::Gt,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+            result_type: DataType::Boolean,
+        };
+        assert!(PhysicalPlanner::extract_point_get(
+            &TableName::bare("users"),
+            &eq_filter,
+            &catalog
+        )
+        .is_none());
+        assert!(PhysicalPlanner::extract_range_scan(
+            &TableName::bare("users"),
+            &gt_filter,
+            &catalog
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_extract_range_scan_preserves_repeated_placeholder_bound() {
+        let catalog = test_catalog();
+        let pk_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "users".into(),
+            name: "id".into(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let filter = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(pk_col.clone()),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::Placeholder(0))),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(pk_col),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::Placeholder(1))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let rb = PhysicalPlanner::extract_range_scan(&TableName::bare("users"), &filter, &catalog)
+            .expect("placeholder range scan should extract");
+        assert!(matches!(
+            rb.start_key,
+            Some(ResolvedExpr::Literal(Literal::Placeholder(0)))
+        ));
+        assert!(
+            rb.remaining_filter.is_some(),
+            "second placeholder bound must not be dropped"
+        );
+    }
+
+    #[test]
+    fn test_required_cols_propagated_to_scans_and_point_get() {
+        let catalog = test_catalog();
+
+        // SELECT id FROM users WHERE age > 18 -> TableScan requires only [0] (id)
+        let plan = plan_sql(&catalog, "SELECT id FROM users WHERE age > 18");
+        match plan {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::TableScan { required_cols, .. } => {
+                    assert_eq!(required_cols, Some(vec![0]));
+                }
+                other => panic!("Expected TableScan, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+
+        // SELECT COUNT(*) FROM users WHERE age > 18 -> TableScan requires [] (zero output cols)
+        let plan = plan_sql(&catalog, "SELECT COUNT(*) FROM users WHERE age > 18");
+        fn find_scan_req(p: &PhysicalPlan) -> Option<Option<Vec<usize>>> {
+            match p {
+                PhysicalPlan::TableScan { required_cols, .. } => Some(required_cols.clone()),
+                PhysicalPlan::Project { input, .. }
+                | PhysicalPlan::HashAggregate { input, .. }
+                | PhysicalPlan::Filter { input, .. } => find_scan_req(input),
+                _ => None,
+            }
+        }
+        assert_eq!(find_scan_req(&plan), Some(Some(vec![])));
+
+        // SELECT name FROM users WHERE id = 1 -> PointGet requires only [1] (name)
+        let plan = plan_sql(&catalog, "SELECT name FROM users WHERE id = 1");
+        match plan {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::PointGet {
+                    required_cols,
+                    remaining_filter,
+                    ..
+                } => {
+                    assert_eq!(required_cols, Some(vec![1]));
+                    assert!(remaining_filter.is_none());
+                }
+                other => panic!("Expected PointGet, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_key_span_plans_multiget_multirange_empty_and_proof_residual() {
+        let catalog = test_catalog();
+
+        // 1. Sparse IN and equivalent OR both plan to MultiGet with zero residual
+        for sql in [
+            "SELECT name FROM users WHERE id IN (1, 10, 100)",
+            "SELECT name FROM users WHERE id = 1 OR id = 10 OR id = 100",
+        ] {
+            match plan_sql(&catalog, sql) {
+                PhysicalPlan::Project { input, .. } => match *input {
+                    PhysicalPlan::MultiGet {
+                        keys,
+                        remaining_filter,
+                        required_cols,
+                        ..
+                    } => {
+                        assert_eq!(keys.len(), 3, "SQL: {sql}");
+                        assert!(
+                            remaining_filter.is_none(),
+                            "proven PK IN drops residual: {sql}"
+                        );
+                        assert_eq!(required_cols, Some(vec![1]));
+                    }
+                    other => panic!("Expected MultiGet for {sql}, got {:?}", other),
+                },
+                other => panic!("Expected Project for {sql}, got {:?}", other),
+            }
+        }
+
+        // 2. Dense integer IN (1, 2, 3, 4, 5) coalesces to single RangeScan [1, 5]
+        match plan_sql(
+            &catalog,
+            "SELECT name FROM users WHERE id IN (1, 2, 3, 4, 5)",
+        ) {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    remaining_filter, ..
+                } => {
+                    assert!(remaining_filter.is_none());
+                }
+                other => panic!("Expected coalesced RangeScan, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+
+        // 3. Overlapping + disjoint ranges -> MultiRange with 2 merged spans, zero residual
+        match plan_sql(
+            &catalog,
+            "SELECT name FROM users WHERE (id >= 1 AND id <= 5) OR (id >= 3 AND id <= 8) OR (id >= 20 AND id <= 30)",
+        ) {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::MultiRange {
+                    range_set,
+                    remaining_filter,
+                    ..
+                } => {
+                    assert_eq!(range_set.spans.len(), 2);
+                    assert!(remaining_filter.is_none());
+                }
+                other => panic!("Expected MultiRange, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+
+        // 4. PointGet + non-key filter retains ONLY non-key residual
+        match plan_sql(&catalog, "SELECT name FROM users WHERE id = 5 AND age > 18") {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::PointGet {
+                    remaining_filter, ..
+                } => {
+                    assert!(remaining_filter.is_some());
+                }
+                other => panic!("Expected PointGet with residual, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+
+        // 5. Contradiction -> Empty (zero I/O)
+        match plan_sql(&catalog, "SELECT name FROM users WHERE id = 5 AND id = 6") {
+            PhysicalPlan::Project { input, .. } => {
+                assert!(matches!(*input, PhysicalPlan::Empty { .. }));
+            }
+            other => panic!("Expected Project(Empty), got {:?}", other),
+        }
+
+        // 6. UPDATE / DELETE with sparse PK IN -> MultiGet DML fast path
+        match plan_sql(
+            &catalog,
+            "UPDATE users SET age = 99 WHERE id IN (1, 10, 100)",
+        ) {
+            PhysicalPlan::Update {
+                multi_keys, filter, ..
+            } => {
+                assert_eq!(multi_keys.len(), 3);
+                assert!(filter.is_none());
+            }
+            other => panic!("Expected Update with multi_keys, got {:?}", other),
+        }
+        match plan_sql(&catalog, "DELETE FROM users WHERE id IN (1, 10, 100)") {
+            PhysicalPlan::Delete {
+                multi_keys, filter, ..
+            } => {
+                assert_eq!(multi_keys.len(), 3);
+                assert!(filter.is_none());
+            }
+            other => panic!("Expected Delete with multi_keys, got {:?}", other),
+        }
     }
 }

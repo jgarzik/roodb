@@ -72,14 +72,31 @@ impl CreateUser {
     }
 }
 
-#[async_trait]
-impl Executor for CreateUser {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
+macro_rules! impl_one_shot_auth {
+    ($ty:ty) => {
+        #[async_trait]
+        impl Executor for $ty {
+            async fn open(&mut self) -> ExecutorResult<()> {
+                self.done = false;
+                Ok(())
+            }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+            async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+                if let Some(row) = self.execute_one().await? {
+                    out.push(row);
+                }
+                Ok(())
+            }
+
+            async fn close(&mut self) -> ExecutorResult<()> {
+                Ok(())
+            }
+        }
+    };
+}
+
+impl CreateUser {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -145,11 +162,9 @@ impl Executor for CreateUser {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(CreateUser);
 
 /// DROP USER executor
 pub struct DropUser {
@@ -187,14 +202,8 @@ impl DropUser {
     }
 }
 
-#[async_trait]
-impl Executor for DropUser {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl DropUser {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -258,11 +267,9 @@ impl Executor for DropUser {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(if found { 1 } else { 0 })])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(DropUser);
 
 /// ALTER USER executor - updates user password
 pub struct AlterUser {
@@ -300,14 +307,8 @@ impl AlterUser {
     }
 }
 
-#[async_trait]
-impl Executor for AlterUser {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl AlterUser {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -370,11 +371,9 @@ impl Executor for AlterUser {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(1)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(AlterUser);
 
 /// SET PASSWORD executor - simplified password update
 pub struct SetPassword {
@@ -412,14 +411,8 @@ impl SetPassword {
     }
 }
 
-#[async_trait]
-impl Executor for SetPassword {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl SetPassword {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -479,11 +472,9 @@ impl Executor for SetPassword {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(1)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(SetPassword);
 
 /// GRANT executor
 pub struct Grant {
@@ -525,14 +516,8 @@ impl Grant {
     }
 }
 
-#[async_trait]
-impl Executor for Grant {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl Grant {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -591,11 +576,9 @@ impl Executor for Grant {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(count)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(Grant);
 
 /// REVOKE executor
 pub struct Revoke {
@@ -656,14 +639,8 @@ impl Revoke {
     }
 }
 
-#[async_trait]
-impl Executor for Revoke {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl Revoke {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -727,11 +704,9 @@ impl Executor for Revoke {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(count)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_auth!(Revoke);
 
 /// SHOW GRANTS executor
 pub struct ShowGrants {
@@ -772,7 +747,7 @@ impl Executor for ShowGrants {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if !self.scanned {
             // Scan grants table
             let rows = crate::catalog::store::scan_rows(self.storage.as_ref(), SYSTEM_GRANTS)
@@ -831,13 +806,12 @@ impl Executor for ShowGrants {
             self.scanned = true;
         }
 
-        if self.position >= self.rows.len() {
-            return Ok(None);
+        if self.position < self.rows.len() {
+            let end = (self.position + super::DEFAULT_BATCH_SIZE).min(self.rows.len());
+            out.extend(self.rows[self.position..end].iter().cloned());
+            self.position = end;
         }
-
-        let row = self.rows[self.position].clone();
-        self.position += 1;
-        Ok(Some(row))
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

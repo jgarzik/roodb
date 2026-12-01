@@ -270,12 +270,16 @@ before it waits (`TransactionContext::lock_for_insert`): the gap's holder
 may want that key, and comes first.
 
 `SELECT ... FOR UPDATE` / `FOR SHARE` lock in the scan executors
-(`TableScan`, `RangeScan`, `PointGet`) through
-`TransactionContext::locking_scan` / `locked_read`: gap first, then each row,
-each read as it stands after it is locked. `NOWAIT` and `SKIP LOCKED` use
-`try_lock_record`, which never waits. A locking read outside a transaction
-runs in an implicit one that ends, releasing its locks, when the result has
-been sent.
+(`TableScan`, `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`) through
+`TransactionContext::locking_scan` / `locked_read` / `locked_multi_get`:
+gap first, then each row, each read as it stands after it is locked.
+`MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
+`locked_multi_get_dml`) sorts and deduplicates storage keys before taking
+row locks in ascending key order, preventing cyclic lock-order deadlocks
+between concurrent transactions specifying keys in different orders.
+`NOWAIT` and `SKIP LOCKED` use `try_lock_record`, which never waits. A
+locking read outside a transaction runs in an implicit one that ends,
+releasing its locks, when the result has been sent.
 
 ### Metadata locks (`src/txn/mdl.rs`)
 

@@ -3,17 +3,20 @@
 //! Implements GROUP BY with aggregate functions (COUNT, SUM, AVG, MIN, MAX).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::planner::logical::expr::AggregateFunc;
-use crate::planner::logical::{Literal, ResolvedExpr};
+use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -299,7 +302,7 @@ impl Accumulator {
 struct DistinctAccumulator {
     inner: Accumulator,
     /// Set of seen values (only used when distinct=true)
-    seen: Option<HashSet<Datum>>,
+    seen: Option<HashSet<CanonicalKey>>,
 }
 
 impl DistinctAccumulator {
@@ -322,7 +325,7 @@ impl DistinctAccumulator {
             if value.is_null() {
                 return;
             }
-            if !seen.insert(value.clone()) {
+            if !seen.insert(CanonicalKey::from_datum(value, &Binary)) {
                 // Already seen this value, skip
                 return;
             }
@@ -336,15 +339,46 @@ impl DistinctAccumulator {
 }
 
 /// Hash aggregate executor
+/// Precompiled aggregate specification.
+pub struct CompiledAggregate {
+    pub name: String,
+    pub args: Vec<Arc<ExecExpr>>,
+    pub distinct: bool,
+    pub separator: Option<String>,
+    pub is_count_star: bool,
+}
+
+impl CompiledAggregate {
+    pub fn from_parts(
+        name: String,
+        args: Vec<Arc<ExecExpr>>,
+        distinct: bool,
+        separator: Option<String>,
+    ) -> Self {
+        let is_count_star = name.eq_ignore_ascii_case("COUNT")
+            && (args.is_empty()
+                || (args.len() == 1 && matches!(args[0].as_ref(), ExecExpr::Literal(Datum::Null))));
+        Self {
+            name,
+            args,
+            distinct,
+            separator,
+            is_count_star,
+        }
+    }
+}
+
 pub struct HashAggregate {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Group by expressions
-    group_by: Vec<ResolvedExpr>,
-    /// Aggregate functions with output aliases
-    aggregates: Vec<(AggregateFunc, String)>,
-    /// Grouped results: group_key -> (group_values, accumulators)
-    groups: HashMap<Vec<u8>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
+    /// Compiled group by expressions
+    group_by: Vec<Arc<ExecExpr>>,
+    /// Compiled aggregate specifications
+    aggregates: Vec<CompiledAggregate>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
+    /// Grouped results: canonical group key -> (group_values, accumulators)
+    groups: HashMap<Vec<CanonicalKey>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
     /// Iterator over groups for output
     output: Vec<Row>,
     /// Current position in output
@@ -361,10 +395,36 @@ impl HashAggregate {
         aggregates: Vec<(AggregateFunc, String)>,
         user_variables: UserVariables,
     ) -> Self {
+        let compiled_group = group_by.iter().map(ExecExpr::compile_arc).collect();
+        let compiled_aggs = aggregates
+            .into_iter()
+            .map(|(agg, _)| {
+                let args = agg.args.iter().map(ExecExpr::compile_arc).collect();
+                CompiledAggregate::from_parts(agg.name, args, agg.distinct, agg.separator)
+            })
+            .collect();
+        Self::from_compiled(
+            input,
+            compiled_group,
+            compiled_aggs,
+            empty_params(),
+            user_variables,
+        )
+    }
+
+    /// Create a hash aggregate executor from precompiled expressions and parameters.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        group_by: Vec<Arc<ExecExpr>>,
+        aggregates: Vec<CompiledAggregate>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         HashAggregate {
             input,
             group_by,
             aggregates,
+            params,
             groups: HashMap::new(),
             output: Vec::new(),
             position: 0,
@@ -372,24 +432,9 @@ impl HashAggregate {
         }
     }
 
-    /// Create a hash key from group values
-    fn make_group_key(values: &[Datum]) -> Vec<u8> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for v in values {
-            v.hash(&mut hasher);
-        }
-        hasher.finish().to_le_bytes().to_vec()
-    }
-
-    /// Check if this is a COUNT(*) aggregate
-    /// COUNT(*) is parsed with a single Literal::Null argument
-    fn is_count_star(agg: &AggregateFunc) -> bool {
-        if agg.name.to_uppercase() != "COUNT" {
-            return false;
-        }
-        // COUNT(*) has a single null literal argument from the resolver
-        agg.args.len() == 1 && matches!(&agg.args[0], ResolvedExpr::Literal(Literal::Null))
+    /// Create a canonical collation-aware key from group values
+    fn make_group_key(values: &[Datum]) -> Vec<CanonicalKey> {
+        CanonicalKey::from_row(values, &Binary)
     }
 }
 
@@ -402,39 +447,59 @@ impl Executor for HashAggregate {
 
         self.input.open().await?;
 
-        // Process all input rows
-        while let Some(row) = self.input.next().await? {
-            // Evaluate group by expressions
-            let mut group_values = Vec::with_capacity(self.group_by.len());
-            for expr in &self.group_by {
-                group_values.push(evaluate(expr, &row, &self.user_variables)?);
+        let strict = StrictFlags::from_vars(&self.user_variables);
+
+        // Process all input rows in batches with cooperative yielding
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
             }
-
-            let group_key = Self::make_group_key(&group_values);
-
-            // Get or create group entry
-            let (_, accumulators) = self.groups.entry(group_key).or_insert_with(|| {
-                let accs: Vec<_> = self
-                    .aggregates
-                    .iter()
-                    .map(|(agg, _)| {
-                        DistinctAccumulator::new(&agg.name, agg.distinct, agg.separator.as_deref())
-                    })
-                    .collect();
-                (group_values.clone(), accs)
-            });
-
-            // Accumulate values for each aggregate
-            for (i, (agg, _)) in self.aggregates.iter().enumerate() {
-                // Evaluate aggregate argument
-                let value = if agg.args.is_empty() || Self::is_count_star(agg) {
-                    // COUNT(*) case - count every row
-                    Datum::Int(1)
-                } else {
-                    evaluate(&agg.args[0], &row, &self.user_variables)?
-                };
-                accumulators[i].accumulate(&value);
+            buf.clear();
+            self.input.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
             }
+            for row in &buf {
+                let ctx = EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
+                // Evaluate group by expressions
+                let mut group_values = Vec::with_capacity(self.group_by.len());
+                for expr in &self.group_by {
+                    group_values.push(evaluate(expr, &ctx)?);
+                }
+
+                let group_key = Self::make_group_key(&group_values);
+
+                // Get or create group entry
+                let (_, accumulators) = self.groups.entry(group_key).or_insert_with(|| {
+                    let accs: Vec<_> = self
+                        .aggregates
+                        .iter()
+                        .map(|agg| {
+                            DistinctAccumulator::new(
+                                &agg.name,
+                                agg.distinct,
+                                agg.separator.as_deref(),
+                            )
+                        })
+                        .collect();
+                    (group_values.clone(), accs)
+                });
+
+                // Accumulate values for each aggregate
+                for (i, agg) in self.aggregates.iter().enumerate() {
+                    // Evaluate aggregate argument
+                    let value = if agg.args.is_empty() || agg.is_count_star {
+                        // COUNT(*) case - count every row
+                        Datum::Int(1)
+                    } else {
+                        evaluate(&agg.args[0], &ctx)?
+                    };
+                    accumulators[i].accumulate(&value);
+                }
+            }
+            batches += 1;
         }
 
         // Build output rows
@@ -449,7 +514,7 @@ impl Executor for HashAggregate {
         // Handle case with no groups (aggregates without GROUP BY over empty input)
         if self.output.is_empty() && self.group_by.is_empty() && !self.aggregates.is_empty() {
             let mut row_values = Vec::new();
-            for (agg, _) in &self.aggregates {
+            for agg in &self.aggregates {
                 let acc =
                     DistinctAccumulator::new(&agg.name, agg.distinct, agg.separator.as_deref());
                 row_values.push(acc.finalize());
@@ -460,13 +525,14 @@ impl Executor for HashAggregate {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.position >= self.output.len() {
-            return Ok(None);
+            return Ok(());
         }
-        let row = self.output[self.position].clone();
-        self.position += 1;
-        Ok(Some(row))
+        let end = (self.position + super::DEFAULT_BATCH_SIZE).min(self.output.len());
+        out.extend(self.output[self.position..end].iter().cloned());
+        self.position = end;
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -481,6 +547,7 @@ impl Executor for HashAggregate {
 mod tests {
     use super::*;
     use crate::catalog::DataType;
+    use crate::planner::logical::Literal;
     use crate::planner::logical::ResolvedColumn;
     use crate::server::session::UserVariables;
     use parking_lot::RwLock;
@@ -503,13 +570,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -540,10 +606,9 @@ mod tests {
         let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
         agg.open().await.unwrap();
 
-        let result = agg.next().await.unwrap().unwrap();
-        assert_eq!(result.get(0).unwrap().as_int(), Some(3));
-
-        assert!(agg.next().await.unwrap().is_none());
+        let rows = crate::executor::collect_rows(&mut agg).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get(0).unwrap().as_int(), Some(3));
         agg.close().await.unwrap();
     }
 
@@ -578,7 +643,10 @@ mod tests {
         let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
         agg.open().await.unwrap();
 
-        let result = agg.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut agg)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_float(), Some(60.0));
 
         agg.close().await.unwrap();
@@ -627,7 +695,7 @@ mod tests {
         agg.open().await.unwrap();
 
         let mut results: HashMap<String, f64> = HashMap::new();
-        while let Some(row) = agg.next().await.unwrap() {
+        for row in crate::executor::collect_rows(&mut agg).await.unwrap() {
             let cat = row.get(0).unwrap().as_str().unwrap().to_string();
             let sum = row.get(1).unwrap().as_float().unwrap();
             results.insert(cat, sum);
@@ -674,7 +742,10 @@ mod tests {
         let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
         agg.open().await.unwrap();
 
-        let result = agg.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut agg)
+            .await
+            .unwrap()
+            .remove(0);
         // Should count only unique values: 1, 2, 3 = 3
         assert_eq!(result.get(0).unwrap().as_int(), Some(3));
 
@@ -714,7 +785,10 @@ mod tests {
         let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
         agg.open().await.unwrap();
 
-        let result = agg.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut agg)
+            .await
+            .unwrap()
+            .remove(0);
         // Without DISTINCT: 10+20+20+30=80, with DISTINCT: 10+20+30=60
         assert_eq!(result.get(0).unwrap().as_float(), Some(60.0));
 
@@ -776,7 +850,10 @@ mod tests {
         let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
         agg.open().await.unwrap();
 
-        let result = agg.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut agg)
+            .await
+            .unwrap()
+            .remove(0);
 
         // BIT_AND on empty set: u64::MAX (all ones)
         assert_eq!(*result.get(0).unwrap(), Datum::UnsignedInt(u64::MAX));
@@ -786,5 +863,45 @@ mod tests {
         assert_eq!(*result.get(2).unwrap(), Datum::UnsignedInt(0));
 
         agg.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_group_by_distinct_large_integers_no_hash_collision() {
+        // 2^53 and 2^53 + 1 previously hashed identically via `i as f64`
+        // AND HashAggregate keyed groups by only the 8-byte hash with no equality check.
+        let a = 1i64 << 53;
+        let b = a + 1;
+        let rows = vec![Row::new(vec![Datum::Int(a)]), Row::new(vec![Datum::Int(b)])];
+        let input = Box::new(MockExecutor { rows, position: 0 });
+        let col = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "k".to_string(),
+            index: 0,
+            data_type: DataType::BigInt,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let aggregates = vec![(
+            AggregateFunc {
+                name: "COUNT".to_string(),
+                args: vec![ResolvedExpr::Literal(Literal::Null)],
+                distinct: false,
+                result_type: DataType::BigInt,
+                separator: None,
+            },
+            "cnt".to_string(),
+        )];
+
+        let mut agg = HashAggregate::new(input, vec![col], aggregates, empty_vars());
+        agg.open().await.unwrap();
+        let results = crate::executor::collect_rows(&mut agg).await.unwrap();
+        agg.close().await.unwrap();
+
+        assert_eq!(
+            results.len(),
+            2,
+            "2^53 and 2^53+1 must form two distinct groups"
+        );
     }
 }

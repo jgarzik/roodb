@@ -2,14 +2,14 @@
 //!
 //! Provides transaction state needed by executors to implement MVCC.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::raft::RowChange;
-use crate::storage::traits::KeyValue;
-use crate::txn::{LockError, LockManager, LockMode, MvccStorage, ReadView};
+use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan};
+use crate::txn::{LockError, LockManager, LockMode, MvccScan, MvccStorage, ReadView};
 
 use super::error::{ExecutorError, ExecutorResult};
 
@@ -79,9 +79,9 @@ pub struct TransactionContext {
     pub changes: Vec<RowChange>,
     /// Write buffer for read-your-writes within this transaction
     ///
-    /// Maps row keys to their uncommitted values (None = deleted).
-    /// Reads check this buffer first before querying storage.
-    write_buffer: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Maps row keys (in ascending byte order) to their uncommitted values
+    /// (None = deleted). Reads check this buffer first before querying storage.
+    write_buffer: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Row locking for this statement. `None` where there is nothing to
     /// lock against: plain reads, and executors run without a server.
     locks: Option<LockHandle>,
@@ -94,6 +94,10 @@ fn lock_error(e: LockError) -> ExecutorError {
     }
 }
 
+/// A locked row returned to DML executors: `(storage_key, raw_value, expected_version, new_lock)`.
+/// `expected_version` is `None` for rows inserted earlier in the same transaction.
+pub type LockedDmlRow = (Vec<u8>, Vec<u8>, Option<u64>, bool);
+
 impl TransactionContext {
     /// Create a new transaction context
     pub fn new(txn_id: u64, read_view: ReadView) -> Self {
@@ -101,7 +105,7 @@ impl TransactionContext {
             txn_id,
             read_view,
             changes: Vec::new(),
-            write_buffer: HashMap::new(),
+            write_buffer: BTreeMap::new(),
             locks: None,
         }
     }
@@ -395,24 +399,23 @@ impl TransactionContext {
         self.write_buffer.get(key).map(|v| v.as_ref())
     }
 
-    /// A stored row as this transaction should see it when changing it
-    /// again: with the transaction's own earlier change to it, if it made
-    /// one. `None` if the row does not exist or the transaction has deleted
-    /// it. The version stays that of the stored row, which is what the
-    /// change will be checked against when it is applied.
+    /// Overlay this transaction's buffered write onto a stored `(data, version)`
+    /// pair.
     ///
-    /// (A row the transaction itself inserted is not in storage yet and is
-    /// not found this way.)
+    /// - If this transaction deleted `key`, returns `None`.
+    /// - If this transaction wrote `key` (insert or update), returns the buffered
+    ///   value alongside `stored`'s version (`None` for a row inserted earlier in
+    ///   this transaction that does not yet exist in storage).
+    /// - Otherwise returns `stored` with `Some(version)`.
     pub fn with_own_change(
         &self,
         key: &[u8],
         stored: Option<(Vec<u8>, u64)>,
-    ) -> Option<(Vec<u8>, u64)> {
-        let (data, version) = stored?;
+    ) -> Option<(Vec<u8>, Option<u64>)> {
         match self.write_buffer.get(key) {
-            Some(Some(own)) => Some((own.clone(), version)),
+            Some(Some(own)) => Some((own.clone(), stored.map(|(_, v)| v))),
             Some(None) => None,
-            None => Some((data, version)),
+            None => stored.map(|(data, version)| (data, Some(version))),
         }
     }
 
@@ -421,29 +424,838 @@ impl TransactionContext {
         matches!(self.write_buffer.get(key), Some(None))
     }
 
-    /// Get all buffered writes for a table prefix (for scans)
-    ///
-    /// Returns a Vec of (key, Option<value>) pairs where the key starts with the prefix.
+    /// Get all buffered writes for a table prefix (for scans), in ascending key order.
     pub fn get_buffered_for_prefix(&self, prefix: &[u8]) -> Vec<(&Vec<u8>, Option<&Vec<u8>>)> {
+        use std::ops::Bound::Included;
         self.write_buffer
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
+            .range::<[u8], _>((Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k, v.as_ref()))
             .collect()
     }
 
-    /// Get all buffered writes within a key range (for range scans)
-    ///
-    /// Returns entries where start <= key < end.
+    /// Get all buffered writes within `[start, end)`, in ascending key order.
     pub fn get_buffered_for_range(
         &self,
         start: &[u8],
         end: &[u8],
     ) -> Vec<(&Vec<u8>, Option<&Vec<u8>>)> {
+        if start >= end {
+            return Vec::new();
+        }
+        use std::ops::Bound::{Excluded, Included};
         self.write_buffer
-            .iter()
-            .filter(|(k, _)| k.as_slice() >= start && k.as_slice() < end)
+            .range::<[u8], _>((Included(start), Excluded(end)))
             .map(|(k, v)| (k, v.as_ref()))
             .collect()
+    }
+
+    /// Return keys locked by other transactions in `[start, end)` in sorted,
+    /// deduplicated ascending order.
+    pub fn keys_being_inserted_in(&self, start: &[u8], end: &[u8]) -> Vec<Vec<u8>> {
+        let mut keys = Vec::new();
+        self.add_keys_being_inserted(&mut keys, start, end);
+        keys
+    }
+
+    /// Open a bounded streaming scan over `[start, end)` within table span
+    /// `[low, high)` (locking gaps/rows when `read_locks(table)` is true),
+    /// merging `write_buffer` in ascending key order.
+    pub async fn open_row_stream(
+        &self,
+        table: &crate::catalog::TableName,
+        mvcc: &Arc<MvccStorage>,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        low: &[u8],
+        high: &[u8],
+    ) -> ExecutorResult<RowStream> {
+        let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = self
+            .get_buffered_for_range(&start, &end)
+            .into_iter()
+            .map(|(k, v)| (k.clone(), v.cloned()))
+            .collect();
+
+        if self.read_locks(table) {
+            if self.locks_gaps() {
+                let before = if start.as_slice() <= low {
+                    low.to_vec()
+                } else {
+                    mvcc.gap_around(&start, low, high).await?.0
+                };
+                let after = if end.as_slice() >= high {
+                    high.to_vec()
+                } else if mvcc.inner().get(&end).await?.is_some() {
+                    end.clone()
+                } else {
+                    mvcc.gap_around(&end, low, high).await?.1
+                };
+                self.lock_gap(&before, &after);
+            }
+            let others_locked: VecDeque<Vec<u8>> = self.keys_being_inserted_in(&start, &end).into();
+            let raw_scan = mvcc.inner().open_scan(Some(start), Some(end)).await?;
+            Ok(RowStream {
+                source: RowStreamSource::Locking(LockingScanState {
+                    mvcc: Arc::clone(mvcc),
+                    ctx: self.clone(),
+                    raw_scan,
+                    others_locked,
+                    raw_done: false,
+                }),
+                buffered,
+                source_done: false,
+            })
+        } else {
+            let scan = mvcc
+                .open_scan(Some(start), Some(end), self.read_view.clone())
+                .await?;
+            Ok(RowStream {
+                source: RowStreamSource::Mvcc(scan),
+                buffered,
+                source_done: false,
+            })
+        }
+    }
+
+    /// Batched MVCC point lookup for `keys` (sorted & deduplicated in ascending
+    /// key order), checking `write_buffer` before issuing a single `mvcc.multi_get`.
+    pub async fn multi_get_visible(
+        &self,
+        mvcc: &MvccStorage,
+        keys: &[Vec<u8>],
+    ) -> ExecutorResult<Vec<KeyValue>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted: Vec<Vec<u8>> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; sorted.len()];
+        let mut fetch_indices: Vec<usize> = Vec::new();
+        let mut fetch_keys: Vec<Vec<u8>> = Vec::new();
+
+        for (idx, key) in sorted.iter().enumerate() {
+            match self.write_buffer.get(key) {
+                Some(Some(val)) => results[idx] = Some(val.clone()),
+                Some(None) => {} // buffered delete
+                None => {
+                    fetch_indices.push(idx);
+                    fetch_keys.push(key.clone());
+                }
+            }
+        }
+
+        if !fetch_keys.is_empty() {
+            let fetched = mvcc.multi_get(&fetch_keys, &self.read_view).await?;
+            for (idx, val_opt) in fetch_indices.into_iter().zip(fetched) {
+                results[idx] = val_opt;
+            }
+        }
+
+        Ok(sorted
+            .into_iter()
+            .zip(results)
+            .filter_map(|(k, v)| v.map(|val| (k, val)))
+            .collect())
+    }
+
+    /// Deadlock-safe locking `MultiGet` for `SELECT ... FOR UPDATE / FOR SHARE`.
+    ///
+    /// Keys are sorted and deduplicated in ascending byte order BEFORE acquiring
+    /// any record lock so concurrent transactions with differently-ordered `IN`
+    /// lists lock in canonical order and cannot deadlock on each other.
+    pub async fn locked_multi_get(
+        &self,
+        mvcc: &MvccStorage,
+        keys: &[Vec<u8>],
+        low: &[u8],
+        high: &[u8],
+    ) -> ExecutorResult<Vec<KeyValue>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted: Vec<Vec<u8>> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+
+        let Some((locks, read)) = self
+            .locks
+            .as_ref()
+            .and_then(|locks| locks.read.as_ref().map(|read| (locks, read)))
+        else {
+            return self.multi_get_visible(mvcc, &sorted).await;
+        };
+
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; sorted.len()];
+        // Uncontended locked keys to batch-read with one `multi_get_current`.
+        let mut batch_indices: Vec<usize> = Vec::new();
+        let mut batch_keys: Vec<Vec<u8>> = Vec::new();
+        let mut batch_new_locks: Vec<bool> = Vec::new();
+
+        for (idx, key) in sorted.iter().enumerate() {
+            match self.write_buffer.get(key) {
+                Some(Some(own)) => {
+                    results[idx] = Some(own.clone());
+                    continue;
+                }
+                Some(None) => continue,
+                None => {}
+            }
+
+            match locks.manager.try_lock_record(self.txn_id, key, read.mode) {
+                Some(new_lock) => {
+                    batch_indices.push(idx);
+                    batch_keys.push(key.clone());
+                    batch_new_locks.push(new_lock);
+                }
+                None => match read.wait {
+                    LockWait::NoWait => return Err(ExecutorError::LockNoWait),
+                    LockWait::SkipLocked => continue,
+                    LockWait::Wait => {
+                        self.flush_locked_read_batch(
+                            mvcc,
+                            low,
+                            high,
+                            &mut batch_indices,
+                            &mut batch_keys,
+                            &mut batch_new_locks,
+                            &mut results,
+                        )
+                        .await?;
+                        let new_lock = locks
+                            .manager
+                            .lock_record(self.txn_id, key, read.mode, locks.timeout)
+                            .await
+                            .map_err(lock_error)?;
+                        match mvcc.get_current(key).await? {
+                            Some((data, _)) => results[idx] = Some(data),
+                            None => {
+                                if self.locks_gaps() && !self.is_buffered_deleted(key) {
+                                    let (gap_low, gap_high) =
+                                        mvcc.gap_around(key, low, high).await?;
+                                    self.lock_gap(&gap_low, &gap_high);
+                                }
+                                if new_lock {
+                                    self.unlock_record(key);
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        self.flush_locked_read_batch(
+            mvcc,
+            low,
+            high,
+            &mut batch_indices,
+            &mut batch_keys,
+            &mut batch_new_locks,
+            &mut results,
+        )
+        .await?;
+
+        Ok(sorted
+            .into_iter()
+            .zip(results)
+            .filter_map(|(k, v)| v.map(|val| (k, val)))
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_locked_read_batch(
+        &self,
+        mvcc: &MvccStorage,
+        low: &[u8],
+        high: &[u8],
+        batch_indices: &mut Vec<usize>,
+        batch_keys: &mut Vec<Vec<u8>>,
+        batch_new_locks: &mut Vec<bool>,
+        results: &mut [Option<Vec<u8>>],
+    ) -> ExecutorResult<()> {
+        if batch_keys.is_empty() {
+            return Ok(());
+        }
+        let fetched = mvcc.multi_get_current(batch_keys).await?;
+        for (((idx, key), new_lock), row_opt) in batch_indices
+            .drain(..)
+            .zip(batch_keys.drain(..))
+            .zip(batch_new_locks.drain(..))
+            .zip(fetched)
+        {
+            match row_opt {
+                Some((data, _)) => results[idx] = Some(data),
+                None => {
+                    if self.locks_gaps() && !self.is_buffered_deleted(&key) {
+                        let (gap_low, gap_high) = mvcc.gap_around(&key, low, high).await?;
+                        self.lock_gap(&gap_low, &gap_high);
+                    }
+                    if new_lock {
+                        self.unlock_record(&key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deadlock-safe sorted-key `MultiGet` for DML (`UPDATE` / `DELETE`).
+    ///
+    /// Sorts and deduplicates `keys` in ascending byte order, acquires exclusive
+    /// record locks in canonical order when `locks_rows()` is true (batching
+    /// uncontended keys through one `multi_get_current`), applies `with_own_change`,
+    /// and returns `(key, value, row_version, new_lock)` tuples for live rows.
+    pub async fn locked_multi_get_dml(
+        &self,
+        mvcc: &MvccStorage,
+        keys: &[Vec<u8>],
+        low: &[u8],
+        high: &[u8],
+    ) -> ExecutorResult<Vec<LockedDmlRow>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted: Vec<Vec<u8>> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+
+        if !self.locks_rows() {
+            let fetched = mvcc
+                .multi_get_with_versions(&sorted, &self.read_view)
+                .await?;
+            let mut out = Vec::new();
+            for (key, stored) in sorted.into_iter().zip(fetched) {
+                if let Some((data, ver)) = self.with_own_change(&key, stored) {
+                    out.push((key, data, ver, false));
+                }
+            }
+            return Ok(out);
+        }
+
+        let locks = self.locks.as_ref().unwrap();
+        let mut out: Vec<LockedDmlRow> = Vec::new();
+        let mut batch_keys: Vec<Vec<u8>> = Vec::new();
+        let mut batch_new_locks: Vec<bool> = Vec::new();
+
+        for key in sorted {
+            match locks
+                .manager
+                .try_lock_record(self.txn_id, &key, LockMode::Exclusive)
+            {
+                Some(new_lock) => {
+                    batch_keys.push(key);
+                    batch_new_locks.push(new_lock);
+                }
+                None => {
+                    self.flush_locked_dml_batch(
+                        mvcc,
+                        low,
+                        high,
+                        &mut batch_keys,
+                        &mut batch_new_locks,
+                        &mut out,
+                    )
+                    .await?;
+                    let new_lock = locks
+                        .manager
+                        .lock_record(self.txn_id, &key, LockMode::Exclusive, locks.timeout)
+                        .await
+                        .map_err(lock_error)?;
+                    let stored = mvcc.get_current(&key).await?;
+                    match self.with_own_change(&key, stored) {
+                        Some((data, ver)) => out.push((key, data, ver, new_lock)),
+                        None => {
+                            if self.locks_gaps() && !self.is_buffered_deleted(&key) {
+                                let (gap_low, gap_high) = mvcc.gap_around(&key, low, high).await?;
+                                self.lock_gap(&gap_low, &gap_high);
+                            }
+                            if new_lock {
+                                self.unlock_record(&key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.flush_locked_dml_batch(
+            mvcc,
+            low,
+            high,
+            &mut batch_keys,
+            &mut batch_new_locks,
+            &mut out,
+        )
+        .await?;
+        Ok(out)
+    }
+
+    async fn flush_locked_dml_batch(
+        &self,
+        mvcc: &MvccStorage,
+        low: &[u8],
+        high: &[u8],
+        batch_keys: &mut Vec<Vec<u8>>,
+        batch_new_locks: &mut Vec<bool>,
+        out: &mut Vec<LockedDmlRow>,
+    ) -> ExecutorResult<()> {
+        if batch_keys.is_empty() {
+            return Ok(());
+        }
+        let fetched = mvcc.multi_get_current(batch_keys).await?;
+        for ((key, new_lock), stored) in batch_keys
+            .drain(..)
+            .zip(batch_new_locks.drain(..))
+            .zip(fetched)
+        {
+            match self.with_own_change(&key, stored) {
+                Some((data, ver)) => out.push((key, data, ver, new_lock)),
+                None => {
+                    if self.locks_gaps() && !self.is_buffered_deleted(&key) {
+                        let (gap_low, gap_high) = mvcc.gap_around(&key, low, high).await?;
+                        self.lock_gap(&gap_low, &gap_high);
+                    }
+                    if new_lock {
+                        self.unlock_record(&key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Open a bounded streaming scan over multiple key ranges within table span
+    /// `[low, high)`, merging `write_buffer` in ascending key order and acquiring
+    /// gap/record locks when `read_locks(table)` is true.
+    pub async fn open_multi_range_stream(
+        &self,
+        table: &crate::catalog::TableName,
+        mvcc: &Arc<MvccStorage>,
+        ranges: Vec<KeyRange>,
+        low: &[u8],
+        high: &[u8],
+    ) -> ExecutorResult<RowStream> {
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(RowStream::from_raw(Box::new(
+                crate::storage::traits::VecScan::new(Vec::new()),
+            )));
+        }
+
+        let mut buffered_vec: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        for range in &merged {
+            let s = range.start.as_deref().unwrap_or(low);
+            let e = range.end.as_deref().unwrap_or(high);
+            for (k, v) in self.get_buffered_for_range(s, e) {
+                buffered_vec.push((k.clone(), v.cloned()));
+            }
+        }
+        buffered_vec.sort_by(|a, b| a.0.cmp(&b.0));
+        buffered_vec.dedup_by(|a, b| a.0 == b.0);
+        let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = buffered_vec.into();
+
+        if self.read_locks(table) {
+            let mut others: Vec<Vec<u8>> = Vec::new();
+            for range in &merged {
+                let s = range.start.as_deref().unwrap_or(low);
+                let e = range.end.as_deref().unwrap_or(high);
+                if self.locks_gaps() {
+                    let before = if s <= low {
+                        low.to_vec()
+                    } else {
+                        mvcc.gap_around(s, low, high).await?.0
+                    };
+                    let after = if e >= high {
+                        high.to_vec()
+                    } else if mvcc.inner().get(e).await?.is_some() {
+                        e.to_vec()
+                    } else {
+                        mvcc.gap_around(e, low, high).await?.1
+                    };
+                    self.lock_gap(&before, &after);
+                }
+                self.add_keys_being_inserted(&mut others, s, e);
+            }
+            others.sort_unstable();
+            others.dedup();
+            let raw_scan = mvcc.inner().open_multi_range(merged).await?;
+            Ok(RowStream {
+                source: RowStreamSource::Locking(LockingScanState {
+                    mvcc: Arc::clone(mvcc),
+                    ctx: self.clone(),
+                    raw_scan,
+                    others_locked: others.into(),
+                    raw_done: false,
+                }),
+                buffered,
+                source_done: false,
+            })
+        } else {
+            let scan = mvcc
+                .open_multi_range(merged, self.read_view.clone())
+                .await?;
+            Ok(RowStream {
+                source: RowStreamSource::Mvcc(scan),
+                buffered,
+                source_done: false,
+            })
+        }
+    }
+}
+
+/// Bounded streaming row source that yields live `(key, value)` pairs in
+/// ascending key order, merging uncommitted transaction `write_buffer` entries.
+pub struct RowStream {
+    source: RowStreamSource,
+    buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)>,
+    source_done: bool,
+}
+
+enum RowStreamSource {
+    Raw(Box<dyn StorageScan>),
+    Mvcc(MvccScan),
+    Locking(LockingScanState),
+}
+
+struct LockingScanState {
+    mvcc: Arc<MvccStorage>,
+    ctx: TransactionContext,
+    raw_scan: Box<dyn StorageScan>,
+    others_locked: VecDeque<Vec<u8>>,
+    raw_done: bool,
+}
+
+impl LockingScanState {
+    async fn next_chunk(&mut self, max_bytes: usize) -> ExecutorResult<Vec<KeyValue>> {
+        loop {
+            let raw = if self.raw_done {
+                Vec::new()
+            } else {
+                let chunk = self.raw_scan.next_chunk(max_bytes).await?;
+                if chunk.is_empty() {
+                    self.raw_done = true;
+                }
+                chunk
+            };
+            if raw.is_empty() && self.others_locked.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Merge raw storage keys with `others_locked` in ascending key order.
+            let mut candidate_keys = Vec::with_capacity(raw.len());
+            for (sk, _) in raw {
+                while let Some(ok) = self.others_locked.front() {
+                    match ok.cmp(&sk) {
+                        std::cmp::Ordering::Less => {
+                            candidate_keys.push(self.others_locked.pop_front().unwrap());
+                        }
+                        std::cmp::Ordering::Equal => {
+                            self.others_locked.pop_front();
+                            break;
+                        }
+                        std::cmp::Ordering::Greater => break,
+                    }
+                }
+                candidate_keys.push(sk);
+            }
+            if self.raw_done {
+                while let Some(ok) = self.others_locked.pop_front() {
+                    candidate_keys.push(ok);
+                }
+            }
+
+            let mut out = Vec::with_capacity(candidate_keys.len());
+            for key in candidate_keys {
+                if self.ctx.write_buffer.contains_key(&key) {
+                    continue;
+                }
+                match self.ctx.locked_read(&self.mvcc, &key).await? {
+                    LockedRow::Row(data) => out.push((key, data)),
+                    LockedRow::Missing { new_lock: true } => self.ctx.unlock_record(&key),
+                    LockedRow::Missing { new_lock: false } | LockedRow::Skipped => {}
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+impl RowStream {
+    /// Wrap a raw [`StorageScan`] with no MVCC or write buffer.
+    pub fn from_raw(scan: Box<dyn StorageScan>) -> Self {
+        Self {
+            source: RowStreamSource::Raw(scan),
+            buffered: VecDeque::new(),
+            source_done: false,
+        }
+    }
+
+    /// Fetch the next chunk of live `(key, value)` pairs in ascending key order.
+    /// Empty `Vec` signals EOF.
+    pub async fn next_chunk(&mut self, max_bytes: usize) -> ExecutorResult<Vec<KeyValue>> {
+        let budget = max_bytes.max(1);
+        loop {
+            let chunk = if self.source_done {
+                Vec::new()
+            } else {
+                let c = match &mut self.source {
+                    RowStreamSource::Raw(s) => s.next_chunk(budget).await?,
+                    RowStreamSource::Mvcc(s) => s.next_chunk(budget).await?,
+                    RowStreamSource::Locking(s) => s.next_chunk(budget).await?,
+                };
+                if c.is_empty() {
+                    self.source_done = true;
+                }
+                c
+            };
+
+            if chunk.is_empty() && self.buffered.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut out = Vec::with_capacity(chunk.len());
+            for (sk, sv) in chunk {
+                let mut overridden = false;
+                while let Some((bk, _)) = self.buffered.front() {
+                    match bk.cmp(&sk) {
+                        std::cmp::Ordering::Less => {
+                            let (k, v_opt) = self.buffered.pop_front().unwrap();
+                            if let Some(v) = v_opt {
+                                out.push((k, v));
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let (k, v_opt) = self.buffered.pop_front().unwrap();
+                            if let Some(v) = v_opt {
+                                out.push((k, v));
+                            }
+                            overridden = true;
+                            break;
+                        }
+                        std::cmp::Ordering::Greater => break,
+                    }
+                }
+                if !overridden {
+                    out.push((sk, sv));
+                }
+            }
+
+            if self.source_done {
+                let mut bytes: usize = out.iter().map(|(k, v)| k.len() + v.len()).sum();
+                while let Some((k, v_opt)) = self.buffered.pop_front() {
+                    if let Some(v) = v_opt {
+                        bytes += k.len() + v.len();
+                        out.push((k, v));
+                        if bytes >= budget {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !out.is_empty() || (self.source_done && self.buffered.is_empty()) {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::traits::VecScan;
+
+    #[tokio::test]
+    async fn row_stream_merges_buffered_writes_in_sorted_key_order() {
+        let storage = vec![
+            (b"k1".to_vec(), b"s1".to_vec()),
+            (b"k2".to_vec(), b"s2".to_vec()),
+            (b"k4".to_vec(), b"s4".to_vec()),
+            (b"k6".to_vec(), b"s6".to_vec()),
+        ];
+        let mut buffered = VecDeque::new();
+        buffered.push_back((b"k0".to_vec(), Some(b"b0".to_vec()))); // insert before
+        buffered.push_back((b"k2".to_vec(), None)); // delete k2
+        buffered.push_back((b"k3".to_vec(), Some(b"b3".to_vec()))); // insert middle
+        buffered.push_back((b"k4".to_vec(), Some(b"b4".to_vec()))); // update k4
+        buffered.push_back((b"k7".to_vec(), Some(b"b7".to_vec()))); // insert after
+
+        let mut stream = RowStream {
+            source: RowStreamSource::Raw(Box::new(VecScan::new(storage))),
+            buffered,
+            source_done: false,
+        };
+
+        let mut out = Vec::new();
+        loop {
+            let chunk = stream.next_chunk(4).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                (b"k0".to_vec(), b"b0".to_vec()),
+                (b"k1".to_vec(), b"s1".to_vec()),
+                (b"k3".to_vec(), b"b3".to_vec()),
+                (b"k4".to_vec(), b"b4".to_vec()),
+                (b"k6".to_vec(), b"s6".to_vec()),
+                (b"k7".to_vec(), b"b7".to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_multi_get_sorts_keys_preventing_deadlock_on_reversed_in_lists() {
+        use crate::io::{IoBackend, IoEngine};
+        use crate::storage::lsm::LsmConfig;
+        use crate::storage::LsmEngine;
+        use crate::txn::TransactionManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_mgr = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
+        for i in 1..=5u8 {
+            mvcc.put(&[b'k', i], &[i * 10], 1).await.unwrap();
+        }
+
+        let lock_mgr = Arc::new(LockManager::new());
+        let mk_ctx = |txn_id: u64| {
+            TransactionContext::new(
+                txn_id,
+                ReadView::new(txn_id, std::collections::HashSet::new(), 10),
+            )
+            .with_locks(LockHandle {
+                manager: Arc::clone(&lock_mgr),
+                timeout: Duration::from_secs(5),
+                gap_locks: true,
+                read: Some(ReadLock {
+                    mode: LockMode::Exclusive,
+                    wait: LockWait::Wait,
+                    of: Vec::new(),
+                }),
+            })
+        };
+
+        // Run 20 rounds of concurrent reversed IN lists — without sorted key
+        // locking, tx1 locking [k1..k5] vs tx2 locking [k5..k1] deadlocks.
+        for round in 0..20u64 {
+            let ctx1 = mk_ctx(100 + round * 2);
+            let ctx2 = mk_ctx(101 + round * 2);
+            let m1 = Arc::clone(&mvcc);
+            let m2 = Arc::clone(&mvcc);
+            let lm1 = Arc::clone(&lock_mgr);
+            let lm2 = Arc::clone(&lock_mgr);
+
+            let forward = vec![
+                b"k\x01".to_vec(),
+                b"k\x02".to_vec(),
+                b"k\x03".to_vec(),
+                b"k\x04".to_vec(),
+                b"k\x05".to_vec(),
+            ];
+            let reversed: Vec<Vec<u8>> = forward.iter().rev().cloned().collect();
+
+            let h1 = tokio::spawn(async move {
+                let res = ctx1
+                    .locked_multi_get(&m1, &forward, b"k\x00", b"k\xff")
+                    .await;
+                lm1.release_all(ctx1.txn_id);
+                res
+            });
+            let h2 = tokio::spawn(async move {
+                let res = ctx2
+                    .locked_multi_get(&m2, &reversed, b"k\x00", b"k\xff")
+                    .await;
+                lm2.release_all(ctx2.txn_id);
+                res
+            });
+
+            let r1 = h1.await.unwrap().expect("tx1 must not deadlock");
+            let r2 = h2.await.unwrap().expect("tx2 must not deadlock");
+            assert_eq!(r1.len(), 5);
+            assert_eq!(r2.len(), 5);
+            assert_eq!(r1, r2);
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_multi_get_dml_sees_own_uncommitted_inserts() {
+        use crate::io::{IoBackend, IoEngine};
+        use crate::storage::{LsmConfig, LsmEngine};
+        use crate::txn::TransactionManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_mgr = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
+        let lock_mgr = Arc::new(LockManager::new());
+
+        let mut ctx =
+            TransactionContext::new(42, ReadView::new(42, std::collections::HashSet::new(), 100))
+                .with_locks(LockHandle {
+                    manager: Arc::clone(&lock_mgr),
+                    timeout: Duration::from_secs(5),
+                    gap_locks: true,
+                    read: None,
+                });
+
+        // Simulate BEGIN; INSERT (5, 0), (9, 0) buffered in this txn's write_buffer
+        ctx.buffer_write(b"k\x05".to_vec(), b"row5".to_vec());
+        ctx.buffer_write(b"k\x09".to_vec(), b"row9".to_vec());
+
+        // Point lookup via with_own_change must see own uncommitted insert
+        let own = ctx.with_own_change(b"k\x05", None);
+        assert!(own.is_some(), "with_own_change must return buffered insert");
+
+        // MultiGet DML must return both buffered inserts
+        let fetched = ctx
+            .locked_multi_get_dml(
+                &mvcc,
+                &[b"k\x05".to_vec(), b"k\x09".to_vec()],
+                b"k\x00",
+                b"k\xff",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched.len(),
+            2,
+            "locked_multi_get_dml must see own inserts"
+        );
+        assert_eq!(fetched[0].0, b"k\x05");
+        assert_eq!(fetched[0].1, b"row5");
+        assert_eq!(fetched[1].0, b"k\x09");
+        assert_eq!(fetched[1].1, b"row9");
     }
 }

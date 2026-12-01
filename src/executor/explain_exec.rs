@@ -54,14 +54,13 @@ impl Executor for ExplainExecutor {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.cursor < self.rows.len() {
-            let row = self.rows[self.cursor].clone();
-            self.cursor += 1;
-            Ok(Some(row))
-        } else {
-            Ok(None)
+            let end = (self.cursor + super::DEFAULT_BATCH_SIZE).min(self.rows.len());
+            out.extend(self.rows[self.cursor..end].iter().cloned());
+            self.cursor = end;
         }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -102,9 +101,13 @@ fn extra_str(extra: &[String]) -> String {
 }
 
 /// Push an extra annotation only if it's not already present (dedup).
-fn push_extra(extra: &mut Vec<String>, value: &str) {
+/// Returns `true` iff a new item was pushed (caller pops only when `true`).
+fn push_extra(extra: &mut Vec<String>, value: &str) -> bool {
     if !extra.iter().any(|s| s == value) {
         extra.push(value.to_string());
+        true
+    } else {
+        false
     }
 }
 
@@ -132,7 +135,20 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             ]));
         }
 
-        PhysicalPlan::PointGet { table, .. } => {
+        PhysicalPlan::PointGet {
+            table,
+            remaining_filter,
+            ..
+        } => {
+            let mut e = extra.clone();
+            if remaining_filter.is_some() {
+                push_extra(&mut e, "Using where");
+            }
+            let filtered = if remaining_filter.is_some() {
+                "10.00"
+            } else {
+                "100.00"
+            };
             rows.push(make_explain_row([
                 "1",
                 "SIMPLE",
@@ -144,8 +160,40 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 "NULL",
                 "const",
                 "1",
-                "100.00",
-                &extra_str(extra),
+                filtered,
+                &extra_str(&e),
+            ]));
+        }
+
+        PhysicalPlan::MultiGet {
+            table,
+            keys,
+            remaining_filter,
+            ..
+        } => {
+            let mut e = extra.clone();
+            if remaining_filter.is_some() {
+                push_extra(&mut e, "Using where");
+            }
+            let rows_est = keys.len().max(1).to_string();
+            let filtered = if remaining_filter.is_some() {
+                "10.00"
+            } else {
+                "100.00"
+            };
+            rows.push(make_explain_row([
+                "1",
+                "SIMPLE",
+                &table.table,
+                "NULL",
+                "range",
+                "PRIMARY",
+                "PRIMARY",
+                "NULL",
+                "NULL",
+                &rows_est,
+                filtered,
+                &extra_str(&e),
             ]));
         }
 
@@ -184,10 +232,66 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             ]));
         }
 
+        PhysicalPlan::MultiRange {
+            table,
+            range_set,
+            remaining_filter,
+            ..
+        } => {
+            let mut e = extra.clone();
+            if remaining_filter.is_some() {
+                push_extra(&mut e, "Using where");
+            }
+            let es = if e.is_empty() {
+                "Using index condition".to_string()
+            } else {
+                e.join("; ")
+            };
+            let rows_est = (range_set.spans.len().max(1) * 10).to_string();
+            let filtered = if remaining_filter.is_some() {
+                "10.00"
+            } else {
+                "100.00"
+            };
+            rows.push(make_explain_row([
+                "1",
+                "SIMPLE",
+                &table.table,
+                "NULL",
+                "range",
+                "PRIMARY",
+                "PRIMARY",
+                "NULL",
+                "NULL",
+                &rows_est,
+                filtered,
+                &es,
+            ]));
+        }
+
+        PhysicalPlan::Empty { .. } => {
+            rows.push(make_explain_row([
+                "1",
+                "SIMPLE",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "Impossible WHERE",
+            ]));
+        }
+
         PhysicalPlan::Filter { input, .. } => {
-            push_extra(extra, "Using where");
+            let pushed = push_extra(extra, "Using where");
             collect_explain_rows(input, rows, extra);
-            extra.pop();
+            if pushed {
+                extra.pop();
+            }
         }
 
         PhysicalPlan::Project { input, .. } => {
@@ -195,9 +299,11 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         }
 
         PhysicalPlan::Sort { input, .. } => {
-            push_extra(extra, "Using filesort");
+            let pushed = push_extra(extra, "Using filesort");
             collect_explain_rows(input, rows, extra);
-            extra.pop();
+            if pushed {
+                extra.pop();
+            }
         }
 
         PhysicalPlan::Limit { input, .. } => {
@@ -205,15 +311,19 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         }
 
         PhysicalPlan::HashDistinct { input } => {
-            push_extra(extra, "Using temporary");
+            let pushed = push_extra(extra, "Using temporary");
             collect_explain_rows(input, rows, extra);
-            extra.pop();
+            if pushed {
+                extra.pop();
+            }
         }
 
         PhysicalPlan::HashAggregate { input, .. } => {
-            push_extra(extra, "Using temporary");
+            let pushed = push_extra(extra, "Using temporary");
             collect_explain_rows(input, rows, extra);
-            extra.pop();
+            if pushed {
+                extra.pop();
+            }
         }
 
         PhysicalPlan::NestedLoopJoin { left, right, .. }
@@ -239,10 +349,11 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             ]));
         }
 
-        PhysicalPlan::Insert { table, .. }
-        | PhysicalPlan::InsertSelect { table, .. }
-        | PhysicalPlan::Update { table, .. }
-        | PhysicalPlan::Delete { table, .. } => {
+        PhysicalPlan::Materialize { input } => {
+            collect_explain_rows(input, rows, extra);
+        }
+
+        PhysicalPlan::Insert { table, .. } | PhysicalPlan::InsertSelect { table, .. } => {
             rows.push(make_explain_row([
                 "1",
                 "SIMPLE",
@@ -256,6 +367,47 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 "NULL",
                 "100.00",
                 "NULL",
+            ]));
+        }
+
+        PhysicalPlan::Update {
+            table,
+            filter,
+            key_value,
+            multi_keys,
+            ..
+        }
+        | PhysicalPlan::Delete {
+            table,
+            filter,
+            key_value,
+            multi_keys,
+            ..
+        } => {
+            let mut e = Vec::new();
+            let (access_type, key, rows_est) = if key_value.is_some() {
+                ("range", "PRIMARY", "1".to_string())
+            } else if !multi_keys.is_empty() {
+                ("range", "PRIMARY", multi_keys.len().to_string())
+            } else {
+                ("ALL", "NULL", "NULL".to_string())
+            };
+            if filter.is_some() {
+                push_extra(&mut e, "Using where");
+            }
+            rows.push(make_explain_row([
+                "1",
+                "SIMPLE",
+                &table.table,
+                "NULL",
+                access_type,
+                key,
+                key,
+                "NULL",
+                "NULL",
+                &rows_est,
+                "100.00",
+                &extra_str(&e),
             ]));
         }
 
@@ -275,7 +427,6 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         // DDL, Auth, Analyze — no EXPLAIN rows
         PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateTableAs { .. }
-        | PhysicalPlan::Materialize { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }
         | PhysicalPlan::DropTable { .. }

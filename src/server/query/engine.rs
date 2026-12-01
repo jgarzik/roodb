@@ -46,7 +46,8 @@ enum PlanError {
 struct InsertTriggerInfo {
     table_name: TableName,
     column_names: Vec<String>,
-    values: Vec<Vec<crate::planner::logical::ResolvedExpr>>,
+    values: Vec<Vec<Arc<crate::executor::exec_expr::ExecExpr>>>,
+    params: Arc<[Datum]>,
 }
 
 /// Protocol-neutral statement execution for one client session.
@@ -116,7 +117,7 @@ pub struct QueryEngine {
 /// locked and still as they were.
 #[derive(Debug, Clone, Default)]
 struct PlanUse {
-    used: Vec<(TableName, crate::catalog::ObjectStamp)>,
+    used: Arc<[(TableName, crate::catalog::ObjectStamp)]>,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -126,7 +127,7 @@ impl PlanUse {
     /// What the statement `resolver` has resolved uses, as `catalog` (the
     /// catalog it was resolved against) has it.
     fn of(resolver: &Resolver<'_>, catalog: &Catalog) -> Self {
-        let used = resolver
+        let used: Arc<[(TableName, crate::catalog::ObjectStamp)]> = resolver
             .used_tables()
             .into_iter()
             .map(|name| {
@@ -451,14 +452,14 @@ impl QueryEngine {
                 .await;
         };
 
-        // Plan cache: reuse the cached plan unless the schema changed since.
-        // Only what this execution needs is copied out of the statement.
+        // Plan cache: reuse the compiled plan unless the schema changed since.
+        // Only Arc handles are bumped; no PhysicalPlan or ResolvedExpr cloning.
         let cached = match &ps.cached_plan {
             Some(cp) if cp.schema_version == self.catalog.read().schema_version() => Some((
-                cp.physical.clone(),
-                cp.required_privileges.clone(),
+                Arc::clone(&cp.compiled),
+                Arc::clone(&cp.required_privileges),
                 PlanUse {
-                    used: cp.used.clone(),
+                    used: Arc::clone(&cp.used),
                     planned_at: cp.schema_version,
                 },
             )),
@@ -469,17 +470,13 @@ impl QueryEngine {
             Ok(read_lock) => read_lock,
             Err(message) => return self.send_error(3568, "HY000", &message).await,
         };
-        let Some((mut physical, required_privileges, plan_use)) = cached else {
+        let Some((compiled, required_privileges, plan_use)) = cached else {
             // Cache miss: build the plan from the AST with placeholders kept
             let parsed_stmt = ps.parsed_stmt.clone();
             return self
                 .handle_prepared_query(statement_id, &parsed_stmt, params)
                 .await;
         };
-
-        if let Err(e) = physical.substitute_params(params) {
-            return self.send_error_from_protocol_error(&e.into()).await;
-        }
 
         if !required_privileges.is_empty() {
             if let Err(e) = self.check_authorization(&required_privileges).await {
@@ -489,7 +486,16 @@ impl QueryEngine {
             }
         }
 
-        match self.run_plan(physical, plan_use).await? {
+        let bound_params: Arc<[Datum]> = if params.is_empty() {
+            crate::executor::exec_expr::empty_params()
+        } else {
+            Arc::from(params)
+        };
+
+        match self
+            .run_compiled_plan(&compiled, bound_params, plan_use)
+            .await?
+        {
             Ran::Done => Ok(()),
             // The catalog moved after the cached plan was checked: plan
             // the statement again.
@@ -547,9 +553,14 @@ impl QueryEngine {
             _ => {}
         }
 
-        // Resolve with placeholder mode (? becomes Literal::Placeholder(n))
-        // Then build the plan template, cache it, substitute params, and execute.
-        type Planned = (PhysicalPlan, Vec<RequiredPrivilege>, PlanUse, u64);
+        // Resolve with placeholder mode (? becomes Literal::Placeholder(n)),
+        // compile once into Arc<CompiledPlan>, cache it, and execute with bound params.
+        type Planned = (
+            Arc<crate::executor::exec_expr::CompiledPlan>,
+            Arc<[RequiredPrivilege]>,
+            PlanUse,
+            u64,
+        );
         let plan_result: Result<Planned, PlanError> = (|| {
             let catalog_guard = self.catalog.read();
             let schema_version = catalog_guard.schema_version();
@@ -561,7 +572,9 @@ impl QueryEngine {
                 .map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
-            let required_privileges = self.extract_required_privileges(&resolved, &catalog_guard);
+            let required_privileges: Arc<[RequiredPrivilege]> = self
+                .extract_required_privileges(&resolved, &catalog_guard)
+                .into();
 
             TypeChecker::check(&resolved).map_err(PlanError::Sql)?;
 
@@ -571,30 +584,25 @@ impl QueryEngine {
 
             let physical =
                 PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+            let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
 
-            Ok((physical, required_privileges, plan_use, schema_version))
+            Ok((compiled, required_privileges, plan_use, schema_version))
         })();
 
-        let (plan_template, required_privileges, plan_use, schema_version) = match plan_result {
+        let (compiled, required_privileges, plan_use, schema_version) = match plan_result {
             Ok(planned) => planned,
             Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
             Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
         };
 
-        // Cache the plan template (with Placeholder literals) for future executions
+        // Cache the compiled plan for future executions (zero cloning on hit)
         if let Some(ps_mut) = self.prepared_stmts.get_mut(statement_id) {
             ps_mut.cached_plan = Some(CachedPlan {
-                physical: plan_template.clone(),
-                required_privileges: required_privileges.clone(),
+                compiled: Arc::clone(&compiled),
+                required_privileges: Arc::clone(&required_privileges),
                 schema_version,
-                used: plan_use.used.clone(),
+                used: Arc::clone(&plan_use.used),
             });
-        }
-
-        // Substitute params into a copy of the plan for this execution
-        let mut physical = plan_template;
-        if let Err(e) = physical.substitute_params(params) {
-            return self.send_error_from_protocol_error(&e.into()).await;
         }
 
         // Check authorization
@@ -606,7 +614,16 @@ impl QueryEngine {
             }
         }
 
-        match self.run_plan(physical, plan_use).await? {
+        let bound_params: Arc<[Datum]> = if params.is_empty() {
+            crate::executor::exec_expr::empty_params()
+        } else {
+            Arc::from(params)
+        };
+
+        match self
+            .run_compiled_plan(&compiled, bound_params, plan_use)
+            .await?
+        {
             Ran::Done => Ok(()),
             // The catalog moved between planning and locking: once more.
             Ran::Stale => {
@@ -630,6 +647,7 @@ impl QueryEngine {
         let mut row_error = None;
         let mut row_count = 0u64;
         let mut killed = false;
+        let mut batch = Vec::with_capacity(crate::executor::DEFAULT_BATCH_SIZE);
         loop {
             if self.interrupt.is_raised() {
                 // A client's own cancel, or a client that went away, just
@@ -641,28 +659,40 @@ impl QueryEngine {
                 // unless it has no rows left, or the next row came from a
                 // SLEEP the KILL cut short (which returns 1 instead).
                 self.interrupt.take_sleep_interrupted();
-                match executor.next().await {
-                    Ok(None) => break,
-                    Ok(Some(row)) if self.interrupt.take_sleep_interrupted() => {
-                        row_count += 1;
-                        self.out.row(&row);
+                batch.clear();
+                match executor.next_batch(&mut batch).await {
+                    Ok(()) if batch.is_empty() => break,
+                    Ok(()) if self.interrupt.take_sleep_interrupted() => {
+                        for row in &batch {
+                            row_count += 1;
+                            self.out.row(row);
+                        }
                         continue;
                     }
-                    Ok(Some(_)) | Err(_) => {
+                    Ok(()) | Err(_) => {
                         killed = true;
                         break;
                     }
                 }
             }
-            match executor.next().await {
-                Ok(Some(row)) => {
-                    row_count += 1;
-                    self.out.row(&row);
-                    if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
-                        self.out.flush().await?;
+            batch.clear();
+            match executor.next_batch(&mut batch).await {
+                Ok(()) if batch.is_empty() => break,
+                Ok(()) => {
+                    for row in &batch {
+                        row_count += 1;
+                        self.out.row(row);
+                        if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
+                            self.out.flush().await?;
+                        }
                     }
                 }
-                Ok(None) => break,
+                Err(crate::executor::ExecutorError::QueryInterrupted) => {
+                    if self.interrupt.has(reason::KILLED) {
+                        killed = true;
+                    }
+                    break;
+                }
                 Err(e) => {
                     row_error = Some(e);
                     break;
@@ -674,17 +704,14 @@ impl QueryEngine {
             .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
 
         if killed {
+            self.abandon_implicit_txn().await;
             self.out.error(&interrupted());
         } else if let Some(e) = row_error {
-            let msg = e.to_string();
-            let (code, state) =
-                if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
-                    (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
-                } else if msg.contains("Truncated incorrect") {
-                    (codes::ER_TRUNCATED_WRONG_VALUE, "22007")
-                } else {
-                    (codes::ER_DATA_OUT_OF_RANGE, "22003")
-                };
+            self.abandon_implicit_txn().await;
+            if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
+                self.roll_back_open_transaction().await;
+            }
+            let (code, state, msg) = executor_error_code_and_state(&e);
             self.out.error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
@@ -757,20 +784,23 @@ impl QueryEngine {
             return Ok(result);
         }
 
+        let trimmed = sql.trim();
+        let starts_with_ci = |prefix: &str| -> bool {
+            trimmed.len() >= prefix.len()
+                && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
+
         // Handle DO statement — evaluate expression, discard result, send OK
         // Errors are propagated (e.g., overflow), but successful results are discarded.
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("DO ") {
-                let expr_sql = sql.trim()[3..].trim().trim_end_matches(';');
-                let select_sql = format!("SELECT {}", expr_sql);
-                match self.execute_sql_silent(&select_sql).await {
-                    Ok(_) => return self.send_ok().await,
-                    Err(e) => {
-                        return self
-                            .send_error(codes::ER_DATA_OUT_OF_RANGE, states::GENERAL_ERROR, &e)
-                            .await;
-                    }
+        if starts_with_ci("DO ") {
+            let expr_sql = trimmed[3..].trim().trim_end_matches(';');
+            let select_sql = format!("SELECT {}", expr_sql);
+            match self.execute_sql_silent(&select_sql).await {
+                Ok(_) => return self.send_ok().await,
+                Err(e) => {
+                    return self
+                        .send_error(codes::ER_DATA_OUT_OF_RANGE, states::GENERAL_ERROR, &e)
+                        .await;
                 }
             }
         }
@@ -782,28 +812,26 @@ impl QueryEngine {
 
         // Handle CREATE FUNCTION and DROP FUNCTION via text intercept
         // (MySQL CREATE FUNCTION with BEGIN/END body doesn't parse cleanly in sqlparser)
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("DROP FUNCTION ") {
-                let rest = sql.trim()[14..].trim().trim_end_matches(';').trim();
-                let (if_exists, name) = if rest.to_uppercase().starts_with("IF EXISTS ") {
+        if starts_with_ci("DROP FUNCTION ") {
+            let rest = trimmed[14..].trim().trim_end_matches(';').trim();
+            let (if_exists, name) =
+                if rest.len() >= 10 && rest.as_bytes()[..10].eq_ignore_ascii_case(b"IF EXISTS ") {
                     (true, rest[10..].trim())
                 } else {
                     (false, rest)
                 };
-                return self
-                    .handle_drop_procedure(&name.to_lowercase(), if_exists)
-                    .await;
-            }
-            if upper.starts_with("CREATE FUNCTION ") {
-                return self.handle_create_function_text(sql).await;
-            }
-            if upper.starts_with("LOAD DATA ") {
-                return self.handle_load_data(sql).await;
-            }
-            if upper.starts_with("REPLACE ") {
-                return self.handle_replace(sql).await;
-            }
+            return self
+                .handle_drop_procedure(&name.to_lowercase(), if_exists)
+                .await;
+        }
+        if starts_with_ci("CREATE FUNCTION ") {
+            return self.handle_create_function_text(sql).await;
+        }
+        if starts_with_ci("LOAD DATA ") {
+            return self.handle_load_data(sql).await;
+        }
+        if starts_with_ci("REPLACE ") {
+            return self.handle_replace(sql).await;
         }
 
         // Handle CREATE TEMPORARY TABLE
@@ -827,11 +855,8 @@ impl QueryEngine {
         }
 
         // Handle SET @var = expr (user variables)
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("SET @") && !upper.starts_with("SET @@") {
-                return self.handle_set_user_variable(sql).await;
-            }
+        if starts_with_ci("SET @") && !starts_with_ci("SET @@") {
+            return self.handle_set_user_variable(sql).await;
         }
 
         // Handle SET sql_mode (track in session)
@@ -854,42 +879,28 @@ impl QueryEngine {
         }
 
         // Handle statements as no-ops for MySQL compatibility
+        if starts_with_ci("SET NAMES")
+            || starts_with_ci("SET CHARACTER SET")
+            || starts_with_ci("SET CHARACTER_SET")
+            || starts_with_ci("SET @@")
+            || starts_with_ci("SET SESSION ")
+            || starts_with_ci("SET GLOBAL ")
+            || starts_with_ci("LOCK TABLE")
+            || starts_with_ci("LOCK TABLES")
+            || starts_with_ci("UNLOCK TABLE")
+            || starts_with_ci("UNLOCK TABLES")
+            || starts_with_ci("FLUSH ")
         {
-            let upper = sql.trim().to_uppercase();
-            // SET NAMES, SET CHARACTER SET, etc.
-            if upper.starts_with("SET NAMES")
-                || upper.starts_with("SET CHARACTER SET")
-                || upper.starts_with("SET CHARACTER_SET")
-                || upper.starts_with("SET @@")
-                || upper.starts_with("SET SESSION ")
-                || upper.starts_with("SET GLOBAL ")
-            {
-                return self.send_ok().await;
-            }
-            // LOCK/UNLOCK TABLES — no-op (MVCC provides isolation)
-            if upper.starts_with("LOCK TABLE")
-                || upper.starts_with("LOCK TABLES")
-                || upper.starts_with("UNLOCK TABLE")
-                || upper.starts_with("UNLOCK TABLES")
-            {
-                return self.send_ok().await;
-            }
-            // FLUSH — no-op
-            if upper.starts_with("FLUSH ") {
-                return self.send_ok().await;
-            }
-            // DROP FUNCTION IF EXISTS — no-op (functions not yet implemented)
-            if upper.starts_with("DROP FUNCTION") && upper.contains("IF EXISTS") {
-                return self.send_ok().await;
-            }
-            // CREATE TRIGGER — parsed and stored via normal pipeline
-            if upper.starts_with("CREATE TRIGGER ") {
-                return self.handle_create_trigger_sql(sql).await;
-            }
-            // DROP TRIGGER
-            if upper.starts_with("DROP TRIGGER ") {
-                return self.handle_drop_trigger_sql(sql).await;
-            }
+            return self.send_ok().await;
+        }
+        if starts_with_ci("DROP FUNCTION") && trimmed.to_uppercase().contains("IF EXISTS") {
+            return self.send_ok().await;
+        }
+        if starts_with_ci("CREATE TRIGGER ") {
+            return self.handle_create_trigger_sql(sql).await;
+        }
+        if starts_with_ci("DROP TRIGGER ") {
+            return self.handle_drop_trigger_sql(sql).await;
         }
 
         // Handle INFORMATION_SCHEMA and performance_schema queries
@@ -898,32 +909,30 @@ impl QueryEngine {
         }
 
         // Handle CHECK TABLE as no-op
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("CHECK TABLE") || upper.starts_with("CHECKSUM TABLE") {
-                let table_name = {
-                    let re = regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap();
-                    re.captures(sql.trim())
-                        .and_then(|c| c.get(1))
-                        .map(|m| m.as_str().to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                };
-                let qualified = match self.session.database.as_deref() {
-                    Some(db) => format!("{}.{}", db, table_name),
-                    None => table_name.clone(),
-                };
-                return self
-                    .send_custom_result_set(
-                        &["Table", "Op", "Msg_type", "Msg_text"],
-                        &[vec![
-                            qualified,
-                            "check".to_string(),
-                            "status".to_string(),
-                            "OK".to_string(),
-                        ]],
-                    )
-                    .await;
-            }
+        if starts_with_ci("CHECK TABLE") || starts_with_ci("CHECKSUM TABLE") {
+            static CHECK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap()
+            });
+            let table_name = CHECK_RE
+                .captures(trimmed)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let qualified = match self.session.database.as_deref() {
+                Some(db) => format!("{}.{}", db, table_name),
+                None => table_name.clone(),
+            };
+            return self
+                .send_custom_result_set(
+                    &["Table", "Op", "Msg_type", "Msg_text"],
+                    &[vec![
+                        qualified,
+                        "check".to_string(),
+                        "status".to_string(),
+                        "OK".to_string(),
+                    ]],
+                )
+                .await;
         }
 
         // Parse
@@ -1164,8 +1173,25 @@ impl QueryEngine {
     /// Execute a plan, reporting an execution failure to the client as a
     /// statement error. The session stays usable.
     async fn run_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile(plan);
+        self.run_compiled_plan(
+            &compiled,
+            crate::executor::exec_expr::empty_params(),
+            plan_use,
+        )
+        .await
+    }
+
+    /// Execute a precompiled plan with bound parameters, reporting an
+    /// execution failure to the client as a statement error.
+    async fn run_compiled_plan(
+        &mut self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
+        plan_use: PlanUse,
+    ) -> ProtocolResult<Ran> {
         let start = Instant::now();
-        let result = match self.execute_plan(plan, plan_use).await {
+        let result = match self.execute_compiled_plan(compiled, params, plan_use).await {
             Ok(ran) => Ok(ran),
             Err(e) => {
                 warn!("Query execution error: {}", e);
@@ -1428,39 +1454,62 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Execute a physical plan and send results
+    /// Execute a compiled physical plan and send results.
     /// Run a plan, with the tables it uses locked. `Ran::Stale` if the
     /// catalog changed between the planning and the locking: then nothing
     /// was done.
-    async fn execute_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
+    async fn execute_compiled_plan(
+        &mut self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
+        plan_use: PlanUse,
+    ) -> ProtocolResult<Ran> {
         let mut stale = false;
-        self.execute_plan_locked(plan, &plan_use, &mut stale)
+        self.execute_plan_locked(compiled, params, &plan_use, &mut stale)
             .await?;
         Ok(if stale { Ran::Stale } else { Ran::Done })
     }
 
     async fn execute_plan_locked(
         &mut self,
-        plan: PhysicalPlan,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
         plan_use: &PlanUse,
         stale: &mut bool,
     ) -> ProtocolResult<()> {
-        let plan = match self.drop_temp_tables(plan) {
-            TempDrop::Plan(plan) => *plan,
-            TempDrop::Done => return self.send_ok().await,
-            TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
-            TempDrop::NoSuchIndex(name) => {
-                let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
-                return self.send_error(1091, "42000", &message).await;
+        let owned_replacement;
+        let compiled = if matches!(
+            compiled.physical,
+            PhysicalPlan::DropTable { .. }
+                | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::DropIndex { .. }
+        ) {
+            match self.drop_temp_tables(compiled.physical.clone()) {
+                TempDrop::Plan(plan) => {
+                    owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
+                    &owned_replacement
+                }
+                TempDrop::Done => return self.send_ok().await,
+                TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
+                TempDrop::NoSuchIndex(name) => {
+                    let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
+                    return self.send_error(1091, "42000", &message).await;
+                }
             }
+        } else {
+            compiled
         };
+        let plan = &compiled.physical;
 
         // Check if this is a query that returns rows
         let returns_rows = matches!(
             plan,
             PhysicalPlan::TableScan { .. }
                 | PhysicalPlan::PointGet { .. }
+                | PhysicalPlan::MultiGet { .. }
                 | PhysicalPlan::RangeScan { .. }
+                | PhysicalPlan::MultiRange { .. }
+                | PhysicalPlan::Empty { .. }
                 | PhysicalPlan::Filter { .. }
                 | PhysicalPlan::Project { .. }
                 | PhysicalPlan::Sort { .. }
@@ -1468,6 +1517,12 @@ impl QueryEngine {
                 | PhysicalPlan::HashDistinct { .. }
                 | PhysicalPlan::HashAggregate { .. }
                 | PhysicalPlan::NestedLoopJoin { .. }
+                | PhysicalPlan::HashJoin { .. }
+                | PhysicalPlan::Union { .. }
+                | PhysicalPlan::Window { .. }
+                | PhysicalPlan::SingleRow
+                | PhysicalPlan::Materialize { .. }
+                | PhysicalPlan::ShowGrants { .. }
                 | PhysicalPlan::AnalyzeTable { .. }
                 | PhysicalPlan::Explain { .. }
         );
@@ -1530,7 +1585,7 @@ impl QueryEngine {
         // it was when the plan was made: a schema change may have got in
         // between the planning and the locking.
         if is_ddl {
-            let names = self.schema_change_names(&plan);
+            let names = self.schema_change_names(plan);
             if !self.begin_schema_change(names).await? {
                 return Ok(());
             }
@@ -1564,9 +1619,6 @@ impl QueryEngine {
         }
 
         if returns_rows {
-            // Get column definitions before building executor
-            let columns = plan.output_columns();
-
             // Build and execute (with Raft for DDL replication)
             let engine = ExecutorEngine::with_raft(
                 mvcc,
@@ -1575,19 +1627,22 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             );
-            let mut executor = engine.build_async(plan).await?;
+            let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&columns, &mut *executor).await?;
+            self.send_result_set(&compiled.output_columns, &mut *executor)
+                .await?;
             if let Some(txn_id) = implicit_txn_id {
-                self.txn_manager.commit(txn_id).await?;
-                self.implicit_txns.retain(|id| *id != txn_id);
+                if self.implicit_txns.contains(&txn_id) {
+                    self.txn_manager.commit(txn_id).await?;
+                    self.implicit_txns.retain(|id| *id != txn_id);
+                }
             }
             Ok(())
         } else {
             // Extract trigger info from INSERT plans before building executor
-            let insert_trigger_info = self.extract_insert_trigger_info(&plan);
+            let insert_trigger_info = self.extract_insert_trigger_info(compiled, &params);
             // DDL runs here too, but only DML counts rows
-            let command = match &plan {
+            let command = match plan {
                 PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. } => {
                     OkCommand::Insert
                 }
@@ -1604,21 +1659,29 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             );
-            let mut executor = engine.build_async(plan).await?;
+            let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
             let mut affected = 0u64;
             let mut last_insert_id = 0u64;
-            while let Some(row) = executor.next().await? {
-                // For INSERT, the result row contains [rows_inserted] as first datum
-                if let Some(Datum::Int(n)) = row.get_opt(0) {
-                    affected += *n as u64;
-                } else {
-                    affected += 1;
+            let mut batch = Vec::with_capacity(4);
+            loop {
+                batch.clear();
+                executor.next_batch(&mut batch).await?;
+                if batch.is_empty() {
+                    break;
                 }
-                // Check for last_insert_id in second datum (from auto_increment)
-                if let Some(Datum::Int(id)) = row.get_opt(1) {
-                    last_insert_id = *id as u64;
+                for row in &batch {
+                    // For INSERT, the result row contains [rows_inserted] as first datum
+                    if let Some(Datum::Int(n)) = row.get_opt(0) {
+                        affected += *n as u64;
+                    } else {
+                        affected += 1;
+                    }
+                    // Check for last_insert_id in second datum (from auto_increment)
+                    if let Some(Datum::Int(id)) = row.get_opt(1) {
+                        last_insert_id = *id as u64;
+                    }
                 }
             }
             executor.close().await?;
@@ -1704,6 +1767,17 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a transaction command.
     async fn try_handle_transaction_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
+        let first_word = sql_trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("BEGIN")
+            && !first_word.eq_ignore_ascii_case("START")
+            && !first_word.eq_ignore_ascii_case("COMMIT")
+            && !first_word.eq_ignore_ascii_case("ROLLBACK")
+            && !first_word.eq_ignore_ascii_case("SAVEPOINT")
+            && !first_word.eq_ignore_ascii_case("RELEASE")
+            && !first_word.eq_ignore_ascii_case("SET")
+        {
+            return Ok(None);
+        }
         let sql_upper = sql_trimmed.to_uppercase();
 
         // BEGIN / START TRANSACTION
@@ -2127,11 +2201,16 @@ impl QueryEngine {
     /// `ALTER CLUSTER SET PRIMARY id`: hand the primary role to a node.
     async fn try_handle_alter_cluster(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let statement = sql.trim().trim_end_matches(';').trim();
-        let upper = statement.to_uppercase();
-        let mut words = upper.split_whitespace();
-        if (words.next(), words.next()) != (Some("ALTER"), Some("CLUSTER")) {
+        let mut raw_words = statement.split_whitespace();
+        let (Some(w0), Some(w1)) = (raw_words.next(), raw_words.next()) else {
+            return Ok(None);
+        };
+        if !w0.eq_ignore_ascii_case("ALTER") || !w1.eq_ignore_ascii_case("CLUSTER") {
             return Ok(None);
         }
+        let upper = statement.to_uppercase();
+        let mut words = upper.split_whitespace();
+        let _ = (words.next(), words.next());
         /// What an `ALTER CLUSTER` statement asks for.
         enum Change {
             Remove(u64),
@@ -2221,7 +2300,7 @@ impl QueryEngine {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
-        for (name, _) in &plan_use.used {
+        for (name, _) in plan_use.used.iter() {
             self.mdl
                 .lock_shared(owner, name, wait)
                 .await
@@ -2582,9 +2661,12 @@ impl QueryEngine {
     /// Handle UNION queries by parsing with sqlparser, executing each side,
     /// and concatenating results.
     async fn try_handle_union(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // Quick check before expensive parsing
-        let upper = sql.to_uppercase();
-        if !upper.contains(" UNION ") {
+        // Quick zero-allocation check before expensive parsing
+        let has_union = sql
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b" UNION "));
+        if !has_union {
             return Ok(None);
         }
 
@@ -2661,10 +2743,7 @@ impl QueryEngine {
         );
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
-        let mut all_rows = Vec::new();
-        while let Some(row) = executor.next().await? {
-            all_rows.push(row);
-        }
+        let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
         executor.close().await?;
 
         // Execute remaining parts and collect rows
@@ -2730,19 +2809,23 @@ impl QueryEngine {
             );
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
-            while let Some(row) = executor.next().await? {
-                all_rows.push(row);
-            }
+            all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
             executor.close().await?;
         }
 
         // Check if DISTINCT (UNION without ALL)
-        let is_all = upper.contains("UNION ALL");
+        let is_all = sql
+            .as_bytes()
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
         if !is_all {
-            // UNION DISTINCT: remove duplicate rows
+            // UNION DISTINCT: remove duplicate rows using canonical keys
             let mut seen = std::collections::HashSet::new();
             all_rows.retain(|row| {
-                let key: Vec<_> = row.values().to_vec();
+                let key = crate::executor::key::CanonicalKey::from_row(
+                    row.values(),
+                    &crate::executor::key::Binary,
+                );
                 seen.insert(key)
             });
         }
@@ -2834,10 +2917,13 @@ impl QueryEngine {
     /// not to the system tables, and its rows are kept in this session's
     /// memory: nothing about it is logged or replicated.
     async fn try_handle_create_temporary_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-        if !upper.starts_with("CREATE TEMPORARY TABLE ") {
+        let trimmed = sql.trim();
+        if trimmed.len() < 23
+            || !trimmed.as_bytes()[..23].eq_ignore_ascii_case(b"CREATE TEMPORARY TABLE ")
+        {
             return Ok(None);
         }
+        let upper = trimmed.to_uppercase();
 
         // Rewrite to regular CREATE TABLE for parsing (case-insensitive removal)
         let trimmed_sql = sql.trim();
@@ -2969,8 +3055,8 @@ impl QueryEngine {
     }
 
     async fn alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-        if !upper.starts_with("ALTER TABLE ") {
+        let trimmed = sql.trim();
+        if trimmed.len() < 12 || !trimmed.as_bytes()[..12].eq_ignore_ascii_case(b"ALTER TABLE ") {
             return Ok(None);
         }
 
@@ -3389,6 +3475,14 @@ impl QueryEngine {
     ///   DEALLOCATE PREPARE stmt_name / DROP PREPARE stmt_name
     async fn try_handle_sql_prepare(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let trimmed = sql.trim().trim_end_matches(';');
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("PREPARE")
+            && !first_word.eq_ignore_ascii_case("EXECUTE")
+            && !first_word.eq_ignore_ascii_case("DEALLOCATE")
+            && !first_word.eq_ignore_ascii_case("DROP")
+        {
+            return Ok(None);
+        }
         let upper = trimmed.to_uppercase();
 
         if upper.starts_with("PREPARE ") {
@@ -3479,9 +3573,7 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a USE command.
     async fn try_handle_use_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("USE ") {
+        if sql_trimmed.len() < 4 || !sql_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"USE ") {
             return Ok(None);
         }
 
@@ -3565,14 +3657,14 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a SHOW command.
     async fn try_handle_show_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("SHOW ")
-            && !sql_upper.starts_with("DESCRIBE ")
-            && !sql_upper.starts_with("DESC ")
+        let first_word = sql_trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("SHOW")
+            && !first_word.eq_ignore_ascii_case("DESCRIBE")
+            && !first_word.eq_ignore_ascii_case("DESC")
         {
             return Ok(None);
         }
+        let sql_upper = sql_trimmed.to_uppercase();
 
         // SHOW DATABASES
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
@@ -4151,12 +4243,14 @@ impl QueryEngine {
     /// Try to handle SELECT DATABASE() query
     /// Handle queries against INFORMATION_SCHEMA and performance_schema virtual tables
     async fn try_handle_information_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-
-        // Only intercept SELECT queries that reference these schemas
-        if !upper.contains("INFORMATION_SCHEMA") && !upper.contains("PERFORMANCE_SCHEMA") {
+        let has_schema = sql.as_bytes().windows(18).any(|w| {
+            w.eq_ignore_ascii_case(b"INFORMATION_SCHEMA")
+                || w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA")
+        });
+        if !has_schema {
             return Ok(None);
         }
+        let upper = sql.trim().to_uppercase();
 
         // INFORMATION_SCHEMA.ENGINES
         if upper.contains("INFORMATION_SCHEMA.ENGINES")
@@ -4520,7 +4614,11 @@ impl QueryEngine {
     /// Extract the value from SET sql_mode / SET @@sql_mode / SET SESSION sql_mode.
     /// Returns None if the SQL is not a sql_mode SET statement.
     fn extract_sql_mode_value(sql: &str) -> Option<String> {
-        let upper = sql.trim().to_uppercase();
+        let trimmed = sql.trim();
+        if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"SET ") {
+            return None;
+        }
+        let upper = trimmed.to_uppercase();
         // Match: SET SQL_MODE, SET @@SQL_MODE, SET @@SESSION.SQL_MODE, SET SESSION SQL_MODE
         let rest = {
             let r = upper.strip_prefix("SET ")?;
@@ -4559,8 +4657,7 @@ impl QueryEngine {
         // DATABASE() is handled by the eval pipeline — no special intercept needed.
 
         // Simple pattern matching for SELECT @@variable queries
-        let sql_upper = sql.to_uppercase();
-        if !sql_upper.contains("@@") {
+        if !sql.contains("@@") {
             return Ok(None);
         }
 
@@ -5043,14 +5140,18 @@ impl QueryEngine {
     }
 
     /// Extract trigger-relevant info from an INSERT physical plan.
-    /// Returns (table_name, column_names, row_values) if triggers exist.
-    fn extract_insert_trigger_info(&self, plan: &PhysicalPlan) -> Option<InsertTriggerInfo> {
+    /// Returns (table_name, column_names, compiled_row_values, params) if triggers exist.
+    fn extract_insert_trigger_info(
+        &self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: &Arc<[Datum]>,
+    ) -> Option<InsertTriggerInfo> {
         if let PhysicalPlan::Insert {
             table,
             columns,
             values,
             ..
-        } = plan
+        } = &compiled.physical
         {
             // Stored triggers belong to stored tables, never to a session's
             // temporary one.
@@ -5075,10 +5176,21 @@ impl QueryEngine {
                 .is_empty();
 
             if has_before || has_after {
+                let mut cursor = 0usize;
+                let mut compiled_values = Vec::with_capacity(values.len());
+                for row in values {
+                    let mut c_row = Vec::with_capacity(row.len());
+                    for _ in row {
+                        c_row.push(Arc::clone(&compiled.exprs[cursor]));
+                        cursor += 1;
+                    }
+                    compiled_values.push(c_row);
+                }
                 Some(InsertTriggerInfo {
                     table_name: table.clone(),
                     column_names: columns.iter().map(|c| c.name.clone()).collect(),
-                    values: values.clone(),
+                    values: compiled_values,
+                    params: Arc::clone(params),
                 })
             } else {
                 None
@@ -5092,7 +5204,7 @@ impl QueryEngine {
     /// Resolves the trigger body with NEW bindings and executes through the full pipeline.
     async fn fire_insert_triggers(&mut self, info: &InsertTriggerInfo) -> ProtocolResult<()> {
         use crate::catalog::{TriggerEvent, TriggerTiming};
-        use crate::executor::eval::evaluate;
+        use crate::executor::exec_expr::{evaluate, EvalCtx};
         use crate::executor::row::Row;
         use crate::executor::trigger::{datum_to_sp_value, substitute_new_refs};
 
@@ -5128,12 +5240,13 @@ impl QueryEngine {
 
         // For each inserted row, fire all triggers
         for value_row in &info.values {
+            let eval_ctx = EvalCtx::new(&empty_row, &info.params, &user_vars);
             // Evaluate the row expressions to get actual values
             let mut new_values = std::collections::HashMap::new();
             for (col_idx, expr) in value_row.iter().enumerate() {
                 if col_idx < info.column_names.len() {
-                    let datum = evaluate(expr, &empty_row, &user_vars)
-                        .unwrap_or(crate::executor::datum::Datum::Null);
+                    let datum =
+                        evaluate(expr, &eval_ctx).unwrap_or(crate::executor::datum::Datum::Null);
                     let sp_val = datum_to_sp_value(&datum);
                     new_values.insert(info.column_names[col_idx].clone(), sp_val);
                 }
@@ -6673,10 +6786,9 @@ impl QueryEngine {
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
-        let mut rows = Vec::new();
-        while let Some(row) = executor.next().await.map_err(|e| e.to_string())? {
-            rows.push(row);
-        }
+        let rows = crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(|e| e.to_string())?;
         executor.close().await.map_err(|e| e.to_string())?;
         Ok(rows)
     }
@@ -6802,7 +6914,10 @@ impl QueryEngine {
 
         executor.open().await.map_err(|e| e.to_string())?;
         let mut affected = 0u64;
-        while let Some(row) = executor.next().await.map_err(|e| e.to_string())? {
+        for row in crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(|e| e.to_string())?
+        {
             if let Some(Datum::Int(n)) = row.get_opt(0) {
                 affected += *n as u64;
             } else {
@@ -6993,78 +7108,7 @@ impl QueryEngine {
             ProtocolError::Planner(plan_err) => {
                 return self.send_planner_error(plan_err).await;
             }
-            ProtocolError::Executor(exec_err) => {
-                // Map specific executor errors to MySQL error codes
-                if let crate::executor::ExecutorError::TableNotFound(_) = exec_err {
-                    (
-                        codes::ER_BAD_TABLE_ERROR,
-                        states::NO_SUCH_TABLE,
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::LockDeadlock = exec_err {
-                    (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DatabaseExists(_) = exec_err {
-                    (1007, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DatabaseNotFound(_) = exec_err {
-                    (1008, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DuplicateKeyName(_) = exec_err {
-                    (1061, "42000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::CantDropKey(_) = exec_err {
-                    (1091, "42000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::LockNoWait = exec_err {
-                    (3572, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::LockWaitTimeout = exec_err {
-                    (
-                        codes::ER_LOCK_WAIT_TIMEOUT,
-                        states::GENERAL_ERROR,
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::NullValue(_) = exec_err {
-                    (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DataOutOfRange(ref msg) = exec_err {
-                    let code = if msg.starts_with("Out of range value for column") {
-                        codes::ER_WARN_DATA_OUT_OF_RANGE
-                    } else {
-                        codes::ER_DATA_OUT_OF_RANGE
-                    };
-                    (code, "22003", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::InvalidArgumentForLogarithm(_) =
-                    exec_err
-                {
-                    (
-                        codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
-                        "2201E",
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::TruncatedWrongValue(_) = exec_err {
-                    (
-                        codes::ER_TRUNCATED_WRONG_VALUE,
-                        "22007",
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::DuplicateKey(_) = exec_err {
-                    (codes::ER_DUP_ENTRY, "23000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::InvalidOperation(ref msg) = exec_err {
-                    let code =
-                        if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
-                            codes::ER_WRONG_ARGUMENTS
-                        } else if msg.contains("cannot be NULL") {
-                            codes::ER_BAD_NULL_ERROR
-                        } else {
-                            codes::ER_UNKNOWN_ERROR
-                        };
-                    (code, states::GENERAL_ERROR, exec_err.to_string())
-                } else {
-                    let msg = exec_err.to_string();
-                    if msg.contains("already exists") {
-                        (1050, "42S01", msg)
-                    } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
-                        (codes::ER_DUP_ENTRY, "23000", msg)
-                    } else {
-                        (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                    }
-                }
-            }
+            ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
             _ => {
                 let msg = e.to_string();
                 if msg.contains("Duplicate key") {
@@ -7092,6 +7136,75 @@ impl QueryEngine {
         };
 
         self.send_error(code, state, &msg).await
+    }
+}
+
+/// Map an [`crate::executor::ExecutorError`] to a MySQL `(code, sqlstate, message)`
+/// triple. Shared between upfront statement failures (`send_error_from_protocol_error`)
+/// and mid-stream failures (`stream_rows`).
+fn executor_error_code_and_state(
+    exec_err: &crate::executor::ExecutorError,
+) -> (u16, &'static str, String) {
+    use crate::executor::ExecutorError;
+
+    match exec_err {
+        ExecutorError::TableNotFound(_) => (
+            codes::ER_BAD_TABLE_ERROR,
+            states::NO_SUCH_TABLE,
+            exec_err.to_string(),
+        ),
+        ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
+        ExecutorError::CantDropKey(_) => (1091, "42000", exec_err.to_string()),
+        ExecutorError::LockNoWait => (3572, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::QueryInterrupted => (1317, "70100", exec_err.to_string()),
+        ExecutorError::LockWaitTimeout => (
+            codes::ER_LOCK_WAIT_TIMEOUT,
+            states::GENERAL_ERROR,
+            exec_err.to_string(),
+        ),
+        ExecutorError::NullValue(_) => (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string()),
+        ExecutorError::DataOutOfRange(msg) => {
+            let code = if msg.starts_with("Out of range value for column") {
+                codes::ER_WARN_DATA_OUT_OF_RANGE
+            } else {
+                codes::ER_DATA_OUT_OF_RANGE
+            };
+            (code, "22003", exec_err.to_string())
+        }
+        ExecutorError::InvalidArgumentForLogarithm(_) => (
+            codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
+            "2201E",
+            exec_err.to_string(),
+        ),
+        ExecutorError::TruncatedWrongValue(_) => (
+            codes::ER_TRUNCATED_WRONG_VALUE,
+            "22007",
+            exec_err.to_string(),
+        ),
+        ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),
+        ExecutorError::InvalidOperation(msg) => {
+            let code = if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
+                codes::ER_WRONG_ARGUMENTS
+            } else if msg.contains("cannot be NULL") {
+                codes::ER_BAD_NULL_ERROR
+            } else {
+                codes::ER_UNKNOWN_ERROR
+            };
+            (code, states::GENERAL_ERROR, exec_err.to_string())
+        }
+        _ => {
+            let msg = exec_err.to_string();
+            if msg.contains("already exists") {
+                (1050, "42S01", msg)
+            } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
+                (codes::ER_DUP_ENTRY, "23000", msg)
+            } else {
+                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -7374,4 +7487,215 @@ fn name_parts(written: &str) -> Vec<String> {
     }
     parts.push(part.trim().to_string());
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::DataType;
+    use crate::executor::error::{ExecutorError, ExecutorResult};
+    use crate::executor::row::Row;
+    use crate::planner::logical::OutputColumn;
+    use crate::storage::StorageError;
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use std::any::Any;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct RecordingSink {
+        errors: Arc<Mutex<Vec<QueryError>>>,
+        rows: usize,
+    }
+
+    impl RecordingSink {
+        fn new(errors: Arc<Mutex<Vec<QueryError>>>) -> Self {
+            Self { errors, rows: 0 }
+        }
+    }
+
+    #[async_trait]
+    impl ResponseSink for RecordingSink {
+        fn accepts_multiple_results(&self) -> bool {
+            false
+        }
+        fn begin_result_set(&mut self, _columns: &[OutputColumn], _schema: &str) {}
+        fn row(&mut self, _row: &Row) {
+            self.rows += 1;
+        }
+        fn end_result_set(&mut self, _status: Status) {}
+        fn ok(&mut self, _info: OkInfo, _status: Status) {}
+        fn error(&mut self, error: &QueryError) {
+            self.errors.lock().push(error.clone());
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct FailMidStreamExecutor {
+        emitted_first: bool,
+        err: Option<ExecutorError>,
+    }
+
+    #[async_trait]
+    impl Executor for FailMidStreamExecutor {
+        async fn open(&mut self) -> ExecutorResult<()> {
+            Ok(())
+        }
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if !self.emitted_first {
+                self.emitted_first = true;
+                out.push(Row::new(vec![Datum::Int(1)]));
+                return Ok(());
+            }
+            Err(self
+                .err
+                .take()
+                .expect("FailMidStreamExecutor polled after error"))
+        }
+        async fn close(&mut self) -> ExecutorResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn make_test_query_engine(
+        errors: Arc<Mutex<Vec<QueryError>>>,
+    ) -> (QueryEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lsm_dir = dir.path().join("lsm");
+        let io = crate::io::IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let storage: Arc<dyn StorageEngine> = Arc::new(
+            crate::storage::LsmEngine::open(
+                io.clone(),
+                crate::storage::LsmConfig {
+                    dir: lsm_dir,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let log_store = crate::raft::LogStore::open(
+            io,
+            crate::raft::LogStoreConfig::for_data_dir(dir.path(), crate::raft::Durability::Os),
+        )
+        .await
+        .unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::with_system_tables()));
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let raft_tls = crate::tls::RaftTlsConfig::from_pem_with_ca(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            cert_pem.as_bytes(),
+        )
+        .unwrap();
+        let raft_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let raft_node = Arc::new(
+            RaftNode::new(
+                1,
+                raft_addr,
+                raft_tls,
+                storage.clone(),
+                catalog.clone(),
+                log_store,
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_manager = Arc::new(TransactionManager::new());
+        let ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
+        let engine = QueryEngine::new(
+            1,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &ctx,
+            Box::new(RecordingSink::new(errors)),
+        );
+        (engine, dir)
+    }
+
+    #[tokio::test]
+    async fn stream_rows_maps_mid_stream_executor_errors_accurately() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let (mut engine, _dir) = make_test_query_engine(errors.clone()).await;
+        let cols = vec![OutputColumn {
+            id: 0,
+            name: "c".to_string(),
+            data_type: DataType::Int,
+            nullable: false,
+        }];
+
+        let cases: Vec<(ExecutorError, u16, &str)> = vec![
+            (
+                ExecutorError::Storage(StorageError::CorruptedBlock {
+                    offset: 4096,
+                    expected: 0xdeadbeef,
+                    actual: 0xbadc0ffe,
+                }),
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::Internal("boom".to_string()),
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::TableNotFound("t".to_string()),
+                codes::ER_BAD_TABLE_ERROR,
+                states::NO_SUCH_TABLE,
+            ),
+            (
+                ExecutorError::NullValue("c".to_string()),
+                codes::ER_BAD_NULL_ERROR,
+                "23000",
+            ),
+            (
+                ExecutorError::InvalidArgumentForLogarithm("bad log".to_string()),
+                codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
+                "2201E",
+            ),
+            (
+                ExecutorError::DataOutOfRange("BIGINT value is out of range".to_string()),
+                codes::ER_DATA_OUT_OF_RANGE,
+                "22003",
+            ),
+            (
+                ExecutorError::TruncatedWrongValue(
+                    "Truncated incorrect DOUBLE value: 'x'".to_string(),
+                ),
+                codes::ER_TRUNCATED_WRONG_VALUE,
+                "22007",
+            ),
+        ];
+
+        for (err, expected_code, expected_state) in cases {
+            errors.lock().clear();
+            let mut exec = FailMidStreamExecutor {
+                emitted_first: false,
+                err: Some(err),
+            };
+            engine.stream_rows(&cols, &mut exec).await.unwrap();
+            let recorded = errors.lock();
+            assert_eq!(recorded.len(), 1, "expected exactly one error");
+            assert_eq!(
+                recorded[0].code, expected_code,
+                "wrong MySQL error code for message: {}",
+                recorded[0].message
+            );
+            assert_eq!(
+                recorded[0].sqlstate, expected_state,
+                "wrong SQLSTATE for message: {}",
+                recorded[0].message
+            );
+        }
+    }
 }

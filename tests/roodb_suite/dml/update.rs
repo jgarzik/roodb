@@ -273,3 +273,126 @@ async fn test_update_limit_zero_with_pk() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_unsigned_small_int_pk_ranges_select_update_delete() {
+    let server = TestServer::start("unsigned_small_int_pk").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE ti_u_pk (id TINYINT UNSIGNED PRIMARY KEY, v INT)")
+        .await
+        .expect("CREATE TABLE ti_u_pk failed");
+    conn.query_drop("INSERT INTO ti_u_pk VALUES (100, 1), (200, 2), (250, 3)")
+        .await
+        .expect("INSERT ti_u_pk failed");
+
+    let rows: Vec<(i64, i32)> = conn
+        .query("SELECT id, v FROM ti_u_pk WHERE id > 150 ORDER BY id")
+        .await
+        .expect("SELECT ti_u_pk failed");
+    assert_eq!(rows, vec![(200, 2), (250, 3)]);
+
+    conn.query_drop("UPDATE ti_u_pk SET v = 99 WHERE id > 150")
+        .await
+        .expect("UPDATE ti_u_pk failed");
+    let rows: Vec<(i64, i32)> = conn
+        .query("SELECT id, v FROM ti_u_pk ORDER BY id")
+        .await
+        .expect("SELECT after UPDATE failed");
+    assert_eq!(rows, vec![(100, 1), (200, 99), (250, 99)]);
+
+    conn.query_drop("DELETE FROM ti_u_pk WHERE id > 150")
+        .await
+        .expect("DELETE ti_u_pk failed");
+    let rows: Vec<(i64, i32)> = conn
+        .query("SELECT id, v FROM ti_u_pk ORDER BY id")
+        .await
+        .expect("SELECT after DELETE failed");
+    assert_eq!(rows, vec![(100, 1)]);
+
+    conn.query_drop("CREATE TABLE int_u_pk (id INT UNSIGNED PRIMARY KEY, v INT)")
+        .await
+        .expect("CREATE TABLE int_u_pk failed");
+    conn.query_drop("INSERT INTO int_u_pk VALUES (1, 10), (3000000000, 20)")
+        .await
+        .expect("INSERT int_u_pk failed");
+    let rows: Vec<(i64, i32)> = conn
+        .query("SELECT id, v FROM int_u_pk WHERE id > 2147483647 ORDER BY id")
+        .await
+        .expect("SELECT int_u_pk failed");
+    assert_eq!(rows, vec![(3_000_000_000, 20)]);
+
+    conn.query_drop("DROP TABLE ti_u_pk").await.unwrap();
+    conn.query_drop("DROP TABLE int_u_pk").await.unwrap();
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_dml_sees_own_uncommitted_inserts_and_commits() {
+    let server = TestServer::start("dml_own_inserts").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE txn_own_dml (id INT PRIMARY KEY, v INT)")
+        .await
+        .expect("CREATE TABLE failed");
+
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO txn_own_dml VALUES (5, 0), (9, 0)")
+        .await
+        .unwrap();
+
+    // PointGet update of own uncommitted insert
+    conn.query_drop("UPDATE txn_own_dml SET v = 10 WHERE id = 5")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM txn_own_dml ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(5, 10), (9, 0)]);
+
+    // MultiGet IN-list update of own uncommitted inserts
+    conn.query_drop("UPDATE txn_own_dml SET v = 20 WHERE id IN (5, 9)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM txn_own_dml ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(5, 20), (9, 20)]);
+
+    // Full-scan update of own uncommitted inserts
+    conn.query_drop("UPDATE txn_own_dml SET v = 30 WHERE v = 20")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM txn_own_dml ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(5, 30), (9, 30)]);
+
+    // PointGet delete of own uncommitted insert
+    conn.query_drop("DELETE FROM txn_own_dml WHERE id = 5")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM txn_own_dml ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(9, 30)]);
+
+    conn.query_drop("COMMIT").await.unwrap();
+
+    // Verify committed state survives commit
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM txn_own_dml ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(9, 30)]);
+
+    conn.query_drop("DROP TABLE txn_own_dml").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

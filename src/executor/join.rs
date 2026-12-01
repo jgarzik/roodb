@@ -2,6 +2,9 @@
 //!
 //! Implements nested loop join for all join types.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::{JoinType, ResolvedExpr};
@@ -10,7 +13,8 @@ use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -22,12 +26,18 @@ pub struct NestedLoopJoin {
     right: Box<dyn Executor>,
     /// Join type
     join_type: JoinType,
-    /// Optional join condition
-    condition: Option<ResolvedExpr>,
+    /// Optional compiled join condition
+    condition: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// Materialized right side rows
     right_rows: Vec<Row>,
     /// Current left row
     current_left: Option<Row>,
+    /// Buffered batch of upcoming left rows
+    left_batch: VecDeque<Row>,
+    /// Reusable scratch buffer for pulling left batches
+    left_buf: Vec<Row>,
     /// Current position in right rows
     right_position: usize,
     /// Number of columns in left input (for outer joins)
@@ -61,13 +71,39 @@ impl NestedLoopJoin {
         right_width: usize,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            left,
+            right,
+            join_type,
+            condition.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
+            left_width,
+            right_width,
+            user_variables,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        condition: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        left_width: usize,
+        right_width: usize,
+        user_variables: UserVariables,
+    ) -> Self {
         NestedLoopJoin {
             left,
             right,
             join_type,
             condition,
+            params,
             right_rows: Vec::new(),
             current_left: None,
+            left_batch: VecDeque::new(),
+            left_buf: Vec::new(),
             right_position: 0,
             left_width,
             right_width,
@@ -88,11 +124,27 @@ impl NestedLoopJoin {
     fn matches(&self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
-                let result = evaluate(cond, combined, &self.user_variables)?;
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
+                let result = evaluate(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true), // No condition = cross join
         }
+    }
+    /// Pull the next left row from the buffered left batch.
+    async fn next_left_row(&mut self) -> ExecutorResult<Option<Row>> {
+        if let Some(row) = self.left_batch.pop_front() {
+            return Ok(Some(row));
+        }
+        self.left_buf.clear();
+        self.left.next_batch(&mut self.left_buf).await?;
+        if self.left_buf.is_empty() {
+            return Ok(None);
+        }
+        self.left_batch.extend(self.left_buf.drain(..));
+        Ok(self.left_batch.pop_front())
     }
 }
 
@@ -102,17 +154,30 @@ impl Executor for NestedLoopJoin {
         self.left.open().await?;
         self.right.open().await?;
 
-        // Materialize right side
+        // Materialize right side in batches with cooperative yielding
         self.right_rows.clear();
-        while let Some(row) = self.right.next().await? {
-            self.right_rows.push(row);
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.right.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            self.right_rows.append(&mut buf);
+            batches += 1;
         }
 
         // Initialize right_matched for right/full joins
         self.right_matched = vec![false; self.right_rows.len()];
+        self.left_batch.clear();
+        self.left_buf.clear();
 
         // Get first left row
-        self.current_left = self.left.next().await?;
+        self.current_left = self.next_left_row().await?;
 
         self.right_position = 0;
         self.left_matched = false;
@@ -122,43 +187,47 @@ impl Executor for NestedLoopJoin {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        // Main nested loop
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let mut work = 0usize;
         if !self.main_loop_done {
-            while let Some(ref left_row) = self.current_left.clone() {
+            while let Some(left_row) = self.current_left.clone() {
                 while self.right_position < self.right_rows.len() {
+                    if work > 0 && work.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                        super::cancel::yield_checkpoint().await?;
+                    }
+                    work += 1;
+
                     let right_row = &self.right_rows[self.right_position];
                     self.right_position += 1;
 
-                    let combined = Row::concat_ref(left_row, right_row);
+                    let combined = Row::concat_ref(&left_row, right_row);
 
                     if self.matches(&combined)? {
                         self.left_matched = true;
                         if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                             self.right_matched[self.right_position - 1] = true;
                         }
-                        return Ok(Some(combined));
+                        out.push(combined);
+                        if out.len() >= super::DEFAULT_BATCH_SIZE {
+                            return Ok(());
+                        }
                     }
                 }
 
                 // Finished scanning right side for this left row
-                // For left/full outer join, emit unmatched left row
                 if !self.left_matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
                     let null_right = Self::null_row(self.right_width);
-                    let combined = Row::concat_ref(left_row, &null_right);
-
-                    // Move to next left row before returning
-                    self.current_left = self.left.next().await?;
-                    self.right_position = 0;
-                    self.left_matched = false;
-
-                    return Ok(Some(combined));
+                    let combined = Row::concat_ref(&left_row, &null_right);
+                    out.push(combined);
                 }
 
-                // Move to next left row
-                self.current_left = self.left.next().await?;
+                self.current_left = self.next_left_row().await?;
                 self.right_position = 0;
                 self.left_matched = false;
+
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
             }
 
             self.main_loop_done = true;
@@ -173,17 +242,22 @@ impl Executor for NestedLoopJoin {
                 if !self.right_matched[pos] {
                     let null_left = Self::null_row(self.left_width);
                     let right_row = self.right_rows[pos].clone();
-                    return Ok(Some(null_left.concat(right_row)));
+                    out.push(null_left.concat(right_row));
+                    if out.len() >= super::DEFAULT_BATCH_SIZE {
+                        return Ok(());
+                    }
                 }
             }
         }
 
-        Ok(None)
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.right_rows.clear();
         self.current_left = None;
+        self.left_batch.clear();
+        self.left_buf.clear();
         self.right_matched.clear();
         self.left.close().await?;
         self.right.close().await
@@ -214,13 +288,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -248,10 +321,10 @@ mod tests {
         let mut join = NestedLoopJoin::new(left, right, JoinType::Cross, None, 1, 1, empty_vars());
         join.open().await.unwrap();
 
-        let mut count = 0;
-        while join.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(&mut join)
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 4); // 2 x 2 = 4
 
         join.close().await.unwrap();
@@ -319,10 +392,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 3); // alice matches 2, bob matches 1, carol matches 0
 
@@ -387,10 +457,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 3); // 1 matches, 2 matches, 3 gets nulls
 
