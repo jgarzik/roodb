@@ -144,6 +144,7 @@ impl LogicalPlanBuilder {
                 algorithm,
                 lock,
             }),
+            ResolvedStatement::RenameTable { pairs } => Ok(LogicalPlan::RenameTable { pairs }),
             ResolvedStatement::DropTable { name, if_exists } => {
                 Ok(LogicalPlan::DropTable { name, if_exists })
             }

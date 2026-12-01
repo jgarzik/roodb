@@ -1305,6 +1305,34 @@ impl QueryEngine {
                     privs
                 }
             }
+            ResolvedStatement::RenameTable { pairs } => {
+                let mut privs = Vec::with_capacity(pairs.len() * 4);
+                for (old_name, new_name) in pairs {
+                    privs.push(RequiredPrivilege::new(
+                        Privilege::Alter,
+                        PrivilegeObject::Table {
+                            database: old_name.database.clone(),
+                            table: old_name.table.clone(),
+                        },
+                    ));
+                    privs.push(RequiredPrivilege::drop_table(
+                        &old_name.database,
+                        &old_name.table,
+                    ));
+                    privs.push(RequiredPrivilege::new(
+                        Privilege::Create,
+                        PrivilegeObject::Table {
+                            database: new_name.database.clone(),
+                            table: new_name.table.clone(),
+                        },
+                    ));
+                    privs.push(RequiredPrivilege::insert(
+                        &new_name.database,
+                        &new_name.table,
+                    ));
+                }
+                privs
+            }
             ResolvedStatement::DropView { .. } => {
                 vec![] // Views don't need special privileges
             }
@@ -2576,6 +2604,17 @@ impl QueryEngine {
                     if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
                         table(&mut names, new_name);
                     }
+                }
+            }
+            PhysicalPlan::RenameTable { pairs } => {
+                // RENAME TABLE always targets permanent tables/views (never
+                // session temporary tables), so lock every source and target
+                // name exclusively and their databases shared.
+                for (old_name, new_name) in pairs {
+                    names.push((database_lock(&old_name.database), Shared));
+                    names.push((old_name.clone(), Exclusive));
+                    names.push((database_lock(&new_name.database), Shared));
+                    names.push((new_name.clone(), Exclusive));
                 }
             }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {

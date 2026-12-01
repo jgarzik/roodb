@@ -20,7 +20,7 @@ impl TypeChecker {
     pub fn check(stmt: &ResolvedStatement) -> SqlResult<()> {
         match stmt {
             ResolvedStatement::CreateTable { .. } => Ok(()),
-            ResolvedStatement::AlterTable { .. } => Ok(()),
+            ResolvedStatement::AlterTable { .. } | ResolvedStatement::RenameTable { .. } => Ok(()),
             ResolvedStatement::DropTable { .. } => Ok(()),
             ResolvedStatement::TruncateTable { .. } => Ok(()),
             ResolvedStatement::CreateIndex { .. } => Ok(()),

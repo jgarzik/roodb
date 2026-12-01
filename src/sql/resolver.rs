@@ -186,6 +186,20 @@ impl<'a> Resolver<'a> {
         match stmt {
             sp::Statement::CreateTable(create) => self.resolve_create_table(&create),
             sp::Statement::AlterTable(alter) => self.resolve_alter_table(&alter),
+            sp::Statement::RenameTable(renames) => {
+                if renames.is_empty() {
+                    return Err(SqlError::Parse(
+                        "RENAME TABLE requires at least one table pair".to_string(),
+                    ));
+                }
+                let mut pairs = Vec::with_capacity(renames.len());
+                for pair in renames {
+                    let old_name = self.canonical(&pair.old_name)?;
+                    let new_name = self.canonical(&pair.new_name)?;
+                    pairs.push((old_name, new_name));
+                }
+                Ok(ResolvedStatement::RenameTable { pairs })
+            }
             sp::Statement::Drop {
                 object_type,
                 names,

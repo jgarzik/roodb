@@ -12,9 +12,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::system_tables::{is_system_table, is_system_table_id, SYSTEM_TRIGGERS};
+use crate::catalog::system_tables::{
+    is_system_database, is_system_table, is_system_table_id, trigger_def_to_row, view_def_to_row,
+    SYSTEM_TRIGGERS, SYSTEM_VIEWS,
+};
 use crate::catalog::{
-    AlterError, Catalog, CatalogError, ColumnDef, Constraint, IndexSpec, TableDef,
+    AlterError, Catalog, CatalogError, ColumnDef, Constraint, IndexSpec, TableDef, TableName,
+    TriggerDef, ViewDef,
 };
 use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
@@ -1114,13 +1118,13 @@ impl AlterTable {
         let requested_auto_inc =
             apply_alter_table_ops(&mut new_def, &self.ops, self.algorithm, self.lock)?;
 
-        {
+        let moved_triggers: Vec<TriggerDef> = {
             let catalog = self.catalog.read();
             catalog
                 .validate_table(&new_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             if new_def.name != old_name {
-                if is_system_table(&new_def.name) {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
                     return Err(ExecutorError::NoSystemTableAccess(new_def.name.to_string()));
                 }
                 if !catalog.database_exists(&new_def.name.database) {
@@ -1130,15 +1134,32 @@ impl AlterTable {
                         format!("Unknown database '{}'", new_def.name.database),
                     ));
                 }
-                if catalog.table_exists(&new_def.name) {
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
                     return Err(ExecutorError::mysql(
                         1050,
                         "42S01",
                         format!("Table '{}' already exists", new_def.name),
                     ));
                 }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    ));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             }
-        }
+        };
 
         let effective_auto_inc = if let Some(req) = requested_auto_inc {
             compute_effective_auto_increment(&new_def, req, self.mvcc.inner().as_ref()).await?
@@ -1162,6 +1183,12 @@ impl AlterTable {
                     change = change.with_auto_inc(Some(next));
                 }
                 changeset.push(change);
+                for trigger in &moved_triggers {
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_TRIGGERS,
+                        &trigger_def_to_row(trigger),
+                    ));
+                }
             }
             raft_node
                 .propose_changes(changeset)
@@ -1171,6 +1198,9 @@ impl AlterTable {
             let mut catalog = self.catalog.write();
             if old_name != new_def.name {
                 let _ = catalog.drop_table(&old_name);
+                for trigger in moved_triggers {
+                    catalog.create_trigger(trigger);
+                }
             }
             catalog.set_table(new_def);
         }
@@ -1181,6 +1211,236 @@ impl AlterTable {
 }
 
 impl_one_shot_ddl!(AlterTable);
+
+/// Atomic multi-pair `RENAME TABLE old1 TO new1 [, old2 TO new2, ...]` executor.
+///
+/// Pairs are evaluated left-to-right against a working snapshot of permanent
+/// tables and views so swap chains (`a TO tmp, b TO a, tmp TO b`) work
+/// atomically. All resulting table, view, and trigger metadata updates are
+/// proposed in a single Raft `ChangeSet`.
+pub struct RenameTable {
+    pairs: Vec<(TableName, TableName)>,
+    catalog: Arc<RwLock<Catalog>>,
+    raft_node: Option<Arc<RaftNode>>,
+    done: bool,
+}
+
+impl RenameTable {
+    pub fn new(
+        pairs: Vec<(TableName, TableName)>,
+        catalog: Arc<RwLock<Catalog>>,
+        raft_node: Option<Arc<RaftNode>>,
+    ) -> Self {
+        Self {
+            pairs,
+            catalog,
+            raft_node,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        use std::collections::{HashMap, HashSet};
+
+        if self.done {
+            return Ok(None);
+        }
+
+        if self.pairs.is_empty() {
+            return Err(ExecutorError::InvalidOperation(
+                "RENAME TABLE requires at least one table pair".to_string(),
+            ));
+        }
+
+        // Evaluate all pairs left-to-right against the current catalog.
+        let (table_drops, table_creates, view_drops, view_creates, moved_triggers) = {
+            let catalog = self.catalog.read();
+            let mut working_tables: HashMap<TableName, (TableName, TableDef)> = HashMap::new();
+            let mut working_views: HashMap<TableName, (TableName, ViewDef)> = HashMap::new();
+            let mut freed: HashSet<TableName> = HashSet::new();
+
+            for (old_name, new_name) in &self.pairs {
+                if is_system_table(old_name) || is_system_database(&old_name.database) {
+                    return Err(ExecutorError::NoSystemTableAccess(old_name.to_string()));
+                }
+                if is_system_table(new_name) || is_system_database(&new_name.database) {
+                    return Err(ExecutorError::NoSystemTableAccess(new_name.to_string()));
+                }
+                if !catalog.database_exists(&new_name.database) {
+                    return Err(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_name.database),
+                    ));
+                }
+
+                let old_exists = working_tables.contains_key(old_name)
+                    || working_views.contains_key(old_name)
+                    || (!freed.contains(old_name)
+                        && (catalog.table_exists(old_name) || catalog.view_exists(old_name)));
+                if !old_exists {
+                    return Err(ExecutorError::mysql(
+                        1146,
+                        "42S02",
+                        format!("Table '{old_name}' doesn't exist"),
+                    ));
+                }
+
+                let new_exists = working_tables.contains_key(new_name)
+                    || working_views.contains_key(new_name)
+                    || (!freed.contains(new_name)
+                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
+                if new_exists {
+                    return Err(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{new_name}' already exists"),
+                    ));
+                }
+
+                if let Some((orig, mut def)) = working_tables.remove(old_name) {
+                    def.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_tables.insert(new_name.clone(), (orig, def));
+                } else if let Some((orig, mut def)) = working_views.remove(old_name) {
+                    def.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_views.insert(new_name.clone(), (orig, def));
+                } else if let Some(def) = catalog.get_table(old_name) {
+                    if is_system_table_id(def.id) {
+                        return Err(ExecutorError::NoSystemTableAccess(old_name.to_string()));
+                    }
+                    freed.insert(old_name.clone());
+                    let mut moved = def.clone();
+                    moved.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_tables.insert(new_name.clone(), (old_name.clone(), moved));
+                } else if let Some(def) = catalog.get_view(old_name) {
+                    freed.insert(old_name.clone());
+                    let mut moved = def.clone();
+                    moved.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_views.insert(new_name.clone(), (old_name.clone(), moved));
+                } else {
+                    return Err(ExecutorError::mysql(
+                        1146,
+                        "42S02",
+                        format!("Table '{old_name}' doesn't exist"),
+                    ));
+                }
+            }
+
+            let mut table_drops: Vec<(TableName, super::encoding::TableId)> = Vec::new();
+            let mut table_creates: Vec<TableDef> = Vec::new();
+            let mut moved_triggers: Vec<TriggerDef> = Vec::new();
+            for (final_name, (orig_name, def)) in working_tables {
+                if final_name == orig_name {
+                    continue;
+                }
+                let triggers = catalog.triggers_on_table(&orig_name);
+                if !triggers.is_empty() && orig_name.database != final_name.database {
+                    return Err(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    ));
+                }
+                for mut trigger in triggers {
+                    trigger.table_name = final_name.clone();
+                    moved_triggers.push(trigger);
+                }
+                table_drops.push((orig_name, def.id));
+                table_creates.push(def);
+            }
+
+            let mut view_drops: Vec<ViewDef> = Vec::new();
+            let mut view_creates: Vec<ViewDef> = Vec::new();
+            for (final_name, (orig_name, def)) in working_views {
+                if final_name == orig_name {
+                    continue;
+                }
+                let orig_view = ViewDef {
+                    name: orig_name,
+                    query_sql: def.query_sql.clone(),
+                };
+                view_drops.push(orig_view);
+                view_creates.push(def);
+            }
+
+            (
+                table_drops,
+                table_creates,
+                view_drops,
+                view_creates,
+                moved_triggers,
+            )
+        };
+
+        if !table_drops.is_empty()
+            || !table_creates.is_empty()
+            || !view_drops.is_empty()
+            || !view_creates.is_empty()
+            || !moved_triggers.is_empty()
+        {
+            if let Some(ref raft_node) = self.raft_node {
+                let mut changeset = ChangeSet::new(0);
+                // Drop every original table name first so swap chains free keys
+                // before re-inserting under the final names in the same entry.
+                for (orig_name, id) in &table_drops {
+                    changeset.push(crate::catalog::store::drop_table(orig_name, *id));
+                }
+                for def in table_creates {
+                    let record = crate::catalog::store::TableRecord { def };
+                    changeset.push(crate::catalog::store::create_table(&record));
+                }
+                for orig_view in &view_drops {
+                    changeset.push(crate::catalog::store::delete_keyed(
+                        SYSTEM_VIEWS,
+                        &view_def_to_row(orig_view),
+                    ));
+                }
+                for view in &view_creates {
+                    changeset.push(crate::catalog::store::insert_row(
+                        SYSTEM_VIEWS,
+                        &view_def_to_row(view),
+                    ));
+                }
+                for trigger in &moved_triggers {
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_TRIGGERS,
+                        &trigger_def_to_row(trigger),
+                    ));
+                }
+                raft_node
+                    .propose_changes(changeset)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+            } else {
+                let mut catalog = self.catalog.write();
+                for (orig_name, _) in &table_drops {
+                    let _ = catalog.drop_table(orig_name);
+                }
+                for def in table_creates {
+                    catalog.set_table(def);
+                }
+                for orig_view in &view_drops {
+                    let _ = catalog.drop_view(&orig_view.name, true);
+                }
+                for view in view_creates {
+                    catalog.replace_view(view);
+                }
+                for trigger in moved_triggers {
+                    catalog.create_trigger(trigger);
+                }
+            }
+        }
+
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(RenameTable);
 
 /// CREATE INDEX executor
 pub struct CreateIndex {

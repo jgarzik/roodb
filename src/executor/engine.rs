@@ -23,7 +23,8 @@ use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, S
 use super::context::TransactionContext;
 use super::ddl::{
     AlterTable, AlterTableParams, CreateDatabase, CreateIndex, CreateTable, CreateTableAs,
-    CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize, TruncateTable,
+    CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize, RenameTable,
+    TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -1235,6 +1236,12 @@ impl ExecutorEngine {
                 mvcc: self.mvcc.clone(),
                 raft_node: self.raft_node.clone(),
             }))),
+
+            PhysicalPlan::RenameTable { pairs } => Ok(Box::new(RenameTable::new(
+                pairs.clone(),
+                self.catalog.clone(),
+                self.raft_node.clone(),
+            ))),
 
             PhysicalPlan::CreateTableAs {
                 name,

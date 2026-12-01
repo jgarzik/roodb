@@ -264,6 +264,8 @@ pub enum PhysicalPlan {
         algorithm: crate::planner::logical::AlterAlgorithm,
         lock: crate::planner::logical::AlterLock,
     },
+    /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
+    RenameTable { pairs: Vec<(TableName, TableName)> },
 
     /// DROP TABLE
     DropTable { name: TableName, if_exists: bool },
@@ -449,6 +451,7 @@ impl PhysicalPlan {
             | PhysicalPlan::CreateTable { .. }
             | PhysicalPlan::CreateTableAs { .. }
             | PhysicalPlan::AlterTable { .. }
+            | PhysicalPlan::RenameTable { .. }
             | PhysicalPlan::CreateView { .. }
             | PhysicalPlan::DropView { .. }
             | PhysicalPlan::DropTable { .. }
@@ -532,6 +535,7 @@ impl PhysicalPlan {
             self,
             PhysicalPlan::CreateTable { .. }
                 | PhysicalPlan::AlterTable { .. }
+                | PhysicalPlan::RenameTable { .. }
                 | PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
                 | PhysicalPlan::TruncateTable { .. }
@@ -1884,6 +1888,7 @@ impl PhysicalPlanner {
                 algorithm,
                 lock,
             }),
+            LogicalPlan::RenameTable { pairs } => Ok(PhysicalPlan::RenameTable { pairs }),
 
             LogicalPlan::DerivedTable { input, .. } => {
                 let inner = Self::plan_node(*input, catalog, needed)?;

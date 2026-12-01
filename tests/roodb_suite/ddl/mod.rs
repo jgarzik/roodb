@@ -8,4 +8,5 @@ mod create_table;
 mod databases;
 mod drop_index;
 mod drop_table;
+mod rename_table;
 mod temp_table;

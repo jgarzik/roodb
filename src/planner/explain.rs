@@ -290,6 +290,14 @@ impl ExplainOutput {
             PhysicalPlan::AlterTable { table, .. } => {
                 writeln!(out, "{}AlterTable: {}", prefix, table).unwrap();
             }
+            PhysicalPlan::RenameTable { pairs } => {
+                let desc = pairs
+                    .iter()
+                    .map(|(old, new)| format!("{old} TO {new}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(out, "{}RenameTable: {}", prefix, desc).unwrap();
+            }
 
             PhysicalPlan::DropTable { name, .. } => {
                 writeln!(out, "{}DropTable: {}", prefix, name).unwrap();

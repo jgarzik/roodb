@@ -1773,6 +1773,7 @@ fn compile_plan_exprs(
         | PhysicalPlan::Explain { .. }
         | PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::AlterTable { .. }
+        | PhysicalPlan::RenameTable { .. }
         | PhysicalPlan::DropTable { .. }
         | PhysicalPlan::DropMultipleTables { .. }
         | PhysicalPlan::TruncateTable { .. }

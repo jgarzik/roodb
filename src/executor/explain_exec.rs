@@ -428,6 +428,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateTableAs { .. }
         | PhysicalPlan::AlterTable { .. }
+        | PhysicalPlan::RenameTable { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }
         | PhysicalPlan::DropTable { .. }

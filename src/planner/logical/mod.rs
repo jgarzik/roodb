@@ -507,6 +507,8 @@ pub enum ResolvedStatement {
         algorithm: AlterAlgorithm,
         lock: AlterLock,
     },
+    /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
+    RenameTable { pairs: Vec<(TableName, TableName)> },
     /// DROP TABLE
     DropTable { name: TableName, if_exists: bool },
     /// DROP TABLE t1, t2, t3 (multiple tables)
@@ -796,6 +798,8 @@ pub enum LogicalPlan {
         algorithm: AlterAlgorithm,
         lock: AlterLock,
     },
+    /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
+    RenameTable { pairs: Vec<(TableName, TableName)> },
 
     /// DROP TABLE
     DropTable { name: TableName, if_exists: bool },
@@ -972,6 +976,7 @@ impl LogicalPlan {
             LogicalPlan::CreateTable { .. }
             | LogicalPlan::CreateTableAs { .. }
             | LogicalPlan::AlterTable { .. }
+            | LogicalPlan::RenameTable { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::DropMultipleTables { .. }
             | LogicalPlan::TruncateTable { .. }
@@ -1008,6 +1013,7 @@ impl LogicalPlan {
             self,
             LogicalPlan::CreateTable { .. }
                 | LogicalPlan::AlterTable { .. }
+                | LogicalPlan::RenameTable { .. }
                 | LogicalPlan::DropTable { .. }
                 | LogicalPlan::DropMultipleTables { .. }
                 | LogicalPlan::TruncateTable { .. }

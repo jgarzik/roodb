@@ -1850,6 +1850,15 @@ impl Catalog {
             .filter(|t| t.table_name == *table_name && t.timing == timing && t.event == event)
             .collect()
     }
+
+    /// Return all triggers attached to `table_name` (regardless of timing or event).
+    pub fn triggers_on_table(&self, table_name: &TableName) -> Vec<TriggerDef> {
+        self.triggers
+            .values()
+            .filter(|t| t.table_name == *table_name)
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]

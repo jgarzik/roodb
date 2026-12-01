@@ -195,7 +195,20 @@ making an existing column `AUTO_INCREMENT`.
 Other forms (`ENGINE=`, `COMMENT=`, `CONVERT TO`, `ORDER BY`,
 partitioning) are refused.
 
-`RENAME TABLE a TO b` is not supported.
+### RENAME TABLE
+
+```
+RENAME TABLE old1 TO new1 [, old2 TO new2 ...]
+```
+
+Pairs are evaluated left-to-right and committed atomically in a single Raft
+entry under exclusive metadata locks on all source and target names, supporting
+atomic swaps (`RENAME TABLE a TO tmp, b TO a, tmp TO b`), cross-database
+renames, and views. Triggers on a table move with it on same-database renames;
+cross-database renames of tables with triggers are refused with error 1435.
+Requires `ALTER` and `DROP` on each source table and `CREATE` and `INSERT` on
+each target table. Errors: 1146 (missing source), 1050 (target exists), 1049
+(unknown target database), 3554 (system table or system database).
 
 ### DROP TABLE, TRUNCATE
 
@@ -861,7 +874,7 @@ and bypasses all privilege checks.
 
 In practice, `root` is the only account that can be used. For a non-root
 session the server checks `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
+`CREATE TABLE`, `ALTER TABLE`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
 `DROP INDEX`, `CREATE DATABASE` and `DROP DATABASE` against `mysql.grants`,
 with the host pattern matched against the client address; other statements
 (views, procedures, functions, triggers, `GRANT` itself, `LOAD DATA`) are not
@@ -1139,7 +1152,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
 - Views are read-only and are not validated when created.
-- No `RENAME TABLE`, `CREATE TABLE ... LIKE`, generated columns,
+- No `CREATE TABLE ... LIKE`, generated columns,
   `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`, partitioning, `FULLTEXT` or
   `SPATIAL` indexes, events.
 
