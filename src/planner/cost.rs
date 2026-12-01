@@ -248,6 +248,7 @@ impl CostEstimator {
             | PhysicalPlan::ShowIndex { .. }
             | PhysicalPlan::ShowCreateTable { .. }
             | PhysicalPlan::AnalyzeTable { .. }
+            | PhysicalPlan::CheckTable { .. }
             | PhysicalPlan::Explain { .. }
             | PhysicalPlan::DropMultipleTables { .. } => Cost::zero(),
         }

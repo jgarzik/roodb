@@ -531,7 +531,8 @@ not interpreted; lines that cannot be inserted are skipped.
 |-----------|-----------|
 | `DO expr` | Evaluates and discards |
 | `ANALYZE TABLE t` | Collects row statistics; returns a status row |
-| `CHECK TABLE t`, `CHECKSUM TABLE t` | Return a fixed `OK` status row; nothing is checked |
+| `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
+| `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
 | `FLUSH ...` | Accepted, no effect |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary, as `root`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary, as `root`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |

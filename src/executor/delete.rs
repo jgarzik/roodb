@@ -553,7 +553,8 @@ impl Delete {
                     }
                     None => (value, row_version),
                 };
-                let row = if !need_order_row && self.filter.is_none() {
+                let need_row = need_order_row || !self.indexes.is_empty();
+                let row = if !need_row && self.filter.is_none() {
                     Row::empty()
                 } else if let Some(ref proj) = filter_proj {
                     decode_into(&self.layout.shape, &value, proj, scratch.values_mut())?;
@@ -574,7 +575,11 @@ impl Delete {
                             continue;
                         }
                     }
-                    Row::empty()
+                    if !self.indexes.is_empty() {
+                        self.layout.decode(&value)?
+                    } else {
+                        Row::empty()
+                    }
                 } else {
                     let row = self.layout.decode(&value)?;
                     if let Some(filter) = &self.filter {

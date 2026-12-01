@@ -23,7 +23,8 @@ impl TypeChecker {
             ResolvedStatement::AlterTable { .. }
             | ResolvedStatement::RenameTable { .. }
             | ResolvedStatement::ShowIndex { .. }
-            | ResolvedStatement::ShowCreateTable { .. } => Ok(()),
+            | ResolvedStatement::ShowCreateTable { .. }
+            | ResolvedStatement::CheckTable { .. } => Ok(()),
             ResolvedStatement::DropTable { .. } => Ok(()),
             ResolvedStatement::TruncateTable { .. } => Ok(()),
             ResolvedStatement::CreateIndex { .. } => Ok(()),

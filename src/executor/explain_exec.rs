@@ -447,6 +447,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         | PhysicalPlan::ShowGrants { .. }
         | PhysicalPlan::ShowIndex { .. }
         | PhysicalPlan::ShowCreateTable { .. }
-        | PhysicalPlan::AnalyzeTable { .. } => {}
+        | PhysicalPlan::AnalyzeTable { .. }
+        | PhysicalPlan::CheckTable { .. } => {}
     }
 }

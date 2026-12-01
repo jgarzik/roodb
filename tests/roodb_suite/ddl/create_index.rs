@@ -649,3 +649,190 @@ async fn test_add_index_on_non_empty_table_refused_1235() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// CHECK TABLE verifies every secondary index against rows across INSERT,
+/// INSERT IGNORE, INSERT ... SELECT, CREATE TABLE ... SELECT, UPDATE
+/// (in-place and PK move), ODKU, DELETE (point/multi/scan), triggers,
+/// non-PK tables, temporary tables, and restarts.
+#[tokio::test]
+async fn test_check_table_verifies_all_dml_writers_and_index_shapes() {
+    use crate::test_utils::process::ServerProcess;
+
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+
+    conn.query_drop(
+        "CREATE TABLE chk_main (
+            id INT PRIMARY KEY,
+            code VARCHAR(32),
+            score INT,
+            note TEXT,
+            KEY idx_code (code(6) DESC),
+            UNIQUE KEY uq_score (score),
+            KEY idx_comp (code, score DESC),
+            KEY idx_note (note(8))
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("CREATE TABLE chk_nopk (a INT, b VARCHAR(20), KEY idx_ab (a DESC, b(5)))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE TABLE chk_log (seq INT AUTO_INCREMENT PRIMARY KEY, row_id INT, tag VARCHAR(20), KEY idx_tag (tag))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE TRIGGER chk_trg AFTER INSERT ON chk_main FOR EACH ROW INSERT INTO chk_log (row_id, tag) VALUES (NEW.id, NEW.code)",
+    )
+    .await
+    .unwrap();
+
+    // 1. INSERT (including NULLs, multi-row, and INSERT IGNORE on duplicate PK).
+    conn.query_drop(
+        "INSERT INTO chk_main VALUES
+            (1, 'alpha_one', 100, 'first long text'),
+            (2, 'beta_two', NULL, NULL),
+            (3, NULL, 200, 'third')",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT IGNORE INTO chk_main VALUES (1, 'ignored', 999, 'ignored')")
+        .await
+        .unwrap();
+
+    // 2. ON DUPLICATE KEY UPDATE.
+    conn.query_drop(
+        "INSERT INTO chk_main VALUES (2, 'odku', 55, 'odku') ON DUPLICATE KEY UPDATE code = 'beta_odku', score = 150",
+    )
+    .await
+    .unwrap();
+
+    // 3. UPDATE (in-place indexed change, unindexed change, and PK change).
+    conn.query_drop("UPDATE chk_main SET code = 'alpha_upd' WHERE id = 1")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE chk_main SET note = 'first long text changed tail' WHERE id = 1")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE chk_main SET id = 30, score = 300 WHERE id = 3")
+        .await
+        .unwrap();
+
+    // 4. INSERT ... SELECT (including INSERT IGNORE on existing PK) and non-PK DML.
+    conn.query_drop("INSERT INTO chk_nopk SELECT id, code FROM chk_main")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE chk_nopk SET b = 'changed' WHERE a = 2")
+        .await
+        .unwrap();
+    conn.query_drop("DELETE FROM chk_nopk WHERE a = 30")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT IGNORE INTO chk_main SELECT id, 'dup_sel', 777, 'dup' FROM chk_main WHERE id = 1",
+    )
+    .await
+    .unwrap();
+
+    // 5. CREATE TABLE ... SELECT with secondary index.
+    conn.query_drop(
+        "CREATE TABLE chk_ctas (id INT PRIMARY KEY, code VARCHAR(32), KEY idx_c (code)) AS SELECT id, code FROM chk_main",
+    )
+    .await
+    .unwrap();
+
+    // 6. DELETE (point-get, multi-get, full-scan).
+    conn.query_drop("DELETE FROM chk_main WHERE id = 2")
+        .await
+        .unwrap();
+    conn.query_drop("DELETE FROM chk_log WHERE seq IN (1, 2)")
+        .await
+        .unwrap();
+
+    // 7. Temporary table with secondary index.
+    conn.query_drop("CREATE TEMPORARY TABLE chk_tmp (id INT PRIMARY KEY, v INT, KEY idx_v (v))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO chk_tmp VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE chk_tmp SET v = 99 WHERE id = 1")
+        .await
+        .unwrap();
+    conn.query_drop("DELETE FROM chk_tmp WHERE id = 2")
+        .await
+        .unwrap();
+
+    // Multi-table CHECK TABLE including temporary table and missing table.
+    let res: Vec<(String, String, String, String)> = conn
+        .query("CHECK TABLE chk_main, chk_nopk, chk_log, chk_ctas, chk_tmp, chk_missing QUICK")
+        .await
+        .unwrap();
+    assert_eq!(
+        res,
+        vec![
+            (
+                "test.chk_main".into(),
+                "check".into(),
+                "status".into(),
+                "OK".into()
+            ),
+            (
+                "test.chk_nopk".into(),
+                "check".into(),
+                "status".into(),
+                "OK".into()
+            ),
+            (
+                "test.chk_log".into(),
+                "check".into(),
+                "status".into(),
+                "OK".into()
+            ),
+            (
+                "test.chk_ctas".into(),
+                "check".into(),
+                "status".into(),
+                "OK".into()
+            ),
+            (
+                "test.chk_tmp".into(),
+                "check".into(),
+                "status".into(),
+                "OK".into()
+            ),
+            (
+                "test.chk_missing".into(),
+                "check".into(),
+                "Error".into(),
+                "Table 'test.chk_missing' doesn't exist".into(),
+            ),
+            (
+                "test.chk_missing".into(),
+                "check".into(),
+                "status".into(),
+                "Operation failed".into(),
+            ),
+        ]
+    );
+
+    // Survives server restart and still passes CHECK TABLE.
+    drop(conn);
+    server.kill();
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    let after: Vec<(String, String, String, String)> = conn
+        .query("CHECK TABLE test.chk_main, test.chk_nopk, test.chk_log, test.chk_ctas")
+        .await
+        .unwrap();
+    assert!(
+        after.iter().all(|(_, _, t, m)| t == "status" && m == "OK"),
+        "{after:?}"
+    );
+    conn.query_drop("DROP TABLE chk_main, chk_nopk, chk_log, chk_ctas")
+        .await
+        .unwrap();
+}

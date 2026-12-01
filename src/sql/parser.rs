@@ -41,6 +41,9 @@ pub const DROP_INDEX_LOCK_PREFIX: &str = "__roodb_lock__";
 /// Sentinel first identifier used to carry `SHOW {INDEX|INDEXES|KEYS}` through
 /// `sqlparser` 0.61's `Statement::ShowCreate { obj_type: Event, .. }`.
 pub const SHOW_INDEX_SENTINEL: &str = "__roodb_show_index__";
+/// Sentinel first table name used to carry `CHECK TABLE t1 [, t2 ...]` through
+/// `sqlparser` 0.61's `Statement::Drop { object_type: Table, names, .. }`.
+pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
 
 /// SQL parser
 pub struct Parser;
@@ -350,6 +353,7 @@ impl Parser {
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
+            || (contains_ascii_ci(&cur, "CHECK") && contains_ascii_ci(&cur, "TABLE"))
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
                 cur = Cow::Owned(s);
@@ -542,6 +546,59 @@ impl Parser {
         let mut depth: i32 = 0;
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
+
+        // Top-level `CHECK TABLE [db.]t1 [, [db.]t2 ...] [FOR UPGRADE | QUICK | FAST | MEDIUM | EXTENDED | CHANGED]`
+        if word_eq(0, "CHECK") && word_eq(1, "TABLE") && is_ident_tok(2) {
+            let mut p = 2;
+            let mut tables: Vec<String> = Vec::new();
+            loop {
+                if !is_ident_tok(p) {
+                    break;
+                }
+                let first = quote_backtick(&unquote_ident(&toks[p]));
+                p += 1;
+                if toks
+                    .get(p)
+                    .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == ".")
+                    && is_ident_tok(p + 1)
+                {
+                    let second = quote_backtick(&unquote_ident(&toks[p + 1]));
+                    p += 2;
+                    tables.push(format!("{first}.{second}"));
+                } else {
+                    tables.push(first);
+                }
+                if toks.get(p).is_some_and(|t| t.kind == TokKind::Comma) {
+                    p += 1;
+                    continue;
+                }
+                break;
+            }
+            // Consume optional MySQL check options (`FOR UPGRADE`, `QUICK`, `FAST`, `MEDIUM`, `EXTENDED`, `CHANGED`).
+            while p < toks.len() {
+                if word_eq(p, "FOR") && word_eq(p + 1, "UPGRADE") {
+                    p += 2;
+                } else if word_eq(p, "QUICK")
+                    || word_eq(p, "FAST")
+                    || word_eq(p, "MEDIUM")
+                    || word_eq(p, "EXTENDED")
+                    || word_eq(p, "CHANGED")
+                {
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            let at_end =
+                p == toks.len() || (p + 1 == toks.len() && &sql[toks[p].start..toks[p].end] == ";");
+            if at_end && !tables.is_empty() {
+                return Cow::Owned(format!(
+                    "DROP TABLE {}, {}",
+                    CHECK_TABLE_SENTINEL,
+                    tables.join(", ")
+                ));
+            }
+        }
 
         // Top-level `SHOW [EXTENDED] {INDEX | INDEXES | KEYS} {FROM | IN} [db.]tbl [{FROM | IN} db]`
         if word_eq(0, "SHOW") {

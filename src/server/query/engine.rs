@@ -918,10 +918,10 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Handle CHECK TABLE as no-op
-        if starts_with_ci("CHECK TABLE") || starts_with_ci("CHECKSUM TABLE") {
+        // Handle CHECKSUM TABLE as no-op (CHECK TABLE is resolved and executed)
+        if starts_with_ci("CHECKSUM TABLE") {
             static CHECK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap()
+                regex::Regex::new(r"(?i)CHECKSUM\s+TABLE\s+(\w+)").unwrap()
             });
             let table_name = CHECK_RE
                 .captures(trimmed)
@@ -1419,8 +1419,8 @@ impl QueryEngine {
                     PrivilegeObject::Database(name.clone()),
                 )]
             }
-            // ANALYZE TABLE - no special privileges needed (root bypasses anyway)
-            ResolvedStatement::AnalyzeTable { .. } => {
+            // ANALYZE TABLE / CHECK TABLE - no special privileges needed (root bypasses anyway)
+            ResolvedStatement::AnalyzeTable { .. } | ResolvedStatement::CheckTable { .. } => {
                 vec![]
             }
             // UNION - requires SELECT on both sides' tables
@@ -1623,6 +1623,7 @@ impl QueryEngine {
                 | PhysicalPlan::ShowIndex { .. }
                 | PhysicalPlan::ShowCreateTable { .. }
                 | PhysicalPlan::AnalyzeTable { .. }
+                | PhysicalPlan::CheckTable { .. }
                 | PhysicalPlan::Explain { .. }
         );
 

@@ -22,9 +22,9 @@ use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
 use super::ddl::{
-    AlterTable, AlterTableParams, CreateDatabase, CreateIndex, CreateTable, CreateTableAs,
-    CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize, RenameTable,
-    ShowCreateTable, ShowIndex, TruncateTable,
+    AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex, CreateTable,
+    CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize,
+    RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -1615,6 +1615,13 @@ impl ExecutorEngine {
                     raft_node,
                 )))
             }
+
+            PhysicalPlan::CheckTable { tables } => Ok(Box::new(CheckTable::new(
+                tables.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+                self.mvcc.clone(),
+            ))),
 
             PhysicalPlan::Explain { inner } => {
                 Ok(Box::new(ExplainExecutor::new((**inner).clone())))

@@ -1792,6 +1792,230 @@ impl ShowCreateTable {
 
 impl_one_shot_ddl!(ShowCreateTable);
 
+/// `CHECK TABLE` executor verifying secondary indexes against table rows in
+/// both directions:
+/// - **Rows → Indexes**: every live row has an exact live entry in every public
+///   secondary index (and non-NULL `UNIQUE` prefixes appear at most once).
+/// - **Indexes → Rows**: every live entry in every public secondary index
+///   corresponds to a live row (no orphans) and carries an empty payload.
+pub struct CheckTable {
+    tables: Vec<TableName>,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    mvcc: Arc<crate::txn::MvccStorage>,
+    rows: Vec<Row>,
+    emitted: bool,
+}
+
+impl CheckTable {
+    pub fn new(
+        tables: Vec<TableName>,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            tables,
+            catalog,
+            temp,
+            mvcc,
+            rows: Vec::new(),
+            emitted: false,
+        }
+    }
+
+    async fn check_one(&self, table: &TableName) -> ExecutorResult<Vec<Row>> {
+        use std::collections::{HashMap, HashSet};
+
+        use super::encoding::{index_key_end, index_key_prefix};
+        use super::index_maint::{encode_index_key, encode_index_prefix, TableIndexes};
+        use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+
+        let qualified = format!("{}.{}", table.database, table.table);
+        let row_msg = |msg_type: &str, msg_text: String| {
+            Row::new(vec![
+                Datum::String(qualified.clone()),
+                Datum::String("check".to_string()),
+                Datum::String(msg_type.to_string()),
+                Datum::String(msg_text),
+            ])
+        };
+
+        let (td, storage): (TableDef, &dyn StorageEngine) =
+            if let Some(td) = self.temp.as_ref().and_then(|t| t.get_table(table)) {
+                (td, self.temp.as_ref().unwrap().as_ref())
+            } else if let Some(td) = self.catalog.read().get_table(table).cloned() {
+                (td, self.mvcc.inner().as_ref())
+            } else {
+                return Ok(vec![
+                    row_msg("Error", format!("Table '{}' doesn't exist", table)),
+                    row_msg("status", "Operation failed".to_string()),
+                ]);
+            };
+
+        let layout = TableLayout::new(td.id, td.row_shape()?);
+        let all_indexes = TableIndexes::from_table_def(&td);
+        let public_indexes: Vec<_> = all_indexes
+            .indexes
+            .into_iter()
+            .filter(|idx| idx.is_public)
+            .collect();
+
+        let mut errors: Vec<Row> = Vec::new();
+        let mut expected_keys: HashMap<super::encoding::IndexId, HashSet<Vec<u8>>> = public_indexes
+            .iter()
+            .map(|idx| (idx.id, HashSet::new()))
+            .collect();
+        let mut unique_prefixes: HashMap<super::encoding::IndexId, HashSet<Vec<u8>>> =
+            public_indexes
+                .iter()
+                .filter(|idx| idx.unique)
+                .map(|idx| (idx.id, HashSet::new()))
+                .collect();
+
+        // Pass 1: Scan all live rows and build the expected secondary index keys.
+        let mut row_scan = storage
+            .open_scan(Some(table_key_prefix(td.id)), Some(table_key_end(td.id)))
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        loop {
+            let chunk = row_scan
+                .next_chunk(64 * 1024)
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (row_key, value) in chunk {
+                if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
+                    continue;
+                }
+                let row = match layout.decode(&value[MVCC_HEADER_SIZE..]) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors.push(row_msg("error", format!("Corrupt row payload: {e}")));
+                        continue;
+                    }
+                };
+                for idx in &public_indexes {
+                    let expected = encode_index_key(td.id, idx, &row, &row_key);
+                    if let Some(set) = expected_keys.get_mut(&idx.id) {
+                        set.insert(expected);
+                    }
+                    if idx.unique {
+                        let (prefix, has_null) = encode_index_prefix(td.id, idx, &row);
+                        if !has_null {
+                            if let Some(seen) = unique_prefixes.get_mut(&idx.id) {
+                                if !seen.insert(prefix) {
+                                    errors.push(row_msg(
+                                        "error",
+                                        format!("Duplicate entry in UNIQUE index '{}'", idx.name),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Scan each public secondary index and match against expected keys.
+        for idx in &public_indexes {
+            let expected = expected_keys.get_mut(&idx.id).unwrap();
+            let mut idx_scan = storage
+                .open_scan(
+                    Some(index_key_prefix(td.id, idx.id)),
+                    Some(index_key_end(td.id, idx.id)),
+                )
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            let mut orphan_count = 0usize;
+            let mut bad_payload_count = 0usize;
+            loop {
+                let chunk = idx_scan
+                    .next_chunk(64 * 1024)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (idx_key, value) in chunk {
+                    if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
+                        continue;
+                    }
+                    if value.len() != MVCC_HEADER_SIZE {
+                        bad_payload_count += 1;
+                    }
+                    if !expected.remove(&idx_key) {
+                        orphan_count += 1;
+                    }
+                }
+            }
+            if bad_payload_count > 0 {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Non-empty payload on {bad_payload_count} entry/entries in index '{}'",
+                        idx.name
+                    ),
+                ));
+            }
+            if orphan_count > 0 {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Orphan entry in index '{}' ({orphan_count} unexpected entries)",
+                        idx.name
+                    ),
+                ));
+            }
+            if !expected.is_empty() {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Missing entry in index '{}' ({} missing entries)",
+                        idx.name,
+                        expected.len()
+                    ),
+                ));
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(vec![row_msg("status", "OK".to_string())])
+        } else {
+            errors.push(row_msg("status", "Corrupt".to_string()));
+            Ok(errors)
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for CheckTable {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        self.emitted = false;
+        for table in &self.tables {
+            let mut out = self.check_one(table).await?;
+            self.rows.append(&mut out);
+        }
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if !self.emitted {
+            self.emitted = true;
+            out.append(&mut self.rows);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        Ok(())
+    }
+}
+
 /// CREATE INDEX executor
 pub struct CreateIndex {
     /// Table name
@@ -2657,5 +2881,165 @@ mod tests {
         drop.open().await.unwrap();
         let result = crate::executor::collect_rows(&mut drop).await.unwrap();
         assert!(!result.is_empty()); // Should succeed silently
+    }
+
+    #[tokio::test]
+    async fn test_check_table_detects_missing_orphan_and_duplicate_index_entries() {
+        use crate::catalog::{IndexPartSpec, IndexSpec};
+        use crate::executor::encoding::{encode_pk_key, TableId};
+        use crate::executor::index_maint::{encode_index_key, TableIndexes};
+        use crate::raft::encode_mvcc_row;
+        use crate::storage::{LsmEngine, StorageEngine};
+        use crate::txn::{MvccStorage, TransactionManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = crate::io::IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            LsmEngine::open(
+                io,
+                crate::storage::LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_mgr = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(lsm.clone(), txn_mgr));
+        let catalog = Arc::new(RwLock::new(Catalog::new()));
+
+        let mut td = TableDef::new(TableName::new("test", "chk"))
+            .with_id(TableId(2100))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("k", DataType::Int));
+        td.apply_index_spec(&IndexSpec {
+            name: Some("PRIMARY".to_string()),
+            parts: vec![IndexPartSpec {
+                column: "id".to_string(),
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            is_primary: true,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        td.apply_index_spec(&IndexSpec {
+            name: Some("uq_k".to_string()),
+            parts: vec![IndexPartSpec {
+                column: "k".to_string(),
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            is_primary: false,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        let layout = TableLayout::new(td.id, td.row_shape().unwrap());
+        let indexes = TableIndexes::from_table_def(&td);
+        let idx = &indexes.indexes[0];
+        catalog.write().create_table(td.clone()).unwrap();
+
+        let row1 = Row::new(vec![Datum::Int(1), Datum::Int(10)]);
+        let rk1 = encode_pk_key(td.id, &[Datum::Int(1)]);
+        let ik1 = encode_index_key(td.id, idx, &row1, &rk1);
+
+        // Write consistent row + index entry -> OK.
+        lsm.put(
+            &rk1,
+            &encode_mvcc_row(1, false, &layout.encode(&row1).unwrap()),
+        )
+        .await
+        .unwrap();
+        lsm.put(&ik1, &encode_mvcc_row(1, false, &[]))
+            .await
+            .unwrap();
+
+        let run_check = || async {
+            let mut exec = CheckTable::new(
+                vec![TableName::new("test", "chk")],
+                catalog.clone(),
+                None,
+                mvcc.clone(),
+            );
+            exec.open().await.unwrap();
+            let rows = crate::executor::collect_rows(&mut exec).await.unwrap();
+            exec.close().await.unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    (
+                        r.get(2).unwrap().to_display_string(),
+                        r.get(3).unwrap().to_display_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(run_check().await, vec![("status".into(), "OK".into())]);
+
+        // 1. Delete index entry -> Missing entry + Corrupt.
+        lsm.put(&ik1, &encode_mvcc_row(2, true, &[])).await.unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Missing entry")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
+
+        // Restore index entry, then inject an orphan entry -> Orphan entry + Corrupt.
+        lsm.put(&ik1, &encode_mvcc_row(3, false, &[]))
+            .await
+            .unwrap();
+        let ghost_row = Row::new(vec![Datum::Int(999), Datum::Int(999)]);
+        let ghost_rk = encode_pk_key(td.id, &[Datum::Int(999)]);
+        let ghost_ik = encode_index_key(td.id, idx, &ghost_row, &ghost_rk);
+        lsm.put(&ghost_ik, &encode_mvcc_row(3, false, &[]))
+            .await
+            .unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Orphan entry")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
+
+        // Remove orphan, then inject two rows with same UNIQUE key value -> Duplicate + Corrupt.
+        lsm.put(&ghost_ik, &encode_mvcc_row(4, true, &[]))
+            .await
+            .unwrap();
+        let row2 = Row::new(vec![Datum::Int(2), Datum::Int(10)]);
+        let rk2 = encode_pk_key(td.id, &[Datum::Int(2)]);
+        let ik2 = encode_index_key(td.id, idx, &row2, &rk2);
+        lsm.put(
+            &rk2,
+            &encode_mvcc_row(4, false, &layout.encode(&row2).unwrap()),
+        )
+        .await
+        .unwrap();
+        lsm.put(&ik2, &encode_mvcc_row(4, false, &[]))
+            .await
+            .unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Duplicate entry in UNIQUE index")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
     }
 }

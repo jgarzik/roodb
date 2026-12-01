@@ -230,6 +230,26 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::RenameTable { pairs })
             }
             sp::Statement::Drop {
+                object_type: sp::ObjectType::Table,
+                names,
+                ..
+            } if names.len() >= 2
+                && names[0].0.len() == 1
+                && names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .is_some_and(|id| id.value == crate::sql::parser::CHECK_TABLE_SENTINEL) =>
+            {
+                let mut tables = Vec::with_capacity(names.len() - 1);
+                for name in &names[1..] {
+                    let table = self.canonical(name)?;
+                    let _ = self.table(&table);
+                    tables.push(table);
+                }
+                Ok(ResolvedStatement::CheckTable { tables })
+            }
+            sp::Statement::Drop {
                 object_type,
                 names,
                 if_exists,

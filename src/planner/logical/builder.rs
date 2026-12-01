@@ -259,6 +259,7 @@ impl LogicalPlanBuilder {
             }
 
             ResolvedStatement::AnalyzeTable { table } => Ok(LogicalPlan::AnalyzeTable { table }),
+            ResolvedStatement::CheckTable { tables } => Ok(LogicalPlan::CheckTable { tables }),
 
             ResolvedStatement::Explain { inner } => {
                 let inner_plan = Self::build(*inner)?;

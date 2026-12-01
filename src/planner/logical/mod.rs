@@ -643,6 +643,8 @@ pub enum ResolvedStatement {
     ShowCreateTable { table: TableName, is_view: bool },
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
+    /// CHECK TABLE t1 [, t2 ...]
+    CheckTable { tables: Vec<TableName> },
     /// EXPLAIN statement
     Explain { inner: Box<ResolvedStatement> },
     /// CREATE VIEW
@@ -906,6 +908,8 @@ pub enum LogicalPlan {
 
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
+    /// CHECK TABLE t1 [, t2 ...]
+    CheckTable { tables: Vec<TableName> },
 
     /// EXPLAIN — wraps the inner plan for EXPLAIN output
     Explain { inner: Box<LogicalPlan> },
@@ -1004,7 +1008,8 @@ impl LogicalPlan {
             | LogicalPlan::Revoke { .. }
             | LogicalPlan::ShowGrants { .. }
             | LogicalPlan::ShowIndex { .. }
-            | LogicalPlan::ShowCreateTable { .. } => vec![],
+            | LogicalPlan::ShowCreateTable { .. }
+            | LogicalPlan::CheckTable { .. } => vec![],
 
             // ANALYZE TABLE returns a result set (handled by executor)
             LogicalPlan::AnalyzeTable { .. } => vec![],

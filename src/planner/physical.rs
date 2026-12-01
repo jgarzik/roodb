@@ -372,6 +372,8 @@ pub enum PhysicalPlan {
 
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
+    /// CHECK TABLE t1 [, t2 ...]
+    CheckTable { tables: Vec<TableName> },
 
     /// EXPLAIN — wraps the inner plan for MySQL-format EXPLAIN output
     Explain { inner: Box<PhysicalPlan> },
@@ -620,8 +622,8 @@ impl PhysicalPlan {
                     .collect()
             }
 
-            // ANALYZE TABLE returns a result set (columns handled by executor)
-            PhysicalPlan::AnalyzeTable { .. } => vec![
+            // ANALYZE TABLE / CHECK TABLE return a 4-column status result set
+            PhysicalPlan::AnalyzeTable { .. } | PhysicalPlan::CheckTable { .. } => vec![
                 OutputColumn {
                     id: 0,
                     name: "Table".to_string(),
@@ -2149,6 +2151,7 @@ impl PhysicalPlanner {
             }
 
             LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
+            LogicalPlan::CheckTable { tables } => Ok(PhysicalPlan::CheckTable { tables }),
 
             LogicalPlan::Explain { inner } => {
                 let inner_plan = Self::plan_node(*inner, catalog, None)?;
