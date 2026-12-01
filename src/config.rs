@@ -108,6 +108,9 @@ pub struct ServerArgs {
     /// directory; unset (NULL, the default) disables `LOAD DATA INFILE`.
     #[arg(long, env = "ROODB_SECURE_FILE_PRIV")]
     pub secure_file_priv: Option<String>,
+    /// Rows processed per online DDL index backfill batch [default: 256]
+    #[arg(long, env = "ROODB_DDL_BACKFILL_BATCH_SIZE")]
+    pub ddl_backfill_batch_size: Option<usize>,
 }
 
 /// Everything the server program resolves.
@@ -142,6 +145,7 @@ pub struct ConfigFile {
     pub log_keep_days: Option<usize>,
     pub log_level: Option<String>,
     pub secure_file_priv: Option<String>,
+    pub ddl_backfill_batch_size: Option<usize>,
 }
 
 /// Deserialize a value through its `FromStr`, as its flag is parsed.
@@ -310,6 +314,11 @@ impl ServerArgs {
             secure_file_priv: self
                 .secure_file_priv
                 .or_else(|| file.secure_file_priv.clone()),
+            ddl_backfill_batch_size: self
+                .ddl_backfill_batch_size
+                .or(file.ddl_backfill_batch_size)
+                .unwrap_or(crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE)
+                .max(1),
         };
         Settings { server, log }
     }

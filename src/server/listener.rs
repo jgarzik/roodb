@@ -87,6 +87,12 @@ impl RooDbServer {
         self
     }
 
+    /// Configure rows processed per online DDL backfill batch.
+    pub fn ddl_backfill_batch_size(mut self, batch_size: usize) -> Self {
+        self.ctx.set_ddl_backfill_batch_size(batch_size);
+        self
+    }
+
     /// Get the listen address
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -121,6 +127,7 @@ impl RooDbServer {
             None => None,
         };
         let threads = ConnectionThreads::start(self.connection_threads)?;
+        self.ctx.ddl_jobs.start_leadership_recovery();
         Ok(BoundServer {
             server: self,
             listener,

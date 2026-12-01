@@ -4,6 +4,7 @@ pub mod auth;
 pub mod conn_threads;
 pub mod connections;
 pub mod context;
+pub mod ddl_jobs;
 pub mod handler;
 pub mod limits;
 pub mod listener;

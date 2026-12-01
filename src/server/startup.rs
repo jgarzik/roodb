@@ -52,6 +52,8 @@ pub struct ServerSettings {
     /// Directory `LOAD DATA INFILE` is restricted to (`None` = disabled,
     /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
     pub secure_file_priv: Option<String>,
+    /// Rows processed per online DDL backfill batch.
+    pub ddl_backfill_batch_size: usize,
 }
 
 /// Where a running server has got to. Reported in this order, each once;
@@ -491,6 +493,7 @@ async fn serve(
     let server = server
         .connection_threads(settings.connection_threads)
         .secure_file_priv(settings.secure_file_priv.clone())
+        .ddl_backfill_batch_size(settings.ddl_backfill_batch_size)
         .bind()
         .await
         .map_err(fail(RunErrorKind::Network, "cannot listen for clients"))?;
@@ -572,6 +575,7 @@ mod tests {
             log_segment_mb: 1,
             connection_threads: 1,
             secure_file_priv: None,
+            ddl_backfill_batch_size: crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         };
 
         let err = run(settings, std::future::pending(), |_| {})

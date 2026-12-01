@@ -150,13 +150,32 @@ impl RowChange {
 /// A key range to forget in the same batch as a changeset's catalog change.
 ///
 /// Validated at Raft apply before any write is emitted: forgetting is accepted
-/// only when the changeset itself drops or replaces the table whose range is
-/// being forgotten.
+/// only when the changeset drops/replaces the table or index (or the table ID
+/// is an unattached staged rebuild ID) and writes nothing new under that range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Forget {
     /// Forget every key under this table ID (`table_range(id)`): rows and all
     /// secondary indexes.
     Table(crate::executor::encoding::TableId),
+    /// Forget every key under one secondary index (`[index_key_prefix, index_key_end)`).
+    Index {
+        table: crate::executor::encoding::TableId,
+        index: crate::executor::encoding::IndexId,
+    },
+    /// Forget every key under an unattached staged rebuild `TableId` when
+    /// cleaning up a canceled or failed `RebuildTable` job.
+    StagedTable(crate::executor::encoding::TableId),
+}
+
+/// Precondition checked atomically against storage at Raft apply before any
+/// write in the [`ChangeSet`] is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyExpectation {
+    /// The key must currently hold a live (non-tombstone) row with exact MVCC
+    /// version `version`.
+    LiveVersion { key: Vec<u8>, version: u64 },
+    /// The key must not currently hold a live row (absent or tombstone).
+    Absent { key: Vec<u8> },
 }
 
 /// A set of row changes from a single transaction
@@ -183,6 +202,14 @@ pub struct ChangeSet {
     /// Key ranges to forget as part of applying this changeset.
     #[serde(default)]
     pub forget: Vec<Forget>,
+    /// Conditional key expectations verified before any write is applied.
+    #[serde(default)]
+    pub expect: Vec<KeyExpectation>,
+    /// When true (online DDL index backfill), inserting a secondary index key
+    /// whose exact full key (prefix + clustered suffix) is already live in
+    /// storage is treated as an idempotent no-op rather than a duplicate error.
+    #[serde(default)]
+    pub idempotent_index_puts: bool,
 }
 
 impl ChangeSet {
@@ -194,6 +221,8 @@ impl ChangeSet {
             ignore_duplicates: false,
             tables: Vec::new(),
             forget: Vec::new(),
+            expect: Vec::new(),
+            idempotent_index_puts: false,
         }
     }
 
@@ -205,6 +234,8 @@ impl ChangeSet {
             ignore_duplicates: false,
             tables: Vec::new(),
             forget: Vec::new(),
+            expect: Vec::new(),
+            idempotent_index_puts: false,
         }
     }
 
@@ -220,6 +251,8 @@ impl ChangeSet {
             ignore_duplicates,
             tables: Vec::new(),
             forget: Vec::new(),
+            expect: Vec::new(),
+            idempotent_index_puts: false,
         }
     }
 
@@ -230,9 +263,36 @@ impl ChangeSet {
         self
     }
 
+    /// Attach conditional key expectations checked atomically at apply.
+    pub fn with_expect(mut self, expect: Vec<KeyExpectation>) -> Self {
+        self.expect = expect;
+        self
+    }
+
+    /// Allow exact-key secondary index inserts to be idempotent (online backfill).
+    pub fn with_idempotent_index_puts(mut self, idempotent: bool) -> Self {
+        self.idempotent_index_puts = idempotent;
+        self
+    }
+
     /// Add a table range to forget when this changeset is applied.
     pub fn forget_table(&mut self, table: crate::executor::encoding::TableId) {
         self.forget.push(Forget::Table(table));
+    }
+
+    /// Add a secondary index range to forget when this changeset is applied.
+    pub fn forget_index(
+        &mut self,
+        table: crate::executor::encoding::TableId,
+        index: crate::executor::encoding::IndexId,
+    ) {
+        self.forget.push(Forget::Index { table, index });
+    }
+
+    /// Add an unattached staged rebuild table range to forget when cleaning up
+    /// an aborted table rebuild job.
+    pub fn forget_staged_table(&mut self, table: crate::executor::encoding::TableId) {
+        self.forget.push(Forget::StagedTable(table));
     }
 
     /// Add a change to the set

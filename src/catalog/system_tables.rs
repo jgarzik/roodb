@@ -33,6 +33,9 @@ pub const SYSTEM_VIEWS: &str = "views";
 // Triggers
 pub const SYSTEM_TRIGGERS: &str = "triggers";
 
+// Replicated online DDL / schema-change jobs
+pub const SYSTEM_SCHEMA_JOBS: &str = "schema_jobs";
+
 /// Check if a table ID belongs to one of the system's own tables (`1..FIRST_USER_TABLE_ID`).
 pub fn is_system_table_id(id: TableId) -> bool {
     id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
@@ -239,6 +242,14 @@ pub fn row_to_trigger_def(row: &Row) -> Option<crate::catalog::TriggerDef> {
     Some(def)
 }
 
+/// Create the TableDef for mysql.schema_jobs (replicated online DDL jobs)
+pub fn schema_jobs_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_SCHEMA_JOBS))
+        .column(ColumnDef::new("job_id", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("payload", DataType::Blob).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec!["job_id".to_string()]))
+}
+
 pub fn bootstrap_system_tables() -> Vec<TableDef> {
     // Each has a fixed table ID, by its place here: new tables go at the
     // end, and none is ever removed from the middle.
@@ -253,6 +264,7 @@ pub fn bootstrap_system_tables() -> Vec<TableDef> {
         procedures_table_def(),
         views_table_def(),
         triggers_table_def(),
+        schema_jobs_table_def(),
     ]
     .into_iter()
     .zip(1..)
@@ -376,7 +388,7 @@ mod tests {
     #[test]
     fn test_bootstrap_system_tables() {
         let tables = bootstrap_system_tables();
-        assert_eq!(tables.len(), 10);
+        assert_eq!(tables.len(), 11);
 
         let names: Vec<&str> = tables.iter().map(|t| t.name.table.as_str()).collect();
         assert!(names.contains(&SYSTEM_TABLES));
@@ -389,5 +401,6 @@ mod tests {
         assert!(names.contains(&SYSTEM_VIEWS));
         assert!(names.contains(&SYSTEM_PROCEDURES));
         assert!(names.contains(&SYSTEM_TRIGGERS));
+        assert!(names.contains(&SYSTEM_SCHEMA_JOBS));
     }
 }

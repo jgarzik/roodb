@@ -46,6 +46,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--log-keep-days` | `ROODB_LOG_KEEP_DAYS` | 14 | How many daily log files to keep |
 | `--log-level` | `RUST_LOG` | error | What to log: `error`, `warn`, `info`, `debug`, `trace`, or per-module directives such as `roodb=debug,info` |
 | `--secure-file-priv` | `ROODB_SECURE_FILE_PRIV` | (unset / `NULL`) | Directory `LOAD DATA INFILE` is restricted to. Unset (`NULL`) disables `LOAD DATA INFILE` (error 1290); `""` allows any readable path |
+| `--ddl-backfill-batch-size` | `ROODB_DDL_BACKFILL_BATCH_SIZE` | 256 | Number of clustered rows processed per online DDL backfill batch |
 
 ### Config File
 
