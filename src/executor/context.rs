@@ -94,6 +94,10 @@ fn lock_error(e: LockError) -> ExecutorError {
     }
 }
 
+/// A locked row returned to DML executors: `(storage_key, raw_value, expected_version, new_lock)`.
+/// `expected_version` is `None` for rows inserted earlier in the same transaction.
+pub type LockedDmlRow = (Vec<u8>, Vec<u8>, Option<u64>, bool);
+
 impl TransactionContext {
     /// Create a new transaction context
     pub fn new(txn_id: u64, read_view: ReadView) -> Self {
@@ -403,16 +407,23 @@ impl TransactionContext {
     ///
     /// (A row the transaction itself inserted is not in storage yet and is
     /// not found this way.)
+    /// Overlay this transaction's buffered write onto a stored `(data, version)`
+    /// pair.
+    ///
+    /// - If this transaction deleted `key`, returns `None`.
+    /// - If this transaction wrote `key` (insert or update), returns the buffered
+    ///   value alongside `stored`'s version (`None` for a row inserted earlier in
+    ///   this transaction that does not yet exist in storage).
+    /// - Otherwise returns `stored` with `Some(version)`.
     pub fn with_own_change(
         &self,
         key: &[u8],
         stored: Option<(Vec<u8>, u64)>,
-    ) -> Option<(Vec<u8>, u64)> {
-        let (data, version) = stored?;
+    ) -> Option<(Vec<u8>, Option<u64>)> {
         match self.write_buffer.get(key) {
-            Some(Some(own)) => Some((own.clone(), version)),
+            Some(Some(own)) => Some((own.clone(), stored.map(|(_, v)| v))),
             Some(None) => None,
-            None => Some((data, version)),
+            None => stored.map(|(data, version)| (data, Some(version))),
         }
     }
 
@@ -710,7 +721,7 @@ impl TransactionContext {
         keys: &[Vec<u8>],
         low: &[u8],
         high: &[u8],
-    ) -> ExecutorResult<Vec<(Vec<u8>, Vec<u8>, u64, bool)>> {
+    ) -> ExecutorResult<Vec<LockedDmlRow>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -732,7 +743,7 @@ impl TransactionContext {
         }
 
         let locks = self.locks.as_ref().unwrap();
-        let mut out: Vec<(Vec<u8>, Vec<u8>, u64, bool)> = Vec::new();
+        let mut out: Vec<LockedDmlRow> = Vec::new();
         let mut batch_keys: Vec<Vec<u8>> = Vec::new();
         let mut batch_new_locks: Vec<bool> = Vec::new();
 
@@ -796,7 +807,7 @@ impl TransactionContext {
         high: &[u8],
         batch_keys: &mut Vec<Vec<u8>>,
         batch_new_locks: &mut Vec<bool>,
-        out: &mut Vec<(Vec<u8>, Vec<u8>, u64, bool)>,
+        out: &mut Vec<LockedDmlRow>,
     ) -> ExecutorResult<()> {
         if batch_keys.is_empty() {
             return Ok(());
@@ -1193,5 +1204,66 @@ mod tests {
             assert_eq!(r2.len(), 5);
             assert_eq!(r1, r2);
         }
+    }
+
+    #[tokio::test]
+    async fn locked_multi_get_dml_sees_own_uncommitted_inserts() {
+        use crate::io::{IoBackend, IoEngine};
+        use crate::storage::{LsmConfig, LsmEngine};
+        use crate::txn::TransactionManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_mgr = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
+        let lock_mgr = Arc::new(LockManager::new());
+
+        let mut ctx =
+            TransactionContext::new(42, ReadView::new(42, std::collections::HashSet::new(), 100))
+                .with_locks(LockHandle {
+                    manager: Arc::clone(&lock_mgr),
+                    timeout: Duration::from_secs(5),
+                    gap_locks: true,
+                    read: None,
+                });
+
+        // Simulate BEGIN; INSERT (5, 0), (9, 0) buffered in this txn's write_buffer
+        ctx.buffer_write(b"k\x05".to_vec(), b"row5".to_vec());
+        ctx.buffer_write(b"k\x09".to_vec(), b"row9".to_vec());
+
+        // Point lookup via with_own_change must see own uncommitted insert
+        let own = ctx.with_own_change(b"k\x05", None);
+        assert!(own.is_some(), "with_own_change must return buffered insert");
+
+        // MultiGet DML must return both buffered inserts
+        let fetched = ctx
+            .locked_multi_get_dml(
+                &mvcc,
+                &[b"k\x05".to_vec(), b"k\x09".to_vec()],
+                b"k\x00",
+                b"k\xff",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched.len(),
+            2,
+            "locked_multi_get_dml must see own inserts"
+        );
+        assert_eq!(fetched[0].0, b"k\x05");
+        assert_eq!(fetched[0].1, b"row5");
+        assert_eq!(fetched[1].0, b"k\x09");
+        assert_eq!(fetched[1].1, b"row9");
     }
 }

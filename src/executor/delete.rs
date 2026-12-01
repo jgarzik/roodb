@@ -195,10 +195,11 @@ impl Delete {
                 }
             }
             let ctx = self.txn_context.as_mut().unwrap();
-            ctx.add_change(RowChange::delete_with_version(
-                storage_key.clone(),
-                row_version,
-            ));
+            let del = match row_version {
+                Some(v) => RowChange::delete_with_version(storage_key.clone(), v),
+                None => RowChange::delete(storage_key.clone()),
+            };
+            ctx.add_change(del);
             ctx.buffer_delete(storage_key);
             self.rows_deleted += 1;
         }
@@ -264,7 +265,11 @@ impl Delete {
 
         let ctx = self.txn_context.as_mut().unwrap();
         for (key, row_version) in to_delete {
-            ctx.add_change(RowChange::delete_with_version(key.clone(), row_version));
+            let del = match row_version {
+                Some(v) => RowChange::delete_with_version(key.clone(), v),
+                None => RowChange::delete(key.clone()),
+            };
+            ctx.add_change(del);
             ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }
@@ -290,17 +295,27 @@ impl Delete {
         enum DeleteScanSource {
             Locking {
                 raw: Box<dyn crate::storage::StorageScan>,
-                others_locked: VecDeque<Vec<u8>>,
+                extra_keys: VecDeque<Vec<u8>>,
                 raw_done: bool,
             },
-            Versioned(crate::txn::MvccVersionedScan),
+            Versioned {
+                scan: crate::txn::MvccVersionedScan,
+                own_buffered: VecDeque<(Vec<u8>, Vec<u8>)>,
+                scan_done: bool,
+            },
             Raw(Box<dyn crate::storage::StorageScan>),
         }
 
         let mut source = if let Some(ref ctx) = self.txn_context {
             if ctx.locks_rows() {
-                let others_locked: VecDeque<Vec<u8>> =
-                    ctx.keys_being_inserted_in(&prefix, &end).into();
+                let mut extra = ctx.keys_being_inserted_in(&prefix, &end);
+                for (k, v) in ctx.get_buffered_for_range(&prefix, &end) {
+                    if v.is_some() {
+                        extra.push(k.clone());
+                    }
+                }
+                extra.sort();
+                extra.dedup();
                 let raw = self
                     .mvcc
                     .inner()
@@ -308,19 +323,27 @@ impl Delete {
                     .await?;
                 DeleteScanSource::Locking {
                     raw,
-                    others_locked,
+                    extra_keys: extra.into(),
                     raw_done: false,
                 }
             } else {
-                DeleteScanSource::Versioned(
-                    self.mvcc
+                let own_buffered: VecDeque<(Vec<u8>, Vec<u8>)> = ctx
+                    .get_buffered_for_range(&prefix, &end)
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|val| (k.clone(), val.clone())))
+                    .collect();
+                DeleteScanSource::Versioned {
+                    scan: self
+                        .mvcc
                         .open_scan_with_versions(
                             Some(prefix.clone()),
                             Some(end.clone()),
                             ctx.read_view.clone(),
                         )
                         .await?,
-                )
+                    own_buffered,
+                    scan_done: false,
+                }
             }
         } else {
             DeleteScanSource::Raw(
@@ -331,7 +354,7 @@ impl Delete {
             )
         };
 
-        let mut matching: Vec<(Vec<u8>, u64, Row)> = Vec::new();
+        let mut matching: Vec<(Vec<u8>, Option<u64>, Row)> = Vec::new();
         let early_limit = if self.order_by.is_empty() {
             self.limit
         } else {
@@ -372,10 +395,10 @@ impl Delete {
             if scanned > 0 {
                 super::cancel::yield_checkpoint().await?;
             }
-            let chunk: Vec<(Vec<u8>, Vec<u8>, u64)> = match &mut source {
+            let chunk: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = match &mut source {
                 DeleteScanSource::Locking {
                     raw,
-                    others_locked,
+                    extra_keys,
                     raw_done,
                 } => {
                     let raw_chunk = if *raw_done {
@@ -387,45 +410,84 @@ impl Delete {
                         }
                         c
                     };
-                    if raw_chunk.is_empty() && others_locked.is_empty() {
+                    if raw_chunk.is_empty() && extra_keys.is_empty() {
                         Vec::new()
                     } else {
                         let mut merged = Vec::with_capacity(raw_chunk.len());
                         for (sk, _) in raw_chunk {
-                            while let Some(ok) = others_locked.front() {
+                            while let Some(ok) = extra_keys.front() {
                                 match ok.cmp(&sk) {
                                     std::cmp::Ordering::Less => {
                                         merged.push((
-                                            others_locked.pop_front().unwrap(),
+                                            extra_keys.pop_front().unwrap(),
                                             Vec::new(),
-                                            0u64,
+                                            None,
                                         ));
                                     }
                                     std::cmp::Ordering::Equal => {
-                                        others_locked.pop_front();
+                                        extra_keys.pop_front();
                                         break;
                                     }
                                     std::cmp::Ordering::Greater => break,
                                 }
                             }
-                            merged.push((sk, Vec::new(), 0u64));
+                            merged.push((sk, Vec::new(), None));
                         }
                         if *raw_done {
-                            while let Some(ok) = others_locked.pop_front() {
-                                merged.push((ok, Vec::new(), 0u64));
+                            while let Some(ok) = extra_keys.pop_front() {
+                                merged.push((ok, Vec::new(), None));
                             }
                         }
                         merged
                     }
                 }
-                DeleteScanSource::Versioned(scan) => {
-                    scan.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?
+                DeleteScanSource::Versioned {
+                    scan,
+                    own_buffered,
+                    scan_done,
+                } => {
+                    let scan_chunk = if *scan_done {
+                        Vec::new()
+                    } else {
+                        let c = scan.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+                        if c.is_empty() {
+                            *scan_done = true;
+                        }
+                        c
+                    };
+                    if scan_chunk.is_empty() && own_buffered.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut merged = Vec::with_capacity(scan_chunk.len());
+                        for (sk, sv, ver) in scan_chunk {
+                            while let Some((bk, _)) = own_buffered.front() {
+                                match bk.cmp(&sk) {
+                                    std::cmp::Ordering::Less => {
+                                        let (bk, bv) = own_buffered.pop_front().unwrap();
+                                        merged.push((bk, bv, None));
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        own_buffered.pop_front();
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Greater => break,
+                                }
+                            }
+                            merged.push((sk, sv, Some(ver)));
+                        }
+                        if *scan_done {
+                            while let Some((bk, bv)) = own_buffered.pop_front() {
+                                merged.push((bk, bv, None));
+                            }
+                        }
+                        merged
+                    }
                 }
                 DeleteScanSource::Raw(scan) => scan
                     .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
                     .await?
                     .into_iter()
-                    .map(|(k, v)| (k, v, 0u64))
+                    .map(|(k, v)| (k, v, None))
                     .collect(),
             };
             if chunk.is_empty() {
@@ -446,7 +508,7 @@ impl Delete {
                             new_lock = ctx.lock_record(&key, LockMode::Exclusive).await?;
                             self.mvcc.get_current(&key).await?
                         } else {
-                            Some((value, row_version))
+                            row_version.map(|v| (value, v))
                         };
                         match ctx.with_own_change(&key, stored) {
                             Some(current) => current,
@@ -550,7 +612,11 @@ impl Delete {
             super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
         })?;
         for (key, row_version) in keys_to_delete {
-            ctx.add_change(RowChange::delete_with_version(key.clone(), row_version));
+            let del = match row_version {
+                Some(v) => RowChange::delete_with_version(key.clone(), v),
+                None => RowChange::delete(key.clone()),
+            };
+            ctx.add_change(del);
             ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }
