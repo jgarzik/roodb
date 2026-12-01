@@ -77,9 +77,7 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **A — Version guard, forgotten ranges, `DROP`, `TRUNCATE`**
-  - Compare `m:schema_version` at startup and refuse mismatches naming both
-    versions (bumped on each IDX format change).
+- **A — Forgotten ranges, `DROP`, `TRUNCATE`**
   - Forgotten key ranges (`WriteOp::ForgetRange`) carried through Raft
     changesets and validated at apply; `DROP TABLE` and `DROP DATABASE`
     forget all table/index ranges in one log entry; measure shared-L0 drops.
@@ -229,8 +227,8 @@ Only `root` can log in, and `root` bypasses every check.
 A data directory written by an earlier build cannot be opened. `MANIFEST`
 (version 2), table files (version 3) and log segments (version 1) carry a
 version and are refused on a mismatch, with a message that says to delete
-the directory. The schema version marker (`m:schema_version`, 1) is written
-by `roodb_init` and never compared. Row values, the MVCC row header, row
+the directory. The schema version marker (`m:schema_version`) is written
+by `roodb_init` and compared at startup (refusing mismatches). Row values, the MVCC row header, row
 keys, system-table rows and the bincode records in the Raft log carry no
 version at all.
 

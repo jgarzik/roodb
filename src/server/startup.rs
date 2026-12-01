@@ -17,7 +17,7 @@ use crate::catalog::Catalog;
 use crate::io::{IoBackend, IoEngine};
 use crate::raft::{Durability, LogStore, LogStoreConfig, RaftNode};
 use crate::server::listener::RooDbServer;
-use crate::storage::schema_version::is_initialized;
+use crate::storage::schema_version::{check_schema_version, SchemaVersionStatus};
 use crate::storage::{LsmConfig, LsmEngine, StorageEngine};
 use crate::tls::{RaftTlsConfig, TlsConfig};
 
@@ -326,10 +326,33 @@ async fn run_node(
             .clone()
             .unwrap_or_else(|| bind.to_string())
     );
-    let initialized = is_initialized(&storage).await.map_err(fail(
+    let initialized = match check_schema_version(&storage).await.map_err(fail(
         RunErrorKind::Storage,
         "cannot read the data directory",
-    ))?;
+    ))? {
+        SchemaVersionStatus::Uninitialized => false,
+        SchemaVersionStatus::Current => true,
+        SchemaVersionStatus::Mismatch { stored, expected } => {
+            return Err(RunError::new(
+                RunErrorKind::Storage,
+                format!(
+                    "data directory {} has schema version {stored}, \
+                     but this build requires schema version {expected}",
+                    data_dir.display()
+                ),
+            ));
+        }
+        SchemaVersionStatus::Malformed { len } => {
+            return Err(RunError::new(
+                RunErrorKind::Storage,
+                format!(
+                    "data directory {} has a malformed schema version marker \
+                     ({len} bytes, expected 4)",
+                    data_dir.display()
+                ),
+            ));
+        }
+    };
     let (node_id, joining) = match stored_node_id(data_dir)? {
         Some(id) => (id, false),
         None if settings.join.is_empty() => {
@@ -491,4 +514,74 @@ async fn serve(
     status(Lifecycle::Stopping);
     tracing::info!("Shutting down");
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::schema_version::{write_schema_version, CURRENT_SCHEMA_VERSION};
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn startup_refuses_mismatched_schema_version_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cert_dir = dir.path().join("certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_path = cert_dir.join("server.crt");
+        let key_path = cert_dir.join("server.key");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let storage: Arc<dyn StorageEngine> = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: data_dir.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let stored_ver = CURRENT_SCHEMA_VERSION + 7;
+        write_schema_version(&storage, stored_ver).await.unwrap();
+        storage.close().await.unwrap();
+
+        let settings = ServerSettings {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            tds_port: None,
+            data_dir: data_dir.clone(),
+            io_backend: IoBackend::from_env().unwrap(),
+            durability: Durability::Os,
+            cert_path: cert_path.clone(),
+            key_path,
+            raft_ca_cert_path: cert_path,
+            join: Vec::new(),
+            raft_port: Some(1),
+            advertise_host: None,
+            log_budget_mb: 16,
+            log_segment_mb: 1,
+            connection_threads: 1,
+        };
+
+        let err = run(settings, std::future::pending(), |_| {})
+            .await
+            .expect_err("startup must refuse mismatched schema version");
+        assert_eq!(err.kind, RunErrorKind::Storage);
+        assert!(
+            err.message.contains(&stored_ver.to_string())
+                && err.message.contains(&CURRENT_SCHEMA_VERSION.to_string()),
+            "error message should name both stored and expected versions: {}",
+            err.message
+        );
+        assert!(
+            !data_dir.join(NODE_ID_FILE).exists(),
+            "startup must not write node_id on schema version mismatch"
+        );
+    }
 }
