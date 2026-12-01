@@ -11,6 +11,7 @@ multi-core machines.
 | Code | Phase |
 |------|-------|
 | WIN | Windows installer and service |
+| QEX | Query execution and storage access foundation |
 | IDX | Indexes, table identity, ALTER TABLE, databases |
 | TXN | Transaction semantics |
 | COL | Character sets and collations |
@@ -18,6 +19,7 @@ multi-core machines.
 | ACL | Accounts and authorization |
 | MIG | Data directory format versions and migration |
 | MTS | MySQL test suite |
+| OPT | Deep CPU and adaptive performance |
 
 ---
 
@@ -64,6 +66,122 @@ All steps are done; what remains waits on something else.
 - Upgrade from the latest released MSI, once a release has one.
 - A data directory in a newer format refused and left untouched by the
   installed service: MIG.
+
+## QEX — Query execution and storage access foundation
+
+Issue #27 states the performance analysis and proposals; read it with
+`gh issue view 27`. What follows is the foundational subset taken now
+(ahead of the rest of IDX so no further index, DDL or read operator is
+written against the old traits), and why the remaining deep CPU rewrites
+are deferred to OPT.
+
+None of QEX changes any on-disk format: MIG is unaffected. QEX builds on
+three pieces already in place: `rowcodec::decode_columns` (selective
+column decoding), `SstableReader::fetch_blocks` (coalesced block runs over
+`IoEngine` / `io_uring`) and `executor/key.rs` (multi-part ordered keys,
+type-boundary coercion and the `Collation` hook).
+
+**Deferred to OPT, and why**
+
+- Full columnar SIMD vectorization (`ColumnBatch`, selection bitmasks).
+  Row-oriented MySQL semantics (`@var :=`, strict-mode warnings/errors,
+  correlated subqueries, locking reads) and upcoming collations (COL)
+  make a columnar rewrite high-churn and low-ROI before MTS passes.
+  Chunked row batches (`next_batch`) capture the async-dispatch, yielding
+  and streaming wins at a fraction of the complexity.
+- Heavy typed expression opcodes / bytecode VM (`EqI64Const`, etc.) and
+  JIT compilation. Specializing dozens of comparison opcodes before COL
+  (`utf8mb4_0900_ai_ci`) and MTS (implicit coercions) guarantees rewriting
+  them twice; keep `ExecExpr` thin until semantics are frozen, and never
+  JIT.
+- Dense / Roaring bitmaps, column histograms, auto-calibration,
+  correlated-subquery memoization and mid-query algorithm switching.
+  Deferred until post-MTS profiling justifies the complexity.
+
+**Steps, in order** (each is deleted when done)
+
+1. Correctness prerequisites (live defects verified on `HEAD`):
+   - Fix `Datum` `PartialEq`/`Hash` contract violations in
+     `executor/datum.rs` (fractional `Decimal` compares equal to `Float`
+     while hashing differently; `Bit` vs negative `Int`; `UnsignedInt` vs
+     `Float`). Introduce a canonical typed, collation-aware comparison and
+     hash key type behind `key::Collation`, instead of hashing `Datum`
+     directly.
+   - Fix `PhysicalPlanner::extract_range_scan` in `planner/physical.rs`:
+     repeated bounds (`id > 100 AND id > 10`) silently overwrite the
+     tighter bound and drop it from `remaining_filter`, multi-clause
+     `AND`s are not flattened, and `extract_pk_bound` / `Between` fail to
+     verify the bound expression is constant (`id > other_col`). Add
+     regression tests.
+2. Bounded streaming storage scans:
+   - Replace full-range `Vec<KeyValue>` materialization on `StorageEngine`,
+     `LsmEngine` and `MvccStorage` with a chunked / cursor scan so scans
+     and `LIMIT` queries stream in bounded memory without buffering a whole
+     table. Directly feeds IDX steps 5 and 10 (online table rebuild and
+     `CREATE INDEX` backfill).
+3. Native `MultiGet` and `MultiRange` storage access:
+   - Add `multi_get(keys)` and `multi_range(ranges)` to `StorageEngine`
+     (with default fallbacks for test mocks) and implement in `LsmEngine`:
+     one `read_sources()` snapshot, sorted/deduplicated keys, memtable
+     probe first, per-SSTable bloom filtering, deduplicated block indices,
+     and one `SstableReader::fetch_blocks()` call through `IoEngine`.
+   - Add MVCC, buffered-write and sorted-key locking variants on
+     `MvccStorage` so `FOR UPDATE`, `UPDATE` and `DELETE` cannot deadlock
+     on unsorted `IN` lists.
+4. Row-batch `Executor` and cooperative scheduling:
+   - Evolve `Executor` from row-at-a-time `next() -> Option<Row>` to
+     chunked row batches `next_batch(&mut self, out: &mut Vec<Row>)`
+     (64–256 rows per batch across the 15 row-streaming operators; thin
+     single-step wrapper for the 19 one-shot DDL/DML/Auth operators; zero
+     regression on `PointGet`). Eliminates per-row `async_trait` Future
+     heap boxing.
+   - Check `cancel::requested()` and yield cooperatively (`yield_now()`)
+     once per batch / work quantum across scans, filters, joins, sorts,
+     aggregates and DML loops so long operators neither starve sibling
+     connections on the same connection thread nor ignore `KILL`.
+5. Thin compiled `ExecExpr` and prepared predicates:
+   - Compile `ResolvedExpr` once per `PhysicalPlan` / `CachedPlan` into an
+     `ExecExpr` evaluated against `(&Row, &[Datum], &UserVariables)`,
+     eliminating prepared-statement plan cloning and `substitute_params`.
+   - Prepared membership sets for invariant `IN` lists and materialized
+     `IN (SELECT ...)` subqueries: single equality (folded), small sorted
+     array (`<= 32`), and hash set over canonical collation-aware keys
+     (`> 32`), with a memory cap that degrades cleanly to a sorted array
+     rather than falling back to linear scan.
+   - Safe short-circuit evaluation for `AND` and `OR` (preserving 3VL),
+     and once-compiled constant `REGEXP` patterns.
+6. Selective row decoding (filter-before-decode):
+   - Add early exit to `rowcodec::decode_columns()` once past the highest
+     wanted column ID (storage block CRC32 already checks on-disk
+     integrity; full-row framing validation remains in `decode()`,
+     `UPDATE`, online rebuild and `CHECK TABLE`).
+   - Track required columns (filter vs output) from `LogicalPlan` into
+     `TableScan`, `RangeScan` and `MultiGet`; decode filter columns first
+     and remaining output columns only for matching rows.
+7. Canonical predicate normalization, multi-part `KeySpan` algebra and
+   proof-based residual elimination:
+   - Iterative (non-recursive, stack-safe) normalization pass in
+     `planner/optimizer.rs` with bounded expansion budgets: flatten
+     `AND`/`OR`, fold `x = c1 OR x = c2 ...` into `InList`, deduplicate,
+     tighten bounds and detect contradictions while preserving 3VL,
+     `@var :=` side effects, nondeterministic functions and observable
+     errors.
+   - Generalized `KeySpan` / `RangeSet` algebra over `executor/key.rs`
+     supporting single and multi-part (composite) keys, unions,
+     intersections, overlapping-interval merging and empty-set detection;
+     unit-tested thoroughly on composite keys so IDX step 11 plugs
+     secondary indexes in directly.
+   - Explicit `(AccessPath, residual_filter)` proof tracking so exact PK,
+     secondary-index and covering reads drop proven conjuncts while
+     retaining residual filters for prefix indexes or lossy coercions.
+8. Unified comparative benchmark suite:
+   - Turn `bench/run.sh` into a master runner invoking modular
+     `bench/oltp.sh` (existing sysbench OLTP workloads) and
+     `bench/predicates.sh` (equivalent `OR` vs `IN`, constant lists of
+     1–100,000 values, sparse vs dense PK membership, overlapping ranges,
+     wide-row selective filters, prepared statements, NULL/coercion edge
+     cases, and concurrent pathological queries), reporting planning vs
+     execution time, memory, I/O and RooDB-vs-MySQL deltas in one run.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
@@ -132,12 +250,12 @@ below changes.
      .NET and JDBC users meet this first.
 5. The schema-change job runner (its record replicated; a new primary
    carries on; cancelled, and rolled back, when its client goes away),
-   and with it the online rebuild of a table under a new ID. From here
-   on the changes `ALTER TABLE` refuses with error 1235 work: a column
-   type the stored values do not fit, `ADD`/`DROP PRIMARY KEY` and
-   dropping a key column, and an `AUTO_INCREMENT` column added (or an
-   existing column made one), whose counter starts above the values
-   there.
+   and with it the online rebuild of a table under a new ID using QEX's
+   streaming scans. From here on the changes `ALTER TABLE` refuses with
+   error 1235 work: a column type the stored values do not fit,
+   `ADD`/`DROP PRIMARY KEY` and dropping a key column, and an
+   `AUTO_INCREMENT` column added (or an existing column made one), whose
+   counter starts above the values there.
 6. Forgotten key ranges (`WriteOp::ForgetRange`, a write of a
    `StorageEngine::write_batch`, is written; nothing uses it yet):
    - `DROP TABLE`, `TRUNCATE` (which resets `AUTO_INCREMENT`) and
@@ -153,15 +271,23 @@ below changes.
 9. `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE` and `LOAD DATA` as
     real statements over that helper (`REPLACE` and `LOAD DATA` are read
     with regular expressions today, and do not take `db.table`).
-10. `CREATE INDEX` on a table with rows, online, through the job runner.
-11. Reading through indexes: equality prefix plus range, composite keys,
-    `IN`, index-only reads.
+10. `CREATE INDEX` on a table with rows, online, through the job runner
+    and QEX's streaming scans.
+11. Reading through indexes, directly on QEX's `KeySpan` algebra,
+    `MultiGet`/`MultiRange` and proof-based residual elimination: equality
+    prefix plus range, composite keys, `IN` lists, `LIKE 'prefix%'`
+    ordered bounds (subject to collation in COL), index-only reads.
 12. Locks on index entries and their gaps; `UPDATE` and `DELETE` through
     indexes.
-13. Statistics that are read: row counts and distinct counts per index;
-    the cost model in use.
-14. `EXPLAIN` that reports what will be done; index hints; `ORDER BY` and
-    `LIMIT` from index order; `MIN`/`MAX` from an index.
+13. Statistics that are read: row counts, distinct counts per index and
+    average row sizes from `ANALYZE TABLE`; algorithm-aware `CostEstimator`
+    in use (modeling CPU, I/O and preparation costs across table scans,
+    `MultiGet`, `MultiRange`, covering indexes and membership-set
+    strategies).
+14. `EXPLAIN` that reports what will be done (`MultiGet`, `MultiRange`,
+    covering index, residual filters); index hints; `ORDER BY` and `LIMIT`
+    from index order; bounded top-K heap (`BinaryHeap`) for non-indexed
+    `ORDER BY ... LIMIT`; `MIN`/`MAX` from an index.
 15. Temporary tables: names and IDs in the session, shadowing permanent
     tables (today they are in the catalog's shared name map: another
     session's shows in `SHOW TABLES` and takes the name); indexes;
@@ -191,10 +317,11 @@ below changes.
 Strings compare as raw bytes everywhere. MySQL's default collation
 (`utf8mb4_0900_ai_ci`) ignores case and accents.
 
-- Collations behind the hook IDX leaves in the key encoding:
-  `utf8mb4_0900_ai_ci` as the default, `utf8mb4_bin`, the `general_ci`
-  family; used by comparison, `ORDER BY`, `GROUP BY`, `DISTINCT`, `LIKE`
-  and keys alike.
+- Collations behind the hooks IDX and QEX leave in key encoding and
+  `ExecExpr` / canonical membership keys: `utf8mb4_0900_ai_ci` as the
+  default, `utf8mb4_bin`, the `general_ci` family; used by comparison,
+  `IN`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `LIKE` (including prefix
+  bounds) and keys alike.
 - `CHARACTER SET` / `COLLATE` on columns, tables, databases and
   expressions; `PAD SPACE` and `NO PAD`.
 - Changing a column's collation rebuilds the indexes on it, online.
@@ -203,7 +330,8 @@ Strings compare as raw bytes everywhere. MySQL's default collation
 
 Both are stored and never enforced.
 
-- `FOREIGN KEY`: checked on insert, update and delete of either side;
+- `FOREIGN KEY`: checked on insert, update and delete of either side
+  (batching multi-row checks with QEX's `MultiGet` where helpful);
   `RESTRICT`, `CASCADE`, `SET NULL`, `NO ACTION`; references kept by table
   and column ID; the indexes MySQL requires on both sides;
   `foreign_key_checks`.
@@ -346,9 +474,27 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
   exchange (it takes no reply); `COM_CHANGE_USER` is refused.
 - An unknown command byte closes the connection without an error packet.
-- `KILL` and a client that goes away stop a statement only between result
-  rows and inside `SLEEP`: DML, lock waits, and work before the first row
-  run to their end.
+- `KILL` and a client that goes away during a lock wait still run until
+  the wait ends (operator and DML loops are interrupted per batch in QEX).
+
+## OPT — Deep CPU and adaptive performance
+
+Deferred from issue #27 until MTS passes and real profiles justify each
+item.
+
+- Specialized typed expression opcodes / compact bytecode interpreter in
+  `ExecExpr` (once COL and MTS freeze collation and coercion rules; no
+  JIT).
+- Columnar vectorized execution (`ColumnBatch`, selection bitmasks, SIMD)
+  for analytical scans, filters and aggregates, preserving the scalar fast
+  path for point queries.
+- Dense bitmaps and Roaring bitmaps for large clustered integer `IN` sets.
+- Automatic background statistics, column histograms and lightweight
+  cost-model calibration.
+- Correlated-subquery memoization and `EXISTS` semi-join rewrites (pull
+  earlier only if an MTS test hits a timeout).
+- Mid-query adaptive algorithm switching and moving connections to quieter
+  connection threads between statements.
 
 ---
 
@@ -366,16 +512,9 @@ runs alternated on the same machine, which is shared)
 - `oltp_read_write` at 64 clients did not clearly gain from connection
   threads (13k to 19k TPS between runs, against 17k to 18k before): find
   whether lock waits or commits waking sessions across threads cost there.
-- Range queries: a 100-row range read costs 35 to 90 µs at one thread
-  (simple, SUM, ORDER BY, DISTINCT): find what they spend it on.
-- Connections that share a connection thread wait for each other's long
-  computations (a big sort, an aggregate over many rows): have long
-  operators give way at intervals, and consider moving a connection to a
-  quieter thread between statements.
 - Per statement, a point select costs the server about 7 µs of CPU, 3 µs
-  of it in the kernel's socket path. In the rest: the plan and its
-  expressions are cloned for every execution of a prepared statement, and
-  about 9% is malloc/free.
+  of it in the kernel's socket path and about 9% in malloc/free:
+  re-measure after QEX removes prepared-statement plan cloning.
 - Reads from table files are about half the speed of reads from memory.
 - Commit latency at one thread: the hops from session to Raft to log writer
   to I/O reactor. Registered buffers, reactor wake-up tuning; an own
@@ -414,4 +553,3 @@ runs alternated on the same machine, which is shared)
 - Reads that are guaranteed current on a follower (linearizable or
   lease-based reads).
 - Network I/O through io_uring.
-- Scans that stream rows instead of collecting a range in memory.
