@@ -37,6 +37,7 @@ jobs:
         shell: pwsh
     outputs:
       version: ${{ steps.version.outputs.version }}
+      msi: ${{ steps.version.outputs.msi }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,10 +53,15 @@ jobs:
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($meta.packages | Where-Object name -eq 'roodb').version
           if (-not $version) { throw 'no version in Cargo.toml' }
-          $v = [version]$version
+          # An MSI version is major.minor.build, numbers only: a Cargo
+          # prerelease or build suffix (1.0.0-rc.1, +meta) is dropped.
+          $numeric = ($version -split '[-+]')[0]
+          "msi=$numeric" >> $env:GITHUB_OUTPUT
+          $v = [version]$numeric
           $old = if ($v.Build -gt 0) { "$($v.Major).$($v.Minor).$($v.Build - 1)" }
                  elseif ($v.Minor -gt 0) { "$($v.Major).$($v.Minor - 1).65534" }
-                 else { "$($v.Major - 1).255.65534" }
+                 elseif ($v.Major -gt 0) { "$($v.Major - 1).255.65534" }
+                 else { throw "version $version has no lower MSI version for the upgrade scenarios" }
           "version=$version" >> $env:GITHUB_OUTPUT
           "old=$old" >> $env:GITHUB_OUTPUT
           Write-Host "RooDB $version; lower version for upgrade tests: $old"
@@ -102,7 +108,7 @@ jobs:
             Get-Item $msi | Format-List Name, Length
             Get-Content "$msi.sha256"
           }
-          Build-Msi '${{ steps.version.outputs.version }}'
+          Build-Msi '${{ steps.version.outputs.msi }}'
           # Same binaries, lower product version: the "older" MSI of the
           # upgrade and downgrade scenarios.
           New-Item -ItemType Directory -Force dist\old | Out-Null
@@ -239,6 +245,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       VERSION: ${{ needs.build.outputs.version }}
+      # The MSI's file name carries its numeric version (no prerelease suffix).
+      MSI: roodb-${{ needs.build.outputs.msi }}-x64.msi
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -254,19 +262,19 @@ jobs:
           fi
           cd msi
           ls -l
-          sha256sum -c "roodb-$VERSION-x64.msi.sha256"
+          sha256sum -c "$MSI.sha256"
 
       - name: Draft the release
         run: |
           set -eu
           cat > notes.md <<EOF
-          RooDB $VERSION for Windows x64: \`roodb-$VERSION-x64.msi\`.
+          RooDB $VERSION for Windows x64: \`$MSI\`.
 
           **Unsigned prerelease.** The installer and programs are not
           Authenticode-signed; Windows SmartScreen may warn about an unknown
-          publisher. Check the file against \`roodb-$VERSION-x64.msi.sha256\`:
+          publisher. Check the file against \`$MSI.sha256\`:
 
-              (Get-FileHash .\\roodb-$VERSION-x64.msi -Algorithm SHA256).Hash
+              (Get-FileHash .\\$MSI -Algorithm SHA256).Hash
 
           Installing, initialising, upgrading and uninstalling:
           https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/admin.md#windows
@@ -275,4 +283,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft --prerelease --verify-tag \
             --title "RooDB $VERSION" --notes-file notes.md \
-            "msi/roodb-$VERSION-x64.msi" "msi/roodb-$VERSION-x64.msi.sha256"
+            "msi/$MSI" "msi/$MSI.sha256"
