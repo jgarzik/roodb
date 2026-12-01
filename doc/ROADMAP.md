@@ -58,9 +58,7 @@ builds it and runs a PowerShell smoke test with a hard kill.
 - Documentation installed beside the programs; `roodb.toml` points to
   admin.md.
 
-**Steps, in order** (each is deleted when done)
-
-9. README.md quick start for Windows; CLAUDE.md.
+All steps are done; what remains waits on something else.
 
 **Waiting on something else**
 
