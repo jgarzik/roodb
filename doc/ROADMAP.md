@@ -11,7 +11,6 @@ multi-core machines.
 | Code | Phase |
 |------|-------|
 | WIN | Windows installer and service |
-| QEX | Query execution and storage access foundation |
 | IDX | Indexes, table identity, ALTER TABLE, databases |
 | TXN | Transaction semantics |
 | COL | Character sets and collations |
@@ -66,48 +65,6 @@ All steps are done; what remains waits on something else.
 - Upgrade from the latest released MSI, once a release has one.
 - A data directory in a newer format refused and left untouched by the
   installed service: MIG.
-
-## QEX — Query execution and storage access foundation
-
-Issue #27 states the performance analysis and proposals; read it with
-`gh issue view 27`. What follows is the foundational subset taken now
-(ahead of the rest of IDX so no further index, DDL or read operator is
-written against the old traits), and why the remaining deep CPU rewrites
-are deferred to OPT.
-
-None of QEX changes any on-disk format: MIG is unaffected. QEX builds on
-three pieces already in place: `rowcodec::decode_columns` (selective
-column decoding), `SstableReader::fetch_blocks` (coalesced block runs over
-`IoEngine` / `io_uring`) and `executor/key.rs` (multi-part ordered keys,
-type-boundary coercion and the `Collation` hook).
-
-**Deferred to OPT, and why**
-
-- Full columnar SIMD vectorization (`ColumnBatch`, selection bitmasks).
-  Row-oriented MySQL semantics (`@var :=`, strict-mode warnings/errors,
-  correlated subqueries, locking reads) and upcoming collations (COL)
-  make a columnar rewrite high-churn and low-ROI before MTS passes.
-  Chunked row batches (`next_batch`) capture the async-dispatch, yielding
-  and streaming wins at a fraction of the complexity.
-- Heavy typed expression opcodes / bytecode VM (`EqI64Const`, etc.) and
-  JIT compilation. Specializing dozens of comparison opcodes before COL
-  (`utf8mb4_0900_ai_ci`) and MTS (implicit coercions) guarantees rewriting
-  them twice; keep `ExecExpr` thin until semantics are frozen, and never
-  JIT.
-- Dense / Roaring bitmaps, column histograms, auto-calibration,
-  correlated-subquery memoization and mid-query algorithm switching.
-  Deferred until post-MTS profiling justifies the complexity.
-
-**Steps, in order** (each is deleted when done)
-
-8. Unified comparative benchmark suite:
-   - Turn `bench/run.sh` into a master runner invoking modular
-     `bench/oltp.sh` (existing sysbench OLTP workloads) and
-     `bench/predicates.sh` (equivalent `OR` vs `IN`, constant lists of
-     1–100,000 values, sparse vs dense PK membership, overlapping ranges,
-     wide-row selective filters, prepared statements, NULL/coercion edge
-     cases, and concurrent pathological queries), reporting planning vs
-     execution time, memory, I/O and RooDB-vs-MySQL deltas in one run.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 

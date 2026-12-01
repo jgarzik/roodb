@@ -40,10 +40,10 @@ Distributed SQL database in Rust. TLS-only networking, Raft consensus, MVCC tran
 | Parse SQL | No | Synchronous CPU |
 | Resolve/TypeCheck | No | Synchronous CPU |
 | Plan (logical/physical) | No | Synchronous CPU |
-| Filter/Project per row | No | CPU eval |
-| Sort/Aggregate | No | In-memory, CPU-bound |
+| Filter/Project per batch | Cooperative | Yields via `yield_checkpoint()` every 1024 rows / ~2 ms |
+| Sort/Aggregate | Cooperative | In-memory; yields between input batches |
 
-**Implication**: CPU-heavy queries (complex planning, large in-memory sorts) hold the OS thread without yielding. Under high concurrency with CPU-bound workloads, tasks queue up. I/O-bound workloads scale well.
+**Implication**: CPU-heavy scans and operators yield cooperatively at batch boundaries (and check `Interrupt` for `KILL`/disconnect), bounding tail latency for concurrent short queries on the same connection thread.
 
 **Shared State** (via `Arc<>`):
 - `StorageEngine` - LSM storage backend
@@ -157,25 +157,30 @@ Volcano-style query execution. Each operator implements iterator protocol.
 
 **Values in keys** (`key.rs`): storage compares keys as bytes, so each value of a key is written as bytes that sort as the values do: a presence byte (`NULL` first), then integers big-endian with the sign bit flipped, floats by their bits arranged to sort, decimals as sign, magnitude and digits (the same bytes whatever the scale), strings and bytes escaped and terminated so that no value's bytes begin another's. A part can be descending (bytes inverted), a prefix of the value, and strings pass through a `Collation` (binary, for now). A value looked up by key is first put in the key column's type (`for_lookup`): `2.5` against an integer key is no key at all for `=`, and the next whole key for a range bound.
 
-**Rows by column ID** (`rowcodec.rs`): every row, of a user's table or a system table, is stored this way. A column has a numeric ID (`ColumnDef::id`, from the table's `next_column_id`) that it keeps for as long as it exists and that no later column of the table is given, and a stored row holds its values beside their columns' IDs: a format byte (`0x01`), the number of values, then for each value its column's ID and the value (type tag and payload, `encoding.rs`, with a tag of its own for a geometry). The catalog keeps, beside each table's definition, how the table is stored (`TableLayout`: the table's ID and its `RowShape`, worked out once per definition); the executor builder hands it to every executor that reads or writes the table, and `catalog/store.rs` has the system tables' own. `ALTER TABLE` adds, drops, moves and renames columns, and widens a type the stored values already fit, by changing the definition alone (`TableDef::alter_*`, `DataType::values_fit`); a change that would need the rows rewritten or re-keyed is `AlterError::NeedsRebuild`, error 1235, until the online rebuild exists. The count and the IDs are varints (a `u32`, seven bits a byte, shortest form); values are in ascending order of ID, so a row has one encoding. A row is read against the table's columns as they are now (`RowShape`, built once per table definition), in one pass over the values and the columns: a value whose ID the table no longer has is passed over (dropped column), a value goes to wherever its column now stands (reordered columns), and a column the row holds nothing for reads as that column's `missing` value: `NULL`, or the default the column was added with when the table already had rows. So that the absence of a value never means two things, a column whose `missing` is `NULL` stores a `NULL` as nothing at all, and a column whose `missing` is not `NULL` stores every value, a `NULL` as a value with the NULL tag; a column's `missing` therefore stays as it was set unless the table's rows are rewritten. `decode_columns` reads chosen columns and steps over the other values without building them. A value comes back in the type it was stored with; changing a column's type where values must be converted rewrites the rows. Bytes that are not a row (cut short, bytes left over, IDs not ascending, unknown tag or format) are an error.
+**Rows by column ID** (`rowcodec.rs`): every row, of a user's table or a system table, is stored this way. A column has a numeric ID (`ColumnDef::id`, from the table's `next_column_id`) that it keeps for as long as it exists and that no later column of the table is given, and a stored row holds its values beside their columns' IDs: a format byte (`0x01`), the number of values, then for each value its column's ID and the value (type tag and payload, `encoding.rs`, with a tag of its own for a geometry). The catalog keeps, beside each table's definition, how the table is stored (`TableLayout`: the table's ID and its `RowShape`, worked out once per definition); the executor builder hands it to every executor that reads or writes the table, and `catalog/store.rs` has the system tables' own. `ALTER TABLE` adds, drops, moves and renames columns, and widens a type the stored values already fit, by changing the definition alone (`TableDef::alter_*`, `DataType::values_fit`); a change that would need the rows rewritten or re-keyed is `AlterError::NeedsRebuild`, error 1235, until the online rebuild exists. The count and the IDs are varints (a `u32`, seven bits a byte, shortest form); values are in ascending order of ID, so a row has one encoding. A row is read against the table's columns as they are now (`RowShape`, built once per table definition), in one pass over the values and the columns: a value whose ID the table no longer has is passed over (dropped column), a value goes to wherever its column now stands (reordered columns), and a column the row holds nothing for reads as that column's `missing` value: `NULL`, or the default the column was added with when the table already had rows. So that the absence of a value never means two things, a column whose `missing` is `NULL` stores a `NULL` as nothing at all, and a column whose `missing` is not `NULL` stores every value, a `NULL` as a value with the NULL tag; a column's `missing` therefore stays as it was set unless the table's rows are rewritten. `decode_columns` reads chosen columns, steps over unrequested values without building them, and exits early once past the highest requested column ID (or immediately after the header for empty projections). Scan operators use `SelectiveDecoder` (`Full` / `ProjectedOnly` / `FilterBeforeDecode`), decoding only filter columns into a reused sparse scratch `Row` and skipping remaining columns for non-matching rows. A value comes back in the type it was stored with; changing a column's type where values must be converted rewrites the rows. Bytes that are not a row (cut short, bytes left over, IDs not ascending, unknown tag or format) are an error.
 
 **Trait**:
 ```rust
 pub trait Executor: Send {
     async fn open(&mut self) -> ExecutorResult<()>;
     async fn next(&mut self) -> ExecutorResult<Option<Row>>;
+    async fn next_batch(&mut self, max_rows: usize) -> ExecutorResult<Vec<Row>>;
     async fn close(&mut self) -> ExecutorResult<()>;
     fn take_changes(&mut self) -> Vec<RowChange>;  // DML row changes (default: empty)
 }
 ```
+Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange`, `Filter`, `Project`, `Limit`, `HashJoin`, `HashAggregate`, `HashDistinct`, `Sort`, `Union`, `Window`, `Materialize`, `QueryEngine`) pull rows in chunks via `next_batch` (default `BATCH_SIZE = 1024`), amortizing async dispatch and yielding cooperatively between batches.
 
 **Operators**:
 
 | Operator | Algorithm | Notes |
 |----------|-----------|-------|
-| `TableScan` | Sequential scan | Pushed-down filter, MVCC visibility |
-| `PointGet` | PK equality lookup | O(log n) direct key access |
-| `RangeScan` | Bounded PK range | Start/end keys, inclusive flags, remaining filter |
+| `TableScan` | Bounded streaming scan | Pushed-down filter, `SelectiveDecoder`, MVCC visibility |
+| `PointGet` | PK equality lookup | O(log n) direct key access, optional `remaining_filter` |
+| `MultiGet` | Batched PK lookup | Sorted/deduped 4096-key chunks, `multi_get_visible` / sorted `locked_multi_get` |
+| `RangeScan` | Bounded PK range | Streaming start/end keys, inclusive flags, `SelectiveDecoder` |
+| `MultiRange` | Disjoint PK ranges | Single-snapshot `open_multi_range_stream`, `SelectiveDecoder` |
+| `Empty` | Zero-row short-circuit | Emitted for proven-FALSE predicates (`Impossible WHERE`) |
 | `Filter` | Predicate evaluation | Loop until match or exhausted |
 | `Project` | Expression evaluation | Transforms columns |
 | `NestedLoopJoin` | Nested loop | Materializes right side (fallback) |
@@ -200,7 +205,7 @@ pub trait Executor: Send {
 | `SetPassword` | Auth | `mysql.users` update |
 | `ShowGrants` | Auth | `mysql.grants` query |
 
-**Expression Eval** (`eval.rs`): Recursive evaluation of `ResolvedExpr` against `Row`. Handles literals, column refs, binary ops, functions, IS NULL, IN list, BETWEEN.
+**Expression Eval** (`exec_expr.rs`, `eval.rs`): Plans are compiled once into thin `ExecExpr` trees (`CompiledPlan`), pre-building 3-tier `PreparedInSet` structures (`Single` / `SortedArray <= 32` / `HashSet > 32` with memory cap), compiling constant `REGEXP` patterns once, and reading `?` parameters directly from `&[Datum]` without cloning plans on prepared-statement execution. Iterative `AND`/`OR` short-circuiting prevents stack overflow on wide predicates.
 
 **Accumulators**: Count, Sum, Avg, Min, Max
 
@@ -302,13 +307,18 @@ pub enum LogicalPlan {
 9. LIMIT → `Limit`
 
 **Optimizer Rules**:
-- `PredicatePushdown`: Push filters toward scans, merge into scan filter
+- `PredicateNormalize`: Iterative, stack-safe canonicalization (flattening and balanced-tree rebuild, `OR`-to-`IN` folding, `IN` intersection, bound tightening, and contradiction detection to `FALSE`) with purity and error-safety guards
+- `PredicatePushdown`: Push filters toward scans, merge into scan filter (recursing into `Union`, `DerivedTable`, `Window`, `InsertSelect`, `CreateTableAs`)
 - `FilterMerge`: Combine consecutive filters with AND
 
-**Physical Plan** (`physical.rs`): Smart algorithm selection with index utilization:
-- `Scan` with PK equality filter → `PointGet` (O(log n) lookup via `extract_point_get()`)
-- `Scan` with PK range filter → `RangeScan` (bounded scan via `extract_range_scan()`)
+**Physical Plan** (`physical.rs`, `key_span.rs`): Multi-part `KeySpan` / `RangeSet` algebra with proof-based residual elimination and top-down `required_cols` projection pruning:
+- Proven-FALSE predicate → `Empty`
+- `Scan` with single PK equality → `PointGet` (with optional `remaining_filter`)
+- `Scan` with sparse PK `IN` / `OR` set → `MultiGet` (dense contiguous sets merge into `RangeScan`)
+- `Scan` with single PK range → `RangeScan`
+- `Scan` with multiple disjoint PK ranges → `MultiRange`
 - `Scan` (otherwise) → `TableScan`
+- `Update` / `Delete` with PK equality or `IN` set → single-key `PointGet` or sorted-lock `MultiGet` DML fast path
 - `Join` with equi-keys → `HashJoin` (extracted via `extract_equi_keys()`)
 - `Join` (fallback) → `NestedLoopJoin`
 - `Aggregate` → `HashAggregate`
@@ -532,7 +542,9 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 - `put()`: Insert to memtable; a full memtable is frozen and handed to the background task
 - `snapshot_view()`: the table files as they are at one moment, readable in chunks while the engine goes on changing; `ingest()`: a complete replacement of the contents, written as table files and switched to atomically.
 - `next_key()` / `prev_key()`: the nearest live key after or before a key, found by asking each memtable and table for its own nearest entry (one block read per table) instead of reading the range.
-- `scan()`: Merge all sources, deduplicate by key, skip tombstones. Adjacent blocks are read in runs of up to 1 MiB, all runs in flight together.
+- `open_scan()` / `scan()`: Bounded streaming merge (`LsmScanStream`) pulling chunks of keys with per-SSTable bounded block lookahead (up to 1 MiB coalesced runs via `fetch_blocks`), avoiding whole-table materialization.
+- `multi_get()`: Single-snapshot batched lookup over sorted keys with per-SSTable bloom filtering and one coalesced `fetch_blocks` per SSTable.
+- `open_multi_range_scan()`: Streams multiple sorted disjoint key ranges from a single atomic LSM snapshot.
 - `write_batch()`: several writes as one unit, in order: all of a batch reaches disk or none of it. One of the writes can be `WriteOp::ForgetRange { start, end }`, which forgets every key in `[start, end)` for good; see Forgotten ranges below.
 - `get_durable()`: like `get()` but from the tables and the manifest only, which is what a restart would find; writes still in memory, forgotten ranges among them, are not in it.
 
