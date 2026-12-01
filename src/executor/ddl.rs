@@ -585,6 +585,60 @@ pub fn apply_alter_table_ops(
     Ok(requested_auto_inc)
 }
 
+/// Check whether any live committed row in `old_def` contains `NULL` in any
+/// column whose ID is in `col_ids`. Used when `ALTER TABLE` tightens a column
+/// from `NULL` to `NOT NULL` to enforce MySQL error 1138.
+async fn table_columns_have_null(
+    old_def: &TableDef,
+    col_ids: &[u32],
+    storage: &dyn StorageEngine,
+) -> ExecutorResult<bool> {
+    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+    if col_ids.is_empty() {
+        return Ok(false);
+    }
+    let layout = TableLayout::new(old_def.id, old_def.row_shape()?);
+    let check_positions: Vec<usize> = col_ids
+        .iter()
+        .filter_map(|&cid| old_def.get_column_index_by_id(cid))
+        .collect();
+    if check_positions.is_empty() {
+        return Ok(false);
+    }
+    let mut scan = storage
+        .open_scan(
+            Some(table_key_prefix(old_def.id)),
+            Some(table_key_end(old_def.id)),
+        )
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    loop {
+        let chunk = scan
+            .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        for (_, value) in chunk {
+            let payload = if value.len() >= MVCC_HEADER_SIZE {
+                if is_mvcc_tombstone(&value) {
+                    continue;
+                }
+                &value[MVCC_HEADER_SIZE..]
+            } else {
+                &value[..]
+            };
+            let row = layout.decode(payload)?;
+            for &pos in &check_positions {
+                if row.get(pos).ok().is_none_or(|d| d.is_null()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
 /// Returns `true` if `table_id` currently has at least one live committed row
 /// in `storage`. Used to refuse adding a secondary index to a populated table
 /// (MySQL error 1235) until online backfill lands in Sub-phase H.
@@ -1169,13 +1223,60 @@ impl AlterTable {
             def.clone()
         };
 
+        let old_def = new_def.clone();
         let requested_auto_inc =
             apply_alter_table_ops(&mut new_def, &self.ops, self.algorithm, self.lock)?;
+
+        // Dropping a column that removes part of a multi-column secondary index
+        // would leave existing `[a][b][pk]` keys in storage under an `[a][pk]`
+        // catalog definition. Refuse on non-empty tables until H3 rebuilds it.
+        let shrinks_composite_secondary_index = old_def.indexes.iter().any(|old_idx| {
+            !old_idx.is_primary()
+                && new_def.indexes.iter().any(|new_idx| {
+                    new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                })
+        });
+        if shrinks_composite_secondary_index
+            && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
+        {
+            return Err(needs_rebuild(
+                "dropping a column from a composite secondary index on a non-empty table",
+            ));
+        }
 
         if alter_ops_add_index(&self.ops)
             && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
         {
             return Err(needs_rebuild("adding an index to a non-empty table"));
+        }
+
+        // Tightening a column from NULL to NOT NULL must verify existing rows
+        // contain no NULL values (MySQL error 1138); otherwise planners assuming
+        // non-nullable columns would mis-evaluate `IS NULL` and `<` bounds.
+        let tightened_not_null: Vec<u32> = new_def
+            .columns
+            .iter()
+            .filter_map(|new_col| {
+                if !new_col.nullable
+                    && old_def
+                        .get_column_by_id(new_col.id)
+                        .is_some_and(|old_col| old_col.nullable)
+                {
+                    Some(new_col.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tightened_not_null.is_empty()
+            && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
+                .await?
+        {
+            return Err(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            ));
         }
 
         let moved_triggers: Vec<TriggerDef> = {
@@ -1228,7 +1329,7 @@ impl AlterTable {
         };
 
         if let Some(ref raft_node) = self.raft_node {
-            let record = crate::catalog::store::TableRecord { def: new_def };
+            let mut record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new(0);
             if old_name == record.def.name {
                 let mut change = crate::catalog::store::replace_table(&record);
@@ -1237,6 +1338,9 @@ impl AlterTable {
                 }
                 changeset.push(change);
             } else {
+                // Bump version on rename + create_table so in-flight DML
+                // changesets carrying the old table version fail with 1412.
+                record.def.version = record.def.version.saturating_add(1);
                 changeset.push(crate::catalog::store::drop_table(&old_name, record.def.id));
                 let mut change = crate::catalog::store::create_table(&record);
                 if let Some(next) = effective_auto_inc {
@@ -1449,7 +1553,8 @@ impl RenameTable {
                 for (orig_name, id) in &table_drops {
                     changeset.push(crate::catalog::store::drop_table(orig_name, *id));
                 }
-                for def in table_creates {
+                for mut def in table_creates {
+                    def.version = def.version.saturating_add(1);
                     let record = crate::catalog::store::TableRecord { def };
                     changeset.push(crate::catalog::store::create_table(&record));
                 }

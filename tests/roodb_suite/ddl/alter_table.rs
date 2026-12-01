@@ -871,3 +871,96 @@ async fn test_auto_increment_table_option_and_alter() {
     assert_eq!(after_id, Some(1000));
     conn.query_drop("DROP TABLE ai_opt").await.unwrap();
 }
+
+/// Dropping a column from a composite secondary index on a populated table must
+/// be refused (1235) rather than silently corrupting stored index keys; tightening
+/// a nullable column to NOT NULL must reject existing NULLs (1138); prefix/DESC
+/// on PRIMARY KEY must be refused (1235).
+#[tokio::test]
+async fn alter_guards_composite_index_drop_not_null_and_pk_options() {
+    use crate::test_utils::process::ServerProcess;
+
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+
+    // 1. Prefix length and DESC on PRIMARY KEY refused with 1235
+    for bad in [
+        "CREATE TABLE bad_pk1 (s VARCHAR(20) NOT NULL, PRIMARY KEY (s(4)))",
+        "CREATE TABLE bad_pk2 (id INT NOT NULL, PRIMARY KEY (id DESC))",
+    ] {
+        let err = conn.query_drop(bad).await.expect_err(bad);
+        match err {
+            mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "{bad}: {se:?}"),
+            other => panic!("expected server error 1235 for `{bad}`, got {other:?}"),
+        }
+    }
+
+    // 2. Dropping a column of a composite secondary index on a populated table -> 1235
+    conn.query_drop("CREATE TABLE ci_drop (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ci_drop VALUES (1, 10, 20)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE ci_drop DROP COLUMN b")
+        .await
+        .expect_err("dropping part of composite secondary index on populated table must fail");
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "{se:?}"),
+        other => panic!("expected 1235, got {other:?}"),
+    }
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE ci_drop").await.unwrap();
+    let msg: String = chk.last().unwrap().get("Msg_text").unwrap();
+    assert_eq!(msg, "OK");
+
+    // Empty table allows dropping a column from a composite secondary index
+    conn.query_drop("CREATE TABLE ci_empty (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b))")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE ci_empty DROP COLUMN b")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ci_empty VALUES (1, 10)")
+        .await
+        .unwrap();
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE ci_empty").await.unwrap();
+    assert_eq!(
+        chk.last().unwrap().get::<String, _>("Msg_text").unwrap(),
+        "OK"
+    );
+
+    // 3. Tightening nullable -> NOT NULL rejects existing NULLs (1138)
+    conn.query_drop("CREATE TABLE nn_t (id INT PRIMARY KEY, a INT NULL, KEY idx_a (a))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO nn_t VALUES (1, NULL), (2, 10)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE nn_t MODIFY COLUMN a INT NOT NULL")
+        .await
+        .expect_err("MODIFY NOT NULL with existing NULL must fail 1138");
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1138, "{se:?}"),
+        other => panic!("expected 1138, got {other:?}"),
+    }
+    // Index query with a < 5 must still exclude NULL row 1
+    let r: Vec<(i32,)> = conn.query("SELECT id FROM nn_t WHERE a < 5").await.unwrap();
+    assert!(r.is_empty());
+
+    // Once NULLs are cleared, MODIFY NOT NULL succeeds
+    conn.query_drop("UPDATE nn_t SET a = 3 WHERE id = 1")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE nn_t MODIFY COLUMN a INT NOT NULL")
+        .await
+        .unwrap();
+    let r: Vec<(i32,)> = conn.query("SELECT id FROM nn_t WHERE a < 5").await.unwrap();
+    assert_eq!(r, vec![(1,)]);
+
+    conn.query_drop("DROP TABLE ci_drop, ci_empty, nn_t")
+        .await
+        .unwrap();
+}

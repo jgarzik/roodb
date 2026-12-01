@@ -11,7 +11,7 @@ use crate::storage::{StorageEngine, StorageResult};
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Key for schema version marker in storage
-const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";
+pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";
 
 /// Result of checking the stored schema version marker against [`CURRENT_SCHEMA_VERSION`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

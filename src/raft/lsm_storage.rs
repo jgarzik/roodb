@@ -1050,6 +1050,24 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 }
                 EntryPayload::Normal(Command::Seed(entries)) => {
                     for (key, value) in entries {
+                        if key.as_slice() == crate::storage::schema_version::SCHEMA_VERSION_KEY {
+                            let expected = crate::storage::schema_version::CURRENT_SCHEMA_VERSION;
+                            let stored = value
+                                .as_slice()
+                                .try_into()
+                                .map(u32::from_le_bytes)
+                                .map_err(|_| {
+                                    read_err(format!(
+                                        "Seed carries malformed schema_version ({} bytes)",
+                                        value.len()
+                                    ))
+                                })?;
+                            if stored != expected {
+                                return Err(read_err(format!(
+                                    "Seed schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                                )));
+                            }
+                        }
                         batch.push(WriteOp::Put(key.clone(), value.clone()));
                     }
                     batch.push(WriteOp::Put(SEEDED_KEY.to_vec(), vec![1]));
@@ -1225,6 +1243,26 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             SnapshotData::Received(ingest) => {
                 ingest.commit().await.map_err(write_err)?;
                 tracing::info!(?meta, "Installing snapshot data");
+                match crate::storage::schema_version::check_schema_version(&self.storage)
+                    .await
+                    .map_err(read_err)?
+                {
+                    crate::storage::schema_version::SchemaVersionStatus::Current
+                    | crate::storage::schema_version::SchemaVersionStatus::Uninitialized => {}
+                    crate::storage::schema_version::SchemaVersionStatus::Mismatch {
+                        stored,
+                        expected,
+                    } => {
+                        return Err(read_err(format!(
+                            "Installed snapshot schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                        )));
+                    }
+                    crate::storage::schema_version::SchemaVersionStatus::Malformed { len } => {
+                        return Err(read_err(format!(
+                            "Installed snapshot has malformed schema_version ({len} bytes)"
+                        )));
+                    }
+                }
             }
             // Only a position: there is nothing to replace.
             SnapshotData::None => {}

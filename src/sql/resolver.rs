@@ -4268,6 +4268,22 @@ fn validate_index_spec_with_binary_bounds(
     let mut total_bytes: u32 = 0;
 
     for part in &spec.parts {
+        if spec.is_primary {
+            if part.prefix_len.is_some() {
+                return Err(SqlError::mysql(
+                    1235,
+                    "42000",
+                    "This version of RooDB doesn't yet support 'prefix length on PRIMARY KEY'",
+                ));
+            }
+            if part.descending {
+                return Err(SqlError::mysql(
+                    1235,
+                    "42000",
+                    "This version of RooDB doesn't yet support 'DESC key part on PRIMARY KEY'",
+                ));
+            }
+        }
         let col_def = columns
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(&part.column))
