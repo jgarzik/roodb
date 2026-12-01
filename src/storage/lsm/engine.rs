@@ -57,7 +57,10 @@ use crate::storage::lsm::manifest::{
 use crate::storage::lsm::memtable::{KeyRange, Memtable};
 use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
-use crate::storage::traits::{Ingest, KeyValue, SnapshotView, StorageEngine, StorageScan, WriteOp};
+use crate::storage::traits::{
+    merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, SnapshotView, StorageEngine,
+    StorageScan, WriteOp,
+};
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
 pub const DEFAULT_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -140,6 +143,8 @@ struct ReadSources {
     frozen: Vec<Arc<Memtable>>,
     /// Tables, newest data first: level 0 newest to oldest, then each level.
     tables: Vec<TableSource>,
+    /// Number of leading entries in `tables` belonging to Level 0.
+    l0_count: usize,
     /// The forgotten ranges the manifest listed at that instant. What they
     /// forget of each table is not to be returned.
     forgotten: Vec<ForgottenRange>,
@@ -1210,6 +1215,7 @@ impl Inner {
         let forgotten = manifest.forgotten().to_vec();
 
         let mut tables = Vec::new();
+        let mut l0_count = 0usize;
         for (level_num, level) in manifest.levels().iter().enumerate() {
             let mut push = |info: &SstableInfo| -> StorageResult<()> {
                 let reader = readers.get(info.name.as_str()).ok_or_else(|| {
@@ -1223,6 +1229,7 @@ impl Inner {
             };
             if level_num == 0 {
                 // Level 0 files overlap; the newest was added last.
+                l0_count = level.files.len();
                 for info in level.files.iter().rev() {
                     push(info)?;
                 }
@@ -1237,6 +1244,7 @@ impl Inner {
             active: Arc::clone(&active),
             frozen,
             tables,
+            l0_count,
             forgotten,
         })
     }
@@ -1557,18 +1565,237 @@ impl Inner {
                 && end.as_deref().is_none_or(|e| meta.min_key.as_slice() < e)
         });
         Ok(Box::new(LsmScan {
-            sources: Some(sources),
+            sources: Some(Arc::new(sources)),
             start,
             end,
             cursor: None,
             done: false,
         }))
     }
+
+    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        self.check_open()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Sort caller indices by key bytes and deduplicate.
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+
+        let mut unique_keys: Vec<&[u8]> = Vec::with_capacity(keys.len());
+        let mut orig_groups: Vec<Vec<usize>> = Vec::with_capacity(keys.len());
+        for idx in order {
+            let k = keys[idx].as_slice();
+            if unique_keys.last().copied() == Some(k) {
+                orig_groups.last_mut().unwrap().push(idx);
+            } else {
+                unique_keys.push(k);
+                orig_groups.push(vec![idx]);
+            }
+        }
+
+        let sources = self.read_sources()?;
+        // resolved[u] = None (unresolved), Some(None) (absent/tombstone/forgotten), Some(Some(v)) (live)
+        let mut resolved: Vec<Option<Option<Vec<u8>>>> = vec![None; unique_keys.len()];
+
+        // 1. Probe active memtable, then frozen memtables newest-to-oldest.
+        let memtables = std::iter::once(&sources.active).chain(sources.frozen.iter().rev());
+        for mem in memtables {
+            let mut any_left = false;
+            for (u_idx, &key) in unique_keys.iter().enumerate() {
+                if resolved[u_idx].is_some() {
+                    continue;
+                }
+                if let Some(val_opt) = mem.get(key) {
+                    resolved[u_idx] = Some(val_opt);
+                } else if mem.forgets(key) {
+                    resolved[u_idx] = Some(None);
+                } else {
+                    any_left = true;
+                }
+            }
+            if !any_left {
+                break;
+            }
+        }
+
+        let mut pending: Vec<usize> = (0..unique_keys.len())
+            .filter(|&u| resolved[u].is_none())
+            .collect();
+
+        // Helper: batch-probe a slice of SSTables in parallel, then resolve in priority order.
+        async fn probe_tables(
+            tables: &[TableSource],
+            forgotten: &[ForgottenRange],
+            unique_keys: &[&[u8]],
+            pending: &mut Vec<usize>,
+            resolved: &mut [Option<Option<Vec<u8>>>],
+        ) -> StorageResult<()> {
+            if pending.is_empty() || tables.is_empty() {
+                return Ok(());
+            }
+            struct TableProbe<'a> {
+                src: &'a TableSource,
+                u_indices: Vec<usize>,
+                sub_keys: Vec<&'a [u8]>,
+            }
+            let mut table_plans: Vec<TableProbe<'_>> = Vec::new();
+            for src in tables {
+                let meta = src.table.metadata();
+                let mut u_indices = Vec::new();
+                let mut sub_keys = Vec::new();
+                for &u_idx in pending.iter() {
+                    let key = unique_keys[u_idx];
+                    if key < meta.min_key.as_slice() || key > meta.max_key.as_slice() {
+                        continue;
+                    }
+                    if forgetting_range(forgotten, key, src.filtered_seq).is_some() {
+                        continue;
+                    }
+                    u_indices.push(u_idx);
+                    sub_keys.push(key);
+                }
+                if !sub_keys.is_empty() {
+                    table_plans.push(TableProbe {
+                        src,
+                        u_indices,
+                        sub_keys,
+                    });
+                }
+            }
+            if table_plans.is_empty() {
+                return Ok(());
+            }
+            let futs = table_plans
+                .iter()
+                .map(|p| p.src.table.multi_get(&p.sub_keys));
+            let batch_results = futures_util::future::try_join_all(futs).await?;
+            for (plan, results) in table_plans.into_iter().zip(batch_results) {
+                for (u_idx, hit) in plan.u_indices.into_iter().zip(results) {
+                    if resolved[u_idx].is_none() {
+                        if let Some(val_opt) = hit {
+                            resolved[u_idx] = Some(val_opt);
+                        }
+                    }
+                }
+            }
+            pending.retain(|&u| resolved[u].is_none());
+            Ok(())
+        }
+
+        // 2. Probe L0 tables concurrently first so L0 hits avoid L1+ I/O.
+        let l0_end = sources.l0_count.min(sources.tables.len());
+        probe_tables(
+            &sources.tables[..l0_end],
+            &sources.forgotten,
+            &unique_keys,
+            &mut pending,
+            &mut resolved,
+        )
+        .await?;
+
+        // 3. Probe L1+ tables concurrently for remaining unresolved keys.
+        if !pending.is_empty() && l0_end < sources.tables.len() {
+            probe_tables(
+                &sources.tables[l0_end..],
+                &sources.forgotten,
+                &unique_keys,
+                &mut pending,
+                &mut resolved,
+            )
+            .await?;
+        }
+
+        // 4. Scatter results back to caller's exact input order.
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for (res, origs) in resolved.into_iter().zip(orig_groups) {
+            let Some(Some(val)) = res else { continue };
+            if let Some((last, rest)) = origs.split_last() {
+                for &idx in rest {
+                    out[idx] = Some(val.clone());
+                }
+                out[*last] = Some(val);
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_multi_range(
+        &self,
+        ranges: Vec<StorageKeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.check_open()?;
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(Box::new(LsmScan::empty()));
+        }
+        let mut sources = self.read_sources()?;
+        // Pre-prune SSTables that do not overlap any merged range.
+        sources.tables.retain(|src| {
+            let meta = src.table.metadata();
+            merged.iter().any(|r| {
+                r.start
+                    .as_deref()
+                    .is_none_or(|s| meta.max_key.as_slice() >= s)
+                    && r.end.as_deref().is_none_or(|e| meta.min_key.as_slice() < e)
+            })
+        });
+        let sources = Arc::new(sources);
+        if merged.len() == 1 {
+            let r = merged.into_iter().next().unwrap();
+            return Ok(Box::new(LsmScan {
+                sources: Some(sources),
+                start: r.start,
+                end: r.end,
+                cursor: None,
+                done: false,
+            }));
+        }
+        Ok(Box::new(LsmMultiRangeScan {
+            sources,
+            ranges: merged.into(),
+            current: None,
+        }))
+    }
+}
+
+/// Bounded streaming scan over multiple sorted, disjoint key ranges sharing
+/// one [`ReadSources`] snapshot.
+struct LsmMultiRangeScan {
+    sources: Arc<ReadSources>,
+    ranges: std::collections::VecDeque<StorageKeyRange>,
+    current: Option<LsmScan>,
+}
+
+#[async_trait]
+impl StorageScan for LsmMultiRangeScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        loop {
+            if let Some(ref mut scan) = self.current {
+                let chunk = scan.next_chunk(max_bytes).await?;
+                if !chunk.is_empty() {
+                    return Ok(chunk);
+                }
+                self.current = None;
+            }
+            let Some(next_range) = self.ranges.pop_front() else {
+                return Ok(Vec::new());
+            };
+            self.current = Some(LsmScan {
+                sources: Some(Arc::clone(&self.sources)),
+                start: next_range.start,
+                end: next_range.end,
+                cursor: None,
+                done: false,
+            });
+        }
+    }
 }
 
 /// Bounded streaming range scan over an LSM snapshot (`ReadSources`).
 struct LsmScan {
-    sources: Option<ReadSources>,
+    sources: Option<Arc<ReadSources>>,
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
@@ -1797,6 +2024,17 @@ impl StorageEngine for LsmEngine {
         end: Option<Vec<u8>>,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.inner.open_scan(start, end)
+    }
+
+    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        self.inner.multi_get(keys).await
+    }
+
+    async fn open_multi_range(
+        &self,
+        ranges: Vec<StorageKeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_multi_range(ranges)
     }
 
     async fn snapshot_view(&self) -> StorageResult<Arc<dyn SnapshotView>> {
@@ -2181,6 +2419,81 @@ mod tests {
                 assert!(chunks > 1, "expected multiple bounded chunks");
             }
         }
+
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_get_and_multi_range_cover_memtables_sstables_tombstones_and_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            dir: dir.path().to_path_buf(),
+            l0_compaction_trigger: 2,
+            level_base_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(io, config).await.unwrap();
+
+        // Spread keys across multiple SSTables + L1
+        for round in 0..3u32 {
+            for i in 0..100u32 {
+                let k = format!("k:{i:04}");
+                let v = format!("r{round}:{i:04}:{}", "v".repeat(64));
+                engine.put(k.as_bytes(), v.as_bytes()).await.unwrap();
+            }
+            engine.flush().await.unwrap();
+        }
+        // Active memtable: overwrite some, delete some, forget a range, reborn one.
+        let batch = vec![
+            WriteOp::Put(b"k:0010".to_vec(), b"mem-10".to_vec()),
+            WriteOp::Delete(b"k:0020".to_vec()),
+            WriteOp::forget(b"k:0040", b"k:0060"),
+            WriteOp::Put(b"k:0050".to_vec(), b"reborn-50".to_vec()),
+            WriteOp::Put(b"k:0200".to_vec(), b"mem-only".to_vec()),
+        ];
+        engine.write_batch(batch).await.unwrap();
+
+        // Unsorted, duplicate, missing, memtable, tombstone, forgotten, reborn, SSTable keys
+        let req = vec![
+            b"k:0099".to_vec(),
+            b"k:0010".to_vec(),
+            b"k:0020".to_vec(), // deleted
+            b"k:0045".to_vec(), // forgotten
+            b"k:0050".to_vec(), // reborn
+            b"k:0099".to_vec(), // duplicate
+            b"k:9999".to_vec(), // absent
+            b"k:0200".to_vec(), // memtable only
+            b"k:0005".to_vec(), // SSTable
+        ];
+        let got = engine.multi_get(&req).await.unwrap();
+        let mut expected = Vec::with_capacity(req.len());
+        for k in &req {
+            expected.push(engine.get(k).await.unwrap());
+        }
+        assert_eq!(got, expected);
+
+        // MultiRange with unsorted, overlapping, adjacent, and empty ranges
+        let ranges = vec![
+            StorageKeyRange::bounded(b"k:0045".to_vec(), b"k:0055".to_vec()),
+            StorageKeyRange::bounded(b"k:0005".to_vec(), b"k:0015".to_vec()),
+            StorageKeyRange::bounded(b"k:0010".to_vec(), b"k:0025".to_vec()), // overlaps previous
+            StorageKeyRange::bounded(b"k:0080".to_vec(), b"k:0070".to_vec()), // inverted/empty
+            StorageKeyRange::bounded(b"k:0199".to_vec(), b"k:0205".to_vec()),
+        ];
+        let mut scan = engine.open_multi_range(ranges).await.unwrap();
+        let mut streamed = Vec::new();
+        loop {
+            let chunk = scan.next_chunk(256).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            streamed.extend(chunk);
+        }
+        let mut expected_mr = engine.scan(Some(b"k:0005"), Some(b"k:0025")).await.unwrap();
+        expected_mr.extend(engine.scan(Some(b"k:0045"), Some(b"k:0055")).await.unwrap());
+        expected_mr.extend(engine.scan(Some(b"k:0199"), Some(b"k:0205")).await.unwrap());
+        assert_eq!(streamed, expected_mr);
 
         engine.close().await.unwrap();
     }

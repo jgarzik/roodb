@@ -7,6 +7,28 @@ use crate::storage::error::StorageResult;
 /// A key-value pair
 pub type KeyValue = (Vec<u8>, Vec<u8>);
 
+/// A half-open key range `[start, end)` (`None` means unbounded on that side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRange {
+    pub start: Option<Vec<u8>>,
+    pub end: Option<Vec<u8>>,
+}
+
+impl KeyRange {
+    /// Construct a bounded half-open range `[start, end)`.
+    pub fn bounded(start: Vec<u8>, end: Vec<u8>) -> Self {
+        Self {
+            start: Some(start),
+            end: Some(end),
+        }
+    }
+
+    /// Returns `true` when `start >= end` (empty or inverted range).
+    pub fn is_empty(&self) -> bool {
+        matches!((&self.start, &self.end), (Some(s), Some(e)) if s >= e)
+    }
+}
+
 /// Default byte budget for one chunk returned by [`StorageScan::next_chunk`].
 pub const DEFAULT_SCAN_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -54,6 +76,50 @@ impl StorageScan for VecScan {
         }
         Ok(out)
     }
+}
+
+/// Sort, drop empty/inverted ranges, and coalesce overlapping or adjacent
+/// half-open `[start, end)` ranges into canonical ascending disjoint order.
+pub fn merge_key_ranges(ranges: Vec<KeyRange>) -> Vec<KeyRange> {
+    let mut non_empty: Vec<KeyRange> = ranges.into_iter().filter(|r| !r.is_empty()).collect();
+    if non_empty.len() < 2 {
+        return non_empty;
+    }
+    non_empty.sort_by(|a, b| match (&a.start, &b.start) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(sa), Some(sb)) => sa.cmp(sb),
+    });
+    let mut merged: Vec<KeyRange> = Vec::with_capacity(non_empty.len());
+    for range in non_empty {
+        match merged.last_mut() {
+            Some(prev) => {
+                // `prev.end == None` covers everything to +inf.
+                let overlaps_or_touches = match (&prev.end, &range.start) {
+                    (None, _) => true,
+                    (Some(_), None) => true,
+                    (Some(pe), Some(rs)) => rs <= pe,
+                };
+                if overlaps_or_touches {
+                    prev.end = match (&prev.end, &range.end) {
+                        (None, _) | (_, None) => None,
+                        (Some(pe), Some(re)) => {
+                            if re > pe {
+                                Some(re.clone())
+                            } else {
+                                Some(pe.clone())
+                            }
+                        }
+                    };
+                } else {
+                    merged.push(range);
+                }
+            }
+            None => merged.push(range),
+        }
+    }
+    merged
 }
 
 /// One write in a batch. The writes of a batch take effect in the order
@@ -249,6 +315,35 @@ pub trait StorageEngine: Send + Sync {
     ) -> StorageResult<Box<dyn StorageScan>> {
         let entries = self.scan(start.as_deref(), end.as_deref()).await?;
         Ok(Box::new(VecScan::new(entries)))
+    }
+
+    /// Batched point lookup returning one `Option<Vec<u8>>` per input key in
+    /// the caller's exact input order.
+    ///
+    /// Production engines override this to share one snapshot, sort and
+    /// deduplicate keys, filter via bloom filters, and coalesce block reads.
+    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            results.push(self.get(key).await?);
+        }
+        Ok(results)
+    }
+
+    /// Open a bounded streaming scan over multiple key ranges.
+    ///
+    /// Overlapping or unsorted ranges are normalized so each live key covered
+    /// by at least one range is yielded once in ascending key order.
+    async fn open_multi_range(&self, ranges: Vec<KeyRange>) -> StorageResult<Box<dyn StorageScan>> {
+        let merged = merge_key_ranges(ranges);
+        let mut all = Vec::new();
+        for range in merged {
+            all.extend(
+                self.scan(range.start.as_deref(), range.end.as_deref())
+                    .await?,
+            );
+        }
+        Ok(Box::new(VecScan::new(all)))
     }
 
     /// The smallest key greater than `key` and less than `high`, if any.

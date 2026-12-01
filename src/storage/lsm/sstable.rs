@@ -513,10 +513,10 @@ impl SstableReader {
         Ok((entries, max_key))
     }
 
-    /// Fetch the given blocks (indices into the index, ascending), from the
-    /// cache where possible. Blocks that have to be read are fetched as runs of
-    /// adjacent blocks, one request per run, all runs in flight together.
-    async fn fetch_blocks(&self, wanted: &[usize]) -> StorageResult<Vec<Arc<Vec<u8>>>> {
+    /// Fetch the given blocks (indices into the index, ascending, deduplicated),
+    /// from the cache where possible. Blocks that have to be read are fetched as
+    /// runs of adjacent blocks, one request per run, all runs in flight together.
+    pub(crate) async fn fetch_blocks(&self, wanted: &[usize]) -> StorageResult<Vec<Arc<Vec<u8>>>> {
         let mut blocks: Vec<Option<Arc<Vec<u8>>>> = Vec::with_capacity(wanted.len());
         let mut misses: Vec<usize> = Vec::new(); // positions in `wanted`
         for (pos, &idx) in wanted.iter().enumerate() {
@@ -594,6 +594,51 @@ impl SstableReader {
         let block_idx = self.find_block(key);
         let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
         find_in_block(&block, key)
+    }
+
+    /// Batched lookup for `sorted_keys` (must be sorted ascending).
+    ///
+    /// Filters by `[min_key, max_key]` and bloom filter, deduplicates block
+    /// indices, issues one coalesced [`Self::fetch_blocks`] call, and probes
+    /// each candidate key in its block. Returns one `Option<Option<Vec<u8>>>`
+    /// per input key (`None` = absent, `Some(None)` = tombstone, `Some(Some(v))` = value).
+    pub async fn multi_get(
+        &self,
+        sorted_keys: &[&[u8]],
+    ) -> StorageResult<Vec<Option<Option<Vec<u8>>>>> {
+        let mut results: Vec<Option<Option<Vec<u8>>>> = vec![None; sorted_keys.len()];
+        if self.index.is_empty() || sorted_keys.is_empty() {
+            return Ok(results);
+        }
+
+        // Collect surviving (caller_pos, key, block_idx) after range + bloom pruning.
+        let mut candidates: Vec<(usize, &[u8], usize)> = Vec::new();
+        let mut wanted_blocks: Vec<usize> = Vec::new();
+        for (pos, &key) in sorted_keys.iter().enumerate() {
+            if !self.may_contain(key) {
+                continue;
+            }
+            if let Some(ref bloom) = self.bloom {
+                if !bloom.may_contain(key) {
+                    continue;
+                }
+            }
+            let block_idx = self.find_block(key);
+            if wanted_blocks.last().copied() != Some(block_idx) {
+                wanted_blocks.push(block_idx);
+            }
+            candidates.push((pos, key, wanted_blocks.len() - 1));
+        }
+
+        if wanted_blocks.is_empty() {
+            return Ok(results);
+        }
+
+        let blocks = self.fetch_blocks(&wanted_blocks).await?;
+        for (pos, key, block_pos) in candidates {
+            results[pos] = find_in_block(&blocks[block_pos], key)?;
+        }
+        Ok(results)
     }
 
     /// Find the block that might contain a key: the last one whose first key

@@ -20,7 +20,7 @@ use crate::catalog::TableName;
 use crate::executor::encoding::{table_range, TableId};
 use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
-use crate::storage::traits::{KeyValue, StorageScan, WriteOp};
+use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan, WriteOp};
 use crate::storage::StorageEngine;
 
 /// Most memory one session's temporary tables may hold. They live in the
@@ -386,6 +386,57 @@ impl StorageEngine for SessionStorage {
             }
         }
         self.shared.open_scan(start, end).await
+    }
+
+    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.multi_get(keys).await;
+        }
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        let mut shared_indices: Vec<usize> = Vec::new();
+        let mut shared_keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let temp = self.temp.read();
+            for (idx, key) in keys.iter().enumerate() {
+                if temp.owns(key) {
+                    results[idx] = temp.rows.get(key).cloned();
+                } else {
+                    shared_indices.push(idx);
+                    shared_keys.push(key.clone());
+                }
+            }
+        }
+        if !shared_keys.is_empty() {
+            let shared_results = self.shared.multi_get(&shared_keys).await?;
+            for (idx, val) in shared_indices.into_iter().zip(shared_results) {
+                results[idx] = val;
+            }
+        }
+        Ok(results)
+    }
+
+    async fn open_multi_range(&self, ranges: Vec<KeyRange>) -> StorageResult<Box<dyn StorageScan>> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.open_multi_range(ranges).await;
+        }
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(Box::new(crate::storage::traits::VecScan::new(Vec::new())));
+        }
+        let any_temp = merged
+            .iter()
+            .any(|r| r.start.as_deref().is_some_and(|s| self.owns(s)));
+        if !any_temp {
+            return self.shared.open_multi_range(merged).await;
+        }
+        let mut all = Vec::new();
+        for range in merged {
+            all.extend(
+                self.scan(range.start.as_deref(), range.end.as_deref())
+                    .await?,
+            );
+        }
+        Ok(Box::new(crate::storage::traits::VecScan::new(all)))
     }
 
     async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
