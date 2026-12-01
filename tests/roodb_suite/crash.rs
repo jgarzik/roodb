@@ -336,10 +336,10 @@ async fn a_table_recreated_before_a_kill_is_the_new_one() {
     conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY, old_col INT)")
         .await
         .unwrap();
-    conn.query_drop("INSERT INTO t VALUES (1, 10)")
+    conn.query_drop("CREATE INDEX idx_old ON t (old_col)")
         .await
         .unwrap();
-    conn.query_drop("CREATE INDEX idx_old ON t (old_col)")
+    conn.query_drop("INSERT INTO t VALUES (1, 10)")
         .await
         .unwrap();
     conn.query_drop("DROP TABLE t").await.unwrap();

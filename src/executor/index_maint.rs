@@ -1,0 +1,403 @@
+//! Secondary index maintenance for DML writers.
+//!
+//! Every secondary index entry is stored under:
+//!   `[b't'][table_id: 8B BE][index_id: 4B BE][encoded_index_parts...][clustered_key_suffix]`
+//! with an empty payload (`&[]`), so storage holds only the 17-byte MVCC header.
+//!
+//! Both `Public` and `WriteOnly` secondary indexes are maintained on every
+//! row transition (`INSERT`, `INSERT ... SELECT`, `CTAS`, `UPDATE`, `ODKU`,
+//! `DELETE`, multi-table DML, triggers). Unchanged index keys emit nothing.
+
+use crate::catalog::{IndexDef, IndexState, TableDef};
+use crate::raft::RowChange;
+
+use super::context::TransactionContext;
+use super::datum::Datum;
+use super::encoding::{index_key_prefix, IndexId, TableId, ROWS};
+use super::key::{self, KeyPart};
+use super::row::Row;
+
+/// Byte length of the `[b't'][table_id: 8B][index_id: 4B]` header prefix.
+pub const INDEX_KEY_PREFIX_LEN: usize = 13;
+
+/// One key part of a maintained secondary index, resolved to its current
+/// positional index in decoded table rows.
+#[derive(Debug, Clone)]
+pub struct MaintainedPart {
+    pub col_idx: usize,
+    pub col_name: String,
+    pub descending: bool,
+    pub prefix_len: Option<usize>,
+}
+
+/// Pre-resolved metadata for one maintained secondary index (`Public` or
+/// `WriteOnly`). Built once per statement from `TableDef` so row-by-row DML
+/// never locks the catalog.
+#[derive(Debug, Clone)]
+pub struct MaintainedIndex {
+    pub id: IndexId,
+    pub name: String,
+    pub unique: bool,
+    pub is_public: bool,
+    pub parts: Vec<MaintainedPart>,
+}
+
+/// All maintained secondary indexes of a single table.
+#[derive(Debug, Clone)]
+pub struct TableIndexes {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub indexes: Vec<MaintainedIndex>,
+}
+
+impl Default for TableIndexes {
+    fn default() -> Self {
+        Self {
+            table_id: TableId(0),
+            table_name: String::new(),
+            indexes: Vec::new(),
+        }
+    }
+}
+
+impl TableIndexes {
+    /// Build maintained secondary index descriptors from `def`.
+    /// Includes all non-primary indexes in `Public` or `WriteOnly` state.
+    pub fn from_table_def(def: &TableDef) -> Self {
+        let mut indexes = Vec::new();
+        for idx in &def.indexes {
+            if idx.is_primary() {
+                continue;
+            }
+            if !matches!(idx.state, IndexState::Public | IndexState::WriteOnly { .. }) {
+                continue;
+            }
+            if let Some(maintained) = Self::compile_index(def, idx) {
+                indexes.push(maintained);
+            }
+        }
+        Self {
+            table_id: def.id,
+            table_name: def.name.table.clone(),
+            indexes,
+        }
+    }
+
+    fn compile_index(def: &TableDef, idx: &IndexDef) -> Option<MaintainedIndex> {
+        let mut parts = Vec::with_capacity(idx.parts.len());
+        for part in &idx.parts {
+            let col_idx = def.get_column_index_by_id(part.column_id)?;
+            let col_name = def.columns[col_idx].name.clone();
+            parts.push(MaintainedPart {
+                col_idx,
+                col_name,
+                descending: part.descending,
+                prefix_len: part.prefix_len.map(|n| n as usize),
+            });
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(MaintainedIndex {
+            id: idx.id,
+            name: idx.name.clone(),
+            unique: idx.unique,
+            is_public: idx.is_public(),
+            parts,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.indexes.is_empty()
+    }
+}
+
+/// Extract the clustered key suffix (everything after the 13-byte
+/// `[b't'][table_id][ROWS]` header) from a row's storage key.
+#[inline]
+pub fn clustered_key_suffix(row_key: &[u8]) -> &[u8] {
+    debug_assert!(
+        row_key.len() >= INDEX_KEY_PREFIX_LEN,
+        "row key shorter than 13-byte table/index prefix"
+    );
+    &row_key[INDEX_KEY_PREFIX_LEN..]
+}
+
+/// Reconstruct the clustered row key `[b't'][table_id][ROWS][suffix]` from a
+/// clustered key suffix extracted from a secondary index key.
+#[inline]
+pub fn row_key_from_suffix(table_id: TableId, suffix: &[u8]) -> Vec<u8> {
+    let mut key = index_key_prefix(table_id, ROWS);
+    key.extend_from_slice(suffix);
+    key
+}
+
+/// Encode `[b't'][table_id][index_id][encoded_parts...]` (without the
+/// clustered key suffix). Returns `(prefix_bytes, has_null)` where `has_null`
+/// is `true` if any index part of `row` is `Datum::Null`.
+pub fn encode_index_prefix(
+    table_id: TableId,
+    index: &MaintainedIndex,
+    row: &Row,
+) -> (Vec<u8>, bool) {
+    let mut buf = index_key_prefix(table_id, index.id);
+    let mut has_null = false;
+    for part in &index.parts {
+        let datum = row.get(part.col_idx).unwrap_or(&Datum::Null);
+        if datum.is_null() {
+            has_null = true;
+        }
+        let kp = KeyPart {
+            descending: part.descending,
+            prefix: part.prefix_len,
+            collation: &key::Binary,
+        };
+        key::encode_part(&mut buf, datum, &kp);
+    }
+    (buf, has_null)
+}
+
+/// Encode the full secondary index storage key:
+/// `[b't'][table_id][index_id][encoded_parts...][clustered_key_suffix]`.
+pub fn encode_index_key(
+    table_id: TableId,
+    index: &MaintainedIndex,
+    row: &Row,
+    row_key: &[u8],
+) -> Vec<u8> {
+    let (mut buf, _) = encode_index_prefix(table_id, index, row);
+    buf.extend_from_slice(clustered_key_suffix(row_key));
+    buf
+}
+
+/// Exclusive upper bound for all keys starting with `prefix`: the smallest
+/// byte slice strictly greater than every key that begins with `prefix`.
+pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xFF {
+            end.push(last + 1);
+            return end;
+        }
+    }
+    // Every table/index key starts with b't' (0x74 < 0xFF), so this is unreachable
+    // for valid keys; return an empty sentinel only for all-0xFF inputs.
+    vec![]
+}
+
+/// Format the index key values of `row` for MySQL duplicate-entry messages
+/// (`'v1-v2-... '` for composite keys, `'v1'` for single-column keys).
+pub fn format_duplicate_values(index: &MaintainedIndex, row: &Row) -> String {
+    let mut out = String::new();
+    for (i, part) in index.parts.iter().enumerate() {
+        if i > 0 {
+            out.push('-');
+        }
+        let datum = row.get(part.col_idx).unwrap_or(&Datum::Null);
+        match datum {
+            Datum::String(s) => {
+                let s = match part.prefix_len {
+                    Some(chars) => match s.char_indices().nth(chars) {
+                        Some((end, _)) => &s[..end],
+                        None => s.as_str(),
+                    },
+                    None => s.as_str(),
+                };
+                out.push_str(s);
+            }
+            other => out.push_str(&other.to_display_string()),
+        }
+    }
+    out
+}
+
+/// Emit secondary index `RowChange`s and transaction-local write-buffer
+/// updates for one row transition:
+/// - `INSERT`: `old = None, new = Some((new_row_key, new_row))`
+/// - `DELETE`: `old = Some((old_row_key, old_row)), new = None`
+/// - `UPDATE` / `ODKU`: `old = Some((old_row_key, old_row)), new = Some((new_row_key, new_row))`
+///
+/// Unchanged secondary index entries (`old_idx_key == new_idx_key`) emit no
+/// changes. Every inserted secondary index entry has an empty payload (`vec![]`),
+/// leaving only the 17-byte MVCC header in storage.
+pub fn maintain_indexes(
+    indexes: &TableIndexes,
+    old: Option<(&[u8], &Row)>,
+    new: Option<(&[u8], &Row)>,
+    ctx: &mut TransactionContext,
+) {
+    if indexes.is_empty() {
+        return;
+    }
+    for idx in &indexes.indexes {
+        let old_key = old.map(|(rk, row)| encode_index_key(indexes.table_id, idx, row, rk));
+        let new_key = new.map(|(rk, row)| encode_index_key(indexes.table_id, idx, row, rk));
+        if old_key == new_key {
+            continue;
+        }
+        if let Some(ok) = old_key {
+            ctx.add_change(RowChange::delete(ok.clone()));
+            ctx.buffer_delete(ok);
+        }
+        if let Some(nk) = new_key {
+            ctx.add_change(RowChange::insert(nk.clone(), Vec::new()));
+            ctx.buffer_write(nk, Vec::new());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ColumnDef, DataType, IndexPartSpec, IndexSpec};
+    use crate::executor::encoding::{encode_pk_key, encode_row_key};
+    use crate::raft::ChangeOp;
+    use crate::txn::ReadView;
+
+    fn sample_table() -> TableDef {
+        let mut def = TableDef::new("items")
+            .with_id(TableId(2000))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("name", DataType::Varchar(32)))
+            .column(ColumnDef::new("score", DataType::Int));
+        def.apply_index_spec(&IndexSpec {
+            name: Some("PRIMARY".to_string()),
+            parts: vec![IndexPartSpec {
+                column: "id".to_string(),
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            is_primary: true,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        def.apply_index_spec(&IndexSpec {
+            name: Some("idx_name_score".to_string()),
+            parts: vec![
+                IndexPartSpec {
+                    column: "name".to_string(),
+                    descending: false,
+                    prefix_len: Some(4),
+                },
+                IndexPartSpec {
+                    column: "score".to_string(),
+                    descending: true,
+                    prefix_len: None,
+                },
+            ],
+            unique: false,
+            is_primary: false,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        def
+    }
+
+    #[test]
+    fn insert_update_delete_index_diff_and_empty_payload() {
+        let def = sample_table();
+        let indexes = TableIndexes::from_table_def(&def);
+        assert_eq!(indexes.indexes.len(), 1);
+        let idx = &indexes.indexes[0];
+
+        let mut ctx =
+            TransactionContext::new(1, ReadView::new(1, std::collections::HashSet::new(), 0));
+        let rk1 = encode_pk_key(def.id, &[Datum::Int(10)]);
+        let row1 = Row::new(vec![
+            Datum::Int(10),
+            Datum::String("abcdef".to_string()),
+            Datum::Int(50),
+        ]);
+
+        // INSERT emits one empty-payload put.
+        maintain_indexes(&indexes, None, Some((&rk1, &row1)), &mut ctx);
+        let changes = ctx.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].op, ChangeOp::Insert);
+        assert_eq!(changes[0].value.as_deref(), Some(&[][..]));
+        let expected_key1 = encode_index_key(def.id, idx, &row1, &rk1);
+        assert_eq!(changes[0].key, expected_key1);
+
+        // UPDATE of an unindexed change (name suffix beyond prefix(4)) emits nothing.
+        let row1_same_prefix = Row::new(vec![
+            Datum::Int(10),
+            Datum::String("abcdZZ".to_string()),
+            Datum::Int(50),
+        ]);
+        maintain_indexes(
+            &indexes,
+            Some((&rk1, &row1)),
+            Some((&rk1, &row1_same_prefix)),
+            &mut ctx,
+        );
+        assert!(ctx.take_changes().is_empty());
+
+        // UPDATE of indexed column emits delete old + insert new.
+        let row2 = Row::new(vec![
+            Datum::Int(10),
+            Datum::String("abcdZZ".to_string()),
+            Datum::Int(99),
+        ]);
+        maintain_indexes(
+            &indexes,
+            Some((&rk1, &row1_same_prefix)),
+            Some((&rk1, &row2)),
+            &mut ctx,
+        );
+        let changes = ctx.take_changes();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].op, ChangeOp::Delete);
+        assert_eq!(changes[0].key, expected_key1);
+        assert_eq!(changes[1].op, ChangeOp::Insert);
+        assert_eq!(changes[1].value.as_deref(), Some(&[][..]));
+        let expected_key2 = encode_index_key(def.id, idx, &row2, &rk1);
+        assert_eq!(changes[1].key, expected_key2);
+        // Descending score: 99 sorts BEFORE 50 for the same name prefix.
+        assert!(expected_key2 < expected_key1);
+
+        // DELETE emits one delete.
+        maintain_indexes(&indexes, Some((&rk1, &row2)), None, &mut ctx);
+        let changes = ctx.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].op, ChangeOp::Delete);
+        assert_eq!(changes[0].key, expected_key2);
+    }
+
+    #[test]
+    fn clustered_key_suffix_roundtrips_for_pk_and_row_id() {
+        let tid = TableId(3000);
+        let pk_key = encode_pk_key(tid, &[Datum::Int(42), Datum::String("k".to_string())]);
+        assert_eq!(
+            row_key_from_suffix(tid, clustered_key_suffix(&pk_key)),
+            pk_key
+        );
+
+        let rid_key = encode_row_key(tid, 98765);
+        assert_eq!(
+            row_key_from_suffix(tid, clustered_key_suffix(&rid_key)),
+            rid_key
+        );
+    }
+
+    #[test]
+    fn prefix_end_bounds_all_entries_with_prefix() {
+        let def = sample_table();
+        let indexes = TableIndexes::from_table_def(&def);
+        let idx = &indexes.indexes[0];
+        let row = Row::new(vec![
+            Datum::Int(1),
+            Datum::String("alpha".to_string()),
+            Datum::Int(10),
+        ]);
+        let rk = encode_pk_key(def.id, &[Datum::Int(1)]);
+        let (prefix, has_null) = encode_index_prefix(def.id, idx, &row);
+        assert!(!has_null);
+        let full = encode_index_key(def.id, idx, &row, &rk);
+        let end = prefix_end(&prefix);
+        assert!(full >= prefix && full < end);
+    }
+}

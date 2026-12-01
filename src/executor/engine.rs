@@ -673,6 +673,22 @@ impl ExecutorEngine {
             .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))
     }
 
+    fn table_indexes(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> ExecutorResult<super::index_maint::TableIndexes> {
+        if let Some(ref temp) = self.temp {
+            if let Some(def) = temp.get_table(table) {
+                return Ok(super::index_maint::TableIndexes::from_table_def(&def));
+            }
+        }
+        let catalog = self.catalog.read();
+        let def = catalog
+            .get_table(table)
+            .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+        Ok(super::index_maint::TableIndexes::from_table_def(def))
+    }
+
     fn take_expr(exprs: &[Arc<ExecExpr>], cursor: &mut usize) -> Arc<ExecExpr> {
         let e = Arc::clone(&exprs[*cursor]);
         *cursor += 1;
@@ -1056,20 +1072,23 @@ impl ExecutorEngine {
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
                 }
-                Ok(Box::new(Insert::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    columns.clone(),
-                    compiled_values,
-                    Arc::clone(params),
-                    self.txn_context.clone(),
-                    auto_increment_indices.clone(),
-                    pk_column_indices.clone(),
-                    self.user_variables.clone(),
-                    *ignore,
-                    compiled_on_dup,
-                    Some(self.mvcc.clone()),
-                )))
+                Ok(Box::new(
+                    Insert::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        columns.clone(),
+                        compiled_values,
+                        Arc::clone(params),
+                        self.txn_context.clone(),
+                        auto_increment_indices.clone(),
+                        pk_column_indices.clone(),
+                        self.user_variables.clone(),
+                        *ignore,
+                        compiled_on_dup,
+                        Some(self.mvcc.clone()),
+                    )
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::InsertSelect {
@@ -1082,18 +1101,21 @@ impl ExecutorEngine {
                 ignore,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
-                Ok(Box::new(InsertSelect::new(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    columns.clone(),
-                    source_exec,
-                    self.txn_context.clone(),
-                    auto_increment_indices.clone(),
-                    pk_column_indices.clone(),
-                    column_map.clone(),
-                    *ignore,
-                    Some(self.mvcc.clone()),
-                )))
+                Ok(Box::new(
+                    InsertSelect::new(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        columns.clone(),
+                        source_exec,
+                        self.txn_context.clone(),
+                        auto_increment_indices.clone(),
+                        pk_column_indices.clone(),
+                        column_map.clone(),
+                        *ignore,
+                        Some(self.mvcc.clone()),
+                    )
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::Update {
@@ -1126,23 +1148,26 @@ impl ExecutorEngine {
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Update::from_compiled(CompiledUpdateParams {
-                    layout: self.table_layout(table)?,
-                    table: table.clone(),
-                    assignments: compiled_assigns,
-                    filter: compiled_filter,
-                    key_value: compiled_kv,
-                    key_type: key_type.clone(),
-                    multi_keys: compiled_multi,
-                    multi_key_types: multi_key_types.clone(),
-                    order_by: compiled_order,
-                    limit: *limit,
-                    pk_column_indices: pk_column_indices.clone(),
-                    params: Arc::clone(params),
-                    mvcc: self.mvcc.clone(),
-                    txn_context: self.txn_context.clone(),
-                    user_variables: self.user_variables.clone(),
-                })))
+                Ok(Box::new(
+                    Update::from_compiled(CompiledUpdateParams {
+                        layout: self.table_layout(table)?,
+                        table: table.clone(),
+                        assignments: compiled_assigns,
+                        filter: compiled_filter,
+                        key_value: compiled_kv,
+                        key_type: key_type.clone(),
+                        multi_keys: compiled_multi,
+                        multi_key_types: multi_key_types.clone(),
+                        order_by: compiled_order,
+                        limit: *limit,
+                        pk_column_indices: pk_column_indices.clone(),
+                        params: Arc::clone(params),
+                        mvcc: self.mvcc.clone(),
+                        txn_context: self.txn_context.clone(),
+                        user_variables: self.user_variables.clone(),
+                    })
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::Delete {
@@ -1169,21 +1194,24 @@ impl ExecutorEngine {
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Delete::from_compiled(CompiledDeleteParams {
-                    layout: self.table_layout(table)?,
-                    table: table.clone(),
-                    filter: compiled_filter,
-                    key_value: compiled_kv,
-                    key_type: key_type.clone(),
-                    multi_keys: compiled_multi,
-                    multi_key_types: multi_key_types.clone(),
-                    order_by: compiled_order,
-                    limit: *limit,
-                    params: Arc::clone(params),
-                    mvcc: self.mvcc.clone(),
-                    txn_context: self.txn_context.clone(),
-                    user_variables: self.user_variables.clone(),
-                })))
+                Ok(Box::new(
+                    Delete::from_compiled(CompiledDeleteParams {
+                        layout: self.table_layout(table)?,
+                        table: table.clone(),
+                        filter: compiled_filter,
+                        key_value: compiled_kv,
+                        key_type: key_type.clone(),
+                        multi_keys: compiled_multi,
+                        multi_key_types: multi_key_types.clone(),
+                        order_by: compiled_order,
+                        limit: *limit,
+                        params: Arc::clone(params),
+                        mvcc: self.mvcc.clone(),
+                        txn_context: self.txn_context.clone(),
+                        user_variables: self.user_variables.clone(),
+                    })
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::CreateTable {
@@ -1369,6 +1397,7 @@ impl ExecutorEngine {
                         *algorithm,
                         *lock,
                         self.catalog.clone(),
+                        self.mvcc.clone(),
                         raft_node.clone(),
                     )))
                 } else {
@@ -1378,6 +1407,7 @@ impl ExecutorEngine {
                         *algorithm,
                         *lock,
                         self.catalog.clone(),
+                        self.mvcc.clone(),
                     )))
                 }
             }

@@ -576,3 +576,76 @@ async fn test_show_index_15_columns_and_show_create_table() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Adding a secondary index on a populated table is refused with error 1235
+/// until online backfill lands, and succeeds again once the table is empty.
+#[tokio::test]
+async fn test_add_index_on_non_empty_table_refused_1235() {
+    let server = TestServer::start("add_idx_non_empty").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE pop_t (id INT PRIMARY KEY, a INT, b VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO pop_t VALUES (1, 10, 'hello')")
+        .await
+        .unwrap();
+
+    for sql in [
+        "CREATE INDEX idx_a ON pop_t (a)",
+        "CREATE UNIQUE INDEX uq_a ON pop_t (a)",
+        "ALTER TABLE pop_t ADD INDEX idx_a (a)",
+        "ALTER TABLE pop_t ADD UNIQUE KEY uq_b (b)",
+    ] {
+        let err = conn.query_drop(sql).await.expect_err(sql);
+        assert_eq!(server_error_code(err), 1235, "{sql}");
+    }
+
+    // Also applies to populated temporary tables.
+    conn.query_drop("CREATE TEMPORARY TABLE pop_tmp (id INT PRIMARY KEY, a INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO pop_tmp VALUES (1, 10)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("CREATE INDEX idx_tmp_a ON pop_tmp (a)")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1235);
+
+    // Once emptied, adding the index succeeds.
+    conn.query_drop("DELETE FROM pop_t").await.unwrap();
+    conn.query_drop("CREATE INDEX idx_a ON pop_t (a)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE pop_t ADD UNIQUE KEY uq_b (b)")
+        .await
+        .unwrap();
+
+    // DML against indexed table succeeds cleanly across INSERT, UPDATE, ODKU, DELETE, INSERT SELECT.
+    conn.query_drop("INSERT INTO pop_t VALUES (1, 10, 'one'), (2, 20, 'two')")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE pop_t SET a = 15, b = 'one_upd' WHERE id = 1")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE pop_t SET id = 3 WHERE id = 2")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO pop_t VALUES (1, 99, 'odku') ON DUPLICATE KEY UPDATE a = 100")
+        .await
+        .unwrap();
+    conn.query_drop("DELETE FROM pop_t WHERE id = 3")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32, String)> = conn
+        .query("SELECT id, a, b FROM pop_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 100, "one_upd".to_string())]);
+
+    conn.query_drop("DROP TABLE pop_t, pop_tmp").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

@@ -585,6 +585,60 @@ pub fn apply_alter_table_ops(
     Ok(requested_auto_inc)
 }
 
+/// Returns `true` if `table_id` currently has at least one live committed row
+/// in `storage`. Used to refuse adding a secondary index to a populated table
+/// (MySQL error 1235) until online backfill lands in Sub-phase H.
+pub async fn table_has_live_rows(
+    table_id: super::encoding::TableId,
+    storage: &dyn StorageEngine,
+) -> ExecutorResult<bool> {
+    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+    let mut scan = storage
+        .open_scan(
+            Some(table_key_prefix(table_id)),
+            Some(table_key_end(table_id)),
+        )
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    loop {
+        let chunk = scan
+            .next_chunk(4096)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        for (_, value) in chunk {
+            if value.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&value) {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Returns `true` if `ops` adds any secondary index to the table.
+pub fn alter_ops_add_index(ops: &[AlterTableOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            AlterTableOp::AddIndex(_)
+                | AlterTableOp::AddColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::ModifyColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::ChangeColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::AddConstraint(Constraint::Unique(_))
+        )
+    })
+}
+
 /// Compute the effective next `AUTO_INCREMENT` value for `ALTER TABLE ... AUTO_INCREMENT = n`:
 /// `max(n, max_existing_value + 1, 1)`. Returns `None` if the table has no `AUTO_INCREMENT` column.
 pub async fn compute_effective_auto_increment(
@@ -1117,6 +1171,12 @@ impl AlterTable {
 
         let requested_auto_inc =
             apply_alter_table_ops(&mut new_def, &self.ops, self.algorithm, self.lock)?;
+
+        if alter_ops_add_index(&self.ops)
+            && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
+        {
+            return Err(needs_rebuild("adding an index to a non-empty table"));
+        }
 
         let moved_triggers: Vec<TriggerDef> = {
             let catalog = self.catalog.read();
@@ -1744,6 +1804,8 @@ pub struct CreateIndex {
     lock: AlterLock,
     /// Catalog reference
     catalog: Arc<RwLock<Catalog>>,
+    /// MVCC storage (to check whether the table is empty until H2 online backfill)
+    mvcc: Arc<crate::txn::MvccStorage>,
     /// Optional Raft node for replication
     raft_node: Option<Arc<RaftNode>>,
     /// Whether execution is complete
@@ -1758,6 +1820,7 @@ impl CreateIndex {
         algorithm: AlterAlgorithm,
         lock: AlterLock,
         catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
     ) -> Self {
         CreateIndex {
             table,
@@ -1765,6 +1828,7 @@ impl CreateIndex {
             algorithm,
             lock,
             catalog,
+            mvcc,
             raft_node: None,
             done: false,
         }
@@ -1777,6 +1841,7 @@ impl CreateIndex {
         algorithm: AlterAlgorithm,
         lock: AlterLock,
         catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         CreateIndex {
@@ -1785,6 +1850,7 @@ impl CreateIndex {
             algorithm,
             lock,
             catalog,
+            mvcc,
             raft_node: Some(raft_node),
             done: false,
         }
@@ -1827,6 +1893,10 @@ impl CreateIndex {
             .map_err(sql_to_exec_error)?;
         def.apply_index_spec(&self.spec)
             .map_err(catalog_index_error)?;
+
+        if table_has_live_rows(def.id, self.mvcc.inner().as_ref()).await? {
+            return Err(needs_rebuild("creating an index on a non-empty table"));
+        }
 
         if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
@@ -2257,7 +2327,9 @@ impl CreateTableAs {
     /// row storage, or `None` if the table was there already and the
     /// statement says `IF NOT EXISTS`: then there is nothing to do, and
     /// nowhere to put rows.
-    async fn create_table_ddl(&mut self) -> ExecutorResult<Option<(TableLayout, Vec<usize>)>> {
+    async fn create_table_ddl(
+        &mut self,
+    ) -> ExecutorResult<Option<(TableLayout, Vec<usize>, super::index_maint::TableIndexes)>> {
         if is_system_table(&self.name) {
             return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
@@ -2309,6 +2381,7 @@ impl CreateTableAs {
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
             let table_def = table_def.with_id(id);
             let layout = TableLayout::new(id, table_def.row_shape()?);
+            let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             self.catalog
                 .read()
                 .validate_table(&table_def)
@@ -2327,16 +2400,17 @@ impl CreateTableAs {
                 .propose_changes(changeset)
                 .await
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-            Ok(Some((layout, pk_indices)))
+            Ok(Some((layout, pk_indices, indexes)))
         } else {
             // No Raft: update catalog directly
             let table_def = table_def.with_id(super::encoding::local_table_id());
             let layout = TableLayout::new(table_def.id, table_def.row_shape()?);
+            let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             let mut catalog = self.catalog.write();
             catalog
                 .create_table(table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            Ok(Some((layout, pk_indices)))
+            Ok(Some((layout, pk_indices, indexes)))
         }
     }
 }
@@ -2356,7 +2430,7 @@ impl Executor for CreateTableAs {
 
         // Phase 1: Create the table (DDL)
         // If the table already existed (IF NOT EXISTS): 0 rows affected.
-        let Some((layout, pk_indices)) = self.create_table_ddl().await? else {
+        let Some((layout, pk_indices, indexes)) = self.create_table_ddl().await? else {
             self.done = true;
             out.push(Row::new(vec![Datum::Int(0)]));
             return Ok(());
@@ -2401,9 +2475,10 @@ impl Executor for CreateTableAs {
                 };
                 let value = layout.encode(&row)?;
 
-                // Buffer the row change for Raft replication
+                // Buffer the row change and secondary index entries for Raft replication
                 if let Some(ref mut ctx) = self.txn_context {
                     ctx.add_change(RowChange::insert(key.clone(), value.clone()));
+                    super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
                     ctx.buffer_write(key, value);
                 }
                 self.rows_inserted += 1;

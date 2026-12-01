@@ -21,6 +21,7 @@ use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::index_maint::{maintain_indexes, TableIndexes};
 use super::row::Row;
 use super::Executor;
 
@@ -64,6 +65,8 @@ pub struct Insert {
     on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
     /// MVCC storage for reading existing rows on duplicate (None in tests)
     mvcc: Option<Arc<MvccStorage>>,
+    /// Maintained secondary indexes on this table
+    indexes: TableIndexes,
 }
 
 impl Insert {
@@ -139,7 +142,15 @@ impl Insert {
             ignore,
             on_duplicate,
             mvcc,
+            indexes: TableIndexes::default(),
         }
+    }
+
+    /// Attach maintained secondary indexes for this table.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
+        self.indexes = indexes;
+        self
     }
 
     /// Get the last auto-generated ID
@@ -343,10 +354,16 @@ impl Executor for Insert {
                         Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
                         None => false,
                     }
-                } else if !self.on_duplicate.is_empty() {
-                    // Check storage for existing row (needed for ODKU)
+                } else if !self.on_duplicate.is_empty() || self.ignore {
+                    // Check storage for existing row (needed for ODKU and INSERT IGNORE
+                    // so skipped duplicate rows never emit orphan secondary index entries)
                     if let Some(ref mvcc) = self.mvcc {
-                        mvcc.inner().get(&key).await.ok().flatten().is_some()
+                        mvcc.inner()
+                            .get(&key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw))
                     } else {
                         false
                     }
@@ -380,6 +397,7 @@ impl Executor for Insert {
                 };
                 if let Some(data) = existing_data {
                     if let Ok(mut existing_row) = self.layout.decode(&data) {
+                        let old_row = (!self.indexes.is_empty()).then(|| existing_row.clone());
                         // Apply each ON DUPLICATE KEY UPDATE assignment
                         for (col_idx, expr) in &self.on_duplicate {
                             let dup_ctx = EvalCtx::with_strict(
@@ -395,6 +413,14 @@ impl Executor for Insert {
                         }
                         let updated_value = self.layout.encode(&existing_row)?;
                         ctx.add_change(RowChange::update(key.clone(), updated_value.clone()));
+                        if let Some(ref old_row) = old_row {
+                            maintain_indexes(
+                                &self.indexes,
+                                Some((&key, old_row)),
+                                Some((&key, &existing_row)),
+                                ctx,
+                            );
+                        }
                         ctx.buffer_write(key, updated_value);
                         self.rows_inserted += 1;
                         continue 'row_loop;
@@ -412,6 +438,7 @@ impl Executor for Insert {
             }
 
             ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
+            maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
             // Buffer for read-your-writes within this transaction
             ctx.buffer_write(key, value);
             self.rows_inserted += 1;

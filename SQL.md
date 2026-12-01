@@ -231,10 +231,14 @@ DROP INDEX name [ON table] [ALGORITHM=...] [LOCK=...]
 ```
 
 Secondary indexes are scoped per table and stored with the table definition
-(shown by `SHOW INDEX` and `SHOW CREATE TABLE`). Prefix lengths (`col(10)`),
-`ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and `ALGORITHM`/`LOCK` are
-parsed and validated; `FULLTEXT` and `SPATIAL` indexes are refused with error
-1235. Creating a duplicate index name on the same table fails with error 1061;
+(shown by `SHOW INDEX` and `SHOW CREATE TABLE`), and are maintained on every
+row insert, update, and delete (`INSERT`, `INSERT ... SELECT`, `CREATE TABLE ...
+SELECT`, `UPDATE`, `ON DUPLICATE KEY UPDATE`, `DELETE`, multi-table DML, and
+triggers). Prefix lengths (`col(10)`), `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`,
+`COMMENT`, and `ALGORITHM`/`LOCK` are parsed and validated; `FULLTEXT` and
+`SPATIAL` indexes are refused with error 1235. Creating or adding an index on a
+non-empty table is refused with error 1235 until online backfill lands.
+Creating a duplicate index name on the same table fails with error 1061;
 dropping an index that does not exist fails with error 1091 (or 1146 if the
 target table in `ON table` does not exist). A table's indexes stay with it
 through `ALTER TABLE`, including `RENAME TO`.

@@ -19,6 +19,7 @@ use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::index_maint::{maintain_indexes, TableIndexes};
 use super::row::Row;
 use super::Executor;
 
@@ -55,6 +56,8 @@ pub struct Update {
     done: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Maintained secondary indexes on this table
+    indexes: TableIndexes,
 }
 
 /// Parameters for creating an Update executor.
@@ -143,7 +146,15 @@ impl Update {
             rows_updated: 0,
             done: false,
             user_variables: p.user_variables,
+            indexes: TableIndexes::default(),
         }
+    }
+
+    /// Attach maintained secondary indexes for this table.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
+        self.indexes = indexes;
+        self
     }
 }
 
@@ -156,6 +167,7 @@ impl Update {
     async fn emit_row_change(
         &mut self,
         old_key: Vec<u8>,
+        old_row: &Row,
         row: &Row,
         row_version: Option<u64>,
     ) -> ExecutorResult<()> {
@@ -201,8 +213,14 @@ impl Update {
                 None => RowChange::delete(old_key.clone()),
             };
             ctx.add_change(del);
-            ctx.buffer_delete(old_key);
+            ctx.buffer_delete(old_key.clone());
             ctx.add_change(RowChange::insert(new_key.clone(), new_value.clone()));
+            maintain_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                Some((&new_key, row)),
+                ctx,
+            );
             ctx.buffer_write(new_key, new_value);
         } else {
             // Same key: normal update
@@ -211,6 +229,12 @@ impl Update {
                 None => RowChange::update(old_key.clone(), new_value.clone()),
             };
             ctx.add_change(upd);
+            maintain_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                Some((&old_key, row)),
+                ctx,
+            );
             ctx.buffer_write(old_key, new_value);
         }
 
@@ -289,6 +313,11 @@ impl Update {
                     return Ok(());
                 }
             }
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -299,7 +328,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(storage_key, &row, row_version).await?;
+            self.emit_row_change(storage_key, &old_row, &row, row_version)
+                .await?;
         }
 
         Ok(())
@@ -357,6 +387,11 @@ impl Update {
                     continue;
                 }
             }
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -367,7 +402,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(storage_key, &row, row_version).await?;
+            self.emit_row_change(storage_key, &old_row, &row, row_version)
+                .await?;
         }
         Ok(())
     }
@@ -652,6 +688,11 @@ impl Update {
 
         // Perform the updates
         for (key, _value, row_version, mut row) in matching {
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -662,7 +703,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(key, &row, row_version).await?;
+            self.emit_row_change(key, &old_row, &row, row_version)
+                .await?;
         }
 
         Ok(())

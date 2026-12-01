@@ -19,6 +19,7 @@ use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::index_maint::{maintain_indexes, TableIndexes};
 use super::row::Row;
 use super::Executor;
 
@@ -82,6 +83,8 @@ pub struct Delete {
     done: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Maintained secondary indexes on this table
+    indexes: TableIndexes,
 }
 
 impl Delete {
@@ -125,7 +128,15 @@ impl Delete {
             rows_deleted: 0,
             done: false,
             user_variables: p.user_variables,
+            indexes: TableIndexes::default(),
         }
+    }
+
+    /// Attach maintained secondary indexes for this table.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
+        self.indexes = indexes;
+        self
     }
 }
 
@@ -190,10 +201,14 @@ impl Delete {
         let result = ctx.with_own_change(&storage_key, result);
 
         if let Some((data, row_version)) = result {
-            if let Some(filter) = &self.filter {
-                let row = self.layout.decode(&data)?;
+            let decoded_row = if self.filter.is_some() || !self.indexes.is_empty() {
+                Some(self.layout.decode(&data)?)
+            } else {
+                None
+            };
+            if let (Some(filter), Some(row)) = (&self.filter, &decoded_row) {
                 let eval_ctx =
-                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
                 let result = evaluate(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
                     return Ok(());
@@ -205,6 +220,9 @@ impl Delete {
                 None => RowChange::delete(storage_key.clone()),
             };
             ctx.add_change(del);
+            if let Some(ref row) = decoded_row {
+                maintain_indexes(&self.indexes, Some((&storage_key, row)), None, ctx);
+            }
             ctx.buffer_delete(storage_key);
             self.rows_deleted += 1;
         }
@@ -252,10 +270,14 @@ impl Delete {
 
         let mut to_delete = Vec::with_capacity(fetched.len());
         for (storage_key, data, row_version, new_lock) in fetched {
-            if let Some(filter) = &self.filter {
-                let row = self.layout.decode(&data)?;
+            let decoded_row = if self.filter.is_some() || !self.indexes.is_empty() {
+                Some(self.layout.decode(&data)?)
+            } else {
+                None
+            };
+            if let (Some(filter), Some(row)) = (&self.filter, &decoded_row) {
                 let eval_ctx =
-                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
                 if !evaluate(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
                     if let Some(ctx) = &self.txn_context {
                         if new_lock && !ctx.locks_gaps() {
@@ -265,16 +287,19 @@ impl Delete {
                     continue;
                 }
             }
-            to_delete.push((storage_key, row_version));
+            to_delete.push((storage_key, row_version, decoded_row));
         }
 
         let ctx = self.txn_context.as_mut().unwrap();
-        for (key, row_version) in to_delete {
+        for (key, row_version, decoded_row) in to_delete {
             let del = match row_version {
                 Some(v) => RowChange::delete_with_version(key.clone(), v),
                 None => RowChange::delete(key.clone()),
             };
             ctx.add_change(del);
+            if let Some(ref row) = decoded_row {
+                maintain_indexes(&self.indexes, Some((&key, row)), None, ctx);
+            }
             ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }
@@ -611,17 +636,16 @@ impl Delete {
             matching.truncate(limit);
         }
 
-        let keys_to_delete: Vec<_> = matching.into_iter().map(|(k, v, _)| (k, v)).collect();
-
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
         })?;
-        for (key, row_version) in keys_to_delete {
+        for (key, row_version, row) in matching {
             let del = match row_version {
                 Some(v) => RowChange::delete_with_version(key.clone(), v),
                 None => RowChange::delete(key.clone()),
             };
             ctx.add_change(del);
+            maintain_indexes(&self.indexes, Some((&key, &row)), None, ctx);
             ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }

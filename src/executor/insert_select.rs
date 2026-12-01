@@ -14,6 +14,7 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
+use super::index_maint::{maintain_indexes, TableIndexes};
 use super::row::Row;
 use super::Executor;
 
@@ -50,6 +51,8 @@ pub struct InsertSelect {
     /// Storage, for the table's AUTO_INCREMENT counter (None when run
     /// without a server).
     mvcc: Option<std::sync::Arc<crate::txn::MvccStorage>>,
+    /// Maintained secondary indexes on this table
+    indexes: TableIndexes,
 }
 
 impl InsertSelect {
@@ -86,7 +89,15 @@ impl InsertSelect {
             mapped_targets,
             ignore,
             mvcc,
+            indexes: TableIndexes::default(),
         }
+    }
+
+    /// Attach maintained secondary indexes for this table.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
+        self.indexes = indexes;
+        self
     }
 }
 
@@ -241,9 +252,41 @@ impl Executor for InsertSelect {
                     )
                 })?;
 
-                // Intra-batch duplicate check: if this PK key was already inserted
-                // in this same INSERT ... SELECT statement, it's a duplicate.
-                if !self.pk_column_indices.is_empty() && ctx.has_buffered_key(&key) {
+                let locked = !self.pk_column_indices.is_empty() && ctx.locks_rows();
+                if ctx.locks_rows() {
+                    ctx.lock_for_insert(&key, locked).await?;
+                }
+
+                // Duplicate check against intra-batch buffer and existing storage
+                // (prevents INSERT IGNORE from emitting orphan secondary index entries).
+                let is_duplicate = if !self.pk_column_indices.is_empty() {
+                    if ctx.has_buffered_key(&key) {
+                        true
+                    } else if ctx.is_buffered_deleted(&key) {
+                        false
+                    } else if locked {
+                        match &self.mvcc {
+                            Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
+                            None => false,
+                        }
+                    } else if self.ignore {
+                        match &self.mvcc {
+                            Some(mvcc) => mvcc
+                                .inner()
+                                .get(&key)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw)),
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if is_duplicate {
                     if self.ignore {
                         continue;
                     }
@@ -256,6 +299,7 @@ impl Executor for InsertSelect {
                 ctx.add_change(
                     RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next),
                 );
+                maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
                 ctx.buffer_write(key, value);
                 self.rows_inserted += 1;
             }

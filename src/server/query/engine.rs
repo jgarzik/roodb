@@ -2149,6 +2149,21 @@ impl QueryEngine {
                             "This version of RooDB doesn't yet support 'renaming a temporary table'",
                         ));
                     }
+                    if crate::executor::ddl::alter_ops_add_index(&ops) {
+                        match crate::executor::ddl::table_has_live_rows(def.id, self.temp.as_ref())
+                            .await
+                        {
+                            Ok(true) => {
+                                return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                    1235,
+                                    "42000",
+                                    "This version of RooDB doesn't yet support 'adding an index to a non-empty table'",
+                                ));
+                            }
+                            Ok(false) => {}
+                            Err(e) => return TempDrop::Error(e),
+                        }
+                    }
                     def.is_temporary = true;
                     if let Err(e) = self.catalog.read().validate_table(&def) {
                         return TempDrop::Error(crate::executor::ExecutorError::Internal(
@@ -2234,6 +2249,19 @@ impl QueryEngine {
                             other => crate::executor::ExecutorError::Internal(other.to_string()),
                         };
                         return TempDrop::Error(err);
+                    }
+                    match crate::executor::ddl::table_has_live_rows(def.id, self.temp.as_ref())
+                        .await
+                    {
+                        Ok(true) => {
+                            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                1235,
+                                "42000",
+                                "This version of RooDB doesn't yet support 'creating an index on a non-empty table'",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => return TempDrop::Error(e),
                     }
                     if let Err(e) = self.temp.replace_table(&table, def) {
                         return TempDrop::Error(e);
