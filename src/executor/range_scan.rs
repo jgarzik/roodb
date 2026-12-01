@@ -9,18 +9,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
+use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::TransactionContext;
+use super::context::{RowStream, TransactionContext};
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::evaluate;
 use super::row::Row;
 use super::Executor;
 
-/// Range scan executor — scans only the PK range instead of the full table.
+/// Range scan executor — scans only the PK range in bounded streaming chunks.
 pub struct RangeScan {
     /// Table name
     table: crate::catalog::TableName,
@@ -42,7 +43,9 @@ pub struct RangeScan {
     mvcc: Arc<MvccStorage>,
     /// Transaction context
     txn_context: Option<TransactionContext>,
-    /// Raw values from storage (decoded lazily in next())
+    /// Streaming storage/MVCC/locking source (opened in open())
+    stream: Option<RowStream>,
+    /// Current chunk of raw values (decoded lazily in next())
     raw_pairs: Vec<Vec<u8>>,
     /// Current position in raw_pairs
     position: usize,
@@ -81,6 +84,7 @@ impl RangeScan {
             key_type: bounds.key_type,
             mvcc,
             txn_context,
+            stream: None,
             raw_pairs: Vec::new(),
             position: 0,
             user_variables,
@@ -154,86 +158,70 @@ impl Executor for RangeScan {
         // the range extends from: no row is in the range, and nothing is
         // read or locked.
         if empty || start_key >= end_key {
-            self.raw_pairs = Vec::new();
+            self.stream = None;
+            self.raw_pairs.clear();
             self.position = 0;
             return Ok(());
         }
 
-        // MVCC scan with tight bounds
-        let kv_pairs = if let Some(ref ctx) = self.txn_context {
-            if ctx.read_locks(&self.table) {
-                // SELECT ... FOR UPDATE / FOR SHARE: lock what is read.
-                ctx.locking_scan(
-                    &self.mvcc,
-                    &start_key,
-                    &end_key,
-                    &table_key_prefix(self.layout.id),
-                    &table_key_end(self.layout.id),
-                )
-                .await?
-            } else {
-                self.mvcc
-                    .scan(Some(&start_key), Some(&end_key), &ctx.read_view)
-                    .await?
-            }
+        let stream = if let Some(ref ctx) = self.txn_context {
+            ctx.open_row_stream(
+                &self.table,
+                &self.mvcc,
+                start_key,
+                end_key,
+                &table_key_prefix(self.layout.id),
+                &table_key_end(self.layout.id),
+            )
+            .await?
         } else {
-            self.mvcc
+            let scan = self
+                .mvcc
                 .inner()
-                .scan(Some(&start_key), Some(&end_key))
-                .await?
+                .open_scan(Some(start_key), Some(end_key))
+                .await?;
+            RowStream::from_raw(scan)
         };
 
-        // Collect keys that are buffered (for read-your-writes merge)
-        let buffered_entries = if let Some(ref ctx) = self.txn_context {
-            // Only get buffered entries in our range
-            ctx.get_buffered_for_range(&start_key, &end_key)
-        } else {
-            Vec::new()
-        };
-
-        // Build a set of buffered keys for quick lookup
-        use std::collections::HashSet;
-        let buffered_keys: HashSet<&[u8]> =
-            buffered_entries.iter().map(|(k, _)| k.as_slice()).collect();
-
-        // Collect raw values — skip keys overridden by buffer
+        self.stream = Some(stream);
         self.raw_pairs.clear();
-        for (key, value) in kv_pairs {
-            if buffered_keys.contains(key.as_slice()) {
-                continue;
-            }
-            self.raw_pairs.push(value);
-        }
-
-        // Append buffered writes (uncommitted inserts/updates, skip deletes)
-        for (_key, value_opt) in buffered_entries {
-            if let Some(value) = value_opt {
-                self.raw_pairs.push(value.to_vec());
-            }
-        }
-
         self.position = 0;
         Ok(())
     }
 
     async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        while self.position < self.raw_pairs.len() {
-            let row = self.layout.decode(&self.raw_pairs[self.position])?;
-            self.position += 1;
+        loop {
+            while self.position < self.raw_pairs.len() {
+                let row = self.layout.decode(&self.raw_pairs[self.position])?;
+                self.position += 1;
 
-            if let Some(filter) = &self.remaining_filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
-                if !result.as_bool().unwrap_or(false) {
-                    continue;
+                if let Some(filter) = &self.remaining_filter {
+                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    if !result.as_bool().unwrap_or(false) {
+                        continue;
+                    }
                 }
+
+                return Ok(Some(row));
             }
 
-            return Ok(Some(row));
+            let Some(ref mut stream) = self.stream else {
+                return Ok(None);
+            };
+            let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            if chunk.is_empty() {
+                self.stream = None;
+                self.raw_pairs.clear();
+                self.position = 0;
+                return Ok(None);
+            }
+            self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            self.position = 0;
         }
-        Ok(None)
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.stream = None;
         self.raw_pairs.clear();
         self.position = 0;
         Ok(())

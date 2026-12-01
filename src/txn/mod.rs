@@ -22,7 +22,7 @@ pub use manager::TransactionManager;
 pub use mdl::{
     MdlError, MdlMode, MdlSession, MdlTarget, MetadataLocks, DEFAULT_METADATA_LOCK_WAIT_SECS,
 };
-pub use mvcc_storage::MvccStorage;
+pub use mvcc_storage::{MvccScan, MvccStorage, MvccVersionedScan};
 pub use purge::PurgeTask;
 pub use read_view::ReadView;
 pub use transaction::{IsolationLevel, Transaction, TransactionState};

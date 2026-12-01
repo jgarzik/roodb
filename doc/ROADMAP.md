@@ -100,12 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-2. Bounded streaming storage scans:
-   - Replace full-range `Vec<KeyValue>` materialization on `StorageEngine`,
-     `LsmEngine` and `MvccStorage` with a chunked / cursor scan so scans
-     and `LIMIT` queries stream in bounded memory without buffering a whole
-     table. Directly feeds IDX steps 5 and 10 (online table rebuild and
-     `CREATE INDEX` backfill).
 3. Native `MultiGet` and `MultiRange` storage access:
    - Add `multi_get(keys)` and `multi_range(ranges)` to `StorageEngine`
      (with default fallbacks for test mocks) and implement in `LsmEngine`:

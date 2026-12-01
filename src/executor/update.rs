@@ -244,79 +244,167 @@ impl Update {
                 ctx.lock_gap(&prefix, &end);
             }
         }
-        let kv_pairs = if let Some(ref ctx) = self.txn_context {
+        use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
+        use std::collections::VecDeque;
+
+        enum UpdateScanSource {
+            Locking {
+                raw: Box<dyn crate::storage::StorageScan>,
+                others_locked: VecDeque<Vec<u8>>,
+                raw_done: bool,
+            },
+            Versioned(crate::txn::MvccVersionedScan),
+            Raw(Box<dyn crate::storage::StorageScan>),
+        }
+
+        let mut source = if let Some(ref ctx) = self.txn_context {
             if ctx.locks_rows() {
-                // Which rows there are is taken as things stand now, after
-                // the gap lock: each is then locked and read again, so the
-                // values here do not matter.
-                let mut keys: Vec<Vec<u8>> = self
+                let others_locked: VecDeque<Vec<u8>> =
+                    ctx.keys_being_inserted_in(&prefix, &end).into();
+                let raw = self
                     .mvcc
                     .inner()
-                    .scan(Some(&prefix), Some(&end))
-                    .await?
-                    .into_iter()
-                    .map(|(k, _)| k)
-                    .collect();
-                ctx.add_keys_being_inserted(&mut keys, &prefix, &end);
-                keys.into_iter().map(|k| (k, Vec::new(), 0u64)).collect()
+                    .open_scan(Some(prefix.clone()), Some(end.clone()))
+                    .await?;
+                UpdateScanSource::Locking {
+                    raw,
+                    others_locked,
+                    raw_done: false,
+                }
             } else {
-                self.mvcc
-                    .scan_with_versions(Some(&prefix), Some(&end), &ctx.read_view)
-                    .await?
+                UpdateScanSource::Versioned(
+                    self.mvcc
+                        .open_scan_with_versions(
+                            Some(prefix.clone()),
+                            Some(end.clone()),
+                            ctx.read_view.clone(),
+                        )
+                        .await?,
+                )
             }
         } else {
-            self.mvcc
-                .inner()
-                .scan(Some(&prefix), Some(&end))
-                .await?
-                .into_iter()
-                .map(|(k, v)| (k, v, 0u64))
-                .collect()
+            UpdateScanSource::Raw(
+                self.mvcc
+                    .inner()
+                    .open_scan(Some(prefix.clone()), Some(end.clone()))
+                    .await?,
+            )
         };
 
-        // Collect matching rows (with keys for later update)
+        // Collect matching rows (with keys for later update), streaming storage chunks
         let mut matching: Vec<(Vec<u8>, Vec<u8>, u64, Row)> = Vec::new();
-        for (key, value, row_version) in kv_pairs {
-            // Lock each row the scan passes, then look at it as it stands
-            // now (it may have changed, or gone, while we waited).
-            let mut new_lock = false;
-            let (value, row_version) = match &self.txn_context {
-                Some(ctx) => {
-                    let stored = if ctx.locks_rows() {
-                        new_lock = ctx.lock_record(&key, LockMode::Exclusive).await?;
-                        self.mvcc.get_current(&key).await?
+        let early_limit = if self.order_by.is_empty() {
+            self.limit
+        } else {
+            None
+        };
+
+        'scan: loop {
+            let chunk: Vec<(Vec<u8>, Vec<u8>, u64)> = match &mut source {
+                UpdateScanSource::Locking {
+                    raw,
+                    others_locked,
+                    raw_done,
+                } => {
+                    let raw_chunk = if *raw_done {
+                        Vec::new()
                     } else {
-                        Some((value, row_version))
+                        let c = raw.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+                        if c.is_empty() {
+                            *raw_done = true;
+                        }
+                        c
                     };
-                    match ctx.with_own_change(&key, stored) {
-                        Some(current) => current,
-                        None => {
-                            // Deleted: there is no row to keep a lock on.
-                            if new_lock {
+                    if raw_chunk.is_empty() && others_locked.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut merged = Vec::with_capacity(raw_chunk.len());
+                        for (sk, _) in raw_chunk {
+                            while let Some(ok) = others_locked.front() {
+                                match ok.cmp(&sk) {
+                                    std::cmp::Ordering::Less => {
+                                        merged.push((
+                                            others_locked.pop_front().unwrap(),
+                                            Vec::new(),
+                                            0u64,
+                                        ));
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        others_locked.pop_front();
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Greater => break,
+                                }
+                            }
+                            merged.push((sk, Vec::new(), 0u64));
+                        }
+                        if *raw_done {
+                            while let Some(ok) = others_locked.pop_front() {
+                                merged.push((ok, Vec::new(), 0u64));
+                            }
+                        }
+                        merged
+                    }
+                }
+                UpdateScanSource::Versioned(scan) => {
+                    scan.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?
+                }
+                UpdateScanSource::Raw(scan) => scan
+                    .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
+                    .await?
+                    .into_iter()
+                    .map(|(k, v)| (k, v, 0u64))
+                    .collect(),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+
+            for (key, value, row_version) in chunk {
+                // Lock each row the scan passes, then look at it as it stands
+                // now (it may have changed, or gone, while we waited).
+                let mut new_lock = false;
+                let (value, row_version) = match &self.txn_context {
+                    Some(ctx) => {
+                        let stored = if ctx.locks_rows() {
+                            new_lock = ctx.lock_record(&key, LockMode::Exclusive).await?;
+                            self.mvcc.get_current(&key).await?
+                        } else {
+                            Some((value, row_version))
+                        };
+                        match ctx.with_own_change(&key, stored) {
+                            Some(current) => current,
+                            None => {
+                                // Deleted: there is no row to keep a lock on.
+                                if new_lock {
+                                    ctx.unlock_record(&key);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => (value, row_version),
+                };
+                let row = self.layout.decode(&value)?;
+                if let Some(filter) = &self.filter {
+                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    if !result.as_bool().unwrap_or(false) {
+                        // READ COMMITTED keeps locks only on the rows it
+                        // changes. (REPEATABLE READ keeps every row it read as
+                        // it was, so it keeps them all.)
+                        if let Some(ctx) = &self.txn_context {
+                            if new_lock && !ctx.locks_gaps() {
                                 ctx.unlock_record(&key);
                             }
-                            continue;
                         }
+                        continue;
                     }
                 }
-                None => (value, row_version),
-            };
-            let row = self.layout.decode(&value)?;
-            if let Some(filter) = &self.filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
-                if !result.as_bool().unwrap_or(false) {
-                    // READ COMMITTED keeps locks only on the rows it
-                    // changes. (REPEATABLE READ keeps every row it read as
-                    // it was, so it keeps them all.)
-                    if let Some(ctx) = &self.txn_context {
-                        if new_lock && !ctx.locks_gaps() {
-                            ctx.unlock_record(&key);
-                        }
-                    }
-                    continue;
+                matching.push((key, value, row_version, row));
+                if early_limit.is_some_and(|lim| matching.len() >= lim) {
+                    break 'scan;
                 }
             }
-            matching.push((key, value, row_version, row));
         }
 
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors

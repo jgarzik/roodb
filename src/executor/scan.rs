@@ -9,11 +9,12 @@ use async_trait::async_trait;
 
 use crate::catalog::DataType;
 use crate::planner::logical::ResolvedExpr;
+use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::TransactionContext;
+use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
@@ -21,7 +22,7 @@ use super::eval::evaluate;
 use super::row::Row;
 use super::Executor;
 
-/// Table scan executor (streaming: decodes rows lazily in next())
+/// Table scan executor (bounded streaming: pulls storage chunks lazily in next())
 pub struct TableScan {
     /// Table name
     table: crate::catalog::TableName,
@@ -33,7 +34,9 @@ pub struct TableScan {
     mvcc: Arc<MvccStorage>,
     /// Transaction context (for MVCC visibility)
     txn_context: Option<TransactionContext>,
-    /// Raw key-value pairs from storage (decoded lazily in next())
+    /// Streaming storage/MVCC/locking source (opened in open())
+    stream: Option<RowStream>,
+    /// Current chunk of raw values (decoded lazily in next())
     raw_pairs: Vec<Vec<u8>>,
     /// Current position in raw_pairs
     position: usize,
@@ -59,6 +62,7 @@ impl TableScan {
             filter,
             mvcc,
             txn_context,
+            stream: None,
             raw_pairs: Vec::new(),
             position: 0,
             user_variables,
@@ -82,6 +86,7 @@ impl TableScan {
             filter,
             mvcc,
             txn_context,
+            stream: None,
             raw_pairs: Vec::new(),
             position: 0,
             user_variables,
@@ -93,88 +98,74 @@ impl TableScan {
 #[async_trait]
 impl Executor for TableScan {
     async fn open(&mut self) -> ExecutorResult<()> {
-        // Scan the table — store raw values, decode lazily in next()
         let prefix = table_key_prefix(self.layout.id);
         let end = table_key_end(self.layout.id);
 
-        // Use MVCC scan with visibility filtering if we have a transaction context,
-        // otherwise fall back to raw storage scan (for DDL or legacy tests)
-        let kv_pairs = if let Some(ref ctx) = self.txn_context {
-            if ctx.read_locks(&self.table) {
-                // SELECT ... FOR UPDATE / FOR SHARE: lock what is read.
-                ctx.locking_scan(&self.mvcc, &prefix, &end, &prefix, &end)
-                    .await?
-            } else {
-                self.mvcc
-                    .scan(Some(&prefix), Some(&end), &ctx.read_view)
-                    .await?
-            }
+        let stream = if let Some(ref ctx) = self.txn_context {
+            ctx.open_row_stream(
+                &self.table,
+                &self.mvcc,
+                prefix.clone(),
+                end.clone(),
+                &prefix,
+                &end,
+            )
+            .await?
         } else {
-            self.mvcc.inner().scan(Some(&prefix), Some(&end)).await?
+            let scan = self.mvcc.inner().open_scan(Some(prefix), Some(end)).await?;
+            RowStream::from_raw(scan)
         };
 
-        // Collect keys that are buffered (for read-your-writes merge)
-        let buffered_entries = if let Some(ref ctx) = self.txn_context {
-            ctx.get_buffered_for_prefix(&prefix)
-        } else {
-            Vec::new()
-        };
-
-        // Build a set of buffered keys for quick lookup
-        use std::collections::HashSet;
-        let buffered_keys: HashSet<&[u8]> =
-            buffered_entries.iter().map(|(k, _)| k.as_slice()).collect();
-
-        // Collect raw values (not decoded yet) — skip keys overridden by buffer
+        self.stream = Some(stream);
         self.raw_pairs.clear();
-        for (key, value) in kv_pairs {
-            if buffered_keys.contains(key.as_slice()) {
-                continue;
-            }
-            self.raw_pairs.push(value);
-        }
-
-        // Append buffered writes (uncommitted inserts/updates, skip deletes)
-        for (_key, value_opt) in buffered_entries {
-            if let Some(value) = value_opt {
-                self.raw_pairs.push(value.to_vec());
-            }
-        }
-
         self.position = 0;
         Ok(())
     }
 
     async fn next(&mut self) -> ExecutorResult<Option<Row>> {
         let expected_cols = self.schema_column_types.len();
-        // Decode and filter one row at a time (streaming)
-        while self.position < self.raw_pairs.len() {
-            let mut row = self.layout.decode(&self.raw_pairs[self.position])?;
-            self.position += 1;
+        loop {
+            while self.position < self.raw_pairs.len() {
+                let mut row = self.layout.decode(&self.raw_pairs[self.position])?;
+                self.position += 1;
 
-            // Lazy row padding: if the stored row has fewer columns than the
-            // current schema (e.g. after ALTER TABLE ADD COLUMN), pad with defaults.
-            if expected_cols > 0 && row.len() < expected_cols {
-                let mut values = row.into_values();
-                for col_type in &self.schema_column_types[values.len()..] {
-                    values.push(Datum::default_for_type(col_type));
+                // Lazy row padding: if the stored row has fewer columns than the
+                // current schema (e.g. after ALTER TABLE ADD COLUMN), pad with defaults.
+                if expected_cols > 0 && row.len() < expected_cols {
+                    let mut values = row.into_values();
+                    for col_type in &self.schema_column_types[values.len()..] {
+                        values.push(Datum::default_for_type(col_type));
+                    }
+                    row = Row::new(values);
                 }
-                row = Row::new(values);
+
+                if let Some(filter) = &self.filter {
+                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    if !result.as_bool().unwrap_or(false) {
+                        continue;
+                    }
+                }
+
+                return Ok(Some(row));
             }
 
-            if let Some(filter) = &self.filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
-                if !result.as_bool().unwrap_or(false) {
-                    continue;
-                }
+            let Some(ref mut stream) = self.stream else {
+                return Ok(None);
+            };
+            let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            if chunk.is_empty() {
+                self.stream = None;
+                self.raw_pairs.clear();
+                self.position = 0;
+                return Ok(None);
             }
-
-            return Ok(Some(row));
+            self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            self.position = 0;
         }
-        Ok(None)
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.stream = None;
         self.raw_pairs.clear();
         self.position = 0;
         Ok(())

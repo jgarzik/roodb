@@ -115,33 +115,20 @@ impl Executor for PointGet {
                 }
                 return Ok(());
             }
+            // Check uncommitted transaction write buffer before hitting storage
+            if let Some(buffered) = ctx.get_buffered(&storage_key) {
+                if let Some(buf_data) = buffered {
+                    self.result = Some(self.layout.decode(buf_data)?);
+                }
+                return Ok(());
+            }
             self.mvcc.get(&storage_key, &ctx.read_view).await?
         } else {
             self.mvcc.inner().get(&storage_key).await?
         };
 
         if let Some(data) = value {
-            let row = self.layout.decode(&data)?;
-
-            // Check buffered writes for this key
-            if let Some(ref ctx) = self.txn_context {
-                if let Some(buffered) = ctx.get_buffered(&storage_key) {
-                    if let Some(buf_data) = buffered {
-                        self.result = Some(self.layout.decode(buf_data)?);
-                    }
-                    // else: buffered as delete, no result
-                    return Ok(());
-                }
-            }
-
-            self.result = Some(row);
-        } else {
-            // Not in storage, check buffer for uncommitted insert
-            if let Some(ref ctx) = self.txn_context {
-                if let Some(Some(buf_data)) = ctx.get_buffered(&storage_key) {
-                    self.result = Some(self.layout.decode(buf_data)?);
-                }
-            }
+            self.result = Some(self.layout.decode(&data)?);
         }
 
         Ok(())
