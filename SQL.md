@@ -504,20 +504,25 @@ unchanged**, without an error. Use `INSERT ... ON DUPLICATE KEY UPDATE`.
 ### UPDATE
 
 ```
-UPDATE table SET column = expr [, ...] [WHERE condition] [LIMIT count]
+UPDATE table [index_hint ...] SET column = expr [, ...] [WHERE condition] [LIMIT count]
 ```
 
 One table, no alias. Expressions and the condition may use subqueries. The
-primary key may be updated. `ORDER BY`, `UPDATE IGNORE`, `SET col = DEFAULT`
-and multi-table updates are not supported.
+primary key may be updated. `UPDATE` uses the primary key and any `VISIBLE`
+secondary index (honouring `USE`/`FORCE`/`IGNORE INDEX` hints) for point,
+`IN`, range, prefix `LIKE`, and `IS [NOT] NULL` predicates, locking secondary
+index gaps and entries before clustered rows. `ORDER BY`, `UPDATE IGNORE`,
+`SET col = DEFAULT` and multi-table updates are not supported.
 
 ### DELETE
 
 ```
-DELETE FROM table [WHERE condition] [ORDER BY ...] [LIMIT count]
+DELETE FROM table [index_hint ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
 ```
 
-One table, no alias. The condition may use subqueries. `DELETE IGNORE`,
+One table, no alias. The condition may use subqueries. `DELETE` uses the
+primary key and any `VISIBLE` secondary index (honouring
+`USE`/`FORCE`/`IGNORE INDEX` hints) for narrowed predicates. `DELETE IGNORE`,
 `DELETE QUICK` and multi-table deletes are not supported.
 
 ### LOAD DATA

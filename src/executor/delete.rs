@@ -20,6 +20,7 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::index_maint::{maintain_indexes, TableIndexes};
+use super::index_scan::{scan_index_for_dml, CompiledDmlIndexScan};
 use super::row::Row;
 use super::Executor;
 
@@ -48,6 +49,7 @@ pub struct CompiledDeleteParams {
     pub key_type: Option<crate::catalog::DataType>,
     pub multi_keys: Vec<Vec<Arc<ExecExpr>>>,
     pub multi_key_types: Vec<crate::catalog::DataType>,
+    pub index_scan: Option<CompiledDmlIndexScan>,
     pub order_by: Vec<(Arc<ExecExpr>, bool)>,
     pub limit: Option<usize>,
     pub params: Arc<[Datum]>,
@@ -67,6 +69,8 @@ pub struct Delete {
     /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
     multi_keys: Vec<Vec<Arc<ExecExpr>>>,
     multi_key_types: Vec<crate::catalog::DataType>,
+    /// Index range/multi-range scan path (PRIMARY ranges or any secondary index)
+    index_scan: Option<CompiledDmlIndexScan>,
     /// ORDER BY expressions for DELETE ... ORDER BY ... LIMIT
     order_by: Vec<(Arc<ExecExpr>, bool)>,
     /// Optional LIMIT
@@ -98,6 +102,7 @@ impl Delete {
             key_type: p.key_type,
             multi_keys: Vec::new(),
             multi_key_types: Vec::new(),
+            index_scan: None,
             order_by: p
                 .order_by
                 .iter()
@@ -120,6 +125,7 @@ impl Delete {
             key_type: p.key_type,
             multi_keys: p.multi_keys,
             multi_key_types: p.multi_key_types,
+            index_scan: p.index_scan,
             order_by: p.order_by,
             limit: p.limit,
             params: p.params,
@@ -607,6 +613,42 @@ impl Delete {
             }
         }
 
+        self.apply_matched_rows(matching, strict).await
+    }
+
+    /// Index scan path: PRIMARY range/multi-range or any secondary index access path.
+    async fn next_index_scan(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let early_limit = if self.order_by.is_empty() {
+            self.limit
+        } else {
+            None
+        };
+        let scan = self.index_scan.as_ref().unwrap();
+        let matched = scan_index_for_dml(
+            scan,
+            &self.layout,
+            self.filter.as_deref(),
+            &self.params,
+            &self.user_variables,
+            &self.mvcc,
+            self.txn_context.as_ref(),
+            early_limit,
+            strict,
+        )
+        .await?;
+        let matching: Vec<(Vec<u8>, Option<u64>, Row)> = matched
+            .into_iter()
+            .map(|(k, _raw, ver, row)| (k, ver, row))
+            .collect();
+        self.apply_matched_rows(matching, strict).await
+    }
+
+    async fn apply_matched_rows(
+        &mut self,
+        mut matching: Vec<(Vec<u8>, Option<u64>, Row)>,
+        strict: StrictFlags,
+    ) -> ExecutorResult<()> {
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors
         if !self.order_by.is_empty() {
             let order_by = &self.order_by;
@@ -684,6 +726,8 @@ impl Executor for Delete {
             self.next_point_get().await?;
         } else if !self.multi_keys.is_empty() {
             self.next_multi_get().await?;
+        } else if self.index_scan.is_some() {
+            self.next_index_scan().await?;
         } else {
             self.next_full_scan().await?;
         }

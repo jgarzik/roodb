@@ -709,3 +709,172 @@ async fn test_index_hints_use_force_ignore() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_update_and_delete_via_secondary_and_pk_range_indexes() {
+    let server = TestServer::start("sec_idx_dml").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE dml_idx (
+            id INT PRIMARY KEY,
+            k INT,
+            u INT UNIQUE,
+            tag VARCHAR(32),
+            note VARCHAR(64),
+            KEY idx_k (k),
+            KEY idx_tag (tag)
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO dml_idx VALUES
+         (1, 10, 101, 'alpha1', 'n1'),
+         (2, 20, 102, 'alpha2', 'n2'),
+         (3, 20, 103, 'beta1',  'n3'),
+         (4, 30, 104, 'beta2',  'n4'),
+         (5, NULL, NULL, 'gamma', 'n5')",
+    )
+    .await
+    .unwrap();
+
+    // EXPLAIN UPDATE / DELETE show secondary index and PK range access paths
+    let (_ty, key, _) = explain_full(&mut conn, "UPDATE dml_idx SET note = 'x' WHERE k = 20").await;
+    assert_eq!(key.as_deref(), Some("idx_k"));
+
+    let (_ty, key, _) = explain_full(&mut conn, "DELETE FROM dml_idx WHERE tag LIKE 'beta%'").await;
+    assert_eq!(key.as_deref(), Some("idx_tag"));
+
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "UPDATE dml_idx SET note = 'x' WHERE id >= 2 AND id <= 4",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("PRIMARY"));
+
+    // Index hints on UPDATE / DELETE
+    let (ty, key, _) = explain_full(
+        &mut conn,
+        "UPDATE dml_idx USE INDEX () SET note = 'x' WHERE k = 20",
+    )
+    .await;
+    assert_eq!(ty, "ALL");
+    assert_eq!(key, None);
+
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "DELETE FROM dml_idx IGNORE INDEX (PRIMARY) WHERE id = 2 AND k = 20",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_k"));
+
+    // Halloween problem check: UPDATE modifies the scanned index column k -> k + 10
+    // across a range scan on idx_k; each matching row must be incremented ONCE.
+    conn.query_drop("UPDATE dml_idx SET k = k + 10 WHERE k >= 10")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, Option<i32>)> = conn
+        .query("SELECT id, k FROM dml_idx ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, Some(20)),
+            (2, Some(30)),
+            (3, Some(30)),
+            (4, Some(40)),
+            (5, None),
+        ]
+    );
+
+    // UPDATE via secondary index modifying PRIMARY KEY itself
+    conn.query_drop("UPDATE dml_idx SET id = 40, note = 'moved' WHERE u = 104")
+        .await
+        .unwrap();
+    let moved: Vec<(i32, Option<i32>, String)> = conn
+        .query("SELECT id, k, note FROM dml_idx WHERE u = 104")
+        .await
+        .unwrap();
+    assert_eq!(moved, vec![(40, Some(40), "moved".to_string())]);
+
+    // UPDATE via secondary index with IS NULL predicate
+    conn.query_drop("UPDATE dml_idx SET note = 'was_null' WHERE k IS NULL")
+        .await
+        .unwrap();
+    let null_row: Vec<(i32, String)> = conn
+        .query("SELECT id, note FROM dml_idx WHERE k IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(null_row, vec![(5, "was_null".to_string())]);
+
+    // Prepared UPDATE and DELETE via secondary index with placeholders
+    let upd_stmt = conn
+        .prep("UPDATE dml_idx SET note = ? WHERE k = ? AND tag = ?")
+        .await
+        .unwrap();
+    conn.exec_drop(&upd_stmt, ("prep_hit", 30, "alpha2"))
+        .await
+        .unwrap();
+    let hit: Vec<(i32, String)> = conn
+        .query("SELECT id, note FROM dml_idx WHERE k = 30 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        hit,
+        vec![(2, "prep_hit".to_string()), (3, "n3".to_string())]
+    );
+
+    // Read-your-own-writes inside an open transaction via secondary index UPDATE & DELETE
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO dml_idx VALUES (99, 777, 999, 'zeta', 'tmp')")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE dml_idx SET note = 'tmp2' WHERE k = 777")
+        .await
+        .unwrap();
+    let ryw: Vec<(i32, String)> = conn
+        .query("SELECT id, note FROM dml_idx WHERE k = 777")
+        .await
+        .unwrap();
+    assert_eq!(ryw, vec![(99, "tmp2".to_string())]);
+    conn.query_drop("DELETE FROM dml_idx WHERE k = 777")
+        .await
+        .unwrap();
+    let ryw_after: Vec<(i32,)> = conn
+        .query("SELECT id FROM dml_idx WHERE k = 777")
+        .await
+        .unwrap();
+    assert!(ryw_after.is_empty());
+    conn.query_drop("COMMIT").await.unwrap();
+
+    // DELETE via secondary index with ORDER BY + LIMIT
+    conn.query_drop("DELETE FROM dml_idx WHERE k = 30 ORDER BY id DESC LIMIT 1")
+        .await
+        .unwrap();
+    let rem_30: Vec<(i32,)> = conn
+        .query("SELECT id FROM dml_idx WHERE k = 30")
+        .await
+        .unwrap();
+    assert_eq!(rem_30, vec![(2,)]);
+
+    // DELETE via PK range
+    conn.query_drop("DELETE FROM dml_idx WHERE id >= 5 AND id <= 50")
+        .await
+        .unwrap();
+    let final_rows: Vec<(i32, Option<i32>)> = conn
+        .query("SELECT id, k FROM dml_idx ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(final_rows, vec![(1, Some(20)), (2, Some(30))]);
+
+    // CHECK TABLE confirms zero index drift after all secondary/PK DML paths
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE dml_idx").await.unwrap();
+    let msg_text: String = chk.last().unwrap().get("Msg_text").unwrap();
+    assert_eq!(msg_text, "OK");
+
+    conn.query_drop("DROP TABLE dml_idx").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

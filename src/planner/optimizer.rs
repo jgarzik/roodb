@@ -499,12 +499,14 @@ impl PredicateNormalize {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => LogicalPlan::Update {
                 table,
                 assignments,
                 filter: filter.map(normalize_filter_predicate),
                 order_by,
                 limit,
+                index_hints,
             },
 
             LogicalPlan::Delete {
@@ -512,11 +514,13 @@ impl PredicateNormalize {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => LogicalPlan::Delete {
                 table,
                 filter: filter.map(normalize_filter_predicate),
                 order_by,
                 limit,
+                index_hints,
             },
 
             LogicalPlan::Explain { inner } => LogicalPlan::Explain {

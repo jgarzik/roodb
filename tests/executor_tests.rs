@@ -521,6 +521,7 @@ async fn test_delete_with_filter() {
         key_type: None,
         multi_keys: vec![],
         multi_key_types: vec![],
+        index_scan: None,
         order_by: vec![],
         limit: None,
     };

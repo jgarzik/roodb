@@ -401,6 +401,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             filter,
             key_value,
             multi_keys,
+            index_scan,
             ..
         }
         | PhysicalPlan::Delete {
@@ -408,6 +409,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             filter,
             key_value,
             multi_keys,
+            index_scan,
             ..
         } => {
             let mut e = Vec::new();
@@ -415,6 +417,27 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 ("range", "PRIMARY", "1".to_string())
             } else if !multi_keys.is_empty() {
                 ("range", "PRIMARY", multi_keys.len().to_string())
+            } else if let Some(scan) = index_scan {
+                let is_ref = scan.range_source.as_static().is_some_and(|rs| {
+                    rs.spans.len() == 1
+                        && !rs.spans[0].prefix_eq.is_empty()
+                        && rs.spans[0].tail.is_none()
+                });
+                let ty = if is_ref {
+                    if scan.schema.unique
+                        && scan
+                            .range_source
+                            .as_static()
+                            .is_some_and(|rs| rs.spans[0].prefix_eq.len() == scan.schema.len())
+                    {
+                        "const"
+                    } else {
+                        "ref"
+                    }
+                } else {
+                    "range"
+                };
+                (ty, scan.schema.index_name.as_str(), "10".to_string())
             } else {
                 ("ALL", "NULL", "NULL".to_string())
             };

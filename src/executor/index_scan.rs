@@ -8,18 +8,19 @@
 //! index-prefix consistency against concurrent updates, and applies any
 //! residual filter.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::catalog::TableName;
-use crate::planner::key_span::{KeyColumnSpec, KeySchema};
+use crate::planner::key_span::{CompiledRangeSource, KeyColumnSpec, KeySchema};
 use crate::server::session::UserVariables;
+use crate::storage::traits::merge_key_ranges;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
-use crate::txn::MvccStorage;
+use crate::txn::{LockMode, MvccStorage};
 
 use super::context::{LockedRow, RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::index_key_prefix;
+use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
@@ -517,4 +518,362 @@ impl SecondaryIndexScanner {
             }
         }
     }
+}
+
+/// Precompiled index-scan access path for `UPDATE` / `DELETE` (primary key
+/// range/multi-range or any secondary index lookup/range).
+pub struct CompiledDmlIndexScan {
+    pub schema: KeySchema,
+    pub range_source: CompiledRangeSource,
+}
+
+/// Split a secondary index key `[b't'][tid][idx_id][parts...][clustered_suffix]`
+/// into `(prefix_len, clustered_suffix)` using `schema`.
+fn split_secondary_key<'a>(schema: &KeySchema, idx_key: &'a [u8]) -> Option<(usize, &'a [u8])> {
+    if idx_key.len() < INDEX_KEY_PREFIX_LEN {
+        return None;
+    }
+    let mut pos = INDEX_KEY_PREFIX_LEN;
+    for part in &schema.parts {
+        let (consumed, _) = key::skip_part(&idx_key[pos..], &part.data_type, part.descending)?;
+        pos += consumed;
+    }
+    Some((pos, &idx_key[pos..]))
+}
+
+/// Re-encode `schema`'s key parts from `row` and check whether they match
+/// `&idx_key[..prefix_len]` byte-for-byte.
+fn secondary_prefix_matches(
+    table_id: super::encoding::TableId,
+    schema: &KeySchema,
+    row: &Row,
+    idx_key: &[u8],
+    prefix_len: usize,
+    buf: &mut Vec<u8>,
+) -> bool {
+    buf.clear();
+    let header = index_key_prefix(table_id, schema.index_id);
+    buf.extend_from_slice(&header);
+    for spec in &schema.parts {
+        let datum = row.get(spec.col_index).unwrap_or(&Datum::Null);
+        key::encode_part(buf, datum, &spec.to_key_part());
+    }
+    buf.as_slice() == &idx_key[..prefix_len]
+}
+
+/// Matched row produced by [`scan_index_for_dml`]:
+/// `(clustered_row_key, raw_bytes, occ_row_version, decoded_row)`.
+pub type MatchedDmlRow = (Vec<u8>, Vec<u8>, Option<u64>, Row);
+
+/// Scan `scan`'s index ranges (`PRIMARY` or secondary) for `UPDATE` / `DELETE`,
+/// acquiring InnoDB-order exclusive locks (secondary index gap -> secondary
+/// index entry -> clustered row), verifying index-prefix consistency, and
+/// applying the residual `filter`.
+///
+/// All matching rows are materialized BEFORE the caller mutates any row,
+/// preventing Halloween-problem revisits when `UPDATE` modifies indexed columns
+/// or the primary key.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_index_for_dml(
+    scan: &CompiledDmlIndexScan,
+    layout: &TableLayout,
+    filter: Option<&ExecExpr>,
+    params: &[Datum],
+    user_variables: &UserVariables,
+    mvcc: &Arc<MvccStorage>,
+    txn_context: Option<&TransactionContext>,
+    early_limit: Option<usize>,
+    strict: StrictFlags,
+) -> ExecutorResult<Vec<MatchedDmlRow>> {
+    if early_limit == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let empty_row = Row::empty();
+    let bound_ctx = EvalCtx::with_strict(&empty_row, params, user_variables, strict);
+    let range_set = scan.range_source.resolve(&scan.schema, &bound_ctx)?;
+    if range_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let idx_low = index_key_prefix(layout.id, scan.schema.index_id);
+    let idx_high = index_key_end(layout.id, scan.schema.index_id);
+    let ranges = merge_key_ranges(range_set.to_storage_ranges(&idx_low, &idx_high, &scan.schema));
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let locks_rows = txn_context.is_some_and(|c| c.locks_rows());
+    let locks_gaps = txn_context.is_some_and(|c| c.locks_gaps());
+
+    // Lock gaps on the scanned index BEFORE reading any keys so concurrent
+    // inserts cannot slip into the scanned range (REPEATABLE READ).
+    if let Some(ctx) = txn_context {
+        if locks_rows && locks_gaps {
+            for range in &ranges {
+                let s = range.start.as_deref().unwrap_or(idx_low.as_slice());
+                let e = range.end.as_deref().unwrap_or(idx_high.as_slice());
+                let before = if s <= idx_low.as_slice() {
+                    idx_low.clone()
+                } else {
+                    mvcc.gap_around(s, &idx_low, &idx_high).await?.0
+                };
+                let after = if e >= idx_high.as_slice() {
+                    idx_high.clone()
+                } else if mvcc.inner().get(e).await?.is_some() {
+                    e.to_vec()
+                } else {
+                    mvcc.gap_around(e, &idx_low, &idx_high).await?.1
+                };
+                ctx.lock_gap(&before, &after);
+            }
+        }
+    }
+
+    // Collect extra candidate keys (other txns' locked/inserting keys + own
+    // buffered live writes) in sorted ascending order.
+    let mut extra_vec: Vec<Vec<u8>> = Vec::new();
+    if let Some(ctx) = txn_context {
+        for range in &ranges {
+            let s = range.start.as_deref().unwrap_or(idx_low.as_slice());
+            let e = range.end.as_deref().unwrap_or(idx_high.as_slice());
+            if locks_rows {
+                ctx.add_keys_being_inserted(&mut extra_vec, s, e);
+            }
+            for (k, v) in ctx.get_buffered_for_range(s, e) {
+                if v.is_some() {
+                    extra_vec.push(k.clone());
+                }
+            }
+        }
+        extra_vec.sort();
+        extra_vec.dedup();
+    }
+    let mut extra_keys: VecDeque<Vec<u8>> = extra_vec.into();
+
+    let mut raw_scan = match txn_context {
+        Some(ctx) if !locks_rows => {
+            // Non-locking MVCC read (e.g. session temp tables / unit tests)
+            let mut s = mvcc.open_multi_range(ranges, ctx.read_view.clone()).await?;
+            let mut all = Vec::new();
+            loop {
+                let chunk = s.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                all.extend(chunk);
+            }
+            Box::new(crate::storage::traits::VecScan::new(all))
+        }
+        _ => mvcc.inner().open_multi_range(ranges).await?,
+    };
+    let mut raw_done = false;
+
+    let mut matching: Vec<MatchedDmlRow> = Vec::new();
+    let mut seen_row_keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut prefix_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut scanned = 0usize;
+
+    'scan: loop {
+        if scanned > 0 {
+            super::cancel::yield_checkpoint().await?;
+        }
+        let raw_chunk = if raw_done {
+            Vec::new()
+        } else {
+            let c = raw_scan.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            if c.is_empty() {
+                raw_done = true;
+            }
+            c
+        };
+        if raw_chunk.is_empty() && extra_keys.is_empty() {
+            break;
+        }
+
+        // Merge raw storage keys with extra_keys in ascending key order.
+        let mut candidate_keys: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            Vec::with_capacity(raw_chunk.len());
+        for (sk, sv) in raw_chunk {
+            while let Some(ok) = extra_keys.front() {
+                match ok.cmp(&sk) {
+                    std::cmp::Ordering::Less => {
+                        candidate_keys.push((extra_keys.pop_front().unwrap(), None));
+                    }
+                    std::cmp::Ordering::Equal => {
+                        extra_keys.pop_front();
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            candidate_keys.push((sk, Some(sv)));
+        }
+        if raw_done {
+            while let Some(ok) = extra_keys.pop_front() {
+                candidate_keys.push((ok, None));
+            }
+        }
+
+        for (cand_key, raw_val) in candidate_keys {
+            if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                super::cancel::yield_checkpoint().await?;
+            }
+            scanned += 1;
+
+            if scan.schema.is_primary() {
+                let mut new_lock = false;
+                let (data, row_version) = match txn_context {
+                    Some(ctx) => {
+                        let stored = if locks_rows {
+                            new_lock = ctx.lock_record(&cand_key, LockMode::Exclusive).await?;
+                            mvcc.get_current(&cand_key).await?
+                        } else {
+                            mvcc.get_with_version(&cand_key, &ctx.read_view).await?
+                        };
+                        match ctx.with_own_change(&cand_key, stored) {
+                            Some(cur) => cur,
+                            None => {
+                                if new_lock {
+                                    ctx.unlock_record(&cand_key);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => match raw_val {
+                        Some(v) => (v, None),
+                        None => continue,
+                    },
+                };
+
+                let row = layout.decode(&data)?;
+                if let Some(f) = filter {
+                    let eval_ctx = EvalCtx::with_strict(&row, params, user_variables, strict);
+                    if !evaluate(f, &eval_ctx)?.as_bool().unwrap_or(false) {
+                        if let Some(ctx) = txn_context {
+                            if new_lock && !locks_gaps {
+                                ctx.unlock_record(&cand_key);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                matching.push((cand_key, data, row_version, row));
+            } else {
+                // Secondary index entry: lock index entry FIRST, then clustered row.
+                let mut idx_new_lock = false;
+                if let Some(ctx) = txn_context {
+                    if ctx.is_buffered_deleted(&cand_key) {
+                        continue;
+                    }
+                    if locks_rows && ctx.get_buffered(&cand_key).is_none() {
+                        idx_new_lock = ctx.lock_record(&cand_key, LockMode::Exclusive).await?;
+                        if mvcc.get_current(&cand_key).await?.is_none() {
+                            if idx_new_lock {
+                                ctx.unlock_record(&cand_key);
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let Some((prefix_len, suffix)) = split_secondary_key(&scan.schema, &cand_key)
+                else {
+                    if idx_new_lock {
+                        if let Some(ctx) = txn_context {
+                            ctx.unlock_record(&cand_key);
+                        }
+                    }
+                    continue;
+                };
+                let row_key = row_key_from_suffix(layout.id, suffix);
+                if !seen_row_keys.insert(row_key.clone()) {
+                    continue;
+                }
+
+                let mut rk_new_lock = false;
+                let (data, row_version) = match txn_context {
+                    Some(ctx) => {
+                        let stored = if locks_rows {
+                            rk_new_lock = match ctx.lock_record(&row_key, LockMode::Exclusive).await
+                            {
+                                Ok(nl) => nl,
+                                Err(e) => {
+                                    if idx_new_lock {
+                                        ctx.unlock_record(&cand_key);
+                                    }
+                                    return Err(e);
+                                }
+                            };
+                            mvcc.get_current(&row_key).await?
+                        } else {
+                            mvcc.get_with_version(&row_key, &ctx.read_view).await?
+                        };
+                        match ctx.with_own_change(&row_key, stored) {
+                            Some(cur) => cur,
+                            None => {
+                                if rk_new_lock {
+                                    ctx.unlock_record(&row_key);
+                                }
+                                if idx_new_lock {
+                                    ctx.unlock_record(&cand_key);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => match mvcc.inner().get(&row_key).await? {
+                        Some(v) => (v, None),
+                        None => continue,
+                    },
+                };
+
+                let row = layout.decode(&data)?;
+                if !secondary_prefix_matches(
+                    layout.id,
+                    &scan.schema,
+                    &row,
+                    &cand_key,
+                    prefix_len,
+                    &mut prefix_buf,
+                ) {
+                    // Stale secondary index entry: unlock freshly acquired locks.
+                    if let Some(ctx) = txn_context {
+                        if rk_new_lock {
+                            ctx.unlock_record(&row_key);
+                        }
+                        if idx_new_lock {
+                            ctx.unlock_record(&cand_key);
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(f) = filter {
+                    let eval_ctx = EvalCtx::with_strict(&row, params, user_variables, strict);
+                    if !evaluate(f, &eval_ctx)?.as_bool().unwrap_or(false) {
+                        if let Some(ctx) = txn_context {
+                            if !locks_gaps {
+                                if rk_new_lock {
+                                    ctx.unlock_record(&row_key);
+                                }
+                                if idx_new_lock {
+                                    ctx.unlock_record(&cand_key);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                matching.push((row_key, data, row_version, row));
+            }
+
+            if early_limit.is_some_and(|lim| matching.len() >= lim) {
+                break 'scan;
+            }
+        }
+    }
+
+    Ok(matching)
 }

@@ -77,10 +77,6 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **F — Index/gap locking and DML through indexes**
-  - Secondary index locking reads (lock order: index entry → row) and
-    insert-intention locks on every index gap; `UPDATE`/`DELETE` via all
-    index access paths.
 - **G — `REPLACE`, `ON DUPLICATE KEY UPDATE`, `LOAD DATA INFILE`**
   - Planned `REPLACE` and locked-current-read `ODKU` across PK and every
     `UNIQUE` index; full `LOAD DATA INFILE` parser and chunked executor under

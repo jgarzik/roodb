@@ -1216,7 +1216,7 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&table_name)
             .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
-        let _resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
+        let resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
 
         // Handle UPDATE with JOIN: rewrite JOIN ON condition to IN-subquery filter
         let join_filter = if !table.joins.is_empty() {
@@ -1411,6 +1411,7 @@ impl<'a> Resolver<'a> {
             filter: resolved_filter,
             order_by: resolved_order_by,
             limit: resolved_limit,
+            index_hints: resolved_hints,
         })
     }
 
@@ -1555,12 +1556,19 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&target_table)
             .ok_or_else(|| SqlError::TableNotFound(target_table.to_string()))?;
-        if !from_hints.is_empty() {
+        let resolved_hints = if !from_hints.is_empty() {
             let from_def = self
                 .table(&table_name)
                 .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
-            let _ = self.resolve_index_hints(from_def, from_hints)?;
-        }
+            let hints = self.resolve_index_hints(from_def, from_hints)?;
+            if target_table == table_name {
+                hints
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let scope = Scope::single_table(&target_table.table, table_def);
 
@@ -1617,6 +1625,7 @@ impl<'a> Resolver<'a> {
             filter: resolved_filter,
             order_by: resolved_order_by,
             limit: resolved_limit,
+            index_hints: resolved_hints,
         })
     }
 

@@ -274,15 +274,31 @@ impl ExplainOutput {
                 Self::format_node(source, indent + 1, out);
             }
 
-            PhysicalPlan::Update { table, filter, .. } => {
+            PhysicalPlan::Update {
+                table,
+                filter,
+                index_scan,
+                ..
+            } => {
                 writeln!(out, "{}Update: {}", prefix, table).unwrap();
+                if let Some(scan) = index_scan {
+                    writeln!(out, "{}  index: {}", prefix, scan.schema.index_name).unwrap();
+                }
                 if let Some(f) = filter {
                     writeln!(out, "{}  filter: {:?}", prefix, f).unwrap();
                 }
             }
 
-            PhysicalPlan::Delete { table, filter, .. } => {
+            PhysicalPlan::Delete {
+                table,
+                filter,
+                index_scan,
+                ..
+            } => {
                 writeln!(out, "{}Delete: {}", prefix, table).unwrap();
+                if let Some(scan) = index_scan {
+                    writeln!(out, "{}  index: {}", prefix, scan.schema.index_name).unwrap();
+                }
                 if let Some(f) = filter {
                     writeln!(out, "{}  filter: {:?}", prefix, f).unwrap();
                 }

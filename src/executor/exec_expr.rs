@@ -1824,6 +1824,7 @@ fn compile_plan_exprs(
             filter,
             key_value,
             multi_keys,
+            index_scan,
             order_by,
             ..
         } => {
@@ -1841,6 +1842,10 @@ fn compile_plan_exprs(
                     push_compiled(expr, out, has_subqueries, has_param_in);
                 }
             }
+            if let Some(scan) = index_scan {
+                scan.range_source
+                    .push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
+            }
             for (o, _) in order_by {
                 push_compiled(o, out, has_subqueries, has_param_in);
             }
@@ -1849,6 +1854,7 @@ fn compile_plan_exprs(
             filter,
             key_value,
             multi_keys,
+            index_scan,
             order_by,
             ..
         } => {
@@ -1862,6 +1868,10 @@ fn compile_plan_exprs(
                 for expr in tuple {
                     push_compiled(expr, out, has_subqueries, has_param_in);
                 }
+            }
+            if let Some(scan) = index_scan {
+                scan.range_source
+                    .push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
             }
             for (o, _) in order_by {
                 push_compiled(o, out, has_subqueries, has_param_in);

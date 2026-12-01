@@ -608,6 +608,7 @@ pub enum ResolvedStatement {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -616,6 +617,7 @@ pub enum ResolvedStatement {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
     /// SELECT with resolved references
     Select(ResolvedSelect),
@@ -812,6 +814,7 @@ pub enum LogicalPlan {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     /// DELETE rows from a table
@@ -820,6 +823,7 @@ pub enum LogicalPlan {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     // ============ DDL Operations (passthrough) ============

@@ -17,6 +17,36 @@ use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
 use crate::planner::logical::{Literal, LogicalPlan};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
 
+/// Index scan access path for `UPDATE` and `DELETE` (primary range/multi-range
+/// or any secondary index point/multi-get/range/multi-range).
+#[derive(Debug, Clone)]
+pub struct DmlIndexScan {
+    pub schema: KeySchema,
+    pub range_source: RangeSource,
+}
+
+struct DmlAccessPlan {
+    key_value: Option<ResolvedExpr>,
+    key_type: Option<DataType>,
+    multi_keys: Vec<Vec<ResolvedExpr>>,
+    multi_key_types: Vec<DataType>,
+    index_scan: Option<DmlIndexScan>,
+    filter: Option<ResolvedExpr>,
+}
+
+impl DmlAccessPlan {
+    fn full_scan(filter: Option<ResolvedExpr>) -> Self {
+        Self {
+            key_value: None,
+            key_type: None,
+            multi_keys: Vec::new(),
+            multi_key_types: Vec::new(),
+            index_scan: None,
+            filter,
+        }
+    }
+}
+
 /// Physical plan node
 #[derive(Debug, Clone)]
 pub enum PhysicalPlan {
@@ -245,6 +275,8 @@ pub enum PhysicalPlan {
         multi_keys: Vec<Vec<ResolvedExpr>>,
         /// PK column types where `multi_keys` is non-empty
         multi_key_types: Vec<DataType>,
+        /// Index range/multi-range scan path (PRIMARY ranges or any secondary index)
+        index_scan: Option<DmlIndexScan>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         /// Primary key column indices (positions in the full table row)
@@ -263,6 +295,8 @@ pub enum PhysicalPlan {
         multi_keys: Vec<Vec<ResolvedExpr>>,
         /// PK column types where `multi_keys` is non-empty
         multi_key_types: Vec<DataType>,
+        /// Index range/multi-range scan path (PRIMARY ranges or any secondary index)
+        index_scan: Option<DmlIndexScan>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
     },
@@ -1388,96 +1422,109 @@ impl PhysicalPlanner {
         }
     }
 
-    /// Extract PK point or multi-get access path for `UPDATE` / `DELETE` (when
-    /// no `ORDER BY` or `LIMIT` is present), returning `(key_value, key_type,
-    /// multi_keys, multi_key_types, residual_filter)`.
-    #[allow(clippy::type_complexity)]
+    /// Select the best access path for `UPDATE` / `DELETE` across `PRIMARY` and
+    /// all public visible secondary indexes (honouring index hints).
+    ///
+    /// When `allow_point_fast_path` is true (no `ORDER BY` or `LIMIT`), single-
+    /// and multi-point `PRIMARY` lookups use the direct O(1)/batched `key_value`
+    /// and `multi_keys` fast paths; every other narrowed access path (PK ranges,
+    /// PK with `ORDER BY`/`LIMIT`, and all secondary index lookups/ranges) uses
+    /// `DmlIndexScan`.
     fn extract_dml_access(
         table: &TableName,
         filter: Option<ResolvedExpr>,
+        index_hints: &[crate::planner::logical::ResolvedIndexHint],
+        allow_point_fast_path: bool,
         catalog: SchemaView<'_>,
-    ) -> (
-        Option<ResolvedExpr>,
-        Option<DataType>,
-        Vec<Vec<ResolvedExpr>>,
-        Vec<DataType>,
-        Option<ResolvedExpr>,
-    ) {
+    ) -> DmlAccessPlan {
         let Some(f) = filter else {
-            return (None, None, Vec::new(), Vec::new(), None);
+            return DmlAccessPlan::full_scan(None);
         };
-        if let Some(pk_schema) = Self::pk_key_schema(table, catalog) {
-            let ext = extract_access_path(&f, &pk_schema);
-            if ext.narrowed {
-                match ext.source {
-                    RangeSource::Static(range_set) => {
-                        if range_set.is_empty() {
-                            return (
-                                None,
-                                None,
-                                Vec::new(),
-                                Vec::new(),
-                                Some(ResolvedExpr::Literal(Literal::Boolean(false))),
-                            );
-                        }
-                        if let Some(points) = range_set.all_full_points(&pk_schema) {
-                            if !points.iter().flatten().any(Datum::is_null) {
-                                if points.len() == 1 && pk_schema.len() == 1 {
-                                    if let Some(kv) = datum_to_key_expr(&points[0][0]) {
-                                        return (
-                                            Some(kv),
-                                            Some(pk_schema.parts[0].data_type.clone()),
-                                            Vec::new(),
-                                            Vec::new(),
-                                            Self::combine_and(ext.residual),
-                                        );
-                                    }
-                                } else {
-                                    let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
-                                        .iter()
-                                        .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
-                                        .collect();
-                                    if let Some(keys) = maybe_keys {
-                                        let key_types = pk_schema
-                                            .parts
-                                            .iter()
-                                            .map(|p| p.data_type.clone())
-                                            .collect();
-                                        return (
-                                            None,
-                                            None,
-                                            keys,
-                                            key_types,
-                                            Self::combine_and(ext.residual),
-                                        );
-                                    }
+        let Some((schema, ext, _covering)) =
+            Self::select_best_access(table, &f, None, index_hints, catalog)
+        else {
+            return DmlAccessPlan::full_scan(Some(f));
+        };
+
+        let residual = Self::combine_and(ext.residual);
+        if ext.source.as_static().is_some_and(|rs| rs.is_empty()) {
+            return DmlAccessPlan::full_scan(Some(ResolvedExpr::Literal(Literal::Boolean(false))));
+        }
+
+        if schema.is_primary() && allow_point_fast_path {
+            match &ext.source {
+                RangeSource::Static(range_set) => {
+                    if let Some(points) = range_set.all_full_points(&schema) {
+                        if !points.iter().flatten().any(Datum::is_null) {
+                            if points.len() == 1 && schema.len() == 1 {
+                                if let Some(kv) = datum_to_key_expr(&points[0][0]) {
+                                    return DmlAccessPlan {
+                                        key_value: Some(kv),
+                                        key_type: Some(schema.parts[0].data_type.clone()),
+                                        multi_keys: Vec::new(),
+                                        multi_key_types: Vec::new(),
+                                        index_scan: None,
+                                        filter: residual,
+                                    };
+                                }
+                            } else {
+                                let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                                    .iter()
+                                    .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
+                                    .collect();
+                                if let Some(keys) = maybe_keys {
+                                    let key_types =
+                                        schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                                    return DmlAccessPlan {
+                                        key_value: None,
+                                        key_type: None,
+                                        multi_keys: keys,
+                                        multi_key_types: key_types,
+                                        index_scan: None,
+                                        filter: residual,
+                                    };
                                 }
                             }
                         }
                     }
-                    RangeSource::Dynamic(dyn_expr) => {
-                        if let Some(kv) = dyn_expr.as_single_point(&pk_schema) {
-                            return (
-                                Some(kv),
-                                Some(pk_schema.parts[0].data_type.clone()),
-                                Vec::new(),
-                                Vec::new(),
-                                Self::combine_and(ext.residual),
-                            );
-                        }
-                        if let Some(keys) = dyn_expr.as_multi_points(&pk_schema) {
-                            let key_types = pk_schema
-                                .parts
-                                .iter()
-                                .map(|p| p.data_type.clone())
-                                .collect();
-                            return (None, None, keys, key_types, Self::combine_and(ext.residual));
-                        }
+                }
+                RangeSource::Dynamic(dyn_expr) => {
+                    if let Some(kv) = dyn_expr.as_single_point(&schema) {
+                        return DmlAccessPlan {
+                            key_value: Some(kv),
+                            key_type: Some(schema.parts[0].data_type.clone()),
+                            multi_keys: Vec::new(),
+                            multi_key_types: Vec::new(),
+                            index_scan: None,
+                            filter: residual,
+                        };
+                    }
+                    if let Some(keys) = dyn_expr.as_multi_points(&schema) {
+                        let key_types = schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                        return DmlAccessPlan {
+                            key_value: None,
+                            key_type: None,
+                            multi_keys: keys,
+                            multi_key_types: key_types,
+                            index_scan: None,
+                            filter: residual,
+                        };
                     }
                 }
             }
         }
-        (None, None, Vec::new(), Vec::new(), Some(f))
+
+        DmlAccessPlan {
+            key_value: None,
+            key_type: None,
+            multi_keys: Vec::new(),
+            multi_key_types: Vec::new(),
+            index_scan: Some(DmlIndexScan {
+                schema,
+                range_source: ext.source,
+            }),
+            filter: residual,
+        }
     }
 
     /// Plan a single logical node, propagating the set of output column
@@ -1760,15 +1807,18 @@ impl PhysicalPlanner {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => {
-                // Suppress PointGet/MultiGet when ORDER BY or LIMIT is present:
-                // ORDER BY requires full-scan sorting; LIMIT 0 must update 0 rows.
-                let (key_value, key_type, multi_keys, multi_key_types, effective_filter) =
-                    if order_by.is_empty() && limit.is_none() {
-                        Self::extract_dml_access(&table, filter, catalog)
-                    } else {
-                        (None, None, Vec::new(), Vec::new(), filter)
-                    };
+                // Suppress direct PK PointGet/MultiGet when ORDER BY or LIMIT is
+                // present (ORDER BY needs sorting; LIMIT 0 must update 0 rows),
+                // while still allowing index scans to narrow candidate rows.
+                let access = Self::extract_dml_access(
+                    &table,
+                    filter,
+                    &index_hints,
+                    order_by.is_empty() && limit.is_none(),
+                    catalog,
+                );
                 // Look up PK column indices so the executor can detect PK changes
                 let pk_column_indices = if let Some(table_def) = catalog.get_table(&table) {
                     if let Some(pk_cols) = table_def.primary_key() {
@@ -1790,11 +1840,12 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::Update {
                     table,
                     assignments,
-                    filter: effective_filter,
-                    key_value,
-                    key_type,
-                    multi_keys,
-                    multi_key_types,
+                    filter: access.filter,
+                    key_value: access.key_value,
+                    key_type: access.key_type,
+                    multi_keys: access.multi_keys,
+                    multi_key_types: access.multi_key_types,
+                    index_scan: access.index_scan,
                     order_by,
                     limit,
                     pk_column_indices,
@@ -1806,20 +1857,23 @@ impl PhysicalPlanner {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => {
-                let (key_value, key_type, multi_keys, multi_key_types, effective_filter) =
-                    if order_by.is_empty() && limit.is_none() {
-                        Self::extract_dml_access(&table, filter, catalog)
-                    } else {
-                        (None, None, Vec::new(), Vec::new(), filter)
-                    };
+                let access = Self::extract_dml_access(
+                    &table,
+                    filter,
+                    &index_hints,
+                    order_by.is_empty() && limit.is_none(),
+                    catalog,
+                );
                 Ok(PhysicalPlan::Delete {
                     table,
-                    filter: effective_filter,
-                    key_value,
-                    key_type,
-                    multi_keys,
-                    multi_key_types,
+                    filter: access.filter,
+                    key_value: access.key_value,
+                    key_type: access.key_type,
+                    multi_keys: access.multi_keys,
+                    multi_key_types: access.multi_key_types,
+                    index_scan: access.index_scan,
                     order_by,
                     limit,
                 })

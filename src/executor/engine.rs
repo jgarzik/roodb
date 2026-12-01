@@ -1242,6 +1242,7 @@ impl ExecutorEngine {
                 key_type,
                 multi_keys,
                 multi_key_types,
+                index_scan,
                 order_by,
                 limit,
                 pk_column_indices,
@@ -1260,6 +1261,15 @@ impl ExecutorEngine {
                     }
                     compiled_multi.push(ct);
                 }
+                let compiled_index_scan =
+                    index_scan
+                        .as_ref()
+                        .map(|scan| super::index_scan::CompiledDmlIndexScan {
+                            schema: scan.schema.clone(),
+                            range_source: scan
+                                .range_source
+                                .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                        });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
@@ -1274,6 +1284,7 @@ impl ExecutorEngine {
                         key_type: key_type.clone(),
                         multi_keys: compiled_multi,
                         multi_key_types: multi_key_types.clone(),
+                        index_scan: compiled_index_scan,
                         order_by: compiled_order,
                         limit: *limit,
                         pk_column_indices: pk_column_indices.clone(),
@@ -1293,6 +1304,7 @@ impl ExecutorEngine {
                 key_type,
                 multi_keys,
                 multi_key_types,
+                index_scan,
                 order_by,
                 limit,
             } => {
@@ -1306,6 +1318,15 @@ impl ExecutorEngine {
                     }
                     compiled_multi.push(ct);
                 }
+                let compiled_index_scan =
+                    index_scan
+                        .as_ref()
+                        .map(|scan| super::index_scan::CompiledDmlIndexScan {
+                            schema: scan.schema.clone(),
+                            range_source: scan
+                                .range_source
+                                .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                        });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
@@ -1319,6 +1340,7 @@ impl ExecutorEngine {
                         key_type: key_type.clone(),
                         multi_keys: compiled_multi,
                         multi_key_types: multi_key_types.clone(),
+                        index_scan: compiled_index_scan,
                         order_by: compiled_order,
                         limit: *limit,
                         params: Arc::clone(params),

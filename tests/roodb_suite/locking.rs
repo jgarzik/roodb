@@ -1359,3 +1359,81 @@ async fn secondary_index_vs_clustered_row_deadlock() {
     assert_eq!(rows, vec![(1, 10, "a".to_string())]);
     assert_eq!(waiting(&mut watcher).await, 0);
 }
+
+/// F2: UPDATE and DELETE executed via a secondary index lock only the scanned
+/// secondary-index gap and entries, blocking inserts into the gap while
+/// letting inserts outside the gap proceed without waiting.
+#[tokio::test]
+async fn dml_via_secondary_index_locks_only_index_gap_and_entries() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop(
+        "CREATE TABLE dml_gap (
+            id INT PRIMARY KEY,
+            k INT,
+            note VARCHAR(32),
+            KEY idx_k (k)
+        )",
+    )
+    .await
+    .unwrap();
+    a.query_drop("INSERT INTO dml_gap VALUES (1, 10, 'a'), (2, 30, 'b'), (3, 50, 'c')")
+        .await
+        .unwrap();
+
+    // A executes UPDATE via idx_k on an empty range (15..25) -> locks gap (10, 30) only
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("UPDATE dml_gap SET note = 'u' WHERE k BETWEEN 15 AND 25")
+        .await
+        .unwrap();
+
+    // B inserts outside (10, 30) -> succeeds immediately
+    b.query_drop("INSERT INTO dml_gap VALUES (10, 40, 'outside')")
+        .await
+        .unwrap();
+
+    // B inserts inside (10, 30) -> blocks until A commits
+    let b_ins = tokio::spawn(async move {
+        let res = b
+            .query_drop("INSERT INTO dml_gap VALUES (11, 20, 'inside')")
+            .await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, res) = b_ins.await.unwrap();
+    res.expect("B's insert should succeed after A commits UPDATE");
+
+    // Now DELETE via idx_k for k = 20 -> locks (10, 30) gap and entry (20, 11)
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("DELETE FROM dml_gap WHERE k = 20")
+        .await
+        .unwrap();
+
+    // B inserts k = 5 (outside locked gap) -> succeeds immediately
+    b.query_drop("INSERT INTO dml_gap VALUES (12, 5, 'low')")
+        .await
+        .unwrap();
+
+    // B inserts k = 20 -> blocks on A's secondary index gap lock until A commits
+    let b_ins2 = tokio::spawn(async move {
+        let res = b
+            .query_drop("INSERT INTO dml_gap VALUES (13, 20, 'again')")
+            .await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, res) = b_ins2.await.unwrap();
+    res.expect("B's insert should succeed after A commits DELETE");
+
+    let rows: Vec<(i32, i32)> = b
+        .query("SELECT id, k FROM dml_gap WHERE k = 20 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(13, 20)]);
+    assert_eq!(waiting(&mut watcher).await, 0);
+}
