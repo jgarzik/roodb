@@ -303,6 +303,12 @@ enum LockWait {
 enum TempDrop {
     /// Run this plan against the shared catalog (the statement, or what remains of it).
     Plan(Box<PhysicalPlan>),
+    /// Run this plan against the shared catalog, and drop `temps` from the
+    /// session's temporary storage ONLY after the shared DDL succeeds.
+    PlanWithDeferredTemps {
+        plan: Box<PhysicalPlan>,
+        temps: Vec<TableName>,
+    },
     /// Nothing remains: the statement has been carried out on the session's temporary tables.
     Done,
     /// A session-local temporary DDL error (e.g. duplicate key name).
@@ -1573,6 +1579,7 @@ impl QueryEngine {
         stale: &mut bool,
     ) -> ProtocolResult<()> {
         let owned_replacement;
+        let mut deferred_temp_drops: Vec<TableName> = Vec::new();
         let compiled = if matches!(
             compiled.physical,
             PhysicalPlan::DropTable { .. }
@@ -1584,6 +1591,11 @@ impl QueryEngine {
         ) {
             match self.drop_temp_tables(compiled.physical.clone()).await {
                 TempDrop::Plan(plan) => {
+                    owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
+                    &owned_replacement
+                }
+                TempDrop::PlanWithDeferredTemps { plan, temps } => {
+                    deferred_temp_drops = temps;
                     owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
                     &owned_replacement
                 }
@@ -1787,6 +1799,9 @@ impl QueryEngine {
                 }
             }
             executor.close().await?;
+            for temp_name in deferred_temp_drops {
+                self.drop_own_temp_table(&temp_name);
+            }
 
             // Fire triggers for INSERT operations
             if let Some(ref trigger_info) = insert_trigger_info {
@@ -2094,39 +2109,85 @@ impl QueryEngine {
     /// metadata lock table, nor the Raft log.
     async fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
         match plan {
-            PhysicalPlan::DropTable { name, if_exists } => {
-                if self.drop_own_temp_table(&name) {
+            PhysicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            } => {
+                if temporary {
+                    if self.drop_own_temp_table(&name) || if_exists {
+                        TempDrop::Done
+                    } else {
+                        TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
+                            name.to_string(),
+                        ))
+                    }
+                } else if self.drop_own_temp_table(&name) {
                     TempDrop::Done
                 } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable { name, if_exists }))
+                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable {
+                        name,
+                        if_exists,
+                        temporary: false,
+                    }))
                 }
             }
-            PhysicalPlan::DropMultipleTables { names, if_exists } => {
-                // Validate non-temp targets exist before dropping any own temp
-                // tables so `DROP TABLE tmp, missing` is atomic.
+            PhysicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            } => {
+                if temporary {
+                    if !if_exists {
+                        for name in &names {
+                            if !self.temp.is_temp_table(name) {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::TableNotFound(name.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    for name in names {
+                        self.drop_own_temp_table(&name);
+                    }
+                    return TempDrop::Done;
+                }
+                // Partition into session temporary vs shared permanent tables
+                // WITHOUT dropping temp tables yet: if permanent targets fail
+                // read_only(), system-table, existence, MDL, or Raft checks,
+                // session temporary tables remain untouched.
+                let mut temp_targets = Vec::new();
+                let mut ordinary = Vec::new();
+                for name in names {
+                    if self.temp.is_temp_table(&name) {
+                        temp_targets.push(name);
+                    } else {
+                        ordinary.push(name);
+                    }
+                }
+                if ordinary.is_empty() {
+                    for name in temp_targets {
+                        self.drop_own_temp_table(&name);
+                    }
+                    return TempDrop::Done;
+                }
                 if !if_exists {
                     let catalog = self.catalog.read();
-                    for name in &names {
-                        if !self.temp.is_temp_table(name) && catalog.get_table(name).is_none() {
+                    for name in &ordinary {
+                        if catalog.get_table(name).is_none() {
                             return TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
                                 name.to_string(),
                             ));
                         }
                     }
                 }
-                let mut ordinary = Vec::new();
-                for name in names {
-                    if !self.drop_own_temp_table(&name) {
-                        ordinary.push(name);
-                    }
-                }
-                if ordinary.is_empty() {
-                    TempDrop::Done
-                } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropMultipleTables {
+                TempDrop::PlanWithDeferredTemps {
+                    plan: Box::new(PhysicalPlan::DropMultipleTables {
                         names: ordinary,
                         if_exists,
-                    }))
+                        temporary: false,
+                    }),
+                    temps: temp_targets,
                 }
             }
             PhysicalPlan::AlterTable {
@@ -6623,8 +6684,13 @@ impl QueryEngine {
             (plan, plan_use)
         };
 
+        let mut sp_deferred_temps = Vec::new();
         let plan = match self.drop_temp_tables(plan).await {
             TempDrop::Plan(plan) => *plan,
+            TempDrop::PlanWithDeferredTemps { plan, temps } => {
+                sp_deferred_temps = temps;
+                *plan
+            }
             TempDrop::Done => return Ok(0),
             TempDrop::Error(err) => return Err(err.to_string()),
         };
@@ -6707,6 +6773,9 @@ impl QueryEngine {
             }
         }
         executor.close().await.map_err(|e| e.to_string())?;
+        for temp_name in sp_deferred_temps {
+            self.drop_own_temp_table(&temp_name);
+        }
 
         // Handle changes
         let ignore_dups = executor.is_ignore_duplicates();

@@ -470,3 +470,71 @@ async fn test_temporary_tables_isolated_per_session_and_shadow_permanent() {
     s1.query_drop("DROP TABLE tt_shadow").await.unwrap();
     server.shutdown().await;
 }
+
+/// `DROP TEMPORARY TABLE` must never drop permanent tables, and a mixed
+/// `DROP TABLE tmp, perm` must leave `tmp` intact if dropping `perm` fails
+/// (e.g. protected system table).
+#[tokio::test]
+async fn test_drop_temporary_table_isolation_and_mixed_drop_atomicity() {
+    let server = TestServer::start("temp_drop_iso").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE perm_keep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO perm_keep VALUES (1)")
+        .await
+        .unwrap();
+
+    // 1. DROP TEMPORARY TABLE IF EXISTS on a permanent table is a no-op; permanent table survives
+    conn.query_drop("DROP TEMPORARY TABLE IF EXISTS perm_keep")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+
+    // 2. DROP TEMPORARY TABLE (without IF EXISTS) on a permanent table fails 1051 and keeps it
+    let err = conn
+        .query_drop("DROP TEMPORARY TABLE perm_keep")
+        .await
+        .expect_err("DROP TEMPORARY TABLE on permanent table must fail");
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1051, "{se:?}"),
+        other => panic!("expected server error 1051, got {other:?}"),
+    }
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+
+    // 3. Multi-table DROP TEMPORARY TABLE IF EXISTS perm_keep, tmp_drop drops only tmp_drop
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_drop (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE IF EXISTS perm_keep, tmp_drop")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+    assert!(conn.query_drop("SELECT * FROM tmp_drop").await.is_err());
+
+    // 4. Mixed DROP TABLE tmp_keep, mysql.tables fails (system table) and must NOT drop tmp_keep
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_keep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_keep VALUES (42)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("DROP TABLE tmp_keep, mysql.tables")
+        .await
+        .expect_err("dropping system table must fail");
+    assert!(matches!(err, mysql_async::Error::Server(_)));
+    let kept: Vec<(i32,)> = conn.query("SELECT id FROM tmp_keep").await.unwrap();
+    assert_eq!(kept, vec![(42,)]);
+
+    conn.query_drop("DROP TEMPORARY TABLE tmp_keep")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE perm_keep").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

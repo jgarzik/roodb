@@ -582,6 +582,7 @@ async fn test_create_and_drop_table() {
     let drop_plan = PhysicalPlan::DropTable {
         name: "test".into(),
         if_exists: false,
+        temporary: false,
     };
 
     let mut exec = engine.build(drop_plan).unwrap();

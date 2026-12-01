@@ -333,13 +333,18 @@ pub enum PhysicalPlan {
     /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
     RenameTable { pairs: Vec<(TableName, TableName)> },
 
-    /// DROP TABLE
-    DropTable { name: TableName, if_exists: bool },
+    /// DROP [TEMPORARY] TABLE
+    DropTable {
+        name: TableName,
+        if_exists: bool,
+        temporary: bool,
+    },
 
-    /// DROP TABLE t1, t2, t3 (multiple tables)
+    /// DROP [TEMPORARY] TABLE t1, t2, t3 (multiple tables)
     DropMultipleTables {
         names: Vec<TableName>,
         if_exists: bool,
+        temporary: bool,
     },
 
     /// TRUNCATE TABLE
@@ -1951,13 +1956,25 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::DropView { name, if_exists })
             }
 
-            LogicalPlan::DropTable { name, if_exists } => {
-                Ok(PhysicalPlan::DropTable { name, if_exists })
-            }
+            LogicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            } => Ok(PhysicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            }),
 
-            LogicalPlan::DropMultipleTables { names, if_exists } => {
-                Ok(PhysicalPlan::DropMultipleTables { names, if_exists })
-            }
+            LogicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            } => Ok(PhysicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            }),
 
             LogicalPlan::TruncateTable { table } => Ok(PhysicalPlan::TruncateTable { table }),
 

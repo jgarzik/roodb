@@ -255,8 +255,9 @@ impl<'a> Resolver<'a> {
                 object_type,
                 names,
                 if_exists,
+                temporary,
                 ..
-            } => self.resolve_drop(&object_type, &names, if_exists),
+            } => self.resolve_drop(&object_type, &names, if_exists, temporary),
             sp::Statement::CreateIndex(create_index) => self.resolve_create_index(&create_index),
             sp::Statement::Insert(insert) => self.resolve_insert(&insert),
             sp::Statement::Update(update) => self.resolve_update(
@@ -779,6 +780,7 @@ impl<'a> Resolver<'a> {
         object_type: &sp::ObjectType,
         names: &[sp::ObjectName],
         if_exists: bool,
+        temporary: bool,
     ) -> SqlResult<ResolvedStatement> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock};
         use crate::sql::parser::{DROP_INDEX_ALG_PREFIX, DROP_INDEX_LOCK_PREFIX};
@@ -795,7 +797,7 @@ impl<'a> Resolver<'a> {
             }),
             sp::ObjectType::Table => {
                 if names.len() > 1 {
-                    // Multi-table DROP: DROP TABLE t1, t2, t3
+                    // Multi-table DROP: DROP [TEMPORARY] TABLE t1, t2, t3
                     let table_names: Vec<TableName> = names
                         .iter()
                         .map(|n| self.canonical(n))
@@ -803,11 +805,13 @@ impl<'a> Resolver<'a> {
                     Ok(ResolvedStatement::DropMultipleTables {
                         names: table_names,
                         if_exists,
+                        temporary,
                     })
                 } else {
                     Ok(ResolvedStatement::DropTable {
                         name: self.canonical(&names[0])?,
                         if_exists,
+                        temporary,
                     })
                 }
             }

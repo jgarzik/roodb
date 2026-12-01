@@ -1446,7 +1446,9 @@ impl ExecutorEngine {
                 ))
             }
 
-            PhysicalPlan::DropTable { name, if_exists } => {
+            PhysicalPlan::DropTable {
+                name, if_exists, ..
+            } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropTable::with_raft(
                         name.clone(),
@@ -1464,7 +1466,9 @@ impl ExecutorEngine {
                 }
             }
 
-            PhysicalPlan::DropMultipleTables { names, if_exists } => {
+            PhysicalPlan::DropMultipleTables {
+                names, if_exists, ..
+            } => {
                 // Validate all targets before dropping any table (atomic check
                 // matching MySQL 8.0: missing or protected tables abort the
                 // whole statement before any drop runs).

@@ -149,9 +149,15 @@ impl LogicalPlanBuilder {
                 lock,
             }),
             ResolvedStatement::RenameTable { pairs } => Ok(LogicalPlan::RenameTable { pairs }),
-            ResolvedStatement::DropTable { name, if_exists } => {
-                Ok(LogicalPlan::DropTable { name, if_exists })
-            }
+            ResolvedStatement::DropTable {
+                name,
+                if_exists,
+                temporary,
+            } => Ok(LogicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            }),
             ResolvedStatement::TruncateTable { table } => Ok(LogicalPlan::TruncateTable { table }),
             ResolvedStatement::CreateView {
                 name,
@@ -166,10 +172,15 @@ impl LogicalPlanBuilder {
                 Ok(LogicalPlan::DropView { name, if_exists })
             }
             // Multi-table DROP: plan as first table, remaining handled by executor
-            ResolvedStatement::DropMultipleTables { names, if_exists } => {
-                // Build first drop; executor will handle all of them
-                Ok(LogicalPlan::DropMultipleTables { names, if_exists })
-            }
+            ResolvedStatement::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            } => Ok(LogicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            }),
             ResolvedStatement::CreateIndex {
                 table,
                 spec,
