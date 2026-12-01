@@ -31,9 +31,9 @@ use super::error::{ExecutorError, ExecutorResult};
 use super::row::Row;
 use super::Executor;
 
-const MAX_INDEXES_PER_TABLE: usize = 64;
+pub(crate) const MAX_INDEXES_PER_TABLE: usize = 64;
 
-fn needs_rebuild(change: impl std::fmt::Display) -> ExecutorError {
+pub(crate) fn needs_rebuild(change: impl std::fmt::Display) -> ExecutorError {
     ExecutorError::mysql(
         1235,
         "42000",
@@ -41,7 +41,7 @@ fn needs_rebuild(change: impl std::fmt::Display) -> ExecutorError {
     )
 }
 
-fn sql_to_exec_error(e: crate::sql::SqlError) -> ExecutorError {
+pub(crate) fn sql_to_exec_error(e: crate::sql::SqlError) -> ExecutorError {
     match e {
         crate::sql::SqlError::Mysql {
             code,
@@ -57,7 +57,7 @@ fn sql_to_exec_error(e: crate::sql::SqlError) -> ExecutorError {
     }
 }
 
-fn catalog_index_error(e: CatalogError) -> ExecutorError {
+pub(crate) fn catalog_index_error(e: CatalogError) -> ExecutorError {
     match e {
         CatalogError::IndexExists(name) => ExecutorError::DuplicateKeyName(name),
         CatalogError::IndexNotFound(name) => ExecutorError::CantDropKey(name),
@@ -588,7 +588,7 @@ pub fn apply_alter_table_ops(
 /// Check whether any live committed row in `old_def` contains `NULL` in any
 /// column whose ID is in `col_ids`. Used when `ALTER TABLE` tightens a column
 /// from `NULL` to `NOT NULL` to enforce MySQL error 1138.
-async fn table_columns_have_null(
+pub(crate) async fn table_columns_have_null(
     old_def: &TableDef,
     col_ids: &[u32],
     storage: &dyn StorageEngine,
@@ -1352,6 +1352,11 @@ impl AlterTable {
                         SYSTEM_TRIGGERS,
                         &trigger_def_to_row(trigger),
                     ));
+                }
+            }
+            for old_idx in &old_def.indexes {
+                if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
+                    changeset.forget_index(old_def.id, old_idx.id);
                 }
             }
             raft_node
@@ -2347,15 +2352,20 @@ impl DropIndex {
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(def.name.to_string()));
             }
-            def.drop_index(&self.name)
+            let dropped = def
+                .drop_index(&self.name)
                 .map_err(|_| ExecutorError::CantDropKey(self.name.clone()))?;
-            def
+            (def, dropped.id)
         };
+        let (def, dropped_id) = def;
 
         if let Some(ref raft_node) = self.raft_node {
             let record = crate::catalog::store::TableRecord { def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::replace_table(&record));
+            if dropped_id != super::encoding::ROWS {
+                changeset.forget_index(record.def.id, dropped_id);
+            }
             raft_node
                 .propose_changes(changeset)
                 .await

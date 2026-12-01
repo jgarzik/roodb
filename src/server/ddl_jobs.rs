@@ -287,13 +287,13 @@ impl DdlJobRunner {
             match (&job.kind, job.state) {
                 (SchemaJobKind::AddIndexes { .. }, SchemaJobState::Running) => {
                     info!(job_id = job.id, table = %job.table, "Resuming online index backfill");
-                    if let Err(e) = self.run_add_indexes_job(job, None).await {
+                    if let Err(e) = self.run_add_indexes_job(job, None, false).await {
                         warn!(error = %e, "Recovered index backfill ended with error");
                     }
                 }
                 (SchemaJobKind::AddIndexes { .. }, SchemaJobState::Canceling) => {
                     info!(job_id = job.id, table = %job.table, "Rolling back canceling index job");
-                    if let Err(e) = self.rollback_add_indexes_job(&job).await {
+                    if let Err(e) = self.rollback_add_indexes_job(&job, false).await {
                         warn!(error = %e, "Failed to roll back canceling index job");
                     }
                 }
@@ -341,10 +341,15 @@ impl DdlJobRunner {
     /// Execute (or resume) an online `LOCK=NONE` index backfill job to
     /// completion, promoting its indexes from `WriteOnly` to `Public` or
     /// rolling them back cleanly on duplicate-key error or cancellation.
+    ///
+    /// When `held_exclusive_mdl` is `true`, the caller already holds an
+    /// exclusive metadata lock on `job.table` (explicit `LOCK=EXCLUSIVE`), so
+    /// commit/rollback skip taking a second exclusive MDL.
     pub async fn run_add_indexes_job(
         &self,
         mut job: SchemaJob,
         interrupt: Option<&Interrupt>,
+        held_exclusive_mdl: bool,
     ) -> Result<(), DdlJobError> {
         let Some(_guard) = self.try_claim(job.id) else {
             return Ok(());
@@ -364,7 +369,9 @@ impl DdlJobRunner {
         let mut consecutive_expect_retries = 0usize;
         loop {
             if interrupt.is_some_and(Interrupt::is_raised) {
-                let _ = self.rollback_add_indexes_job(&job).await;
+                let _ = self
+                    .rollback_add_indexes_job(&job, held_exclusive_mdl)
+                    .await;
                 return Err(DdlJobError::Interrupted);
             }
             if !self.raft_node.is_leader().await {
@@ -498,11 +505,15 @@ impl DdlJobRunner {
                     return Err(DdlJobError::NotPrimary);
                 }
                 Err(msg) if msg.contains("Duplicate entry") => {
-                    let _ = self.rollback_add_indexes_job(&job).await;
+                    let _ = self
+                        .rollback_add_indexes_job(&job, held_exclusive_mdl)
+                        .await;
                     return Err(DdlJobError::DuplicateKey(msg));
                 }
                 Err(msg) => {
-                    let _ = self.rollback_add_indexes_job(&job).await;
+                    let _ = self
+                        .rollback_add_indexes_job(&job, held_exclusive_mdl)
+                        .await;
                     return Err(DdlJobError::Internal(msg));
                 }
             }
@@ -511,7 +522,7 @@ impl DdlJobRunner {
         // Phase 3: Commit — acquire brief exclusive MDL, verify UNIQUE indexes
         // have zero duplicates (catching any created by concurrent WriteOnly
         // writers), and flip WriteOnly -> Public atomically.
-        self.commit_add_indexes_job(&job, table_id, &index_ids, interrupt)
+        self.commit_add_indexes_job(&job, table_id, &index_ids, interrupt, held_exclusive_mdl)
             .await
     }
 
@@ -521,17 +532,23 @@ impl DdlJobRunner {
         table_id: TableId,
         index_ids: &[IndexId],
         interrupt: Option<&Interrupt>,
+        held_exclusive_mdl: bool,
     ) -> Result<(), DdlJobError> {
-        let mdl = self.txn_manager.metadata_locks().session();
-        let owner = job_mdl_owner(job.id);
-        let wait = self.txn_manager.metadata_locks().default_wait();
-        mdl.lock_all(
-            owner,
-            &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
-            wait,
-        )
-        .await
-        .map_err(|_| DdlJobError::LockTimeout)?;
+        let mdl = if !held_exclusive_mdl {
+            let m = self.txn_manager.metadata_locks().session();
+            let owner = job_mdl_owner(job.id);
+            let wait = self.txn_manager.metadata_locks().default_wait();
+            m.lock_all(
+                owner,
+                &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
+                wait,
+            )
+            .await
+            .map_err(|_| DdlJobError::LockTimeout)?;
+            Some((m, owner))
+        } else {
+            None
+        };
 
         let result = async {
             if interrupt.is_some_and(Interrupt::is_raised) {
@@ -592,11 +609,13 @@ impl DdlJobRunner {
         }
         .await;
 
-        mdl.release(owner);
+        if let Some((m, owner)) = mdl {
+            m.release(owner);
+        }
 
         if let Err(ref e) = result {
             if !matches!(e, DdlJobError::NotPrimary | DdlJobError::TableChanged(_)) {
-                let _ = self.rollback_add_indexes_job(job).await;
+                let _ = self.rollback_add_indexes_job(job, held_exclusive_mdl).await;
             }
         }
         result
@@ -605,7 +624,11 @@ impl DdlJobRunner {
     /// Roll back an `AddIndexes` job: remove any `WriteOnly { job }` indexes
     /// from the table definition, emit `Forget::Index` for each so storage
     /// drops every backfilled/double-written entry, and remove the job row.
-    pub async fn rollback_add_indexes_job(&self, job: &SchemaJob) -> Result<(), DdlJobError> {
+    pub async fn rollback_add_indexes_job(
+        &self,
+        job: &SchemaJob,
+        held_exclusive_mdl: bool,
+    ) -> Result<(), DdlJobError> {
         let SchemaJobKind::AddIndexes {
             table_id,
             ref index_ids,
@@ -613,16 +636,21 @@ impl DdlJobRunner {
         else {
             return Ok(());
         };
-        let mdl = self.txn_manager.metadata_locks().session();
-        let owner = job_mdl_owner(job.id);
-        let wait = self.txn_manager.metadata_locks().default_wait();
-        mdl.lock_all(
-            owner,
-            &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
-            wait,
-        )
-        .await
-        .map_err(|_| DdlJobError::LockTimeout)?;
+        let mdl = if !held_exclusive_mdl {
+            let m = self.txn_manager.metadata_locks().session();
+            let owner = job_mdl_owner(job.id);
+            let wait = self.txn_manager.metadata_locks().default_wait();
+            m.lock_all(
+                owner,
+                &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
+                wait,
+            )
+            .await
+            .map_err(|_| DdlJobError::LockTimeout)?;
+            Some((m, owner))
+        } else {
+            None
+        };
 
         let res = async {
             let mut cs = ChangeSet::new(self.alloc_txn_id().await?);
@@ -649,7 +677,9 @@ impl DdlJobRunner {
         }
         .await;
 
-        mdl.release(owner);
+        if let Some((m, owner)) = mdl {
+            m.release(owner);
+        }
         res
     }
 

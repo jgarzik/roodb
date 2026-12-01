@@ -112,6 +112,8 @@ pub struct QueryEngine {
     registration: Registration,
     /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290)
     secure_file_priv: Option<String>,
+    /// Replicated primary-driven online DDL / rebuild job runner
+    ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
 }
 
 /// What a plan was made from: the stored tables and the views it uses,
@@ -357,6 +359,7 @@ impl QueryEngine {
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
+            ddl_jobs: ctx.ddl_jobs.clone(),
         }
     }
 
@@ -1725,6 +1728,33 @@ impl QueryEngine {
             if !self.begin_schema_change(names).await? {
                 return Ok(());
             }
+            // Online LOCK=NONE backfill for CREATE INDEX and ALTER TABLE ADD INDEX/UNIQUE
+            // on permanent tables (releases Exclusive MDL after committing WriteOnly).
+            match plan {
+                PhysicalPlan::CreateIndex {
+                    table,
+                    spec,
+                    algorithm,
+                    lock,
+                } if !self.temp.is_temp_table(table) => {
+                    return self
+                        .execute_online_create_index(table, spec, *algorithm, *lock)
+                        .await;
+                }
+                PhysicalPlan::AlterTable {
+                    table,
+                    ops,
+                    algorithm,
+                    lock,
+                } if !self.temp.is_temp_table(table)
+                    && crate::executor::ddl::alter_ops_add_index(ops) =>
+                {
+                    return self
+                        .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
+                        .await;
+                }
+                _ => {}
+            }
         } else {
             let owner = match &txn_context {
                 Some(context) if context.txn_id != 0 => context.txn_id,
@@ -1876,6 +1906,359 @@ impl QueryEngine {
             );
             Ok(())
         }
+    }
+
+    /// Run an online (`LOCK=NONE`) `CREATE [UNIQUE] INDEX` on a permanent table.
+    ///
+    /// Empty tables add the index directly in `Public` state in one Raft entry;
+    /// populated tables commit `IndexState::WriteOnly { job_id }` + a
+    /// `mysql.schema_jobs` row under brief exclusive MDL, release the MDL so
+    /// concurrent DML double-writes freely during backfill, and promote to
+    /// `Public` (or roll back via `Forget::Index` on 1062 / cancel).
+    async fn execute_online_create_index(
+        &mut self,
+        table: &TableName,
+        spec: &crate::catalog::IndexSpec,
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::is_system_table_id;
+        use crate::catalog::IndexState;
+        use crate::executor::ddl::{
+            catalog_index_error, sql_to_exec_error, table_has_live_rows, validate_algorithm_lock,
+            MAX_INDEXES_PER_TABLE,
+        };
+        use crate::executor::ExecutorError;
+        use crate::planner::logical::AlterLock;
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, SchemaJob, SchemaJobKind, SchemaJobState,
+        };
+
+        validate_algorithm_lock(algorithm, lock, false, true, true)
+            .map_err(ProtocolError::Executor)?;
+
+        let mut def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+            return Err(ProtocolError::Executor(ExecutorError::mysql(
+                1069,
+                "42000",
+                format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+            )));
+        }
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+            .map_err(sql_to_exec_error)
+            .map_err(ProtocolError::Executor)?;
+        let old_ids: std::collections::HashSet<_> = def.indexes.iter().map(|i| i.id).collect();
+        def.apply_index_spec(spec)
+            .map_err(catalog_index_error)
+            .map_err(ProtocolError::Executor)?;
+
+        let populated = table_has_live_rows(def.id, self.mvcc.inner().as_ref())
+            .await
+            .map_err(ProtocolError::Executor)?;
+
+        if !populated {
+            let record = crate::catalog::store::TableRecord { def };
+            let mut cs = ChangeSet::new(0);
+            cs.push(crate::catalog::store::replace_table(&record));
+            self.raft_node
+                .propose_changes(cs)
+                .await
+                .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+            return self.send_ok().await;
+        }
+
+        let job_id = self
+            .ddl_jobs
+            .alloc_job_id()
+            .await
+            .map_err(ddl_job_to_proto)?;
+        let mut new_index_ids = Vec::new();
+        for idx in &mut def.indexes {
+            if !idx.is_primary() && !old_ids.contains(&idx.id) {
+                idx.state = IndexState::WriteOnly { job_id };
+                new_index_ids.push(idx.id);
+            }
+        }
+
+        let job = SchemaJob {
+            id: job_id,
+            table: def.name.clone(),
+            kind: SchemaJobKind::AddIndexes {
+                table_id: def.id,
+                index_ids: new_index_ids,
+            },
+            state: SchemaJobState::Running,
+            cursor: None,
+            error: None,
+        };
+        let job_row = encode_job_row(&job)
+            .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+
+        let record = crate::catalog::store::TableRecord { def };
+        let mut cs = ChangeSet::new(0);
+        cs.push(crate::catalog::store::replace_table(&record));
+        cs.push(RowChange::insert(job_storage_key(job_id), job_row));
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        let held_exclusive = lock == AlterLock::Exclusive;
+        self.finish_online_add_indexes(job, held_exclusive).await
+    }
+
+    /// Run `ALTER TABLE` that adds one or more secondary indexes on a permanent
+    /// table, using online `LOCK=NONE` backfill whenever the table has live rows.
+    async fn execute_online_alter_add_indexes(
+        &mut self,
+        table: &TableName,
+        ops: &[crate::planner::logical::AlterTableOp],
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::{
+            is_system_database, is_system_table, is_system_table_id, trigger_def_to_row,
+            SYSTEM_TRIGGERS,
+        };
+        use crate::catalog::{IndexState, TriggerDef};
+        use crate::executor::ddl::{
+            apply_alter_table_ops, compute_effective_auto_increment, needs_rebuild,
+            table_columns_have_null, table_has_live_rows,
+        };
+        use crate::executor::ExecutorError;
+        use crate::planner::logical::AlterLock;
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, SchemaJob, SchemaJobKind, SchemaJobState,
+        };
+
+        let old_name = table.clone();
+        let mut new_def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        let old_def = new_def.clone();
+        let requested_auto_inc = apply_alter_table_ops(&mut new_def, ops, algorithm, lock)
+            .map_err(ProtocolError::Executor)?;
+
+        let shrinks_composite_secondary_index = old_def.indexes.iter().any(|old_idx| {
+            !old_idx.is_primary()
+                && new_def.indexes.iter().any(|new_idx| {
+                    new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                })
+        });
+        let populated = table_has_live_rows(new_def.id, self.mvcc.inner().as_ref())
+            .await
+            .map_err(ProtocolError::Executor)?;
+        if shrinks_composite_secondary_index && populated {
+            return Err(ProtocolError::Executor(needs_rebuild(
+                "dropping a column from a composite secondary index on a non-empty table",
+            )));
+        }
+
+        let tightened_not_null: Vec<u32> = new_def
+            .columns
+            .iter()
+            .filter_map(|new_col| {
+                if !new_col.nullable
+                    && old_def
+                        .get_column_by_id(new_col.id)
+                        .is_some_and(|old_col| old_col.nullable)
+                {
+                    Some(new_col.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tightened_not_null.is_empty()
+            && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
+                .await
+                .map_err(ProtocolError::Executor)?
+        {
+            return Err(ProtocolError::Executor(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            )));
+        }
+
+        let moved_triggers: Vec<TriggerDef> = {
+            let catalog = self.catalog.read();
+            catalog
+                .validate_table(&new_def)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e.to_string())))?;
+            if new_def.name != old_name {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                        new_def.name.to_string(),
+                    )));
+                }
+                if !catalog.database_exists(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_def.name.database),
+                    )));
+                }
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_def.name),
+                    )));
+                }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    )));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let effective_auto_inc = if let Some(req) = requested_auto_inc {
+            compute_effective_auto_increment(&new_def, req, self.mvcc.inner().as_ref())
+                .await
+                .map_err(ProtocolError::Executor)?
+        } else {
+            None
+        };
+
+        let old_ids: std::collections::HashSet<_> = old_def.indexes.iter().map(|i| i.id).collect();
+        let mut new_index_ids = Vec::new();
+        let job = if populated {
+            let job_id = self
+                .ddl_jobs
+                .alloc_job_id()
+                .await
+                .map_err(ddl_job_to_proto)?;
+            for idx in &mut new_def.indexes {
+                if !idx.is_primary() && !old_ids.contains(&idx.id) {
+                    idx.state = IndexState::WriteOnly { job_id };
+                    new_index_ids.push(idx.id);
+                }
+            }
+            if new_index_ids.is_empty() {
+                None
+            } else {
+                Some(SchemaJob {
+                    id: job_id,
+                    table: new_def.name.clone(),
+                    kind: SchemaJobKind::AddIndexes {
+                        table_id: new_def.id,
+                        index_ids: new_index_ids,
+                    },
+                    state: SchemaJobState::Running,
+                    cursor: None,
+                    error: None,
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut record = crate::catalog::store::TableRecord { def: new_def };
+        let mut cs = ChangeSet::new(0);
+        if old_name == record.def.name {
+            let mut change = crate::catalog::store::replace_table(&record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+        } else {
+            record.def.version = record.def.version.saturating_add(1);
+            cs.push(crate::catalog::store::drop_table(&old_name, record.def.id));
+            let mut change = crate::catalog::store::create_table(&record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+            for trigger in &moved_triggers {
+                cs.push(crate::catalog::store::put_row(
+                    SYSTEM_TRIGGERS,
+                    &trigger_def_to_row(trigger),
+                ));
+            }
+        }
+        for old_idx in &old_def.indexes {
+            if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
+                cs.forget_index(old_def.id, old_idx.id);
+            }
+        }
+        if let Some(ref job) = job {
+            let job_row = encode_job_row(job)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+            cs.push(RowChange::insert(job_storage_key(job.id), job_row));
+        }
+
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        if let Some(job) = job {
+            let held_exclusive = lock == AlterLock::Exclusive;
+            self.finish_online_add_indexes(job, held_exclusive).await
+        } else {
+            self.send_ok().await
+        }
+    }
+
+    async fn finish_online_add_indexes(
+        &mut self,
+        job: crate::server::ddl_jobs::SchemaJob,
+        held_exclusive: bool,
+    ) -> ProtocolResult<()> {
+        if !held_exclusive {
+            // Release Phase 1 exclusive MDL so Phase 2 backfill runs under LOCK=NONE.
+            self.mdl.release(self.lock_owner());
+        }
+        self.ddl_jobs
+            .run_add_indexes_job(job, Some(&self.interrupt), held_exclusive)
+            .await
+            .map_err(ddl_job_to_proto)?;
+        self.send_ok().await
     }
 
     /// Open an executor and send its rows to the client
@@ -7171,6 +7554,19 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
     ProtocolError::Executor(match e {
         crate::txn::MdlError::Deadlock => crate::executor::ExecutorError::LockDeadlock,
         crate::txn::MdlError::Timeout => crate::executor::ExecutorError::LockWaitTimeout,
+    })
+}
+
+fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
+    use crate::executor::ExecutorError;
+    use crate::server::ddl_jobs::DdlJobError;
+    ProtocolError::Executor(match e {
+        DdlJobError::DuplicateKey(msg) => ExecutorError::DuplicateKey(msg),
+        DdlJobError::Interrupted => ExecutorError::QueryInterrupted,
+        DdlJobError::LockTimeout => ExecutorError::LockWaitTimeout,
+        DdlJobError::NotPrimary => ExecutorError::mysql(1290, "HY000", NOT_PRIMARY),
+        DdlJobError::TableChanged(msg) => ExecutorError::mysql(1412, "HY000", msg),
+        DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
     })
 }
 

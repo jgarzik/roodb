@@ -232,17 +232,21 @@ DROP INDEX name [ON table] [ALGORITHM=...] [LOCK=...]
 
 Secondary indexes are scoped per table and stored with the table definition
 (shown by `SHOW INDEX` and `SHOW CREATE TABLE`), and are maintained on every
-row insert, update, and delete (`INSERT`, `INSERT ... SELECT`, `CREATE TABLE ...
-SELECT`, `UPDATE`, `ON DUPLICATE KEY UPDATE`, `DELETE`, and triggers). Prefix
-lengths (`col(10)`), `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and
-`ALGORITHM`/`LOCK` are parsed and validated (`PRIMARY KEY` prefix lengths and
-`DESC`, `FULLTEXT`, and `SPATIAL` indexes are refused with error 1235). Creating
-or adding an index on a non-empty table is refused with error 1235 until online
-backfill lands.
+row insert, update, and delete (`INSERT`, `INSERT ... SELECT`, `REPLACE`,
+`LOAD DATA INFILE`, `CREATE TABLE ... SELECT`, `UPDATE`,
+`ON DUPLICATE KEY UPDATE`, `DELETE`, and triggers). Prefix lengths (`col(10)`),
+`ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and `ALGORITHM`/`LOCK` are
+parsed and validated (`PRIMARY KEY` prefix lengths and `DESC`, `FULLTEXT`, and
+`SPATIAL` indexes are refused with error 1235). Creating or adding indexes on
+populated permanent tables runs online (`LOCK=NONE`): new indexes enter
+`WriteOnly` so concurrent DML double-writes them while a replicated backfill
+job populates existing rows in batches before promoting to `Public` (or rolling
+back and forgetting the index range on duplicate key / cancellation).
 Creating a duplicate index name on the same table fails with error 1061;
 dropping an index that does not exist fails with error 1091 (or 1146 if the
-target table in `ON table` does not exist). A table's indexes stay with it
-through `ALTER TABLE`, including `RENAME TO`.
+target table in `ON table` does not exist) and forgets the index's key range
+atomically. A table's indexes stay with it through `ALTER TABLE`, including
+`RENAME TO`.
 
 ### Views
 

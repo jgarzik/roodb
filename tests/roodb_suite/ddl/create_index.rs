@@ -577,10 +577,11 @@ async fn test_show_index_15_columns_and_show_create_table() {
     server.shutdown().await;
 }
 
-/// Adding a secondary index on a populated table is refused with error 1235
-/// until online backfill lands, and succeeds again once the table is empty.
+/// Adding secondary indexes on a populated permanent table succeeds online
+/// (`LOCK=NONE`), maintains all indexes through DML, and passes `CHECK TABLE`.
+/// Populated temporary-table index builds remain refused until Sub-phase K.
 #[tokio::test]
-async fn test_add_index_on_non_empty_table_refused_1235() {
+async fn test_add_index_on_non_empty_table_online_and_dml() {
     let server = TestServer::start("add_idx_non_empty").await;
     let mut conn = server.connect().await;
 
@@ -591,17 +592,15 @@ async fn test_add_index_on_non_empty_table_refused_1235() {
         .await
         .unwrap();
 
-    for sql in [
-        "CREATE INDEX idx_a ON pop_t (a)",
-        "CREATE UNIQUE INDEX uq_a ON pop_t (a)",
-        "ALTER TABLE pop_t ADD INDEX idx_a (a)",
-        "ALTER TABLE pop_t ADD UNIQUE KEY uq_b (b)",
-    ] {
-        let err = conn.query_drop(sql).await.expect_err(sql);
-        assert_eq!(server_error_code(err), 1235, "{sql}");
-    }
+    // Online index creation on a populated permanent table succeeds!
+    conn.query_drop("CREATE INDEX idx_a ON pop_t (a)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE pop_t ADD UNIQUE KEY uq_b (b)")
+        .await
+        .unwrap();
 
-    // Also applies to populated temporary tables.
+    // Populated temporary tables remain refused with 1235 until Sub-phase K.
     conn.query_drop("CREATE TEMPORARY TABLE pop_tmp (id INT PRIMARY KEY, a INT)")
         .await
         .unwrap();
@@ -614,14 +613,8 @@ async fn test_add_index_on_non_empty_table_refused_1235() {
         .unwrap_err();
     assert_eq!(server_error_code(err), 1235);
 
-    // Once emptied, adding the index succeeds.
+    // Replace existing row and exercise DML across all indexes.
     conn.query_drop("DELETE FROM pop_t").await.unwrap();
-    conn.query_drop("CREATE INDEX idx_a ON pop_t (a)")
-        .await
-        .unwrap();
-    conn.query_drop("ALTER TABLE pop_t ADD UNIQUE KEY uq_b (b)")
-        .await
-        .unwrap();
 
     // DML against indexed table succeeds cleanly across INSERT, UPDATE, ODKU, DELETE, INSERT SELECT.
     conn.query_drop("INSERT INTO pop_t VALUES (1, 10, 'one'), (2, 20, 'two')")
@@ -835,4 +828,467 @@ async fn test_check_table_verifies_all_dml_writers_and_index_shapes() {
     conn.query_drop("DROP TABLE chk_main, chk_nopk, chk_log, chk_ctas")
         .await
         .unwrap();
+}
+
+/// Online `CREATE INDEX` and multi-index `ALTER TABLE ... ADD INDEX, ADD UNIQUE`
+/// on a populated table: verifies multi-chunk backfill, concurrent `LOCK=NONE`
+/// DML writers, duplicate-key 1062 rollback + index-range forget, `DROP INDEX`
+/// cleanup, and `CHECK TABLE` consistency.
+#[tokio::test]
+async fn test_online_index_backfill_concurrent_dml_and_duplicate_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let server = TestServer::start("online_idx_h2").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE ol_t (
+            id INT PRIMARY KEY,
+            grp INT NOT NULL,
+            code VARCHAR(32),
+            val INT NOT NULL
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Populate 400 rows (spans multiple 256-row backfill batches).
+    let mut vals = Vec::new();
+    for i in 1..=400 {
+        vals.push(format!("({i}, {}, 'c{i}', {})", i % 10, i * 10));
+    }
+    conn.query_drop(format!("INSERT INTO ol_t VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+
+    // 1. Concurrent DML writer runs INSERT + UPDATE + DELETE while online
+    //    multi-index ALTER TABLE ADD INDEX + ADD UNIQUE executes under LOCK=NONE.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let mut writer_conn = server.connect().await;
+    let writer = tokio::spawn(async move {
+        let mut next_id = 1001i32;
+        let mut ops = 0usize;
+        while !stop_w.load(Ordering::Acquire) {
+            writer_conn
+                .query_drop(format!(
+                    "INSERT INTO ol_t VALUES ({next_id}, {}, 'c{next_id}', {})",
+                    next_id % 10,
+                    next_id * 10
+                ))
+                .await
+                .unwrap();
+            let target = ((next_id - 1001) % 350) + 1;
+            writer_conn
+                .query_drop(format!(
+                    "UPDATE ol_t SET grp = {}, val = val + 1 WHERE id = {target}",
+                    (target + 3) % 10
+                ))
+                .await
+                .unwrap();
+            if next_id > 1005 {
+                let del_id = next_id - 5;
+                writer_conn
+                    .query_drop(format!("DELETE FROM ol_t WHERE id = {del_id}"))
+                    .await
+                    .unwrap();
+            }
+            next_id += 1;
+            ops += 1;
+        }
+        ops
+    });
+
+    // Give writer a brief head start then launch online multi-index ALTER TABLE.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    conn.query_drop(
+        "ALTER TABLE ol_t ADD INDEX idx_grp_val (grp, val DESC), ADD UNIQUE INDEX uq_code (code)",
+    )
+    .await
+    .unwrap();
+
+    stop.store(true, Ordering::Release);
+    let writer_ops = writer.await.unwrap();
+    assert!(writer_ops > 0, "concurrent writer should have executed DML");
+
+    // Verify both indexes are Public, queryable, and 100% consistent via CHECK TABLE.
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE ol_t").await.unwrap();
+    assert!(
+        check.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+        "CHECK TABLE failed after concurrent online backfill: {check:?}"
+    );
+    let jobs_left: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        jobs_left, 0,
+        "completed job must be removed from mysql.schema_jobs"
+    );
+
+    // Queries through the new secondary indexes match full table scan.
+    let by_idx: Vec<(i32,)> = conn
+        .query("SELECT id FROM ol_t USE INDEX (idx_grp_val) WHERE grp = 5 ORDER BY id")
+        .await
+        .unwrap();
+    let by_scan: Vec<(i32,)> = conn
+        .query("SELECT id FROM ol_t IGNORE INDEX (idx_grp_val) WHERE grp = 5 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(by_idx, by_scan);
+
+    // 2. Duplicate UNIQUE index build fails with 1062 and rolls back completely
+    //    (index not in SHOW INDEX, schema_jobs empty, CHECK TABLE still OK).
+    let err = conn
+        .query_drop("CREATE UNIQUE INDEX uq_grp_dup ON ol_t (grp)")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1062);
+
+    let idx_rows: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM ol_t").await.unwrap();
+    let idx_names: Vec<String> = idx_rows
+        .iter()
+        .map(|r| r.get::<String, _>(2).unwrap())
+        .collect();
+    assert!(
+        !idx_names.iter().any(|n| n == "uq_grp_dup"),
+        "failed UNIQUE index must be rolled back: {idx_names:?}"
+    );
+    let jobs_after_err: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(jobs_after_err, 0);
+
+    // CHECK TABLE still OK (no orphan keys left from rolled-back index).
+    let check2: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE ol_t").await.unwrap();
+    assert!(
+        check2.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+        "CHECK TABLE failed after 1062 rollback: {check2:?}"
+    );
+
+    // 3. DROP INDEX forgets keys cleanly and CHECK TABLE remains OK.
+    conn.query_drop("DROP INDEX idx_grp_val ON ol_t")
+        .await
+        .unwrap();
+    let check3: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE ol_t").await.unwrap();
+    assert!(
+        check3.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+        "CHECK TABLE failed after DROP INDEX: {check3:?}"
+    );
+
+    conn.query_drop("DROP TABLE ol_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// Online index build interrupted via `KILL QUERY` returns error 1317 and rolls
+/// back cleanly without leaving the `WriteOnly` index or `mysql.schema_jobs` row.
+#[tokio::test]
+async fn test_online_index_build_kill_cancel_rolls_back() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    use crate::test_utils::certs::write_raft_cluster_certs;
+    use crate::test_utils::process::free_port;
+
+    let dir = TempDir::new().unwrap();
+    let certs = write_raft_cluster_certs();
+    let port = free_port();
+    let data_dir = dir.path().join("data");
+    let status = Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("ROODB_ROOT_PASSWORD", "")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Use tiny batch size (1 row per Raft commit) so backfill takes enough
+    // Raft commits for KILL QUERY to reliably interrupt mid-backfill.
+    let log_path = dir.path().join("server.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roodb"))
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--cert-path")
+        .arg(&certs.node1_cert_path)
+        .arg("--key-path")
+        .arg(&certs.node1_key_path)
+        .arg("--raft-ca-cert-path")
+        .arg(&certs.ca_cert_path)
+        .arg("--ddl-backfill-batch-size")
+        .arg("1")
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let opts: mysql_async::Opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some("root"))
+        .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true))
+        .into();
+
+    let res: Result<(), Box<dyn std::error::Error>> = async {
+        let mut a = mysql_async::Conn::new(opts.clone()).await?;
+        let mut b = mysql_async::Conn::new(opts).await?;
+        a.query_drop("CREATE DATABASE IF NOT EXISTS test").await?;
+        a.query_drop("USE test").await?;
+        b.query_drop("USE test").await?;
+
+        a.query_drop("CREATE TABLE kill_idx_t (id INT PRIMARY KEY, v INT)")
+            .await?;
+        let mut rows = Vec::new();
+        for i in 1..=300 {
+            rows.push(format!("({i}, {})", i * 7));
+        }
+        a.query_drop(format!("INSERT INTO kill_idx_t VALUES {}", rows.join(",")))
+            .await?;
+
+        let cid: u64 = a.query_first("SELECT CONNECTION_ID()").await?.unwrap();
+
+        let ddl_task = tokio::spawn(async move {
+            let r = a
+                .query_drop("CREATE INDEX idx_kill_v ON kill_idx_t (v)")
+                .await;
+            (a, r)
+        });
+
+        // Wait until the schema job appears in mysql.schema_jobs, then KILL QUERY.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(10) {
+            let active: i64 = b
+                .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+                .await?
+                .unwrap_or(0);
+            if active > 0 {
+                let _ = b.query_drop(format!("KILL QUERY {cid}")).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (mut a, ddl_res) = ddl_task.await?;
+        // Either KILL interrupted mid-backfill (1317 + rollback) or the build
+        // completed cleanly before KILL arrived; in BOTH cases schema_jobs must
+        // be empty and CHECK TABLE must report OK!
+        if let Err(err) = ddl_res {
+            assert_eq!(server_error_code(err), 1317);
+            let idx_rows: Vec<mysql_async::Row> = b.query("SHOW INDEX FROM kill_idx_t").await?;
+            let names: Vec<String> = idx_rows
+                .iter()
+                .map(|r| r.get::<String, _>(2).unwrap())
+                .collect();
+            assert!(
+                !names.iter().any(|n| n == "idx_kill_v"),
+                "canceled index must not remain in SHOW INDEX: {names:?}"
+            );
+        }
+
+        let jobs_left: i64 = b
+            .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+            .await?
+            .unwrap();
+        assert_eq!(jobs_left, 0);
+        let check: Vec<(String, String, String, String)> =
+            b.query("CHECK TABLE kill_idx_t").await?;
+        assert!(
+            check.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+            "CHECK TABLE failed: {check:?}"
+        );
+
+        a.query_drop("DROP TABLE kill_idx_t").await?;
+        a.disconnect().await?;
+        b.disconnect().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    res.unwrap();
+}
+
+/// Hard-crashing the server mid-backfill and restarting automatically resumes
+/// the persisted `mysql.schema_jobs` job on leadership and promotes the index
+/// to `Public` with full `CHECK TABLE` integrity.
+#[tokio::test]
+async fn test_online_index_build_resumes_after_server_restart() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    use crate::test_utils::certs::write_raft_cluster_certs;
+    use crate::test_utils::process::free_port;
+
+    let dir = TempDir::new().unwrap();
+    let certs = write_raft_cluster_certs();
+    let port = free_port();
+    let data_dir = dir.path().join("data");
+    let status = Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("ROODB_ROOT_PASSWORD", "")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let spawn_server = |batch_size: &str| {
+        let log_path = dir.path().join("server.log");
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_roodb"))
+            .arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--cert-path")
+            .arg(&certs.node1_cert_path)
+            .arg("--key-path")
+            .arg(&certs.node1_key_path)
+            .arg("--raft-ca-cert-path")
+            .arg(&certs.ca_cert_path)
+            .arg("--ddl-backfill-batch-size")
+            .arg(batch_size)
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    };
+
+    let opts: mysql_async::Opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some("root"))
+        .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true))
+        .into();
+
+    // 1. Start server with batch_size=1, populate 400 rows, start CREATE INDEX,
+    //    wait for job to appear in mysql.schema_jobs, then crash immediately.
+    let mut child1 = spawn_server("1");
+    {
+        let mut a = mysql_async::Conn::new(opts.clone()).await.unwrap();
+        let mut b = mysql_async::Conn::new(opts.clone()).await.unwrap();
+        a.query_drop("CREATE DATABASE IF NOT EXISTS test")
+            .await
+            .unwrap();
+        a.query_drop("USE test").await.unwrap();
+        b.query_drop("USE test").await.unwrap();
+        a.query_drop("CREATE TABLE rec_t (id INT PRIMARY KEY, v INT)")
+            .await
+            .unwrap();
+        let mut vals = Vec::new();
+        for i in 1..=400 {
+            vals.push(format!("({i}, {})", i * 3));
+        }
+        a.query_drop(format!("INSERT INTO rec_t VALUES {}", vals.join(",")))
+            .await
+            .unwrap();
+
+        let _ddl = tokio::spawn(async move {
+            let _ = a.query_drop("CREATE INDEX idx_rec_v ON rec_t (v)").await;
+        });
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(10) {
+            let active: i64 = b
+                .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+                .await
+                .unwrap_or(Some(0))
+                .unwrap_or(0);
+            if active > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = child1.kill();
+        let _ = child1.wait();
+    }
+
+    // 2. Restart with normal batch size: leader recovery must finish the job!
+    let mut child2 = spawn_server("64");
+    let res: Result<(), Box<dyn std::error::Error>> = async {
+        let mut conn = mysql_async::Conn::new(opts).await?;
+        conn.query_drop("USE test").await?;
+
+        let wait_start = Instant::now();
+        loop {
+            let active: i64 = conn
+                .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+                .await?
+                .unwrap_or(0);
+            if active == 0 {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(20),
+                "persisted schema job did not finish after restart"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Index must be Public, usable, and pass CHECK TABLE.
+        let idx_rows: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM rec_t").await?;
+        let names: Vec<String> = idx_rows
+            .iter()
+            .map(|r| r.get::<String, _>(2).unwrap())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "idx_rec_v"),
+            "recovered index must be Public in SHOW INDEX: {names:?}"
+        );
+        let found: Option<(i32,)> = conn
+            .query_first("SELECT id FROM rec_t USE INDEX (idx_rec_v) WHERE v = 900")
+            .await?;
+        assert_eq!(found, Some((300,)));
+
+        let check: Vec<(String, String, String, String)> = conn.query("CHECK TABLE rec_t").await?;
+        assert!(
+            check.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+            "CHECK TABLE failed after restart recovery: {check:?}"
+        );
+
+        conn.query_drop("DROP TABLE rec_t").await?;
+        conn.disconnect().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    res.unwrap();
 }
