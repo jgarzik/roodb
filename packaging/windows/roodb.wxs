@@ -2,10 +2,10 @@
 <!--
   RooDB Windows installer (WiX v4+ schema; built with WiX 7, see
   .github/workflows/windows-installer.yml). Needs Windows Installer 5
-  (Windows 7 / Server 2008 R2 and later) for PermissionEx and the
-  service recovery settings.
+  (Windows 7 / Server 2008 R2 and later) for PermissionEx.
 
-  Built with the WixToolset.Util extension (quiet exec of sc.exe).
+  Built with the WixToolset.Util extension (quiet exec of sc.exe and
+  powershell.exe; the service's recovery settings).
 
   Installs:
   - roodb.exe, roodb_init.exe and LICENSE.txt into %ProgramFiles%\RooDB,
@@ -30,7 +30,8 @@
              packaging\windows\check-state-dir.ps1, UTF-16LE, base64
              (as powershell -EncodedCommand takes it)
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
       Name="RooDB"
       Manufacturer="RooDB"
@@ -150,11 +151,12 @@
             Stopped). A start that fails reports Stopped with its exit
             code, which is not a crash, so it is not retried.
           -->
-          <ServiceConfigFailureActions OnInstall="yes" OnReinstall="yes" ResetPeriod="86400">
-            <Failure Action="restartService" Delay="10000" />
-            <Failure Action="restartService" Delay="60000" />
-            <Failure Action="none" Delay="0" />
-          </ServiceConfigFailureActions>
+          <util:ServiceConfig
+              FirstFailureActionType="restart"
+              SecondFailureActionType="restart"
+              ThirdFailureActionType="none"
+              RestartServiceDelayInSeconds="10"
+              ResetPeriodInDays="1" />
         </ServiceInstall>
         <ServiceControl Id="RooDB" Name="RooDB" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
@@ -186,17 +188,17 @@
           <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
         </CreateFolder>
       </Component>
-      <Component Directory="DATADIR" Permanent="yes" Guid="7C1F3D2A-5B8E-4F60-9A1D-2E4B6C8D0F11">
+      <Component Id="DataDir" Directory="DATADIR" Permanent="yes" Guid="7C1F3D2A-5B8E-4F60-9A1D-2E4B6C8D0F11">
         <CreateFolder>
           <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
         </CreateFolder>
       </Component>
-      <Component Directory="CERTSDIR" Permanent="yes" Guid="4E9A0B6C-1D2F-4A83-B5C7-8F0E2D4A6B13">
+      <Component Id="CertsDir" Directory="CERTSDIR" Permanent="yes" Guid="4E9A0B6C-1D2F-4A83-B5C7-8F0E2D4A6B13">
         <CreateFolder>
           <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
         </CreateFolder>
       </Component>
-      <Component Directory="LOGSDIR" Permanent="yes" Guid="B2D84F1E-6A3C-4E95-8C0B-1F7A9E3D5C27">
+      <Component Id="LogsDir" Directory="LOGSDIR" Permanent="yes" Guid="B2D84F1E-6A3C-4E95-8C0B-1F7A9E3D5C27">
         <CreateFolder>
           <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
         </CreateFolder>
