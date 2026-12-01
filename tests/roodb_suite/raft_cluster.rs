@@ -1080,5 +1080,55 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     assert_eq!(stored_row(&storage, &rk1).await, None);
     assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
 
+    // INSERT IGNORE (ignore_duplicates = true):
+    // 1. PK collision on row 2 must skip BOTH row 2 AND its secondary index entry
+    //    (leaving zero orphan index entries in storage).
+    let row2_dup = Row::new(vec![Datum::Int(2), Datum::Int(777)]);
+    let ik2_orphan = encode_index_key(tid, uq_idx, &row2_dup, &rk2);
+    let mut cs_pk_ign = ChangeSet::new_with_changes(
+        7,
+        vec![
+            RowChange::insert(rk2.clone(), b"row2_new".to_vec()),
+            RowChange::insert(ik2_orphan.clone(), Vec::new()),
+        ],
+    );
+    cs_pk_ign.ignore_duplicates = true;
+    node.propose_changes(cs_pk_ign).await.unwrap();
+    assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
+    assert_eq!(
+        stored_row(&storage, &ik2_orphan).await,
+        None,
+        "skipped PK duplicate must not write orphan secondary index entry"
+    );
+
+    // 2. Secondary UNIQUE collision on row 7 (u=100, colliding with row 2) under
+    //    ignore_duplicates must roll back row 7 cleanly while still applying
+    //    non-conflicting row 8 (u=800) in the same batch.
+    let rk7 = encode_pk_key(tid, &[Datum::Int(7)]);
+    let row7 = Row::new(vec![Datum::Int(7), Datum::Int(100)]);
+    let ik7 = encode_index_key(tid, uq_idx, &row7, &rk7);
+    let rk8 = encode_pk_key(tid, &[Datum::Int(8)]);
+    let row8 = Row::new(vec![Datum::Int(8), Datum::Int(800)]);
+    let ik8 = encode_index_key(tid, uq_idx, &row8, &rk8);
+    let mut cs_uq_ign = ChangeSet::new_with_changes(
+        8,
+        vec![
+            RowChange::insert(rk7.clone(), b"row7".to_vec()),
+            RowChange::insert(ik7.clone(), Vec::new()),
+            RowChange::insert(rk8.clone(), b"row8".to_vec()),
+            RowChange::insert(ik8.clone(), Vec::new()),
+        ],
+    );
+    cs_uq_ign.ignore_duplicates = true;
+    node.propose_changes(cs_uq_ign).await.unwrap();
+    assert_eq!(
+        stored_row(&storage, &rk7).await,
+        None,
+        "secondary UNIQUE conflict under ignore_duplicates must roll back clustered row"
+    );
+    assert_eq!(stored_row(&storage, &ik7).await, None);
+    assert_eq!(stored_row(&storage, &rk8).await, Some(b"row8".to_vec()));
+    assert_eq!(stored_row(&storage, &ik8).await, Some(Vec::new()));
+
     node.shutdown().await.unwrap();
 }

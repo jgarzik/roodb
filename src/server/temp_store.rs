@@ -422,9 +422,123 @@ impl SessionStorage {
             return;
         }
         let mut temp = self.temp.write();
+        struct TempRowUndo {
+            table_id: TableId,
+            suffix: Vec<u8>,
+            undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        }
+        let mut active: Option<TempRowUndo> = None;
+        let mut skipped: Option<(TableId, Vec<u8>)> = None;
+
         for change in changes {
             match (change.op, change.value) {
                 (ChangeOp::Insert, Some(value)) => {
+                    if ignore_duplicates {
+                        if let Some((tid, idx_id)) =
+                            crate::executor::encoding::parse_table_index_key(&change.key)
+                        {
+                            if idx_id == crate::executor::encoding::ROWS
+                                && change.key.len()
+                                    >= crate::executor::index_maint::INDEX_KEY_PREFIX_LEN
+                            {
+                                let suffix = change.key
+                                    [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..]
+                                    .to_vec();
+                                skipped = None;
+                                let exists = temp
+                                    .rows
+                                    .get(&change.key)
+                                    .is_some_and(|row| !is_mvcc_tombstone(row));
+                                if exists {
+                                    active = None;
+                                    skipped = Some((tid, suffix));
+                                    continue;
+                                }
+                                let prev = temp.rows.get(&change.key).cloned();
+                                temp.insert(
+                                    change.key.clone(),
+                                    encode_mvcc_row(txn_id, false, &value),
+                                );
+                                active = Some(TempRowUndo {
+                                    table_id: tid,
+                                    suffix,
+                                    undo: vec![(change.key, prev)],
+                                });
+                                continue;
+                            } else if idx_id != crate::executor::encoding::ROWS {
+                                let sec =
+                                    temp.tables
+                                        .values()
+                                        .find(|e| e.def.id == tid)
+                                        .and_then(|e| {
+                                            let idx = e.def.get_index_by_id(idx_id)?;
+                                            let (prefix_len, has_null) =
+                                                crate::executor::index_maint::split_index_prefix(
+                                                    &e.def,
+                                                    idx,
+                                                    &change.key,
+                                                )?;
+                                            Some((
+                                                idx.unique && idx.is_public(),
+                                                prefix_len,
+                                                has_null,
+                                            ))
+                                        });
+                                if let Some((is_pub_unique, prefix_len, has_null)) = sec {
+                                    let idx_suffix = &change.key[prefix_len..];
+                                    if skipped.as_ref().is_some_and(|(st, ss)| {
+                                        *st == tid && ss.as_slice() == idx_suffix
+                                    }) {
+                                        continue;
+                                    }
+                                    let mut dup = temp
+                                        .rows
+                                        .get(&change.key)
+                                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                                    if !dup && is_pub_unique && !has_null {
+                                        let prefix = &change.key[..prefix_len];
+                                        let end = crate::executor::index_maint::prefix_end(prefix);
+                                        use std::ops::Bound::{Excluded, Included};
+                                        dup = temp
+                                            .rows
+                                            .range::<[u8], _>((
+                                                Included(prefix),
+                                                Excluded(end.as_slice()),
+                                            ))
+                                            .any(|(_, v)| !is_mvcc_tombstone(v));
+                                    }
+                                    if dup {
+                                        if let Some(cp) = active.take() {
+                                            if cp.table_id == tid
+                                                && cp.suffix.as_slice() == idx_suffix
+                                            {
+                                                for (k, prev) in cp.undo.into_iter().rev() {
+                                                    match prev {
+                                                        Some(v) => temp.insert(k, v),
+                                                        None => temp.remove(&k),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        skipped = Some((tid, idx_suffix.to_vec()));
+                                        continue;
+                                    }
+                                    let prev = temp.rows.get(&change.key).cloned();
+                                    temp.insert(
+                                        change.key.clone(),
+                                        encode_mvcc_row(txn_id, false, &value),
+                                    );
+                                    if let Some(cp) = active.as_mut() {
+                                        if cp.table_id == tid && cp.suffix.as_slice() == idx_suffix
+                                        {
+                                            cp.undo.push((change.key, prev));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let exists = temp
                         .rows
                         .get(&change.key)
@@ -435,12 +549,18 @@ impl SessionStorage {
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
                 (ChangeOp::Update | ChangeOp::SwitchTable { .. }, Some(value)) => {
+                    active = None;
+                    skipped = None;
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
                 (ChangeOp::Insert | ChangeOp::Update | ChangeOp::SwitchTable { .. }, None) => {}
                 // No other session reads these rows, so no one needs to be
                 // told that a row was deleted: it is simply removed.
-                (ChangeOp::Delete, _) => temp.remove(&change.key),
+                (ChangeOp::Delete, _) => {
+                    active = None;
+                    skipped = None;
+                    temp.remove(&change.key);
+                }
             }
         }
     }

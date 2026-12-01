@@ -142,6 +142,13 @@ struct TrackedChange {
 }
 
 /// What an accepted changeset does.
+/// Deferred in-memory `auto_increment` mutation applied only after storage write succeeds.
+enum AutoIncOp {
+    Forget(TableId),
+    Set(TableId, u64),
+    Raise(TableId, u64),
+}
+
 #[derive(Default)]
 struct ChangesetPlan {
     writes: Vec<WriteOp>,
@@ -154,6 +161,8 @@ struct ChangesetPlan {
     /// The IDs of the tables whose records it removes (a renamed table's
     /// record is removed and stored again under the new name).
     unset_ids: Vec<TableId>,
+    /// In-memory `auto_increment` updates to apply after `storage.write_batch`.
+    auto_inc_ops: Vec<AutoIncOp>,
 }
 
 /// A change to a table as the catalog sees it.
@@ -528,9 +537,23 @@ impl LsmRaftStorage {
             }
         }
 
+        struct RowInsertCheckpoint<'a> {
+            table_id: TableId,
+            suffix: &'a [u8],
+            writes_len: usize,
+            live_undo: Vec<(&'a [u8], Option<bool>)>,
+        }
+
         let mut plan = ChangesetPlan::default();
         // Whether each key touched so far holds a live row after those changes.
         let mut live: std::collections::BTreeMap<&[u8], bool> = std::collections::BTreeMap::new();
+        // Track the currently executing row insert (clustered row + its
+        // immediately following secondary index inserts sharing `(table_id,
+        // clustered_suffix)`) so `ignore_duplicates` skips or rolls back the
+        // entire logical row atomically without leaving orphan index entries.
+        let mut active_insert: Option<RowInsertCheckpoint<'_>> = None;
+        let mut skipped_insert: Option<(TableId, &[u8])> = None;
+
         for change in &changeset.changes {
             match (&change.op, &change.value) {
                 (ChangeOp::Insert | ChangeOp::Update, Some(value)) => {
@@ -540,7 +563,168 @@ impl LsmRaftStorage {
                     // creating the same account, view or database at once).
                     let table = change.table();
                     let is_table_record = table == Some(system_table_id(SYSTEM_TABLES));
+                    let mut track_row_insert_write = false;
                     if change.op == ChangeOp::Insert {
+                        let parsed = crate::executor::encoding::parse_table_index_key(&change.key);
+                        if let Some((tid, idx_id)) = parsed {
+                            if idx_id == crate::executor::encoding::ROWS
+                                && change.key.len()
+                                    >= crate::executor::index_maint::INDEX_KEY_PREFIX_LEN
+                            {
+                                let suffix = &change.key
+                                    [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..];
+                                skipped_insert = None;
+                                active_insert = Some(RowInsertCheckpoint {
+                                    table_id: tid,
+                                    suffix,
+                                    writes_len: plan.writes.len(),
+                                    live_undo: Vec::new(),
+                                });
+                                track_row_insert_write = true;
+                            } else if idx_id != crate::executor::encoding::ROWS {
+                                // Inspect the secondary index entry's clustered suffix and
+                                // unique metadata so skipped rows skip all secondary writes
+                                // and UNIQUE conflicts roll back the active row under
+                                // `ignore_duplicates`.
+                                let sec_info = {
+                                    let catalog = self.catalog.read();
+                                    let td = plan
+                                        .catalog
+                                        .iter()
+                                        .rev()
+                                        .find_map(|op| match op {
+                                            CatalogOp::Set(r)
+                                            | CatalogOp::Switch { record: r, .. }
+                                                if r.def.id == tid =>
+                                            {
+                                                Some(&r.def)
+                                            }
+                                            _ => None,
+                                        })
+                                        .or_else(|| catalog.table_by_id(tid));
+                                    td.and_then(|td| {
+                                        let idx = td.get_index_by_id(idx_id)?;
+                                        let (prefix_len, has_null) =
+                                            crate::executor::index_maint::split_index_prefix(
+                                                td,
+                                                idx,
+                                                &change.key,
+                                            )?;
+                                        Some((
+                                            td.name.table.clone(),
+                                            idx.name.clone(),
+                                            idx.unique && idx.is_public(),
+                                            prefix_len,
+                                            has_null,
+                                        ))
+                                    })
+                                };
+
+                                if let Some((
+                                    table_name,
+                                    idx_name,
+                                    is_pub_unique,
+                                    prefix_len,
+                                    has_null,
+                                )) = sec_info
+                                {
+                                    let idx_suffix = &change.key[prefix_len..];
+                                    if skipped_insert == Some((tid, idx_suffix)) {
+                                        continue;
+                                    }
+                                    if active_insert.as_ref().is_some_and(|cp| {
+                                        cp.table_id == tid && cp.suffix == idx_suffix
+                                    }) {
+                                        track_row_insert_write = true;
+                                    }
+
+                                    let key_exists = match live.get(change.key.as_slice()) {
+                                        Some(l) => *l,
+                                        None => self
+                                            .storage
+                                            .get(&change.key)
+                                            .await
+                                            .map_err(read_err)?
+                                            .is_some_and(|row| !is_mvcc_tombstone(&row)),
+                                    };
+                                    let mut unique_dup = key_exists;
+                                    if !unique_dup && is_pub_unique && !has_null {
+                                        let prefix = &change.key[..prefix_len];
+                                        let end = crate::executor::index_maint::prefix_end(prefix);
+                                        use std::ops::Bound::{Excluded, Included};
+                                        unique_dup = live
+                                            .range::<[u8], _>((
+                                                Included(prefix),
+                                                Excluded(end.as_slice()),
+                                            ))
+                                            .any(|(_, &is_live)| is_live);
+                                        if !unique_dup {
+                                            let existing = self
+                                                .storage
+                                                .scan(Some(prefix), Some(&end))
+                                                .await
+                                                .map_err(read_err)?;
+                                            for (k, v) in existing {
+                                                if live.get(k.as_slice()) == Some(&false) {
+                                                    continue;
+                                                }
+                                                if !is_mvcc_tombstone(&v) {
+                                                    unique_dup = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if unique_dup {
+                                        if changeset.ignore_duplicates {
+                                            if let Some(cp) = active_insert.take() {
+                                                if cp.table_id == tid && cp.suffix == idx_suffix {
+                                                    plan.writes.truncate(cp.writes_len);
+                                                    for (k, prev) in cp.live_undo.into_iter().rev()
+                                                    {
+                                                        match prev {
+                                                            Some(v) => {
+                                                                live.insert(k, v);
+                                                            }
+                                                            None => {
+                                                                live.remove(k);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            skipped_insert = Some((tid, idx_suffix));
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            index = %idx_name,
+                                            "INSERT conflict: UNIQUE secondary index entry already exists"
+                                        );
+                                        return Ok(Err(format!(
+                                            "Duplicate entry for key '{table_name}.{idx_name}'"
+                                        )));
+                                    }
+                                    // Secondary key validated; proceed directly to write.
+                                    plan.writes.push(WriteOp::Put(
+                                        change.key.clone(),
+                                        encode_mvcc_row(changeset.txn_id, false, value),
+                                    ));
+                                    let prev = live.insert(change.key.as_slice(), true);
+                                    if track_row_insert_write {
+                                        if let Some(cp) = active_insert.as_mut() {
+                                            cp.live_undo.push((change.key.as_slice(), prev));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            active_insert = None;
+                            skipped_insert = None;
+                        }
+
                         let exists = match live.get(change.key.as_slice()) {
                             Some(live) => *live,
                             None => self
@@ -563,7 +747,11 @@ impl LsmRaftStorage {
                                 )));
                             }
                             if changeset.ignore_duplicates {
-                                // INSERT IGNORE: skip this row.
+                                // INSERT IGNORE: skip this row AND its following
+                                // secondary index inserts.
+                                if let Some(cp) = active_insert.take() {
+                                    skipped_insert = Some((cp.table_id, cp.suffix));
+                                }
                                 continue;
                             }
                             tracing::warn!(
@@ -575,91 +763,9 @@ impl LsmRaftStorage {
                                 self.table_label(change)
                             )));
                         }
-
-                        // Deterministic apply-time UNIQUE enforcement for public
-                        // secondary indexes: reject if any live entry shares the
-                        // same non-NULL index prefix.
-                        if let Some((tid, idx_id)) =
-                            crate::executor::encoding::parse_table_index_key(&change.key)
-                        {
-                            if idx_id != crate::executor::encoding::ROWS {
-                                let unique_prefix = {
-                                    let catalog = self.catalog.read();
-                                    let td = plan
-                                        .catalog
-                                        .iter()
-                                        .rev()
-                                        .find_map(|op| match op {
-                                            CatalogOp::Set(r)
-                                            | CatalogOp::Switch { record: r, .. }
-                                                if r.def.id == tid =>
-                                            {
-                                                Some(&r.def)
-                                            }
-                                            _ => None,
-                                        })
-                                        .or_else(|| catalog.table_by_id(tid));
-                                    td.and_then(|td| {
-                                        let idx = td.get_index_by_id(idx_id)?;
-                                        if !idx.unique || !idx.is_public() {
-                                            return None;
-                                        }
-                                        let (prefix_len, has_null) =
-                                            crate::executor::index_maint::split_index_prefix(
-                                                td,
-                                                idx,
-                                                &change.key,
-                                            )?;
-                                        if has_null {
-                                            None
-                                        } else {
-                                            Some((
-                                                td.name.table.clone(),
-                                                idx.name.clone(),
-                                                prefix_len,
-                                            ))
-                                        }
-                                    })
-                                };
-                                if let Some((table_name, idx_name, prefix_len)) = unique_prefix {
-                                    let prefix = &change.key[..prefix_len];
-                                    let end = crate::executor::index_maint::prefix_end(prefix);
-                                    use std::ops::Bound::{Excluded, Included};
-                                    let mut dup = live
-                                        .range::<[u8], _>((
-                                            Included(prefix),
-                                            Excluded(end.as_slice()),
-                                        ))
-                                        .any(|(_, &is_live)| is_live);
-                                    if !dup {
-                                        let existing = self
-                                            .storage
-                                            .scan(Some(prefix), Some(&end))
-                                            .await
-                                            .map_err(read_err)?;
-                                        for (k, v) in existing {
-                                            if live.get(k.as_slice()) == Some(&false) {
-                                                continue;
-                                            }
-                                            if !is_mvcc_tombstone(&v) {
-                                                dup = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if dup {
-                                        tracing::warn!(
-                                            table = %table_name,
-                                            index = %idx_name,
-                                            "INSERT conflict: UNIQUE secondary index entry already exists"
-                                        );
-                                        return Ok(Err(format!(
-                                            "Duplicate entry for key '{table_name}.{idx_name}'"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
+                    } else {
+                        active_insert = None;
+                        skipped_insert = None;
                     }
 
                     if is_table_record {
@@ -712,7 +818,12 @@ impl LsmRaftStorage {
                         change.key.clone(),
                         encode_mvcc_row(changeset.txn_id, false, value),
                     ));
-                    live.insert(change.key.as_slice(), true);
+                    let prev = live.insert(change.key.as_slice(), true);
+                    if track_row_insert_write {
+                        if let Some(cp) = active_insert.as_mut() {
+                            cp.live_undo.push((change.key.as_slice(), prev));
+                        }
+                    }
                     if let (false, Some(table)) = (is_table_record, table) {
                         plan.tracked.push(TrackedChange {
                             table,
@@ -724,6 +835,8 @@ impl LsmRaftStorage {
                 // An insert or update with no value changes nothing.
                 (ChangeOp::Insert | ChangeOp::Update, None) => {}
                 (ChangeOp::SwitchTable { old_id }, Some(value)) => {
+                    active_insert = None;
+                    skipped_insert = None;
                     if change.table() != Some(system_table_id(SYSTEM_TABLES)) {
                         return Ok(Err(
                             "SwitchTable change is only valid for a table record".to_string()
@@ -762,6 +875,8 @@ impl LsmRaftStorage {
                     return Ok(Err("SwitchTable change requires a table record".to_string()));
                 }
                 (ChangeOp::Delete, value) => {
+                    active_insert = None;
+                    skipped_insert = None;
                     plan.writes.push(WriteOp::Put(
                         change.key.clone(),
                         encode_mvcc_row(changeset.txn_id, true, &[]),
@@ -859,7 +974,7 @@ impl LsmRaftStorage {
         for table in &plan.dropped_tables {
             plan.writes
                 .push(WriteOp::Delete(crate::txn::auto_inc::storage_key(*table)));
-            self.auto_increment.forget(*table);
+            plan.auto_inc_ops.push(AutoIncOp::Forget(*table));
         }
         let mut counters: std::collections::BTreeMap<TableId, u64> =
             std::collections::BTreeMap::new();
@@ -882,7 +997,7 @@ impl LsmRaftStorage {
             let key = crate::txn::auto_inc::storage_key(table);
             plan.writes
                 .push(WriteOp::Put(key, next.to_le_bytes().to_vec()));
-            self.auto_increment.set(table, next);
+            plan.auto_inc_ops.push(AutoIncOp::Set(table, next));
         }
         for (table, next) in counters {
             let key = crate::txn::auto_inc::storage_key(table);
@@ -898,7 +1013,7 @@ impl LsmRaftStorage {
             if stored.is_none_or(|stored| next > stored) {
                 plan.writes
                     .push(WriteOp::Put(key, next.to_le_bytes().to_vec()));
-                self.auto_increment.raise(table, next);
+                plan.auto_inc_ops.push(AutoIncOp::Raise(table, next));
             }
         }
         // An entry the storage engine cannot hold is a reason to reject the
@@ -1019,6 +1134,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let mut tracked: Vec<TrackedChange> = Vec::new();
             let mut catalog_ops: Vec<CatalogOp> = Vec::new();
             let mut dropped_tables: Vec<TableId> = Vec::new();
+            let mut auto_inc_ops: Vec<AutoIncOp> = Vec::new();
             let mut membership_change = None;
             let mut new_txn_id = None;
             let mut reserved_row_ids = None;
@@ -1123,6 +1239,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                             tracked = plan.tracked;
                             catalog_ops = plan.catalog;
                             dropped_tables = plan.dropped_tables;
+                            auto_inc_ops = plan.auto_inc_ops;
                             CommandResponse::Ok(None)
                         }
                         Err(message) => {
@@ -1160,6 +1277,13 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let position = bincode::serialize(&log_id).map_err(write_err)?;
             batch.push(WriteOp::Put(LAST_APPLIED_KEY.to_vec(), position));
             self.storage.write_batch(batch).await.map_err(write_err)?;
+            for op in auto_inc_ops {
+                match op {
+                    AutoIncOp::Forget(table) => self.auto_increment.forget(table),
+                    AutoIncOp::Set(table, next) => self.auto_increment.set(table, next),
+                    AutoIncOp::Raise(table, next) => self.auto_increment.raise(table, next),
+                }
+            }
             if let Some(txn_id) = new_txn_id {
                 self.applied_txn_floor.fetch_max(txn_id, Ordering::SeqCst);
             }
