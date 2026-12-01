@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use crate::catalog::system_tables::{is_system_table, is_system_table_id, SYSTEM_TRIGGERS};
-use crate::catalog::{Catalog, CatalogError, ColumnDef, Constraint, TableDef};
+use crate::catalog::{Catalog, CatalogError, ColumnDef, Constraint, IndexSpec, TableDef};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
 use crate::storage::row_id::allocate_row_id_batch;
 
@@ -31,6 +31,8 @@ pub struct CreateTable {
     columns: Vec<ColumnDef>,
     /// Constraints
     constraints: Vec<Constraint>,
+    /// Index specifications (PRIMARY KEY and secondary KEY/INDEX/UNIQUE)
+    indexes: Vec<IndexSpec>,
     /// IF NOT EXISTS flag
     if_not_exists: bool,
     /// Catalog reference
@@ -54,6 +56,7 @@ impl CreateTable {
             name,
             columns,
             constraints,
+            indexes: Vec::new(),
             if_not_exists,
             catalog,
             raft_node: None,
@@ -74,11 +77,19 @@ impl CreateTable {
             name,
             columns,
             constraints,
+            indexes: Vec::new(),
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
             done: false,
         }
+    }
+
+    /// Attach index definitions (PRIMARY KEY and secondary indexes).
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: Vec<IndexSpec>) -> Self {
+        self.indexes = indexes;
+        self
     }
 }
 
@@ -138,6 +149,11 @@ impl CreateTable {
         }
         for constraint in &self.constraints {
             table_def = table_def.constraint(constraint.clone());
+        }
+        for spec in &self.indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
         }
 
         if let Some(ref raft_node) = self.raft_node {
@@ -851,6 +867,7 @@ pub struct CreateTableAs {
     name: crate::catalog::TableName,
     columns: Vec<ColumnDef>,
     constraints: Vec<Constraint>,
+    indexes: Vec<IndexSpec>,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
@@ -865,6 +882,7 @@ pub struct CreateTableAsParams {
     pub name: crate::catalog::TableName,
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<Constraint>,
+    pub indexes: Vec<IndexSpec>,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub raft_node: Option<Arc<RaftNode>>,
@@ -878,6 +896,7 @@ impl CreateTableAs {
             name: params.name,
             columns: params.columns,
             constraints: params.constraints,
+            indexes: params.indexes,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
             raft_node: params.raft_node,
@@ -919,6 +938,11 @@ impl CreateTableAs {
         }
         for constraint in &self.constraints {
             table_def = table_def.constraint(constraint.clone());
+        }
+        for spec in &self.indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
         }
 
         // Determine PK column indices for row storage

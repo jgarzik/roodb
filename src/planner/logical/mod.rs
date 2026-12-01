@@ -374,6 +374,7 @@ pub enum ResolvedStatement {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
     },
     /// DROP TABLE
@@ -447,6 +448,7 @@ pub enum ResolvedStatement {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
         source: Box<ResolvedStatement>,
     },
@@ -635,6 +637,7 @@ pub enum LogicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
     },
 
@@ -643,6 +646,7 @@ pub enum LogicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
         source: Box<LogicalPlan>,
     },

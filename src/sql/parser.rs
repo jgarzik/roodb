@@ -23,6 +23,12 @@ fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
         .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_uppercase() == b))
 }
 
+/// Sentinel comment payloads emitted by `normalize_index_syntax` for
+/// `VISIBLE` / `INVISIBLE` index options (which `sqlparser` 0.61 does not
+/// parse directly inside `parse_index_options`).
+pub const INDEX_VISIBLE_SENTINEL: &str = "__ROODB_VISIBLE__";
+pub const INDEX_INVISIBLE_SENTINEL: &str = "__ROODB_INVISIBLE__";
+
 /// SQL parser
 pub struct Parser;
 
@@ -308,6 +314,16 @@ impl Parser {
             }
         }
 
+        // Normalize MySQL index clauses (VISIBLE/INVISIBLE index options,
+        // column-level `UNIQUE KEY` and `KEY`) in CREATE/ALTER statements.
+        if (contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+            && (contains_ascii_ci(&cur, "VISIBLE") || contains_ascii_ci(&cur, "KEY"))
+        {
+            if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
         // Normalize CREATE PROCEDURE syntax only when present
         if contains_ascii_ci(&cur, "PROCEDURE") {
             let s = Self::insert_procedure_as_keyword(&cur);
@@ -327,6 +343,269 @@ impl Parser {
         }
 
         cur
+    }
+
+    /// Quote-aware normalizer for MySQL index clauses that `sqlparser` 0.61
+    /// does not parse natively:
+    /// - `VISIBLE` / `INVISIBLE` in index option positions (after `)`,
+    ///   `COMMENT '...'`, `USING BTREE|HASH`, or another visibility keyword)
+    ///   are rewritten to sentinel `COMMENT` options decoded by the resolver.
+    /// - Inside `CREATE [TEMPORARY] TABLE (...)` column definitions (depth 1,
+    ///   non-constraint clauses), `UNIQUE KEY` → `UNIQUE` and bare `KEY` →
+    ///   `PRIMARY KEY`.
+    fn normalize_index_syntax(sql: &str) -> Cow<'_, str> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TokKind {
+            Word,
+            LParen,
+            RParen,
+            Comma,
+            SingleQuote,
+            Other,
+        }
+        struct Tok {
+            start: usize,
+            end: usize,
+            kind: TokKind,
+        }
+
+        // Lightweight quote-aware scan of tokens (byte offsets).
+        let bytes = sql.as_bytes();
+        let len = bytes.len();
+        let mut toks: Vec<Tok> = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' || b == b'`' {
+                let q = b;
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                toks.push(Tok {
+                    start,
+                    end: i,
+                    kind: if q == b'\'' {
+                        TokKind::SingleQuote
+                    } else {
+                        TokKind::Other
+                    },
+                });
+            } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                let start = i;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                let _ = start;
+            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            } else if b == b'(' {
+                toks.push(Tok {
+                    start: i,
+                    end: i + 1,
+                    kind: TokKind::LParen,
+                });
+                i += 1;
+            } else if b == b')' {
+                toks.push(Tok {
+                    start: i,
+                    end: i + 1,
+                    kind: TokKind::RParen,
+                });
+                i += 1;
+            } else if b == b',' {
+                toks.push(Tok {
+                    start: i,
+                    end: i + 1,
+                    kind: TokKind::Comma,
+                });
+                i += 1;
+            } else if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                toks.push(Tok {
+                    start,
+                    end: i,
+                    kind: TokKind::Word,
+                });
+            } else {
+                let start = i;
+                i += 1;
+                toks.push(Tok {
+                    start,
+                    end: i,
+                    kind: TokKind::Other,
+                });
+            }
+        }
+
+        let word_eq = |idx: usize, upper: &str| -> bool {
+            toks.get(idx).is_some_and(|t| {
+                t.kind == TokKind::Word && sql[t.start..t.end].eq_ignore_ascii_case(upper)
+            })
+        };
+
+        // Detect `CREATE [TEMPORARY] TABLE ... (` opening paren token index.
+        let create_table_lparen: Option<usize> = if word_eq(0, "CREATE") {
+            let mut k = 1;
+            if word_eq(k, "TEMPORARY") {
+                k += 1;
+            }
+            if word_eq(k, "TABLE") {
+                toks.iter()
+                    .enumerate()
+                    .skip(k + 1)
+                    .find(|(_, t)| t.kind == TokKind::LParen)
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Collect `(byte_start, byte_end, replacement)` edits.
+        let mut edits: Vec<(usize, usize, &'static str)> = Vec::new();
+        let mut depth: i32 = 0;
+        let mut in_create_body = false;
+        let mut clause_start_idx: Option<usize> = None;
+
+        for idx in 0..toks.len() {
+            let tok = &toks[idx];
+            if Some(idx) == create_table_lparen {
+                in_create_body = true;
+                depth = 1;
+                clause_start_idx = Some(idx + 1);
+                continue;
+            }
+            if in_create_body {
+                match tok.kind {
+                    TokKind::LParen => depth += 1,
+                    TokKind::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            in_create_body = false;
+                            clause_start_idx = None;
+                        }
+                    }
+                    TokKind::Comma if depth == 1 => {
+                        clause_start_idx = Some(idx + 1);
+                    }
+                    _ => {}
+                }
+            }
+
+            if tok.kind != TokKind::Word {
+                continue;
+            }
+            let text = &sql[tok.start..tok.end];
+
+            // 1. Index option VISIBLE / INVISIBLE (never inside a column definition)
+            if text.eq_ignore_ascii_case("INVISIBLE") || text.eq_ignore_ascii_case("VISIBLE") {
+                let in_column_def = in_create_body
+                    && depth == 1
+                    && clause_start_idx.is_some_and(|cstart| {
+                        !(word_eq(cstart, "PRIMARY")
+                            || word_eq(cstart, "UNIQUE")
+                            || word_eq(cstart, "KEY")
+                            || word_eq(cstart, "INDEX")
+                            || word_eq(cstart, "CONSTRAINT")
+                            || word_eq(cstart, "FOREIGN")
+                            || word_eq(cstart, "CHECK")
+                            || word_eq(cstart, "FULLTEXT")
+                            || word_eq(cstart, "SPATIAL"))
+                    });
+                let is_index_opt_pos = !in_column_def
+                    && idx > 0
+                    && match toks[idx - 1].kind {
+                        TokKind::RParen | TokKind::SingleQuote => true,
+                        TokKind::Word => {
+                            let prev = &sql[toks[idx - 1].start..toks[idx - 1].end];
+                            prev.eq_ignore_ascii_case("BTREE")
+                                || prev.eq_ignore_ascii_case("HASH")
+                                || prev.eq_ignore_ascii_case("VISIBLE")
+                                || prev.eq_ignore_ascii_case("INVISIBLE")
+                        }
+                        _ => false,
+                    };
+                if is_index_opt_pos {
+                    let repl = if text.eq_ignore_ascii_case("INVISIBLE") {
+                        "COMMENT '__ROODB_INVISIBLE__'"
+                    } else {
+                        "COMMENT '__ROODB_VISIBLE__'"
+                    };
+                    edits.push((tok.start, tok.end, repl));
+                    continue;
+                }
+            }
+
+            // 2. Column-level `UNIQUE KEY` and bare `KEY` inside CREATE TABLE body (depth 1).
+            if in_create_body && depth == 1 && text.eq_ignore_ascii_case("KEY") {
+                if let Some(cstart) = clause_start_idx {
+                    if idx >= cstart + 2 {
+                        let first_is_constraint = word_eq(cstart, "PRIMARY")
+                            || word_eq(cstart, "UNIQUE")
+                            || word_eq(cstart, "KEY")
+                            || word_eq(cstart, "INDEX")
+                            || word_eq(cstart, "CONSTRAINT")
+                            || word_eq(cstart, "FOREIGN")
+                            || word_eq(cstart, "CHECK")
+                            || word_eq(cstart, "FULLTEXT")
+                            || word_eq(cstart, "SPATIAL");
+                        if !first_is_constraint {
+                            if word_eq(idx - 1, "UNIQUE") {
+                                // `col TYPE UNIQUE KEY` → drop redundant `KEY`
+                                edits.push((tok.start, tok.end, ""));
+                            } else if !word_eq(idx - 1, "PRIMARY")
+                                && !word_eq(idx - 1, "FOREIGN")
+                                && !word_eq(idx - 1, "FULLTEXT")
+                                && !word_eq(idx - 1, "SPATIAL")
+                            {
+                                // `col TYPE KEY` → `col TYPE PRIMARY KEY`
+                                edits.push((tok.start, tok.end, "PRIMARY KEY"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + 32);
+        let mut last = 0;
+        for (start, end, repl) in edits {
+            out.push_str(&sql[last..start]);
+            out.push_str(repl);
+            last = end;
+        }
+        out.push_str(&sql[last..]);
+        Cow::Owned(out)
     }
 
     /// Replace `!` with `NOT` outside quoted text: single- and

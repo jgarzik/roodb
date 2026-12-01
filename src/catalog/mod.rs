@@ -313,6 +313,28 @@ impl IndexPart {
     }
 }
 
+/// Unresolved-by-ID key part specification (column name + sort order +
+/// optional prefix length), carried by `CREATE TABLE`, `CREATE INDEX`, and
+/// `ALTER TABLE` plans before column IDs are bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexPartSpec {
+    pub column: String,
+    pub descending: bool,
+    pub prefix_len: Option<u32>,
+}
+
+/// Specification of an index to attach to a table (used by `CREATE TABLE`,
+/// `CREATE TABLE ... AS SELECT`, and `ALTER TABLE ADD INDEX`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpec {
+    pub is_primary: bool,
+    pub name: Option<String>,
+    pub parts: Vec<IndexPartSpec>,
+    pub unique: bool,
+    pub visible: bool,
+    pub comment: String,
+}
+
 /// Lifecycle state of an index within its table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IndexState {
@@ -867,6 +889,55 @@ impl TableDef {
             parts.push(IndexPart::column(col.id));
         }
         self.add_index_def(name, parts, unique, true, String::new(), IndexState::Public)
+    }
+
+    /// Apply an [`IndexSpec`] (either `PRIMARY KEY` or secondary `KEY`/`UNIQUE`)
+    /// to this table definition, resolving column names to stable column IDs and
+    /// allocating monotonic index IDs.
+    pub fn apply_index_spec(
+        &mut self,
+        spec: &IndexSpec,
+    ) -> CatalogResult<crate::executor::encoding::IndexId> {
+        let mut parts = Vec::with_capacity(spec.parts.len());
+        for part in &spec.parts {
+            let col = self.get_column_ci(&part.column).ok_or_else(|| {
+                CatalogError::ColumnNotFound(self.name.to_string(), part.column.clone())
+            })?;
+            parts.push(IndexPart {
+                column_id: col.id,
+                descending: part.descending,
+                prefix_len: part.prefix_len,
+            });
+        }
+        if spec.is_primary {
+            if self.primary_index().is_some() {
+                return Err(CatalogError::InvalidConstraint(
+                    "Multiple primary key defined".into(),
+                ));
+            }
+            self.indexes.insert(
+                0,
+                IndexDef {
+                    id: crate::executor::encoding::ROWS,
+                    name: "PRIMARY".to_string(),
+                    parts,
+                    unique: true,
+                    visible: true,
+                    comment: spec.comment.clone(),
+                    state: IndexState::Public,
+                },
+            );
+            Ok(crate::executor::encoding::ROWS)
+        } else {
+            self.add_index_def(
+                spec.name.clone(),
+                parts,
+                spec.unique,
+                spec.visible,
+                spec.comment.clone(),
+                IndexState::Public,
+            )
+        }
     }
 
     /// Drop a secondary index by name (case-insensitive). The index's ID is

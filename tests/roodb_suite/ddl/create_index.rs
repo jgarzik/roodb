@@ -153,3 +153,220 @@ async fn test_same_index_name_allowed_on_different_tables() {
     drop(conn);
     server.shutdown().await;
 }
+
+fn server_error_code(err: mysql_async::Error) -> u16 {
+    match err {
+        mysql_async::Error::Server(se) => se.code,
+        other => panic!("expected server error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_create_table_index_clauses_and_options() {
+    let server = TestServer::start("ct_index_clauses").await;
+    let mut conn = server.connect().await;
+
+    // Column-level KEY (= PRIMARY KEY), UNIQUE, UNIQUE KEY, plus table-level
+    // KEY / INDEX / UNIQUE KEY / UNIQUE INDEX, auto-naming, DESC, prefix,
+    // VISIBLE/INVISIBLE, and COMMENT.
+    conn.query_drop(
+        "CREATE TABLE ct_idx_full (
+            id INT KEY,
+            u1 INT UNIQUE,
+            u2 INT UNIQUE KEY,
+            name VARCHAR(40),
+            body TEXT,
+            KEY (name),
+            INDEX (name(10) DESC) INVISIBLE COMMENT 'short desc',
+            KEY k_body (body(16)) VISIBLE COMMENT 'body prefix',
+            UNIQUE KEY u_comp (u1, name(8) DESC) COMMENT 'composite unique'
+        )",
+    )
+    .await
+    .expect("CREATE TABLE with full index clauses");
+
+    let ddl: Option<(String, String)> = conn
+        .query_first("SHOW CREATE TABLE ct_idx_full")
+        .await
+        .unwrap();
+    let ddl = ddl.unwrap().1;
+    assert!(ddl.contains("PRIMARY KEY (`id`)"), "ddl:\n{ddl}");
+    assert!(ddl.contains("UNIQUE KEY `u1` (`u1`)"), "ddl:\n{ddl}");
+    assert!(ddl.contains("UNIQUE KEY `u2` (`u2`)"), "ddl:\n{ddl}");
+    assert!(ddl.contains("KEY `name` (`name`)"), "ddl:\n{ddl}");
+    assert!(
+        ddl.contains("KEY `name_2` (`name`(10) DESC) COMMENT 'short desc' /*!80000 INVISIBLE */"),
+        "ddl:\n{ddl}"
+    );
+    assert!(
+        ddl.contains("KEY `k_body` (`body`(16)) COMMENT 'body prefix'"),
+        "ddl:\n{ddl}"
+    );
+    assert!(
+        ddl.contains("UNIQUE KEY `u_comp` (`u1`, `name`(8) DESC) COMMENT 'composite unique'"),
+        "ddl:\n{ddl}"
+    );
+
+    // Works on CREATE TEMPORARY TABLE too.
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE ct_idx_tmp (id INT PRIMARY KEY, a INT, KEY (a), KEY (a))",
+    )
+    .await
+    .expect("CREATE TEMPORARY TABLE with KEY clauses");
+    let tmp_ddl: Option<(String, String)> = conn
+        .query_first("SHOW CREATE TABLE ct_idx_tmp")
+        .await
+        .unwrap();
+    let tmp_ddl = tmp_ddl.unwrap().1;
+    assert!(tmp_ddl.contains("KEY `a` (`a`)"), "tmp_ddl:\n{tmp_ddl}");
+    assert!(tmp_ddl.contains("KEY `a_2` (`a`)"), "tmp_ddl:\n{tmp_ddl}");
+
+    conn.query_drop("DROP TABLE ct_idx_tmp, ct_idx_full")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_create_table_index_error_codes() {
+    let server = TestServer::start("ct_index_errors").await;
+    let mut conn = server.connect().await;
+
+    // 1060: Duplicate column name in table
+    let err = conn
+        .query_drop("CREATE TABLE e_1060a (a INT, A INT)")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1060);
+
+    // 1060: Duplicate column in same index
+    let err = conn
+        .query_drop("CREATE TABLE e_1060b (a INT, KEY k (a, A))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1060);
+
+    // 1061: Duplicate key name (explicit + explicit, and implicit + explicit)
+    let err = conn
+        .query_drop("CREATE TABLE e_1061a (a INT, b INT, KEY k (a), KEY K (b))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1061);
+    let err = conn
+        .query_drop("CREATE TABLE e_1061b (a INT, b INT, KEY (a), KEY a (b))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1061);
+
+    // 1068: Multiple primary key defined
+    let err = conn
+        .query_drop("CREATE TABLE e_1068a (a INT PRIMARY KEY, b INT PRIMARY KEY)")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1068);
+    let err = conn
+        .query_drop("CREATE TABLE e_1068b (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1068);
+
+    // 1069: Too many keys (> 64)
+    let keys_65: Vec<String> = (1..=65).map(|i| format!("KEY k{i} (a)")).collect();
+    let sql_1069 = format!("CREATE TABLE e_1069 (a INT, {})", keys_65.join(", "));
+    let err = conn.query_drop(sql_1069).await.unwrap_err();
+    assert_eq!(server_error_code(err), 1069);
+
+    // 1070: Too many key parts (> 16)
+    let cols_17: Vec<String> = (1..=17).map(|i| format!("c{i} INT")).collect();
+    let parts_17: Vec<String> = (1..=17).map(|i| format!("c{i}")).collect();
+    let sql_1070 = format!(
+        "CREATE TABLE e_1070 ({}, KEY k ({}))",
+        cols_17.join(", "),
+        parts_17.join(", ")
+    );
+    let err = conn.query_drop(sql_1070).await.unwrap_err();
+    assert_eq!(server_error_code(err), 1070);
+
+    // 1071: Key too long (> 3072 bytes under utf8mb4)
+    let err = conn
+        .query_drop("CREATE TABLE e_1071 (s VARCHAR(800), KEY k (s))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1071);
+
+    // 1072: Key column doesn't exist in table
+    let err = conn
+        .query_drop("CREATE TABLE e_1072 (a INT, KEY k (missing_col))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1072);
+
+    // 1089: Incorrect prefix key (non-string, zero, longer than column)
+    let err = conn
+        .query_drop("CREATE TABLE e_1089a (a INT, KEY k (a(4)))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1089);
+    let err = conn
+        .query_drop("CREATE TABLE e_1089b (s VARCHAR(10), KEY k (s(0)))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1089);
+    let err = conn
+        .query_drop("CREATE TABLE e_1089c (s VARCHAR(10), KEY k (s(11)))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1089);
+
+    // 1170: BLOB/TEXT column without prefix length
+    let err = conn
+        .query_drop("CREATE TABLE e_1170a (t TEXT, KEY k (t))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1170);
+    let err = conn
+        .query_drop("CREATE TABLE e_1170b (b BLOB, KEY k (b))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1170);
+
+    // 1280: Reserved index name PRIMARY
+    let err = conn
+        .query_drop("CREATE TABLE e_1280 (a INT, KEY PRIMARY (a))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1280);
+
+    // 3522: Primary key cannot be invisible
+    let err = conn
+        .query_drop("CREATE TABLE e_3522 (a INT, PRIMARY KEY (a) INVISIBLE)")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 3522);
+
+    // 1235: FULLTEXT, SPATIAL, and functional indexes cleanly refused
+    let err = conn
+        .query_drop("CREATE TABLE e_1235a (t TEXT, FULLTEXT KEY ft (t))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1235);
+    let err = conn
+        .query_drop("CREATE TABLE e_1235b (g GEOMETRY NOT NULL, SPATIAL KEY sp (g))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1235);
+    let err = conn
+        .query_drop("CREATE TABLE e_1235c (a INT, KEY k ((a + 1)))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1235);
+    let err = conn
+        .query_drop("CREATE TABLE e_1235d (s VARCHAR(20), KEY k (LOWER(s)))")
+        .await
+        .unwrap_err();
+    assert_eq!(server_error_code(err), 1235);
+
+    drop(conn);
+    server.shutdown().await;
+}

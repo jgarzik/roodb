@@ -102,17 +102,29 @@ missing one 1008. `CREATE SCHEMA` is not accepted (`DROP SCHEMA` is).
 
 ```
 CREATE TABLE [IF NOT EXISTS] name (
-    column_name type [NOT NULL | NULL] [DEFAULT value] [AUTO_INCREMENT] [PRIMARY KEY],
+    column_name type [NOT NULL | NULL] [DEFAULT value] [AUTO_INCREMENT]
+        [PRIMARY KEY | KEY | UNIQUE [KEY]],
     ...
-    [PRIMARY KEY (column, ...)]
-    [UNIQUE (column, ...)]
+    [[CONSTRAINT name] PRIMARY KEY (key_part, ...) [index_option ...]]
+    [{INDEX | KEY} [index_name] (key_part, ...) [index_option ...]]
+    [[CONSTRAINT name] UNIQUE [INDEX | KEY] [index_name] (key_part, ...) [index_option ...]]
     [[CONSTRAINT name] FOREIGN KEY (column, ...) REFERENCES table (column, ...)]
     [[CONSTRAINT name] CHECK (expression)]
 )
 
+key_part: column_name [(prefix_len)] [ASC | DESC]
+index_option: VISIBLE | INVISIBLE | COMMENT 'string' | USING {BTREE | HASH}
+
 CREATE TABLE name [(column definitions)] AS SELECT ...
 ```
 
+Unnamed secondary indexes take MySQL's default name (`col`, `col_2`, `col_3`, …).
+Naming a secondary index `PRIMARY` is refused (error 1280), as are duplicate
+column names (1060), duplicate index names on a table (1061), multiple primary
+keys (1068), more than 64 keys per table (1069), more than 16 parts per key
+(1070), keys exceeding 3072 bytes (1071), missing key columns (1072), invalid
+prefix lengths (1089), unprefixed `TEXT`/`BLOB` keys (1170), invisible primary
+keys (3522), and `FULLTEXT`, `SPATIAL`, or functional indexes (1235).
 Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`,
 `AUTO_INCREMENT=`) and column `COMMENT` are accepted and ignored.
 `CREATE TABLE ... AS SELECT` creates the table from the query's columns and

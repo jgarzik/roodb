@@ -1189,25 +1189,32 @@ impl ExecutorEngine {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(CreateTable::with_raft(
-                        name.clone(),
-                        columns.clone(),
-                        constraints.clone(),
-                        *if_not_exists,
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                    )))
+                    Ok(Box::new(
+                        CreateTable::with_raft(
+                            name.clone(),
+                            columns.clone(),
+                            constraints.clone(),
+                            *if_not_exists,
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                        )
+                        .with_indexes(indexes.clone()),
+                    ))
                 } else {
-                    Ok(Box::new(CreateTable::new(
-                        name.clone(),
-                        columns.clone(),
-                        constraints.clone(),
-                        *if_not_exists,
-                        self.catalog.clone(),
-                    )))
+                    Ok(Box::new(
+                        CreateTable::new(
+                            name.clone(),
+                            columns.clone(),
+                            constraints.clone(),
+                            *if_not_exists,
+                            self.catalog.clone(),
+                        )
+                        .with_indexes(indexes.clone()),
+                    ))
                 }
             }
 
@@ -1215,6 +1222,7 @@ impl ExecutorEngine {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
                 source,
             } => {
@@ -1223,6 +1231,7 @@ impl ExecutorEngine {
                     name: name.clone(),
                     columns: columns.clone(),
                     constraints: constraints.clone(),
+                    indexes: indexes.clone(),
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),

@@ -32,10 +32,27 @@ pub enum SqlError {
     /// Something MySQL does that this server does not do yet (MySQL error
     /// 1235); what it is, for the message.
     NotSupportedYet(String),
+    /// A specific MySQL error code, SQLSTATE, and message.
+    Mysql {
+        code: u16,
+        state: &'static str,
+        message: String,
+    },
     /// Empty query (no SQL statement)
     EmptyQuery,
     /// Comment-only query (should return OK, not error)
     CommentOnly,
+}
+
+impl SqlError {
+    /// Construct a typed MySQL SQL error with exact code, SQLSTATE, and message.
+    pub fn mysql(code: u16, state: &'static str, message: impl Into<String>) -> Self {
+        Self::Mysql {
+            code,
+            state,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for SqlError {
@@ -64,6 +81,7 @@ impl fmt::Display for SqlError {
             SqlError::NotSupportedYet(what) => {
                 write!(f, "This version of RooDB doesn't yet support '{}'", what)
             }
+            SqlError::Mysql { message, .. } => write!(f, "{}", message),
             SqlError::EmptyQuery => write!(f, "Query was empty"),
             SqlError::CommentOnly => write!(f, "Comment-only query"),
         }

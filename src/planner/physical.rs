@@ -241,6 +241,7 @@ pub enum PhysicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
     },
 
@@ -249,6 +250,7 @@ pub enum PhysicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
         if_not_exists: bool,
         source: Box<PhysicalPlan>,
     },
@@ -1821,11 +1823,13 @@ impl PhysicalPlanner {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
             } => Ok(PhysicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
             }),
 
@@ -1833,6 +1837,7 @@ impl PhysicalPlanner {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
                 source,
             } => {
@@ -1841,6 +1846,7 @@ impl PhysicalPlanner {
                     name,
                     columns,
                     constraints,
+                    indexes,
                     if_not_exists,
                     source: Box::new(source_plan),
                 })

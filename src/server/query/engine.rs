@@ -3028,30 +3028,32 @@ impl QueryEngine {
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(temp_map.as_ref(), self.session.database.clone());
-            resolver.resolve(stmt).map_err(|e| e.to_string())
+            resolver.resolve(stmt)
         };
         let resolved = match resolved {
             Ok(r) => r,
             Err(e) => {
-                return self.send_error(1064, "42000", &e).await.map(|_| Some(()));
+                return self.send_sql_error(&e).await.map(|_| Some(()));
             }
         };
 
-        // Extract table name and columns from resolved statement
-        let (name, columns, constraints, if_not_exists) = match resolved {
+        // Extract table name, columns, constraints, and indexes from resolved statement
+        let (name, columns, constraints, indexes, if_not_exists) = match resolved {
             crate::planner::logical::ResolvedStatement::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
-            } => (name, columns, constraints, if_not_exists),
+            } => (name, columns, constraints, indexes, if_not_exists),
             crate::planner::logical::ResolvedStatement::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
                 ..
-            } => (name, columns, constraints, if_not_exists),
+            } => (name, columns, constraints, indexes, if_not_exists),
             _ => {
                 return self
                     .send_error(
@@ -3099,6 +3101,11 @@ impl QueryEngine {
         }
         for constraint in &constraints {
             table_def = table_def.constraint(constraint.clone());
+        }
+        for spec in &indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ProtocolError::Internal(e.to_string()))?;
         }
 
         self.catalog
@@ -7153,6 +7160,7 @@ impl QueryEngine {
             }
             SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
             SqlError::NotSupportedYet(_) => (1235, "42000"),
+            SqlError::Mysql { code, state, .. } => (*code, *state),
             SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
             SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
             SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
@@ -7313,22 +7321,36 @@ fn reconstruct_create_table(td: &crate::catalog::TableDef) -> String {
         if !index.is_public() {
             continue;
         }
-        let col_list: Vec<String> = td
-            .index_column_names(index)
+        let col_list: Vec<String> = index
+            .parts
             .iter()
-            .map(|c| format!("`{}`", c))
+            .filter_map(|p| {
+                let col = td.get_column_by_id(p.column_id)?;
+                let mut part = format!("`{}`", col.name);
+                if let Some(len) = p.prefix_len {
+                    part.push_str(&format!("({len})"));
+                }
+                if p.descending {
+                    part.push_str(" DESC");
+                }
+                Some(part)
+            })
             .collect();
-        if index.is_primary() {
-            parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
+        let mut line = if index.is_primary() {
+            format!("PRIMARY KEY ({})", col_list.join(", "))
         } else if index.unique {
-            parts.push(format!(
-                "UNIQUE KEY `{}` ({})",
-                index.name,
-                col_list.join(", ")
-            ));
+            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(", "))
         } else {
-            parts.push(format!("KEY `{}` ({})", index.name, col_list.join(", ")));
+            format!("KEY `{}` ({})", index.name, col_list.join(", "))
+        };
+        if !index.comment.is_empty() {
+            let escaped = index.comment.replace('\'', "''");
+            line.push_str(&format!(" COMMENT '{escaped}'"));
         }
+        if !index.visible {
+            line.push_str(" /*!80000 INVISIBLE */");
+        }
+        parts.push(line);
     }
 
     for constraint in &td.constraints {

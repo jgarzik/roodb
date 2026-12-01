@@ -291,63 +291,100 @@ impl<'a> Resolver<'a> {
 
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
-        let mut inline_pk_columns = Vec::new();
+        let mut raw_indexes: Vec<RawIndexSpec> = Vec::new();
+        let mut pk_count = 0usize;
+
+        // Track column names (case-insensitive) for duplicate check (1060).
+        let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for col in &create.columns {
-            // Check for inline PRIMARY KEY before converting
-            let col_name = col.name.value.clone();
+            let col_def = convert_column_def(col)?;
+            let lower = col_def.name.to_ascii_lowercase();
+            if !seen_cols.insert(lower) {
+                return Err(SqlError::mysql(
+                    1060,
+                    "42S21",
+                    format!("Duplicate column name '{}'", col_def.name),
+                ));
+            }
             for opt_def in &col.options {
-                if matches!(opt_def.option, sp::ColumnOption::PrimaryKey(_)) {
-                    inline_pk_columns.push(col_name.clone());
+                match &opt_def.option {
+                    sp::ColumnOption::PrimaryKey(_) => {
+                        pk_count += 1;
+                        raw_indexes.push(RawIndexSpec::Inline {
+                            is_primary: true,
+                            column: col_def.name.clone(),
+                            unique: true,
+                        });
+                    }
+                    sp::ColumnOption::Unique(_) => {
+                        raw_indexes.push(RawIndexSpec::Inline {
+                            is_primary: false,
+                            column: col_def.name.clone(),
+                            unique: true,
+                        });
+                    }
+                    _ => {}
                 }
             }
-            columns.push(convert_column_def(col)?);
+            columns.push(col_def);
         }
 
         for constraint in &create.constraints {
-            if let Some(c) = self.table_constraint(constraint)? {
-                constraints.push(c);
+            match constraint {
+                sp::TableConstraint::PrimaryKey(pk) => {
+                    pk_count += 1;
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: true,
+                        name: None,
+                        columns: pk.columns.clone(),
+                        unique: true,
+                        options: pk.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::Unique(uc) => {
+                    let idx_name = uc
+                        .index_name
+                        .as_ref()
+                        .or(uc.name.as_ref())
+                        .map(|id| id.value.clone());
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: false,
+                        name: idx_name,
+                        columns: uc.columns.clone(),
+                        unique: true,
+                        options: uc.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::Index(ic) => {
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: false,
+                        name: ic.name.as_ref().map(|id| id.value.clone()),
+                        columns: ic.columns.clone(),
+                        unique: false,
+                        options: ic.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::FulltextOrSpatial(_) => {
+                    return Err(SqlError::NotSupportedYet(
+                        "FULLTEXT and SPATIAL indexes".to_string(),
+                    ));
+                }
+                other => {
+                    if let Some(c) = self.table_constraint(other)? {
+                        constraints.push(c);
+                    }
+                }
             }
         }
 
         // Check for multiple primary key definitions (MySQL error 1068)
-        let has_table_level_pk = constraints
-            .iter()
-            .any(|c| matches!(c, Constraint::PrimaryKey(_)));
-        if !inline_pk_columns.is_empty() && has_table_level_pk {
-            return Err(SqlError::Unsupported(
-                "Multiple primary key defined".to_string(),
-            ));
-        }
-
-        // Check for multiple table-level PK constraints
-        let pk_count = constraints
-            .iter()
-            .filter(|c| matches!(c, Constraint::PrimaryKey(_)))
-            .count();
         if pk_count > 1 {
-            return Err(SqlError::Unsupported(
-                "Multiple primary key defined".to_string(),
+            return Err(SqlError::mysql(
+                1068,
+                "42000",
+                "Multiple primary key defined",
             ));
-        }
-
-        // Add PrimaryKey constraint for inline PK columns if not already present
-        if !inline_pk_columns.is_empty() && !has_table_level_pk {
-            constraints.push(Constraint::PrimaryKey(inline_pk_columns));
-        }
-
-        // Enforce NOT NULL on all PRIMARY KEY columns (MySQL behavior)
-        for constraint in &constraints {
-            if let Constraint::PrimaryKey(pk_cols) = constraint {
-                for pk_col in pk_cols {
-                    if let Some(col) = columns
-                        .iter_mut()
-                        .find(|c| c.name.eq_ignore_ascii_case(pk_col))
-                    {
-                        col.nullable = false;
-                    }
-                }
-            }
         }
 
         // Handle CREATE TABLE ... SELECT (CTAS)
@@ -371,24 +408,30 @@ impl<'a> Resolver<'a> {
             // Merge: explicit columns first, then derived columns from SELECT
             let mut merged = columns;
             for dc in derived_columns {
-                if !merged.iter().any(|c| c.name == dc.name) {
+                if !merged.iter().any(|c| c.name.eq_ignore_ascii_case(&dc.name)) {
                     merged.push(dc);
                 }
             }
+
+            let indexes = resolve_create_table_indexes(&mut merged, raw_indexes)?;
 
             return Ok(ResolvedStatement::CreateTableAs {
                 name,
                 columns: merged,
                 constraints,
+                indexes,
                 if_not_exists,
                 source: Box::new(resolved),
             });
         }
 
+        let indexes = resolve_create_table_indexes(&mut columns, raw_indexes)?;
+
         Ok(ResolvedStatement::CreateTable {
             name,
             columns,
             constraints,
+            indexes,
             if_not_exists,
         })
     }
@@ -3527,6 +3570,349 @@ fn extract_varchar_length(len: &Option<sp::CharacterLength>) -> Option<u32> {
         sp::CharacterLength::IntegerLength { length, .. } => *length as u32,
         sp::CharacterLength::Max => 65535,
     })
+}
+
+/// Maximum number of indexes allowed on a single table (MySQL `MAX_INDEXES`).
+pub const MAX_INDEXES_PER_TABLE: usize = 64;
+/// Maximum number of key parts allowed in a single index (MySQL `MAX_REF_PARTS`).
+pub const MAX_KEY_PARTS: usize = 16;
+/// Maximum estimated index key length in bytes (MySQL InnoDB utf8mb4 limit).
+pub const MAX_KEY_LENGTH_BYTES: u32 = 3072;
+
+enum RawIndexSpec {
+    Inline {
+        is_primary: bool,
+        column: String,
+        unique: bool,
+    },
+    Table {
+        is_primary: bool,
+        name: Option<String>,
+        columns: Vec<sp::IndexColumn>,
+        unique: bool,
+        options: Vec<sp::IndexOption>,
+    },
+}
+
+fn key_part_max_bytes(data_type: &DataType, prefix_len: Option<u32>) -> u32 {
+    match data_type {
+        DataType::Boolean | DataType::TinyInt => 1,
+        DataType::SmallInt => 2,
+        DataType::Int | DataType::Float => 4,
+        DataType::BigInt | DataType::BigIntUnsigned | DataType::Double | DataType::Timestamp => 8,
+        DataType::Bit(w) => (*w as u32).div_ceil(8),
+        DataType::Decimal { precision, .. } => ((*precision as u32) + 2) / 2,
+        // utf8mb4: up to 4 bytes per character
+        DataType::Varchar(n) => prefix_len.unwrap_or(*n).saturating_mul(4),
+        DataType::Text => prefix_len.unwrap_or(0).saturating_mul(4),
+        DataType::Blob => prefix_len.unwrap_or(0),
+        DataType::Json | DataType::Geometry => 0,
+    }
+}
+
+fn wrong_sub_key_error() -> SqlError {
+    SqlError::mysql(
+        1089,
+        "HY000",
+        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+    )
+}
+
+/// Resolve and validate a single index definition against `columns`, enforcing
+/// MySQL limits and error codes (1060, 1070, 1071, 1072, 1089, 1170, 1280, 3522, 1235).
+pub fn resolve_index_spec(
+    columns: &[ColumnDef],
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+) -> SqlResult<crate::catalog::IndexSpec> {
+    use crate::catalog::{IndexPartSpec, IndexSpec};
+    use crate::sql::parser::{INDEX_INVISIBLE_SENTINEL, INDEX_VISIBLE_SENTINEL};
+
+    if !is_primary {
+        if let Some(ref n) = name {
+            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::mysql(
+                    1280,
+                    "42000",
+                    format!("Incorrect index name '{n}'"),
+                ));
+            }
+        }
+    }
+
+    if index_cols.is_empty() {
+        return Err(SqlError::Parse(
+            "Index must specify at least one column".to_string(),
+        ));
+    }
+    if index_cols.len() > MAX_KEY_PARTS {
+        return Err(SqlError::mysql(
+            1070,
+            "42000",
+            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
+        ));
+    }
+
+    let mut visible = true;
+    let mut comment = String::new();
+    for opt in index_options {
+        match opt {
+            sp::IndexOption::Comment(s) => {
+                if s == INDEX_INVISIBLE_SENTINEL {
+                    visible = false;
+                } else if s == INDEX_VISIBLE_SENTINEL {
+                    visible = true;
+                } else {
+                    comment = s.clone();
+                }
+            }
+            sp::IndexOption::Using(_) => {}
+        }
+    }
+    if is_primary && !visible {
+        return Err(SqlError::mysql(
+            3522,
+            "HY000",
+            "A primary key index cannot be invisible",
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(index_cols.len());
+    let mut seen_part_cols = std::collections::HashSet::new();
+    let mut total_bytes: u32 = 0;
+
+    for idx_col in index_cols {
+        let descending = idx_col.column.options.asc == Some(false);
+        let (col_name, prefix_len) = extract_index_column_part(&idx_col.column.expr)?;
+
+        let col_def = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+            .ok_or_else(|| {
+                SqlError::mysql(
+                    1072,
+                    "42000",
+                    format!("Key column '{col_name}' doesn't exist in table"),
+                )
+            })?;
+
+        let lower = col_def.name.to_ascii_lowercase();
+        if !seen_part_cols.insert(lower) {
+            return Err(SqlError::mysql(
+                1060,
+                "42S21",
+                format!("Duplicate column name '{}'", col_def.name),
+            ));
+        }
+
+        match &col_def.data_type {
+            DataType::Text | DataType::Blob => {
+                let Some(p) = prefix_len else {
+                    return Err(SqlError::mysql(
+                        1170,
+                        "42000",
+                        format!(
+                            "BLOB/TEXT column '{}' used in key specification without a key length",
+                            col_def.name
+                        ),
+                    ));
+                };
+                if p == 0 {
+                    return Err(wrong_sub_key_error());
+                }
+            }
+            DataType::Varchar(max_len) => {
+                if let Some(p) = prefix_len {
+                    if p == 0 || p > *max_len {
+                        return Err(wrong_sub_key_error());
+                    }
+                }
+            }
+            DataType::Json | DataType::Geometry => {
+                return Err(SqlError::NotSupportedYet(
+                    "indexing JSON or GEOMETRY columns".to_string(),
+                ));
+            }
+            _ => {
+                if prefix_len.is_some() {
+                    return Err(wrong_sub_key_error());
+                }
+            }
+        }
+
+        total_bytes =
+            total_bytes.saturating_add(key_part_max_bytes(&col_def.data_type, prefix_len));
+        if total_bytes > MAX_KEY_LENGTH_BYTES {
+            return Err(SqlError::mysql(
+                1071,
+                "42000",
+                format!(
+                    "Specified key was too long; max key length is {MAX_KEY_LENGTH_BYTES} bytes"
+                ),
+            ));
+        }
+
+        parts.push(IndexPartSpec {
+            column: col_def.name.clone(),
+            descending,
+            prefix_len,
+        });
+    }
+
+    Ok(IndexSpec {
+        is_primary,
+        name: if is_primary {
+            Some("PRIMARY".to_string())
+        } else {
+            name
+        },
+        parts,
+        unique: is_primary || unique,
+        visible,
+        comment,
+    })
+}
+
+/// Extract `(column_name, optional_prefix_len)` from an index key-part expression.
+/// Rejects functional index expressions with MySQL error 1235 (`NotSupportedYet`).
+fn extract_index_column_part(expr: &sp::Expr) -> SqlResult<(String, Option<u32>)> {
+    match expr {
+        sp::Expr::Identifier(ident) => Ok((ident.value.clone(), None)),
+        sp::Expr::Function(func) => {
+            if func.name.0.len() != 1 {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            }
+            let Some(ident) = func.name.0[0].as_ident() else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            let sp::FunctionArguments::List(ref arg_list) = func.args else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            if arg_list.args.len() != 1 {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            }
+            let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(ref arg_expr)) =
+                arg_list.args[0]
+            else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            match arg_expr {
+                sp::Expr::Value(val_with_span) => match &val_with_span.value {
+                    sp::Value::Number(n, _) => {
+                        let parsed: u32 = n.parse().map_err(|_| wrong_sub_key_error())?;
+                        if parsed == 0 {
+                            return Err(wrong_sub_key_error());
+                        }
+                        Ok((ident.value.clone(), Some(parsed)))
+                    }
+                    _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+                },
+                sp::Expr::UnaryOp {
+                    op: sp::UnaryOperator::Minus,
+                    expr: inner,
+                } if matches!(
+                    inner.as_ref(),
+                    sp::Expr::Value(v) if matches!(v.value, sp::Value::Number(_, _))
+                ) =>
+                {
+                    Err(wrong_sub_key_error())
+                }
+                _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+            }
+        }
+        _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+    }
+}
+
+fn resolve_create_table_indexes(
+    columns: &mut [ColumnDef],
+    raw_indexes: Vec<RawIndexSpec>,
+) -> SqlResult<Vec<crate::catalog::IndexSpec>> {
+    if raw_indexes.len() > MAX_INDEXES_PER_TABLE {
+        return Err(SqlError::mysql(
+            1069,
+            "42000",
+            format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+        ));
+    }
+
+    let mut resolved = Vec::with_capacity(raw_indexes.len());
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for raw in raw_indexes {
+        let mut spec = match raw {
+            RawIndexSpec::Inline {
+                is_primary,
+                column,
+                unique,
+            } => {
+                let idx_col = sp::IndexColumn {
+                    column: sp::OrderByExpr::from(sp::Ident::new(column)),
+                    operator_class: None,
+                };
+                resolve_index_spec(columns, &[idx_col], is_primary, None, unique, &[])?
+            }
+            RawIndexSpec::Table {
+                is_primary,
+                name,
+                columns: idx_cols,
+                unique,
+                options,
+            } => resolve_index_spec(columns, &idx_cols, is_primary, name, unique, &options)?,
+        };
+
+        if spec.is_primary {
+            for part in &spec.parts {
+                if let Some(col) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+                {
+                    col.nullable = false;
+                }
+            }
+            used_names.insert("primary".to_string());
+        } else {
+            let final_name = match spec.name.take() {
+                Some(explicit) => {
+                    let lower = explicit.to_ascii_lowercase();
+                    if !used_names.insert(lower) {
+                        return Err(SqlError::mysql(
+                            1061,
+                            "42000",
+                            format!("Duplicate key name '{explicit}'"),
+                        ));
+                    }
+                    explicit
+                }
+                None => {
+                    let first = spec.parts[0].column.clone();
+                    let lower_first = first.to_ascii_lowercase();
+                    if lower_first != "primary" && !used_names.contains(&lower_first) {
+                        used_names.insert(lower_first);
+                        first
+                    } else {
+                        let mut suffix = 2u32;
+                        loop {
+                            let candidate = format!("{first}_{suffix}");
+                            let lower_cand = candidate.to_ascii_lowercase();
+                            if used_names.insert(lower_cand) {
+                                break candidate;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                }
+            };
+            spec.name = Some(final_name);
+        }
+
+        resolved.push(spec);
+    }
+
+    Ok(resolved)
 }
 
 /// Convert table constraint. `qualify` gives the catalog name of a table

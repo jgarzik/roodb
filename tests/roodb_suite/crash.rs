@@ -653,7 +653,7 @@ async fn an_oversized_key_is_refused_without_harm() {
     let mut server = ServerProcess::init(&[]);
     server.start();
     let mut conn = connect(&server).await;
-    conn.query_drop("CREATE TABLE wide (k TEXT PRIMARY KEY, v INT)")
+    conn.query_drop("CREATE TABLE wide (k VARCHAR(255) PRIMARY KEY, v INT)")
         .await
         .unwrap();
     conn.query_drop("INSERT INTO wide VALUES ('small', 1)")

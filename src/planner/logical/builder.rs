@@ -102,17 +102,20 @@ impl LogicalPlanBuilder {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
             }),
             ResolvedStatement::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
                 if_not_exists,
                 source,
             } => {
@@ -121,6 +124,7 @@ impl LogicalPlanBuilder {
                     name,
                     columns,
                     constraints,
+                    indexes,
                     if_not_exists,
                     source: Box::new(source_plan),
                 })

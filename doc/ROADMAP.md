@@ -390,3 +390,5 @@ runs alternated on the same machine, which is shared)
 - Reads that are guaranteed current on a follower (linearizable or
   lease-based reads).
 - Network I/O through io_uring.
+- `FULLTEXT`, `SPATIAL`, and functional indexes (currently refused with MySQL
+  error 1235).
