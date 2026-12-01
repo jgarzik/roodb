@@ -125,15 +125,19 @@ applied (on every node), and is rebuilt in full from them at startup. Stored
 functions are copied from the catalog into each session when the catalog's
 schema version changes.
 
-Temporary tables are the exception: their definition is registered in the
-catalog of the node the session is on, and their rows are kept in that
-session's memory (`server/temp_store.rs`), never in the log or the LSM. To
-every other session the table does not exist: statements naming it fail with
-"table doesn't exist". (The name is still taken, so two sessions cannot use
-the same temporary table name at once.) The check is in the `Resolver`,
-which is given the session's own temporary tables and finds no others.
-Triggers and views cannot be created on temporary tables, nor triggers on
-system tables.
+Temporary tables are the exception: both their definitions (including row
+layouts and indexes) and their rows live exclusively in the owning session's
+`SessionStorage` (`server/temp_store.rs`), never in the shared `Catalog`,
+the Raft log, or the LSM. Because they never touch the shared catalog, two
+sessions can use the same temporary table name simultaneously, a temporary
+table can shadow a permanent table of the same name for its session (and
+unshadow it when dropped), `SHOW TABLES` never lists temporary tables, and
+Raft snapshot installs (`rebuild_catalog_from_system_tables`) never disturb
+live sessions' temporary tables. `Resolver`, `PhysicalPlanner` (via
+`SchemaView`), and `ExecutorEngine` consult the session's `SessionStorage`
+overlay before the shared `Catalog`; stored views ignore the overlay so
+they always resolve against permanent tables. Triggers and views cannot be
+created on temporary tables, nor triggers on system tables.
 
 **Types**:
 - `DataType`: Boolean, TinyInt, SmallInt, Int, BigInt, BigIntUnsigned, Float, Double, Decimal, Varchar(n), Text, Blob, Bit(n) (n = 1..64, held as a u64), Timestamp, Json, Geometry

@@ -53,8 +53,9 @@ No locks held during connection spawn.
 | Component | Type | Purpose |
 |-----------|------|---------|
 | `catalog` | parking_lot::RwLock | Schema access for planning |
-| `SessionStorage::temp` | parking_lot::RwLock | One session's temporary tables and their rows |
+| `SessionStorage::temp` | parking_lot::RwLock | One session's temporary table definitions, layouts, and rows |
 | `SessionStorage::has_temp` | AtomicBool | Lets sessions without temporary tables skip the lock |
+| `SessionStorage::schema_version` | AtomicU64 | Invalidates prepared-statement cached plans on session temp DDL |
 | session user variables | parking_lot::RwLock | `@variables`, and the session's copy of the stored functions |
 
 `SessionStorage::temp` is never held across an `await`: reads of shared

@@ -1362,4 +1362,51 @@ mod tests {
         ));
         sm.storage.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn rebuild_catalog_does_not_affect_session_temporary_tables() {
+        use crate::server::temp_store::SessionStorage;
+
+        let (sm, _dir) = test_state_machine().await;
+        // Create a permanent table `t` in storage.
+        let perm = sample_record("t", TableId(5100));
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&perm)]);
+        let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(plan.writes).await.unwrap();
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+        assert_eq!(
+            sm.catalog.read().get_table(&"t".into()).unwrap().id,
+            TableId(5100)
+        );
+
+        // A live session holds a temporary table shadowing `t` plus a temp-only table `tmp_only`.
+        let session = SessionStorage::new(sm.storage.clone());
+        let mut tmp_shadow = TableDef::new("t")
+            .with_id(crate::executor::encoding::local_table_id())
+            .column(ColumnDef::new("x", DataType::Int));
+        tmp_shadow.is_temporary = true;
+        let mut tmp_only = TableDef::new("tmp_only")
+            .with_id(crate::executor::encoding::local_table_id())
+            .column(ColumnDef::new("y", DataType::Int));
+        tmp_only.is_temporary = true;
+        session.add_table(tmp_shadow.clone()).unwrap();
+        session.add_table(tmp_only.clone()).unwrap();
+
+        // Shared catalog must never contain session temporary tables.
+        assert!(sm.catalog.read().get_table(&"tmp_only".into()).is_none());
+
+        // Simulating a Raft snapshot install rebuilds the shared catalog from
+        // system tables; the session's temporary tables must remain intact.
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+        assert_eq!(
+            sm.catalog.read().get_table(&"t".into()).unwrap().id,
+            TableId(5100)
+        );
+        assert_eq!(session.get_table(&"t".into()).unwrap().id, tmp_shadow.id);
+        assert_eq!(
+            session.get_table(&"tmp_only".into()).unwrap().id,
+            tmp_only.id
+        );
+        sm.storage.close().await.unwrap();
+    }
 }

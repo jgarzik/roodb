@@ -104,6 +104,8 @@ pub struct ExecutorEngine {
     mvcc: Arc<MvccStorage>,
     /// Catalog
     catalog: Arc<RwLock<Catalog>>,
+    /// Session-local temporary tables (shadows `catalog` when present)
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -123,6 +125,7 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -140,6 +143,7 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -156,10 +160,22 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: None,
             user_variables,
         }
+    }
+
+    /// Attach a session's temporary table store so temporary table layouts
+    /// shadow permanent tables during execution and subquery planning.
+    #[must_use]
+    pub fn with_temp_storage(
+        mut self,
+        temp: Arc<crate::server::temp_store::SessionStorage>,
+    ) -> Self {
+        self.temp = Some(temp);
+        self
     }
 
     /// Build an executor tree from a physical plan
@@ -211,6 +227,7 @@ impl ExecutorEngine {
         super::eval::set_subquery_context(super::eval::SubqueryContext {
             mvcc: self.mvcc.clone(),
             catalog: self.catalog.clone(),
+            temp: self.temp.clone(),
             user_variables: self.user_variables.clone(),
             params: Arc::clone(&params),
         });
@@ -529,10 +546,12 @@ impl ExecutorEngine {
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
         let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
+        let temp_map = self.temp.as_ref().and_then(|t| t.table_defs_snapshot());
         let catalog_read = self.catalog.read();
-        let physical = PhysicalPlanner::plan(optimized, &catalog_read).map_err(|e| {
-            ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
-        })?;
+        let physical = PhysicalPlanner::plan_with_temp(optimized, &catalog_read, temp_map.as_ref())
+            .map_err(|e| {
+                ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
+            })?;
         Ok(physical)
     }
 
@@ -635,11 +654,17 @@ impl ExecutorEngine {
     }
 
     /// How a table the plan names is stored: the ID its keys begin with
-    /// and the shape of its rows.
+    /// and the shape of its rows. Session temporary tables shadow permanent
+    /// tables of the same name.
     fn table_layout(
         &self,
         table: &crate::catalog::TableName,
     ) -> ExecutorResult<super::rowcodec::TableLayout> {
+        if let Some(ref temp) = self.temp {
+            if let Some(layout) = temp.table_layout(table) {
+                return Ok(layout);
+            }
+        }
         self.catalog
             .read()
             .table_layout(table)
@@ -1238,6 +1263,26 @@ impl ExecutorEngine {
             }
 
             PhysicalPlan::DropMultipleTables { names, if_exists } => {
+                // Validate all targets before dropping any table (atomic check
+                // matching MySQL 8.0: missing or protected tables abort the
+                // whole statement before any drop runs).
+                {
+                    let catalog = self.catalog.read();
+                    for name in names {
+                        match catalog.get_table(name) {
+                            Some(def)
+                                if crate::catalog::system_tables::is_system_table_id(def.id) =>
+                            {
+                                return Err(ExecutorError::NoSystemTableAccess(name.to_string()));
+                            }
+                            Some(_) => {}
+                            None if !*if_exists => {
+                                return Err(ExecutorError::TableNotFound(name.to_string()));
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 let mut executors: Vec<Box<dyn Executor>> = Vec::new();
                 for name in names {
                     if let Some(ref raft_node) = self.raft_node {

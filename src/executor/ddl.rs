@@ -513,11 +513,7 @@ impl CreateIndex {
                 other => ExecutorError::Internal(other.to_string()),
             })?;
 
-        if def.is_temporary {
-            // A temporary table is known to its session and nowhere else:
-            // its index goes to the catalog, never to the log.
-            self.catalog.write().set_table(def);
-        } else if let Some(ref raft_node) = self.raft_node {
+        if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
             let record = crate::catalog::store::TableRecord { def };
             let mut changeset = ChangeSet::new(0);
@@ -597,17 +593,12 @@ impl DropIndex {
                     .map_err(|_| ExecutorError::CantDropKey(self.name.clone()))?;
                 crate::catalog::store::TableRecord { def }
             };
-            if record.def.is_temporary {
-                // A temporary table's indexes live in the catalog only.
-                self.catalog.write().set_table(record.def);
-            } else {
-                let mut changeset = ChangeSet::new(0);
-                changeset.push(crate::catalog::store::replace_table(&record));
-                raft_node
-                    .propose_changes(changeset)
-                    .await
-                    .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-            }
+            let mut changeset = ChangeSet::new(0);
+            changeset.push(crate::catalog::store::replace_table(&record));
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
         } else {
             // No Raft - update catalog directly (for tests without Raft)
             let mut catalog = self.catalog.write();
@@ -774,7 +765,6 @@ impl DropDatabase {
                 .into_iter()
                 .filter(|name| name.is_in(&self.name))
                 .filter_map(|name| catalog.get_table(name))
-                .filter(|def| !def.is_temporary)
                 .map(|def| (def.name.clone(), def.id))
                 .collect()
         };

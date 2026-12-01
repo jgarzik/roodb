@@ -32,13 +32,17 @@ pub struct Resolver<'a> {
     view_depth: Cell<usize>,
     /// CTE definitions (WITH ... AS) — populated at resolve_query time
     ctes: std::cell::RefCell<std::collections::HashMap<String, ResolvedSelect>>,
+    /// Whether resolving on behalf of a client session (enforces selected
+    /// database and database existence checks).
+    for_session: bool,
     /// The database the session is in (`USE`), which a table named without
     /// one belongs to. Only looked at when resolving for a session.
     database: Option<String>,
-    /// The temporary tables of the session being resolved for. When set, any
-    /// other temporary table in the catalog belongs to another session and
-    /// is not found.
-    session_temp_tables: Option<Vec<TableName>>,
+    /// The temporary tables owned by the session being resolved for, shadowing
+    /// permanent tables of the same name.
+    temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
+    /// Whether any table resolved during this statement came from `temp_tables`.
+    used_temp: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -54,7 +58,9 @@ impl<'a> Resolver<'a> {
             placeholder_counter: Cell::new(0),
             view_depth: Cell::new(0),
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            session_temp_tables: None,
+            for_session: false,
+            temp_tables: None,
+            used_temp: Cell::new(false),
             database: None,
             used: Default::default(),
         }
@@ -68,18 +74,30 @@ impl<'a> Resolver<'a> {
             placeholder_counter: Cell::new(0),
             view_depth: Cell::new(0),
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            session_temp_tables: None,
+            for_session: false,
+            temp_tables: None,
+            used_temp: Cell::new(false),
             database: None,
             used: Default::default(),
         }
     }
 
-    /// Resolve on behalf of a session that owns these temporary tables. No
-    /// other temporary table can then be named, in any part of a statement.
-    pub fn for_session(mut self, temp_tables: Vec<TableName>, database: Option<String>) -> Self {
-        self.session_temp_tables = Some(temp_tables);
+    /// Resolve on behalf of a session with its optional temporary tables
+    /// (shadowing permanent tables) and current database.
+    pub fn for_session(
+        mut self,
+        temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
+        database: Option<String>,
+    ) -> Self {
+        self.for_session = true;
+        self.temp_tables = temp_tables;
         self.database = database;
         self
+    }
+
+    /// Whether any table resolved so far was a session temporary table.
+    pub fn used_temp_table(&self) -> bool {
+        self.used_temp.get()
     }
 
     /// The name a table is known by in the catalog: its database and its
@@ -103,11 +121,11 @@ impl<'a> Resolver<'a> {
     /// `[database, table]`. A dot inside a part is part of the name.
     pub fn canonical_parts(&self, parts: &[String]) -> SqlResult<TableName> {
         match parts {
-            [table] => match (&self.session_temp_tables, &self.database) {
+            [table] => match (self.for_session, &self.database) {
                 // Not for a session: in no database.
-                (None, _) => Ok(TableName::bare(table.clone())),
-                (Some(_), Some(database)) => self.in_database(database, table),
-                (Some(_), None) => Err(SqlError::NoDatabaseSelected),
+                (false, _) => Ok(TableName::bare(table.clone())),
+                (true, Some(database)) => self.in_database(database, table),
+                (true, None) => Err(SqlError::NoDatabaseSelected),
             },
             [database, table] => self.in_database(database, table),
             _ => Err(SqlError::Parse(format!(
@@ -120,7 +138,7 @@ impl<'a> Resolver<'a> {
     /// The name of `table` in `database`, which must exist (for a session;
     /// a resolver that works for none has no databases to speak of).
     fn in_database(&self, database: &str, table: &str) -> SqlResult<TableName> {
-        if self.session_temp_tables.is_some() && !self.catalog.database_exists(database) {
+        if self.for_session && !self.catalog.database_exists(database) {
             return Err(SqlError::UnknownDatabase(database.to_string()));
         }
         Ok(TableName::new(database, table))
@@ -141,18 +159,16 @@ impl<'a> Resolver<'a> {
         table_ref.table.as_ref().and_then(|name| self.table(name))
     }
 
-    /// Look a table up as this session sees it.
+    /// Look a table up as this session sees it (session temporary tables
+    /// shadow permanent tables of the same name).
     fn table(&self, name: &TableName) -> Option<&'a crate::catalog::TableDef> {
-        let def = self.catalog.get_table(name)?;
-        match &self.session_temp_tables {
-            Some(owned) if def.is_temporary && !owned.contains(name) => None,
-            _ => {
-                if !def.is_temporary {
-                    self.used.borrow_mut().push(name.clone());
-                }
-                Some(def)
-            }
+        if let Some(def) = self.temp_tables.and_then(|t| t.get(name)) {
+            self.used_temp.set(true);
+            return Some(def);
         }
+        let def = self.catalog.get_table(name)?;
+        self.used.borrow_mut().push(name.clone());
+        Some(def)
     }
 
     /// The stored tables and the views the statements resolved so far use,
@@ -1787,15 +1803,18 @@ impl<'a> Resolver<'a> {
                     // The view's query is read in the view's database,
                     // whatever the session's: the names in it mean what
                     // they meant when the view was made. The query's own
-                    // WITH names are not the view's to see.
+                    // WITH names and session temporary tables are not the
+                    // view's to see.
                     let within = Resolver {
                         catalog: self.catalog,
                         placeholder_mode: self.placeholder_mode,
                         placeholder_counter: Cell::new(self.placeholder_counter.get()),
                         view_depth: Cell::new(depth + 1),
                         ctes: Default::default(),
+                        for_session: self.for_session,
                         database: Some(view_def.name.database.clone()),
-                        session_temp_tables: self.session_temp_tables.clone(),
+                        temp_tables: None,
+                        used_temp: Cell::new(false),
                         used: Default::default(),
                     };
                     // The view is used, and through it whatever its query

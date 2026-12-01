@@ -77,13 +77,6 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **B — Table/index catalog model and session temporary tables**
-  - Per-table `IndexDef` with monotonic IDs (`0` = clustered) inside
-    `TableRecord`, clustered-key choice (PK → first non-prefixed
-    `UNIQUE NOT NULL` → hidden row ID), deleting global `Catalog.indexes`.
-  - Session-local temporary tables (session name map + local IDs shadowing
-    permanent tables, invisible to other sessions and `SHOW TABLES`, never
-    wiped by snapshot install / catalog rebuild).
 - **C — Index DDL, planned `ALTER TABLE`, `RENAME TABLE`, `SHOW`**
   - `KEY`/`INDEX`/`UNIQUE` in `CREATE TABLE` with MySQL naming, `ASC`/`DESC`,
     prefix `col(n)`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and MySQL error codes.
@@ -297,8 +290,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
   insert; `INSERT ... SELECT` fires nothing.
 - `CREATE TEMPORARY TABLE ... AS SELECT` copies no rows.
-- Two sessions cannot use the same temporary table name, and a temporary
-  table cannot shadow an ordinary one.
 - `CREATE TABLE ... LIKE`, and a foreign key to a missing table, create a
   table that cannot be used.
 - A table can be created under the name of a view.

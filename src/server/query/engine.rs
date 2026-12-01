@@ -299,17 +299,14 @@ enum LockWait {
     Metadata,
 }
 
-/// What is left of a DROP TABLE once temporary tables are dealt with.
+/// What is left of a DDL plan once session-local temporary tables are dealt with.
 enum TempDrop {
-    /// Run this plan (the statement, or what remains of it).
+    /// Run this plan against the shared catalog (the statement, or what remains of it).
     Plan(Box<PhysicalPlan>),
-    /// Nothing remains: the statement has been carried out.
+    /// Nothing remains: the statement has been carried out on the session's temporary tables.
     Done,
-    /// The statement names a table this session cannot see.
-    NoSuchTable(TableName),
-    /// The statement names an index this session cannot see (it belongs to
-    /// another session's temporary table).
-    NoSuchIndex(String),
+    /// A session-local temporary DDL error (e.g. duplicate key name).
+    Error(crate::executor::ExecutorError),
 }
 
 impl QueryEngine {
@@ -452,17 +449,23 @@ impl QueryEngine {
                 .await;
         };
 
-        // Plan cache: reuse the compiled plan unless the schema changed since.
+        // Plan cache: reuse the compiled plan unless the shared or session
+        // temporary schema changed since.
         // Only Arc handles are bumped; no PhysicalPlan or ResolvedExpr cloning.
         let cached = match &ps.cached_plan {
-            Some(cp) if cp.schema_version == self.catalog.read().schema_version() => Some((
-                Arc::clone(&cp.compiled),
-                Arc::clone(&cp.required_privileges),
-                PlanUse {
-                    used: Arc::clone(&cp.used),
-                    planned_at: cp.schema_version,
-                },
-            )),
+            Some(cp)
+                if cp.schema_version == self.catalog.read().schema_version()
+                    && cp.temp_version == self.temp.schema_version() =>
+            {
+                Some((
+                    Arc::clone(&cp.compiled),
+                    Arc::clone(&cp.required_privileges),
+                    PlanUse {
+                        used: Arc::clone(&cp.used),
+                        planned_at: cp.schema_version,
+                    },
+                ))
+            }
             _ => None,
         };
 
@@ -560,13 +563,16 @@ impl QueryEngine {
             Arc<[RequiredPrivilege]>,
             PlanUse,
             u64,
+            u64,
         );
         let plan_result: Result<Planned, PlanError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
+            let temp_version = self.temp.schema_version();
             let catalog_guard = self.catalog.read();
             let schema_version = catalog_guard.schema_version();
 
             let resolver = Resolver::new_with_placeholders(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver
                 .resolve(parsed_stmt.clone())
                 .map_err(PlanError::Sql)?;
@@ -583,17 +589,25 @@ impl QueryEngine {
             let optimized = Optimizer::new().optimize(logical);
 
             let physical =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(PlanError::Planner)?;
             let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
 
-            Ok((compiled, required_privileges, plan_use, schema_version))
+            Ok((
+                compiled,
+                required_privileges,
+                plan_use,
+                schema_version,
+                temp_version,
+            ))
         })();
 
-        let (compiled, required_privileges, plan_use, schema_version) = match plan_result {
-            Ok(planned) => planned,
-            Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
-            Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
-        };
+        let (compiled, required_privileges, plan_use, schema_version, temp_version) =
+            match plan_result {
+                Ok(planned) => planned,
+                Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
+                Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
+            };
 
         // Cache the compiled plan for future executions (zero cloning on hit)
         if let Some(ps_mut) = self.prepared_stmts.get_mut(statement_id) {
@@ -601,6 +615,7 @@ impl QueryEngine {
                 compiled: Arc::clone(&compiled),
                 required_privileges: Arc::clone(&required_privileges),
                 schema_version,
+                temp_version,
                 used: Arc::clone(&plan_use.used),
             });
         }
@@ -1109,10 +1124,11 @@ impl QueryEngine {
         // Returns both the physical plan and required privileges for authorization
         type Planned = (PhysicalPlan, Vec<RequiredPrivilege>, PlanUse);
         let plan_result: Result<Planned, PlanError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -1130,7 +1146,8 @@ impl QueryEngine {
 
             // Build physical plan
             let physical =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(PlanError::Planner)?;
 
             Ok((physical, required_privileges, plan_use))
         })(); // catalog_guard dropped here
@@ -1275,12 +1292,19 @@ impl QueryEngine {
                 .map(|name| RequiredPrivilege::drop_table(&name.database, &name.table))
                 .collect(),
             ResolvedStatement::CreateIndex { table, .. } => {
-                vec![RequiredPrivilege::create_index(
-                    &table.database,
-                    &table.table,
-                )]
+                if self.temp.is_temp_table(table) {
+                    vec![]
+                } else {
+                    vec![RequiredPrivilege::create_index(
+                        &table.database,
+                        &table.table,
+                    )]
+                }
             }
             ResolvedStatement::DropIndex { name } => {
+                if self.temp.find_index_by_name(name).is_some() {
+                    return vec![];
+                }
                 // DROP INDEX requires the INDEX privilege on the index's
                 // table. (For an index that does not exist the statement
                 // fails whatever the privileges; the session's database
@@ -1487,6 +1511,7 @@ impl QueryEngine {
             compiled.physical,
             PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::DropIndex { .. }
                 | PhysicalPlan::TruncateTable { .. }
         ) {
@@ -1496,10 +1521,9 @@ impl QueryEngine {
                     &owned_replacement
                 }
                 TempDrop::Done => return self.send_ok().await,
-                TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
-                TempDrop::NoSuchIndex(name) => {
-                    let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
-                    return self.send_error(1091, "42000", &message).await;
+                TempDrop::Error(err) => {
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await;
                 }
             }
         } else {
@@ -1632,7 +1656,8 @@ impl QueryEngine {
                 txn_context,
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor)
@@ -1664,7 +1689,8 @@ impl QueryEngine {
                 txn_context,
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -1992,33 +2018,35 @@ impl QueryEngine {
         self.functions_seen = Some(seen);
     }
 
-    /// Handle the part of a DROP TABLE that concerns temporary tables. One
-    /// of this session's lives in the session only: dropping it touches
-    /// neither the log nor the system tables. Another session's does not
-    /// exist as far as this one can tell.
+    /// Handle DDL statements targeting this session's temporary tables.
+    /// Temporary tables live only in `self.temp`: altering, indexing,
+    /// truncating, or dropping them touches neither the shared catalog, the
+    /// metadata lock table, nor the Raft log.
     fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
         match plan {
             PhysicalPlan::DropTable { name, if_exists } => {
                 if self.drop_own_temp_table(&name) {
                     TempDrop::Done
-                } else if !self.is_foreign_temp_table(&name) {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable { name, if_exists }))
-                } else if if_exists {
-                    TempDrop::Done
                 } else {
-                    TempDrop::NoSuchTable(name)
+                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable { name, if_exists }))
                 }
             }
             PhysicalPlan::DropMultipleTables { names, if_exists } => {
+                // Validate non-temp targets exist before dropping any own temp
+                // tables so `DROP TABLE tmp, missing` is atomic.
                 if !if_exists {
-                    if let Some(foreign) = names.iter().find(|n| self.is_foreign_temp_table(n)) {
-                        return TempDrop::NoSuchTable(foreign.clone());
+                    let catalog = self.catalog.read();
+                    for name in &names {
+                        if !self.temp.is_temp_table(name) && catalog.get_table(name).is_none() {
+                            return TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
+                                name.to_string(),
+                            ));
+                        }
                     }
                 }
-                // Whatever else was named goes the ordinary way.
                 let mut ordinary = Vec::new();
                 for name in names {
-                    if !self.drop_own_temp_table(&name) && !self.is_foreign_temp_table(&name) {
+                    if !self.drop_own_temp_table(&name) {
                         ordinary.push(name);
                     }
                 }
@@ -2031,25 +2059,61 @@ impl QueryEngine {
                     }))
                 }
             }
-            PhysicalPlan::DropIndex { name } => {
-                // An index of another session's temporary table does not
-                // exist as far as this session can tell.
-                let table = self
-                    .catalog
-                    .read()
-                    .find_index_by_name(&name)
-                    .map(|(table, _)| table.clone());
-                if table.is_some_and(|table| self.is_foreign_temp_table(&table)) {
-                    TempDrop::NoSuchIndex(name)
+            PhysicalPlan::CreateIndex {
+                name,
+                table,
+                columns,
+                unique,
+            } => {
+                if let Some(mut def) = self.temp.get_table(&table) {
+                    let col_names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
+                    if let Err(e) = def.add_index_by_names(Some(name), &col_names, unique) {
+                        let err = match e {
+                            crate::catalog::CatalogError::IndexExists(n) => {
+                                crate::executor::ExecutorError::DuplicateKeyName(n)
+                            }
+                            crate::catalog::CatalogError::ColumnNotFound(t, c) => {
+                                crate::executor::ExecutorError::ColumnNotFound {
+                                    table: t,
+                                    column: c,
+                                }
+                            }
+                            other => crate::executor::ExecutorError::Internal(other.to_string()),
+                        };
+                        return TempDrop::Error(err);
+                    }
+                    if let Err(e) = self.temp.replace_table(&table, def) {
+                        return TempDrop::Error(e);
+                    }
+                    TempDrop::Done
                 } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropIndex { name }))
+                    TempDrop::Plan(Box::new(PhysicalPlan::CreateIndex {
+                        name,
+                        table,
+                        columns,
+                        unique,
+                    }))
                 }
+            }
+            PhysicalPlan::DropIndex { name } => {
+                if let Some((table, _)) = self.temp.find_index_by_name(&name) {
+                    if let Some(mut def) = self.temp.get_table(&table) {
+                        if def.drop_index(&name).is_err() {
+                            return TempDrop::Error(crate::executor::ExecutorError::CantDropKey(
+                                name,
+                            ));
+                        }
+                        if let Err(e) = self.temp.replace_table(&table, def) {
+                            return TempDrop::Error(e);
+                        }
+                        return TempDrop::Done;
+                    }
+                }
+                TempDrop::Plan(Box::new(PhysicalPlan::DropIndex { name }))
             }
             PhysicalPlan::TruncateTable { table } => {
                 if self.truncate_own_temp_table(&table) {
                     TempDrop::Done
-                } else if self.is_foreign_temp_table(&table) {
-                    TempDrop::NoSuchTable(table)
                 } else {
                     TempDrop::Plan(Box::new(PhysicalPlan::TruncateTable { table }))
                 }
@@ -2058,23 +2122,22 @@ impl QueryEngine {
         }
     }
 
-    /// Drop one of this session's temporary tables: its rows, its entry in
-    /// the catalog, and any changes to it that an open transaction has not
-    /// committed yet (they would otherwise be committed as changes to an
-    /// ordinary table of that name). False if the table is not one.
+    /// Drop one of this session's temporary tables: its rows, its definition in
+    /// `self.temp`, and any changes to it that an open transaction has not
+    /// committed yet. False if the table is not one.
     fn drop_own_temp_table(&mut self, name: &TableName) -> bool {
         let Some((start, end)) = self.temp.key_range(name) else {
             return false;
         };
         self.session
             .retain_pending_changes(|change| !(start <= change.key && change.key < end));
-        self.temp.remove_table(name);
-        // Its AUTO_INCREMENT counter was only ever in memory.
-        if let Some(id) = self.catalog.read().get_table(name).map(|def| def.id) {
+        if let Some(id) = self.temp.remove_table(name) {
+            // Its AUTO_INCREMENT counter was only ever in memory.
             self.txn_manager.auto_increment().forget(id);
+            true
+        } else {
+            false
         }
-        let _ = self.catalog.write().drop_table(name);
-        true
     }
 
     /// Truncate one of this session's temporary tables: clear its rows, any
@@ -2086,11 +2149,12 @@ impl QueryEngine {
         };
         self.session
             .retain_pending_changes(|change| !(start <= change.key && change.key < end));
-        self.temp.truncate_table(name);
-        if let Some(id) = self.catalog.read().get_table(name).map(|def| def.id) {
+        if let Some(id) = self.temp.truncate_table(name) {
             self.txn_manager.auto_increment().forget(id);
+            true
+        } else {
+            false
         }
-        true
     }
 
     /// The name the catalog knows a table by, for a name as a statement
@@ -2125,20 +2189,9 @@ impl QueryEngine {
     fn table_name_parts(&self, parts: &[String]) -> ProtocolResult<TableName> {
         // As the resolver names a table, with its errors.
         crate::sql::Resolver::new(&self.catalog.read())
-            .for_session(Vec::new(), self.session.database.clone())
+            .for_session(None, self.session.database.clone())
             .canonical_parts(parts)
             .map_err(ProtocolError::Sql)
-    }
-
-    /// Whether `table` is a temporary table that belongs to another session.
-    /// To this session it does not exist.
-    fn is_foreign_temp_table(&self, table: &TableName) -> bool {
-        !self.temp.is_temp_table(table)
-            && self
-                .catalog
-                .read()
-                .get_table(table)
-                .is_some_and(|def| def.is_temporary)
     }
 
     async fn send_no_such_table(&mut self, table: &TableName) -> ProtocolResult<()> {
@@ -2175,21 +2228,13 @@ impl QueryEngine {
         self.temp
             .check(&temporary, ignore_duplicates)
             .map_err(|e| format!("Raft error: {e}"))?;
-        // Another session's temporary table is not this session's to write
-        // to: its rows would go to shared storage, where nothing would ever
-        // remove them.
-        // (What is left after this session's own temporary tables were
-        // taken out, and still belongs to a temporary table, is another
-        // session's.)
-        //
-        // The tables the rest belongs to go with the changes, each with
+        // The tables the shared changes belong to go with them, each with
         // the version of its definition: the changes were made against
         // those (the statement holds the tables shared), and are applied
         // only if that is still what the tables are.
-        let (foreign, tables) = {
+        let tables = {
             let catalog = self.catalog.read();
             let mut tables: Vec<(crate::executor::encoding::TableId, u64)> = Vec::new();
-            let mut foreign = None;
             for change in &shared {
                 let Some(id) = change.table() else { continue };
                 if tables.last().is_some_and(|(last, _)| *last == id)
@@ -2198,10 +2243,6 @@ impl QueryEngine {
                     continue;
                 }
                 match catalog.table_by_id(id) {
-                    Some(def) if def.is_temporary => {
-                        foreign = Some(def.name.clone());
-                        break;
-                    }
                     // The system's own tables have no versions: their
                     // definitions are the server's.
                     Some(def) if crate::catalog::system_tables::is_system_table_id(def.id) => {}
@@ -2211,11 +2252,8 @@ impl QueryEngine {
                     None => tables.push((id, u64::MAX)),
                 }
             }
-            (foreign, tables)
+            tables
         };
-        if let Some(name) = foreign {
-            return Err(format!("Table '{name}' doesn't exist"));
-        }
         if !shared.is_empty() {
             let changeset = ChangeSet::new_with_changes_ignore(txn_id, shared, ignore_duplicates)
                 .for_tables(tables);
@@ -2425,8 +2463,7 @@ impl QueryEngine {
                 names.push((database_lock(name), Exclusive));
                 let catalog = self.catalog.read();
                 for table in catalog.list_tables() {
-                    let temporary = catalog.get_table(table).is_some_and(|def| def.is_temporary);
-                    if table.is_in(name) && !temporary {
+                    if table.is_in(name) {
                         names.push((table.clone(), Exclusive));
                     }
                 }
@@ -2742,17 +2779,19 @@ impl QueryEngine {
         // Execute first query to get columns and initial rows
         let first_sql = parts[0].trim();
         let (plan, plan_use) = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let stmt = crate::sql::Parser::parse_one(first_sql).map_err(ProtocolError::Sql)?;
             let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(ProtocolError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(ProtocolError::Sql)?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
             let optimized = Optimizer::new().optimize(logical);
             let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(ProtocolError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
         self.lock_used_now(&plan_use).await?;
@@ -2773,7 +2812,8 @@ impl QueryEngine {
             txn_context.clone(),
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
@@ -2788,13 +2828,14 @@ impl QueryEngine {
             // A part that names something that does not exist fails the
             // whole statement; it is not quietly left out of the result.
             let planned = {
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog_guard = self.catalog.read();
                 let stmt = match crate::sql::Parser::parse_one(part_sql) {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
                 let resolver = crate::sql::Resolver::new(&catalog_guard)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 match resolver.resolve(stmt) {
                     Ok(resolved) => {
                         let plan_use = PlanUse::of(&resolver, &catalog_guard);
@@ -2804,7 +2845,11 @@ impl QueryEngine {
                             Err(_) => continue,
                         };
                         let optimized = Optimizer::new().optimize(logical);
-                        match PhysicalPlanner::plan(optimized, &catalog_guard) {
+                        match PhysicalPlanner::plan_with_temp(
+                            optimized,
+                            &catalog_guard,
+                            temp_map.as_ref(),
+                        ) {
                             Ok(p) => Ok((p, plan_use)),
                             Err(_) => continue,
                         }
@@ -2839,7 +2884,8 @@ impl QueryEngine {
                 txn_context.clone(),
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
@@ -2978,9 +3024,10 @@ impl QueryEngine {
 
         // Resolve the CREATE TABLE (drop catalog guard before await)
         let resolved = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             resolver.resolve(stmt).map_err(|e| e.to_string())
         };
         let resolved = match resolved {
@@ -3017,9 +3064,33 @@ impl QueryEngine {
             }
         };
 
+        if crate::catalog::system_tables::is_system_table(&name) {
+            return self
+                .send_error(
+                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
+                    states::GENERAL_ERROR,
+                    &format!("Access to system table '{}' is rejected.", name),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+
+        // Duplicate check is scoped strictly to this session's temporary tables:
+        // a temporary table may shadow a permanent table or match another
+        // session's temporary table name.
+        if self.temp.is_temp_table(&name) {
+            if if_not_exists {
+                return self.send_ok().await.map(|_| Some(()));
+            }
+            return self
+                .send_error(1050, "42S01", &format!("Table '{}' already exists", name))
+                .await
+                .map(|_| Some(()));
+        }
+
         // Build TableDef with is_temporary flag
-        // Its ID is this process's own: a temporary table's rows never
-        // leave the session.
+        // Its ID is this process's own: a temporary table's definition and rows
+        // live exclusively in `self.temp` and never enter the shared catalog or Raft log.
         let table_id = crate::executor::encoding::local_table_id();
         let mut table_def = crate::catalog::TableDef::new(&name).with_id(table_id);
         table_def.is_temporary = true;
@@ -3030,33 +3101,15 @@ impl QueryEngine {
             table_def = table_def.constraint(constraint.clone());
         }
 
-        // Create directly in catalog (skip Raft, skip system table persistence)
-        let create_result = {
-            let mut catalog = self.catalog.write();
-            if catalog.get_table(&name).is_some() {
-                if if_not_exists {
-                    Ok(true) // already exists, but IF NOT EXISTS
-                } else {
-                    Err(format!("Table '{}' already exists", name))
-                }
-            } else {
-                catalog
-                    .create_table(table_def)
-                    .map_err(|e| ProtocolError::Internal(e.to_string()))?;
-                Ok(false) // newly created
-            }
-        };
+        self.catalog
+            .read()
+            .validate_table(&table_def)
+            .map_err(|e| ProtocolError::Internal(e.to_string()))?;
 
-        match create_result {
-            Ok(true) => return self.send_ok().await.map(|_| Some(())),
-            Err(msg) => {
-                return self.send_error(1050, "42S01", &msg).await.map(|_| Some(()));
-            }
-            Ok(false) => {} // success, continue
-        }
-
-        // Its rows are kept in this session from here on.
-        self.temp.add_table(&name, table_id);
+        // Store both definition and row range exclusively in this session.
+        self.temp
+            .add_table(table_def)
+            .map_err(ProtocolError::Executor)?;
 
         self.send_ok().await.map(|_| Some(()))
     }
@@ -3109,16 +3162,13 @@ impl QueryEngine {
         match &ast[0] {
             sqlparser::ast::Statement::AlterTable(alter) => {
                 let table_name = self.object_name(&alter.name)?;
-                if self.is_foreign_temp_table(&table_name) {
-                    self.send_no_such_table(&table_name).await?;
-                    return Ok(Some(()));
-                }
                 // A change to a stored table is a schema change: the open
                 // transaction is committed, and the table (with its new
                 // name, if it is given one) is taken from everyone else
                 // before its definition is read. A temporary table is its
                 // session's own.
-                if !self.temp.is_temp_table(&table_name) {
+                let is_temp = self.temp.is_temp_table(&table_name);
+                if !is_temp {
                     use crate::txn::MdlMode::{Exclusive, Shared};
                     let mut names = vec![
                         (database_lock(&table_name.database), Shared),
@@ -3139,9 +3189,15 @@ impl QueryEngine {
                     }
                 }
 
-                // Clone current table def from catalog
+                // Clone current table def (session temporary table shadows permanent)
                 let old_table_name = table_name.clone();
-                let mut new_def = {
+                let mut new_def = if is_temp {
+                    self.temp.get_table(&table_name).ok_or_else(|| {
+                        ProtocolError::Sql(crate::sql::SqlError::TableNotFound(
+                            table_name.to_string(),
+                        ))
+                    })?
+                } else {
                     let catalog = self.catalog.read();
                     catalog
                         .get_table(&table_name)
@@ -3163,18 +3219,18 @@ impl QueryEngine {
                     self.apply_alter_op(&mut new_def, op)?;
                 }
 
-                // A temporary table is known to this session only: its new
-                // definition goes to the catalog and nowhere else. Written to
-                // the system tables it would become an ordinary table that
-                // every session could see.
-                if self.temp.is_temp_table(&old_table_name) {
+                // A temporary table is known to this session only: update it in
+                // `self.temp` and never touch the shared catalog or Raft log.
+                if is_temp {
                     if new_def.name != old_table_name {
                         return Err(ProtocolError::Unsupported(
                             "renaming a temporary table".to_string(),
                         ));
                     }
                     new_def.is_temporary = true;
-                    self.catalog.write().replace_table(&old_table_name, new_def);
+                    self.temp
+                        .replace_table(&old_table_name, new_def)
+                        .map_err(ProtocolError::Executor)?;
                     return self.send_ok().await.map(|_| Some(()));
                 }
 
@@ -3246,8 +3302,9 @@ impl QueryEngine {
             }
 
             AlterTableOperation::AddConstraint { constraint, .. } => {
+                let temp_map = self.temp.table_defs_snapshot();
                 let resolved = crate::sql::Resolver::new(&self.catalog.read())
-                    .for_session(self.temp.table_names(), self.session.database.clone())
+                    .for_session(temp_map.as_ref(), self.session.database.clone())
                     .table_constraint(constraint)?;
                 if let Some(crate::catalog::Constraint::PrimaryKey(_)) = resolved {
                     // The rows are stored under their key.
@@ -3754,7 +3811,9 @@ impl QueryEngine {
                 .trim_matches('"');
 
             let table_name = &self.table_name(table_name)?;
-            let result = {
+            let result = if let Some(temp_def) = self.temp.get_table(table_name) {
+                Some(reconstruct_create_table(&temp_def))
+            } else {
                 let catalog = self.catalog.read();
                 catalog.get_table(table_name).map(reconstruct_create_table)
             };
@@ -3810,9 +3869,12 @@ impl QueryEngine {
             let table_name = &self.table_name(table_name)?;
             let shown = table_name.table.clone();
             let rows = {
-                let catalog = self.catalog.read();
+                let table_def = self
+                    .temp
+                    .get_table(table_name)
+                    .or_else(|| self.catalog.read().get_table(table_name).cloned());
                 let mut rows = Vec::new();
-                if let Some(table_def) = catalog.get_table(table_name) {
+                if let Some(table_def) = table_def {
                     for idx in &table_def.indexes {
                         for (seq, col) in table_def.index_column_names(idx).iter().enumerate() {
                             rows.push(vec![
@@ -3886,7 +3948,9 @@ impl QueryEngine {
             };
 
             let table_name = &self.table_name(table_name)?;
-            let result = {
+            let result = if let Some(temp_def) = self.temp.get_table(table_name) {
+                Some(describe_table(&temp_def))
+            } else {
                 let catalog = self.catalog.read();
                 catalog.get_table(table_name).map(describe_table)
             };
@@ -4489,9 +4553,10 @@ impl QueryEngine {
             // Resolve inside a block so the catalog guard is dropped before await
             let datum = (|| -> Option<Datum> {
                 let val_stmt = Parser::parse_one(&scope_expr).ok()?;
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog = self.catalog.read();
                 let resolver = Resolver::new(&catalog)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 let resolved = resolver.resolve(val_stmt).ok()?;
 
                 if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
@@ -4547,9 +4612,10 @@ impl QueryEngine {
 
             let datum = (|| -> Option<Datum> {
                 let val_stmt = Parser::parse_one(&scope_expr).ok()?;
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog = self.catalog.read();
                 let resolver = Resolver::new(&catalog)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 let resolved = resolver.resolve(val_stmt).ok()?;
 
                 if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
@@ -4777,51 +4843,49 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Validate the view query parses correctly
-        if let Err(e) = crate::sql::Parser::parse_one(query_sql) {
-            return self
-                .send_error(
-                    codes::ER_PARSE_ERROR,
-                    states::SYNTAX_ERROR,
-                    &format!("Invalid view query: {}", e),
-                )
-                .await;
-        }
-
-        // A view is stored for every session, so it cannot be built on a
-        // temporary table, this session's or another's: the query must
-        // resolve the same with no temporary table in sight.
-        let on_temp_table = {
-            let catalog = self.catalog.read();
-            let resolves = |hide_temp: bool| {
-                let Ok(stmt) = crate::sql::Parser::parse_one(query_sql) else {
-                    return false;
-                };
-                // With every temporary table in sight, or with none.
-                let visible: Vec<TableName> = if hide_temp {
-                    Vec::new()
-                } else {
-                    catalog
-                        .list_tables()
-                        .into_iter()
-                        .filter(|name| catalog.get_table(name).is_some_and(|def| def.is_temporary))
-                        .cloned()
-                        .collect()
-                };
-                let resolver = crate::sql::Resolver::new(&catalog)
-                    .for_session(visible, self.session.database.clone());
-                resolver.resolve(stmt).is_ok()
-            };
-            resolves(false) && !resolves(true)
+        // Validate the view query parses and resolves against existing
+        // permanent tables (not temporary tables, which cannot back a view).
+        let view_stmt = match crate::sql::Parser::parse_one(query_sql) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                return self
+                    .send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Invalid view query: {}", e),
+                    )
+                    .await;
+            }
         };
-        if on_temp_table {
-            return self
-                .send_error(
-                    1352,
-                    states::GENERAL_ERROR,
-                    "View's SELECT refers to a temporary table",
-                )
-                .await;
+
+        let view_check = {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let res = resolver.resolve(view_stmt);
+            if resolver.used_temp_table() {
+                Err(None)
+            } else if let Err(e @ crate::sql::SqlError::TableNotFound(_)) = res {
+                Err(Some(e))
+            } else {
+                Ok(())
+            }
+        };
+        match view_check {
+            Ok(()) => {}
+            Err(None) => {
+                return self
+                    .send_error(
+                        1352,
+                        states::GENERAL_ERROR,
+                        "View's SELECT refers to a temporary table",
+                    )
+                    .await;
+            }
+            Err(Some(e)) => {
+                return self.send_sql_error(&e).await;
+            }
         }
 
         // Check if view already exists
@@ -4993,22 +5057,8 @@ impl QueryEngine {
                 )
                 .await;
         }
-        // A trigger changes what happens to its table's rows: the table is
-        // taken from everyone else while it is added.
-        if !self.temp.is_temp_table(&def.table_name)
-            && !self
-                .begin_schema_change(self.object_change(&def.table_name))
-                .await?
-        {
-            return Ok(());
-        }
         // Nor on a temporary table: the trigger would be stored for everyone
-        // and outlive the table. Another session's does not exist at all.
-        if self.is_foreign_temp_table(&def.table_name)
-            || self.catalog.read().get_table(&def.table_name).is_none()
-        {
-            return self.send_no_such_table(&def.table_name).await;
-        }
+        // and outlive the table.
         if self.temp.is_temp_table(&def.table_name) {
             return self
                 .send_error(
@@ -5017,6 +5067,17 @@ impl QueryEngine {
                     "Triggers cannot be created on temporary tables",
                 )
                 .await;
+        }
+        // A trigger changes what happens to its table's rows: the table is
+        // taken from everyone else while it is added.
+        if !self
+            .begin_schema_change(self.object_change(&def.table_name))
+            .await?
+        {
+            return Ok(());
+        }
+        if self.catalog.read().get_table(&def.table_name).is_none() {
+            return self.send_no_such_table(&def.table_name).await;
         }
         // A trigger is named within its table's database.
         if self
@@ -6752,16 +6813,18 @@ impl QueryEngine {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
 
         let (plan, plan_use) = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
             let optimized = Optimizer::new().optimize(logical);
             let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(|e| e.to_string())?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
         self.lock_used_now(&plan_use)
@@ -6793,7 +6856,8 @@ impl QueryEngine {
             txn_context,
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -6837,26 +6901,25 @@ impl QueryEngine {
         };
 
         let (plan, plan_use) = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
             let optimized = Optimizer::new().optimize(logical);
             let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(|e| e.to_string())?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
 
         let plan = match self.drop_temp_tables(plan) {
             TempDrop::Plan(plan) => *plan,
             TempDrop::Done => return Ok(0),
-            TempDrop::NoSuchTable(name) => return Err(format!("Table '{name}' doesn't exist")),
-            TempDrop::NoSuchIndex(name) => {
-                return Err(crate::executor::ExecutorError::CantDropKey(name).to_string())
-            }
+            TempDrop::Error(err) => return Err(err.to_string()),
         };
         let is_ddl = plan.is_ddl();
         // A schema change commits the open transaction and takes the names
@@ -6920,7 +6983,8 @@ impl QueryEngine {
             txn_context,
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;

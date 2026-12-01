@@ -1102,6 +1102,37 @@ impl std::fmt::Display for DatabaseError {
 
 impl std::error::Error for DatabaseError {}
 
+/// Read-only view of schema metadata: an optional session-local temporary table
+/// map overlaid on top of the shared [`Catalog`]. Temporary tables shadow
+/// permanent tables of the same [`TableName`].
+#[derive(Clone, Copy)]
+pub struct SchemaView<'a> {
+    pub catalog: &'a Catalog,
+    pub temp: Option<&'a HashMap<TableName, TableDef>>,
+}
+
+impl<'a> SchemaView<'a> {
+    /// A view of the shared catalog with no temporary tables.
+    pub fn new(catalog: &'a Catalog) -> Self {
+        Self {
+            catalog,
+            temp: None,
+        }
+    }
+
+    /// A view overlaying a session's temporary tables on the shared catalog.
+    pub fn with_temp(catalog: &'a Catalog, temp: Option<&'a HashMap<TableName, TableDef>>) -> Self {
+        Self { catalog, temp }
+    }
+
+    /// Look up a table definition, preferring a shadowing temporary table.
+    pub fn get_table(&self, name: &TableName) -> Option<&'a TableDef> {
+        self.temp
+            .and_then(|t| t.get(name))
+            .or_else(|| self.catalog.get_table(name))
+    }
+}
+
 /// Database catalog - stores schema metadata
 #[derive(Debug, Default)]
 pub struct Catalog {

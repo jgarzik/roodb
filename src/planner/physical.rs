@@ -4,7 +4,7 @@
 //! including specific algorithm choices (e.g., nested loop vs hash join).
 
 use crate::catalog::TableName;
-use crate::catalog::{Catalog, ColumnDef, Constraint, DataType};
+use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, SchemaView, TableDef};
 use crate::executor::datum::Datum;
 use crate::planner::error::PlannerResult;
 use crate::planner::key_span::{extract_access_path, BoundVal, KeyColumnSpec, KeySchema, RangeSet};
@@ -634,11 +634,11 @@ enum BoundType {
 pub struct PhysicalPlanner;
 
 impl PhysicalPlanner {
-    /// Look up auto_increment and primary key column indices from the catalog.
+    /// Look up auto_increment and primary key column indices from the schema view.
     fn lookup_insert_metadata(
         table: &TableName,
         columns: &[ResolvedColumn],
-        catalog: &Catalog,
+        catalog: SchemaView<'_>,
     ) -> (Vec<usize>, Vec<usize>) {
         if let Some(table_def) = catalog.get_table(table) {
             let auto_inc: Vec<usize> = columns
@@ -671,11 +671,21 @@ impl PhysicalPlanner {
 
     /// Convert a logical plan to a physical plan
     pub fn plan(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
-        Self::plan_node(logical, catalog, None)
+        Self::plan_node(logical, SchemaView::new(catalog), None)
+    }
+
+    /// Convert a logical plan to a physical plan with a session's temporary
+    /// tables overlaid on top of the shared catalog.
+    pub fn plan_with_temp(
+        logical: LogicalPlan,
+        catalog: &Catalog,
+        temp: Option<&std::collections::HashMap<TableName, TableDef>>,
+    ) -> PlannerResult<PhysicalPlan> {
+        Self::plan_node(logical, SchemaView::with_temp(catalog, temp), None)
     }
 
     /// Build a [`KeySchema`] for `table_name`'s primary key (single or composite).
-    fn pk_key_schema(table_name: &TableName, catalog: &Catalog) -> Option<KeySchema> {
+    fn pk_key_schema(table_name: &TableName, catalog: SchemaView<'_>) -> Option<KeySchema> {
         let table_def = catalog.get_table(table_name)?;
         let pk_cols = table_def.primary_key()?;
         if pk_cols.is_empty() {
@@ -722,7 +732,7 @@ impl PhysicalPlanner {
     fn extract_point_get_with_residual(
         table_name: &TableName,
         filter: &ResolvedExpr,
-        catalog: &Catalog,
+        catalog: SchemaView<'_>,
     ) -> Option<(ResolvedExpr, Option<ResolvedExpr>)> {
         let table_def = catalog.get_table(table_name)?;
         let pk_cols = table_def.primary_key()?;
@@ -775,7 +785,7 @@ impl PhysicalPlanner {
     fn extract_multi_get_params(
         table_name: &TableName,
         filter: &ResolvedExpr,
-        catalog: &Catalog,
+        catalog: SchemaView<'_>,
     ) -> Option<(Vec<Vec<ResolvedExpr>>, Option<ResolvedExpr>)> {
         let table_def = catalog.get_table(table_name)?;
         let pk_cols = table_def.primary_key()?;
@@ -821,7 +831,7 @@ impl PhysicalPlanner {
     fn extract_dml_access(
         table: &TableName,
         filter: Option<ResolvedExpr>,
-        catalog: &Catalog,
+        catalog: SchemaView<'_>,
     ) -> (
         Option<ResolvedExpr>,
         Option<DataType>,
@@ -894,7 +904,7 @@ impl PhysicalPlanner {
 
     /// The type of the table's primary key column, if the key is a single
     /// column.
-    fn single_key_type(table_name: &TableName, catalog: &Catalog) -> Option<DataType> {
+    fn single_key_type(table_name: &TableName, catalog: SchemaView<'_>) -> Option<DataType> {
         let table_def = catalog.get_table(table_name)?;
         let pk_cols = table_def.primary_key()?;
         if pk_cols.len() != 1 {
@@ -1146,6 +1156,14 @@ impl PhysicalPlanner {
         filter: &ResolvedExpr,
         catalog: &Catalog,
     ) -> Option<RangeBounds> {
+        Self::extract_range_scan_view(table_name, filter, SchemaView::new(catalog))
+    }
+
+    fn extract_range_scan_view(
+        table_name: &TableName,
+        filter: &ResolvedExpr,
+        catalog: SchemaView<'_>,
+    ) -> Option<RangeBounds> {
         // Get PK columns from catalog
         let table_def = catalog.get_table(table_name)?;
         let pk_cols = table_def.primary_key()?;
@@ -1337,7 +1355,7 @@ impl PhysicalPlanner {
     /// indices required by ancestor operators (`None` = all columns required).
     fn plan_node(
         logical: LogicalPlan,
-        catalog: &Catalog,
+        catalog: SchemaView<'_>,
         needed: Option<std::collections::BTreeSet<usize>>,
     ) -> PlannerResult<PhysicalPlan> {
         use crate::executor::exec_expr::collect_resolved_expr_columns;
@@ -1490,7 +1508,7 @@ impl PhysicalPlanner {
                         });
                     }
                     if let (Some(rb), Some(kt)) =
-                        (Self::extract_range_scan(&table, f, catalog), key_type)
+                        (Self::extract_range_scan_view(&table, f, catalog), key_type)
                     {
                         return Ok(PhysicalPlan::RangeScan {
                             key_type: kt,

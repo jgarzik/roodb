@@ -385,3 +385,88 @@ async fn an_index_on_a_temporary_table_stays_in_its_session() {
     owner.query_drop("DROP TABLE tt_idx").await.unwrap();
     server.shutdown().await;
 }
+
+/// Two sessions can create temporary tables with the same name simultaneously,
+/// a temporary table can shadow a permanent table of the same name (and
+/// unshadow it when dropped, including for prepared statements), and SHOW
+/// TABLES never lists temporary tables.
+#[tokio::test]
+async fn test_temporary_tables_isolated_per_session_and_shadow_permanent() {
+    let server = TestServer::start("temp_isolation").await;
+    let mut s1 = server.connect().await;
+    let mut s2 = server.connect().await;
+
+    // 1. Permanent table + prepared statement on s1.
+    s1.query_drop("CREATE TABLE tt_shadow (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_shadow VALUES (1, 'perm')")
+        .await
+        .unwrap();
+    let stmt = s1
+        .prep("SELECT v FROM tt_shadow WHERE id = ?")
+        .await
+        .unwrap();
+    let before: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(before, vec!["perm"]);
+
+    // 2. Both sessions create a temporary table with the same name, and s1 also
+    //    shadows the permanent table `tt_shadow`.
+    s1.query_drop("CREATE TEMPORARY TABLE tt_same (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    s2.query_drop("CREATE TEMPORARY TABLE tt_same (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_same VALUES (1, 100)")
+        .await
+        .unwrap();
+    s2.query_drop("INSERT INTO tt_same VALUES (1, 200)")
+        .await
+        .unwrap();
+    let r1: Vec<(i32, i32)> = s1.query("SELECT id, v FROM tt_same").await.unwrap();
+    let r2: Vec<(i32, i32)> = s2.query("SELECT id, v FROM tt_same").await.unwrap();
+    assert_eq!(r1, vec![(1, 100)]);
+    assert_eq!(r2, vec![(1, 200)]);
+
+    // 3. SHOW TABLES must not list temporary tables.
+    let tables_s1: Vec<String> = s1.query("SHOW TABLES").await.unwrap();
+    assert!(
+        !tables_s1.iter().any(|t| t == "tt_same"),
+        "SHOW TABLES must not list temporary tables: {tables_s1:?}"
+    );
+    let tables_s2: Vec<String> = s2.query("SHOW TABLES").await.unwrap();
+    assert!(
+        !tables_s2.iter().any(|t| t == "tt_same"),
+        "SHOW TABLES must not list temporary tables: {tables_s2:?}"
+    );
+
+    // 4. Shadowing permanent table `tt_shadow` on s1 while s2 still sees permanent rows.
+    s1.query_drop("CREATE TEMPORARY TABLE tt_shadow (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_shadow VALUES (1, 'temp')")
+        .await
+        .unwrap();
+    let shadowed_s1: Vec<String> = s1.query("SELECT v FROM tt_shadow").await.unwrap();
+    let perm_s2: Vec<String> = s2.query("SELECT v FROM tt_shadow").await.unwrap();
+    assert_eq!(shadowed_s1, vec!["temp"]);
+    assert_eq!(perm_s2, vec!["perm"]);
+
+    // Prepared statement on s1 picks up the shadowing temporary table.
+    let ps_shadowed: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(ps_shadowed, vec!["temp"]);
+
+    // Dropping on s1 drops the temporary table and unshadows the permanent one.
+    s1.query_drop("DROP TABLE tt_shadow").await.unwrap();
+    let unshadowed_s1: Vec<String> = s1.query("SELECT v FROM tt_shadow").await.unwrap();
+    assert_eq!(unshadowed_s1, vec!["perm"]);
+    let ps_unshadowed: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(ps_unshadowed, vec!["perm"]);
+
+    s1.close(stmt).await.unwrap();
+    s1.query_drop("DROP TABLE tt_same").await.unwrap();
+    s2.query_drop("DROP TABLE tt_same").await.unwrap();
+    s1.query_drop("DROP TABLE tt_shadow").await.unwrap();
+    server.shutdown().await;
+}

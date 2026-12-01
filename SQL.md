@@ -234,18 +234,16 @@ CREATE TEMPORARY TABLE [IF NOT EXISTS] name (...)
 DROP [TEMPORARY] TABLE name
 ```
 
-- Rows live only in the memory of the session that created the table. They
-  are never written to disk or replicated, and are gone when the session
-  disconnects (or resets its connection).
+- Definitions and rows live only in the memory of the session that created
+  the table. They are never written to disk, entered in the shared catalog,
+  or replicated, and are gone when the session disconnects (or resets its
+  connection).
 - A session may hold at most 256 MiB of temporary-table rows.
-- To every other session the table does not exist: any statement naming
-  it, in any position (a join, a subquery, a `UNION` branch,
-  `INSERT ... SELECT`, `CREATE INDEX`, `ALTER TABLE`, `CREATE TRIGGER`,
-  `DROP TABLE`), fails with error 1146 (`Table 'name' doesn't exist`).
-- The name is nevertheless reserved server-wide while the table exists: a
-  temporary table cannot have the name of an existing table (it does not
-  shadow it), and no other session can create a table, temporary or not,
-  with that name.
+- Temporary tables are completely isolated per session: two sessions may
+  create temporary tables with the same name simultaneously, a temporary
+  table may shadow a permanent table of the same name for its session
+  (unshadowing it when dropped), and `SHOW TABLES` never lists temporary
+  tables. To every other session the temporary table does not exist.
 - Temporary tables take part in transactions like other tables (`ROLLBACK`
   discards uncommitted changes to them), and the primary key is enforced.
 - Triggers and views cannot be created on temporary tables.

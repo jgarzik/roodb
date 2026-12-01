@@ -9,15 +9,17 @@
 //! fall in one of the session's temporary tables are served from memory;
 //! everything else goes to the shared engine.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::TableName;
+use crate::catalog::{IndexDef, TableDef, TableName};
 use crate::executor::encoding::{table_range, TableId};
+use crate::executor::error::ExecutorResult;
+use crate::executor::rowcodec::TableLayout;
 use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
 use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan, WriteOp};
@@ -27,10 +29,17 @@ use crate::storage::StorageEngine;
 /// server's memory, so without a limit one session could exhaust it.
 pub const TEMP_TABLE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
+struct TempTableEntry {
+    def: TableDef,
+    layout: TableLayout,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
 #[derive(Default)]
 struct TempState {
-    /// Key range of each temporary table: `[prefix, end)`.
-    tables: Vec<(TableName, Vec<u8>, Vec<u8>)>,
+    /// Session-local catalog and key range `[start, end)` of each temporary table.
+    tables: HashMap<TableName, TempTableEntry>,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Bytes of keys and values in `rows`.
     bytes: usize,
@@ -49,32 +58,33 @@ impl TempState {
             self.bytes -= key.len() + old.len();
         }
     }
-}
 
-impl TempState {
     /// The name of the temporary table a key belongs to, for messages.
     fn table_of(&self, key: &[u8]) -> &str {
         self.tables
             .iter()
-            .find(|(_, prefix, end)| key >= prefix.as_slice() && key < end.as_slice())
-            .map_or("?", |(name, _, _)| name.table.as_str())
+            .find(|(_, entry)| key >= entry.start.as_slice() && key < entry.end.as_slice())
+            .map_or("?", |(name, _)| name.table.as_str())
     }
 
     fn owns(&self, key: &[u8]) -> bool {
         self.tables
-            .iter()
-            .any(|(_, prefix, end)| key >= prefix.as_slice() && key < end.as_slice())
+            .values()
+            .any(|entry| key >= entry.start.as_slice() && key < entry.end.as_slice())
     }
 }
 
-/// A session's view of storage: its temporary tables in memory, the rest in
-/// the shared engine.
+/// A session's view of storage and temporary schema: its temporary table
+/// definitions and rows in memory, the rest in the shared catalog and engine.
 pub struct SessionStorage {
     shared: Arc<dyn StorageEngine>,
     temp: RwLock<TempState>,
     /// Whether this session has any temporary table. Most never do, and then
     /// every operation goes straight to the shared engine.
     has_temp: AtomicBool,
+    /// Monotonic version bumped whenever this session creates, alters, or drops
+    /// a temporary table (invalidates prepared-statement cached plans).
+    schema_version: AtomicU64,
 }
 
 impl SessionStorage {
@@ -83,71 +93,144 @@ impl SessionStorage {
             shared,
             temp: RwLock::new(TempState::default()),
             has_temp: AtomicBool::new(false),
+            schema_version: AtomicU64::new(0),
         }
     }
 
-    fn owns(&self, key: &[u8]) -> bool {
-        self.has_temp.load(Ordering::Relaxed) && self.temp.read().owns(key)
+    /// Session-local temporary schema version (bumped on temp DDL).
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(Ordering::Acquire)
     }
 
-    /// Start keeping `table`'s rows in this session.
-    pub fn add_table(&self, table: &TableName, id: TableId) {
+    /// Whether this session currently owns any temporary table.
+    pub fn has_tables(&self) -> bool {
+        self.has_temp.load(Ordering::Acquire)
+    }
+
+    fn owns(&self, key: &[u8]) -> bool {
+        self.has_temp.load(Ordering::Acquire) && self.temp.read().owns(key)
+    }
+
+    /// Register a temporary table's definition, row layout, and key range in
+    /// this session.
+    pub fn add_table(&self, def: TableDef) -> ExecutorResult<()> {
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let (start, end) = table_range(def.id);
+        let name = def.name.clone();
         let mut temp = self.temp.write();
-        // Everything stored under the table's ID: its rows and its indexes.
-        let (start, end) = table_range(id);
-        temp.tables.push((table.clone(), start, end));
-        self.has_temp.store(true, Ordering::Relaxed);
+        temp.tables.insert(
+            name,
+            TempTableEntry {
+                def,
+                layout,
+                start,
+                end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Replace a temporary table's definition (for `ALTER TABLE`, `CREATE INDEX`,
+    /// `DROP INDEX` on a temporary table). Supports renaming from `old_name` to
+    /// `def.name` while keeping all rows under `def.id`.
+    pub fn replace_table(&self, old_name: &TableName, def: TableDef) -> ExecutorResult<()> {
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let (start, end) = table_range(def.id);
+        let new_name = def.name.clone();
+        let mut temp = self.temp.write();
+        if old_name != &new_name {
+            temp.tables.remove(old_name);
+        }
+        temp.tables.insert(
+            new_name,
+            TempTableEntry {
+                def,
+                layout,
+                start,
+                end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Look up one of this session's temporary table definitions.
+    pub fn get_table(&self, table: &TableName) -> Option<TableDef> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        self.temp.read().tables.get(table).map(|e| e.def.clone())
+    }
+
+    /// Look up one of this session's temporary table layouts.
+    pub fn table_layout(&self, table: &TableName) -> Option<TableLayout> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        self.temp.read().tables.get(table).map(|e| e.layout.clone())
+    }
+
+    /// Snapshot of this session's temporary table definitions for resolution
+    /// and physical planning. Fast-path returns `None` without locking when
+    /// the session has no temporary tables.
+    pub fn table_defs_snapshot(&self) -> Option<HashMap<TableName, TableDef>> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        let temp = self.temp.read();
+        if temp.tables.is_empty() {
+            return None;
+        }
+        Some(
+            temp.tables
+                .iter()
+                .map(|(k, v)| (k.clone(), v.def.clone()))
+                .collect(),
+        )
+    }
+
+    /// Find a secondary index by name across this session's temporary tables.
+    pub fn find_index_by_name(&self, name: &str) -> Option<(TableName, IndexDef)> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        let temp = self.temp.read();
+        temp.tables.iter().find_map(|(table, entry)| {
+            entry
+                .def
+                .indexes
+                .iter()
+                .find(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(name))
+                .map(|idx| (table.clone(), idx.clone()))
+        })
     }
 
     /// Names of this session's temporary tables.
     pub fn table_names(&self) -> Vec<TableName> {
-        if !self.has_temp.load(Ordering::Relaxed) {
+        if !self.has_temp.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.temp
-            .read()
-            .tables
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect()
+        self.temp.read().tables.keys().cloned().collect()
     }
 
     /// Whether `table` is one of this session's temporary tables.
     pub fn is_temp_table(&self, table: &TableName) -> bool {
-        self.has_temp.load(Ordering::Relaxed)
-            && self
-                .temp
-                .read()
-                .tables
-                .iter()
-                .any(|(name, _, _)| name == table)
+        self.has_temp.load(Ordering::Acquire) && self.temp.read().tables.contains_key(table)
     }
 
     /// Remove all rows of one of this session's temporary tables while keeping
-    /// the table definition registered. Returns false if it was not one.
-    pub fn truncate_table(&self, table: &TableName) -> bool {
+    /// the table definition registered. Returns its `TableId` if it existed.
+    pub fn truncate_table(&self, table: &TableName) -> Option<TableId> {
         let mut temp = self.temp.write();
-        let Some((_, prefix, end)) = temp.tables.iter().find(|(name, _, _)| name == table) else {
-            return false;
+        let (id, prefix, end) = {
+            let entry = temp.tables.get(table)?;
+            (entry.def.id, entry.start.clone(), entry.end.clone())
         };
-        let keys: Vec<Vec<u8>> = temp
-            .rows
-            .range(prefix.clone()..end.clone())
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            temp.remove(&key);
-        }
-        true
-    }
-
-    /// Drop a temporary table and its rows. Returns false if it was not one.
-    pub fn remove_table(&self, table: &TableName) -> bool {
-        let mut temp = self.temp.write();
-        let Some(position) = temp.tables.iter().position(|(name, _, _)| name == table) else {
-            return false;
-        };
-        let (_, prefix, end) = temp.tables.remove(position);
         let keys: Vec<Vec<u8>> = temp
             .rows
             .range(prefix..end)
@@ -156,24 +239,44 @@ impl SessionStorage {
         for key in keys {
             temp.remove(&key);
         }
-        self.has_temp
-            .store(!temp.tables.is_empty(), Ordering::Relaxed);
-        true
+        Some(id)
     }
 
-    /// Drop every temporary table. Returns their names.
-    pub fn clear(&self) -> Vec<TableName> {
+    /// Drop a temporary table and its rows. Returns its `TableId` if it existed.
+    pub fn remove_table(&self, table: &TableName) -> Option<TableId> {
         let mut temp = self.temp.write();
-        self.has_temp.store(false, Ordering::Relaxed);
+        let entry = temp.tables.remove(table)?;
+        let keys: Vec<Vec<u8>> = temp
+            .rows
+            .range(entry.start..entry.end)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            temp.remove(&key);
+        }
+        self.has_temp
+            .store(!temp.tables.is_empty(), Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Some(entry.def.id)
+    }
+
+    /// Drop every temporary table. Returns their names and IDs.
+    pub fn clear(&self) -> Vec<(TableName, TableId)> {
+        let mut temp = self.temp.write();
+        self.has_temp.store(false, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
         temp.rows.clear();
         temp.bytes = 0;
-        temp.tables.drain(..).map(|(name, _, _)| name).collect()
+        temp.tables
+            .drain()
+            .map(|(name, entry)| (name, entry.def.id))
+            .collect()
     }
 
     /// Separate changes to this session's temporary tables from the rest:
     /// `(temporary, shared)`.
     pub fn split(&self, changes: Vec<RowChange>) -> (Vec<RowChange>, Vec<RowChange>) {
-        if !self.has_temp.load(Ordering::Relaxed) {
+        if !self.has_temp.load(Ordering::Acquire) {
             return (Vec::new(), changes);
         }
         let temp = self.temp.read();
@@ -185,12 +288,14 @@ impl SessionStorage {
     /// The key range `[start, end)` of one of this session's temporary
     /// tables, or `None` if `table` is not one.
     pub fn key_range(&self, table: &TableName) -> Option<(Vec<u8>, Vec<u8>)> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
         self.temp
             .read()
             .tables
-            .iter()
-            .find(|(name, _, _)| name == table)
-            .map(|(_, start, end)| (start.clone(), end.clone()))
+            .get(table)
+            .map(|entry| (entry.start.clone(), entry.end.clone()))
     }
 
     /// Check that committing these temporary-table changes would not insert a
@@ -546,6 +651,18 @@ mod tests {
         }
     }
 
+    fn temp_def(name: &str) -> TableDef {
+        let mut def =
+            TableDef::new(name)
+                .with_id(tid(name))
+                .column(crate::catalog::ColumnDef::new(
+                    "id",
+                    crate::catalog::DataType::Int,
+                ));
+        def.is_temporary = true;
+        def
+    }
+
     fn key(table: &str, id: u8) -> Vec<u8> {
         let mut key = table_key_prefix(tid(table));
         key.push(id);
@@ -561,7 +678,7 @@ mod tests {
             Some(b"shared".to_vec())
         );
 
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         assert!(storage.is_temp_table(&"tmp".into()));
         assert_eq!(storage.get(&key("tmp", 1)).await.unwrap(), None);
 
@@ -603,7 +720,7 @@ mod tests {
     #[tokio::test]
     async fn duplicates_are_refused_and_deletes_free_the_key() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(
             1,
             vec![RowChange::insert(key("tmp", 1), b"a".to_vec())],
@@ -640,7 +757,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_cannot_hold_unlimited_temporary_rows() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         // 64 MiB at a time: four fit, the fifth does not.
         for round in 0..5u8 {
             let big = vec![RowChange::insert(
@@ -657,8 +774,8 @@ mod tests {
             }
         }
         // Dropping the table gives the room back.
-        assert!(storage.remove_table(&"tmp".into()));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        assert_eq!(storage.remove_table(&"tmp".into()), Some(tid("tmp")));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage
             .check(
                 &[RowChange::insert(key("tmp", 9), vec![0u8; 1 << 20])],
@@ -670,7 +787,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_table_can_still_be_changed_and_emptied() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         // Three rows of 64 MiB: an update of all three would not fit if it
         // were counted as growth.
         let rows = |value: u8| -> Vec<RowChange> {
@@ -704,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_or_inverted_range_holds_nothing() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(1, vec![RowChange::insert(key("tmp", 5), vec![1])], false);
         let high = key("tmp", 9);
         let low = key("tmp", 1);
@@ -727,8 +844,8 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_table_drops_its_rows_only() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
-        storage.add_table(&"b".into(), tid("b"));
+        storage.add_table(temp_def("a")).unwrap();
+        storage.add_table(temp_def("b")).unwrap();
         storage.apply(
             1,
             vec![
@@ -737,8 +854,8 @@ mod tests {
             ],
             false,
         );
-        assert!(storage.remove_table(&"a".into()));
-        assert!(!storage.remove_table(&"a".into()));
+        assert_eq!(storage.remove_table(&"a".into()), Some(tid("a")));
+        assert_eq!(storage.remove_table(&"a".into()), None);
         assert!(!storage.is_temp_table(&"a".into()));
         assert!(storage.get(&key("b", 1)).await.unwrap().is_some());
         // `a` is an ordinary name again.
@@ -747,7 +864,7 @@ mod tests {
             Some(b"shared".to_vec())
         );
 
-        assert_eq!(storage.clear(), [TableName::from("b")]);
+        assert_eq!(storage.clear(), vec![(TableName::from("b"), tid("b"))]);
         assert_eq!(
             storage.get(&key("b", 1)).await.unwrap(),
             Some(b"shared".to_vec())
@@ -757,8 +874,8 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_range_of_a_temporary_table_stays_in_the_session() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
-        storage.add_table(&"b".into(), tid("b"));
+        storage.add_table(temp_def("a")).unwrap();
+        storage.add_table(temp_def("b")).unwrap();
         storage.apply(
             1,
             vec![
@@ -813,7 +930,7 @@ mod tests {
     #[should_panic(expected = "range dropped from shared storage")]
     async fn a_dropped_range_elsewhere_goes_to_the_shared_engine() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
+        storage.add_table(temp_def("a")).unwrap();
         let _ = storage
             .write_batch(vec![WriteOp::forget(
                 &table_key_prefix(tid("other")),
