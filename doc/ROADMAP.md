@@ -366,11 +366,6 @@ Not yet assigned to a phase.
   key into a memtable at once can both subtract the old entry's size, and
   the size counter wraps below zero, which would look like a full
   memtable. Write the test; fix if it fails.
-- `cargo clippy --all-targets` fails in test code (`tests/roodb_suite/`
-  and unit tests: an approximate constant, a clone to make a slice, and
-  others). The gate runs `cargo clippy` without `--all-targets`, so test
-  code is not held to "zero warnings". Fix them and make the gate and CI
-  lint every target.
 
 **Performance** (what the performance pass left; every measurement needs
 runs alternated on the same machine, which is shared)

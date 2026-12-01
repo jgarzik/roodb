@@ -8,14 +8,14 @@ see [admin.md](admin.md); for the supported SQL see [SQL.md](SQL.md).
 
 ```bash
 cargo build --release
-cargo clippy
+cargo clippy --all-targets
 cargo fmt --check
 cargo test --release
 ```
 
 A change is ready when all four pass with no warnings. CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check` and
-`cargo clippy -- -D warnings` on Linux, then builds and runs
+`cargo clippy --all-targets -- -D warnings` (test code included) on Linux, then builds and runs
 `cargo test --release` on Linux, macOS and Windows. Linux uses io_uring by
 default, so CI runs the tests once more there with `ROODB_IO_BACKEND=posix`.
 A further Linux job starts the server with a TDS port and connects to it with

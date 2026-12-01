@@ -10,7 +10,7 @@ All four must pass with ZERO warnings:
 
 ```bash
 cargo build --release
-cargo clippy
+cargo clippy --all-targets
 cargo fmt --check
 cargo test --release
 ```
