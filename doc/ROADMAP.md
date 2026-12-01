@@ -351,10 +351,11 @@ runs alternated on the same machine, which is shared)
   to I/O reactor. Registered buffers, reactor wake-up tuning; an own
   proposal batcher above Raft only if measurements call for it.
 - `--durability fsync` at 16 and 64 threads.
-- The lock manager is one mutex, and gap locks a linear list. With row
-  locking, single-thread write throughput measured about the same to 10%
-  lower than before it (runs alternated on a shared machine; reads
-  unchanged): find what the lock path costs per statement.
+- The lock manager is still one mutex (gap locks are now per-`(TableId, IndexId)`
+  augmented interval trees with `O(log N + k)` insert-intention lookup and
+  `O(g * log N)` release). With row locking, single-thread write throughput
+  measured about the same to 10% lower than before it (runs alternated on a
+  shared machine; reads unchanged): find what the lock path costs per statement.
 - Compaction writes one output table however large; split the output
   into tables of bounded size.
 - The posix backend on Windows uses buffered I/O.
