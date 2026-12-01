@@ -555,6 +555,34 @@ fn value_family(d: &Datum) -> ValueFamily {
     }
 }
 
+fn column_family(dt: &DataType) -> ValueFamily {
+    match dt {
+        DataType::TinyInt
+        | DataType::SmallInt
+        | DataType::Int
+        | DataType::BigInt
+        | DataType::BigIntUnsigned
+        | DataType::Float
+        | DataType::Double
+        | DataType::Decimal { .. }
+        | DataType::Bit(_) => ValueFamily::Numeric,
+        DataType::Boolean => ValueFamily::Bool,
+        DataType::Varchar(_) | DataType::Text => ValueFamily::String,
+        DataType::Blob => ValueFamily::Bytes,
+        DataType::Timestamp => ValueFamily::Timestamp,
+        DataType::Json | DataType::Geometry => ValueFamily::Other,
+    }
+}
+
+/// True when comparing constants of `d`'s family against a column of `dt`
+/// follows the same ordering/equality semantics as direct constant comparison
+/// (i.e. no implicit cross-type coercion such as string->timestamp or string->int).
+fn datum_matches_column_type(dt: &DataType, d: &Datum) -> bool {
+    let cf = column_family(dt);
+    let df = value_family(d);
+    cf != ValueFamily::Other && df != ValueFamily::Other && cf == df
+}
+
 fn is_volatile_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
@@ -1058,7 +1086,10 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                     if ld.is_null() || hd.is_null() {
                         return ResolvedExpr::Literal(Literal::Boolean(false));
                     }
-                    if value_family(&ld) == value_family(&hd) {
+                    let lhs_ty = lhs.data_type();
+                    if datum_matches_column_type(&lhs_ty, &ld)
+                        && datum_matches_column_type(&lhs_ty, &hd)
+                    {
                         if ld.sql_cmp(&hd).is_gt() {
                             return ResolvedExpr::Literal(Literal::Boolean(false));
                         }
@@ -1229,6 +1260,9 @@ fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr
     }
 
     let all_error_free = disjuncts.iter().all(is_error_free_filter_expr);
+    if !all_error_free {
+        return rebuild_balanced(disjuncts, BinaryOp::Or);
+    }
 
     enum OrSlot {
         Expr(ResolvedExpr),
@@ -1725,6 +1759,9 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             if let ResolvedExpr::Column(col) = left.as_ref() {
                 if !col.is_outer_ref {
                     if let Some(d) = try_const_datum(right) {
+                        if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
+                            return None;
+                        }
                         return match op {
                             BinaryOp::Eq => {
                                 Some(ConstColPred::Eq(col.clone(), d, right.as_ref().clone()))
@@ -1765,6 +1802,9 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             if let ResolvedExpr::Column(col) = right.as_ref() {
                 if !col.is_outer_ref {
                     if let Some(d) = try_const_datum(left) {
+                        if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
+                            return None;
+                        }
                         return match op {
                             BinaryOp::Eq => {
                                 Some(ConstColPred::Eq(col.clone(), d, left.as_ref().clone()))
@@ -1818,6 +1858,9 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             let mut vals = Vec::with_capacity(list.len());
             for item in list {
                 let d = try_const_datum(item)?;
+                if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
+                    return None;
+                }
                 vals.push((d, item.clone()));
             }
             Some(ConstColPred::In(col.clone(), vals))
@@ -1836,6 +1879,11 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             }
             let ld = try_const_datum(low)?;
             let hd = try_const_datum(high)?;
+            if (!ld.is_null() && !datum_matches_column_type(&col.data_type, &ld))
+                || (!hd.is_null() && !datum_matches_column_type(&col.data_type, &hd))
+            {
+                return None;
+            }
             Some(ConstColPred::Between {
                 col: col.clone(),
                 low: (ld, low.as_ref().clone()),
@@ -1860,44 +1908,39 @@ fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExp
     }
 
     let all_error_free = conjuncts.iter().all(is_error_free_filter_expr);
+    if !all_error_free {
+        // Preserve original left-to-right evaluation order so short-circuit
+        // AND never suppresses runtime errors from non-error-free conjuncts.
+        return rebuild_balanced(conjuncts, BinaryOp::And);
+    }
 
     let mut domains: BTreeMap<usize, ColAndDomain> = BTreeMap::new();
     let mut others: Vec<ResolvedExpr> = Vec::new();
     let mut seen_other: HashSet<String> = HashSet::new();
-    let mut contradicted = false;
 
     for c in conjuncts {
         match &c {
             ResolvedExpr::Literal(Literal::Boolean(true)) => continue,
             ResolvedExpr::Literal(Literal::Boolean(false))
             | ResolvedExpr::Literal(Literal::Null) => {
-                if all_error_free {
-                    return ResolvedExpr::Literal(Literal::Boolean(false));
-                }
-                contradicted = true;
-                others.push(c);
-                continue;
+                return ResolvedExpr::Literal(Literal::Boolean(false));
             }
             _ => {}
         }
 
         if let Some(pred) = classify_const_col_pred(&c) {
-            match pred {
+            let contradicted = match pred {
                 ConstColPred::Eq(col, d, e) => {
                     let dom = domains
                         .entry(col.index)
                         .or_insert_with(|| ColAndDomain::new(col));
-                    if !dom.add_eq(d, e) {
-                        contradicted = true;
-                    }
+                    !dom.add_eq(d, e)
                 }
                 ConstColPred::In(col, vals) => {
                     let dom = domains
                         .entry(col.index)
                         .or_insert_with(|| ColAndDomain::new(col));
-                    if !dom.add_in(vals) {
-                        contradicted = true;
-                    }
+                    !dom.add_in(vals)
                 }
                 ConstColPred::Bound {
                     col,
@@ -1914,9 +1957,7 @@ fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExp
                     } else {
                         dom.add_high(datum, inclusive, val_expr)
                     };
-                    if !ok {
-                        contradicted = true;
-                    }
+                    !ok
                 }
                 ConstColPred::Between {
                     col,
@@ -1926,12 +1967,10 @@ fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExp
                     let dom = domains
                         .entry(col.index)
                         .or_insert_with(|| ColAndDomain::new(col));
-                    if !dom.add_low(ld, true, le) || !dom.add_high(hd, true, he) {
-                        contradicted = true;
-                    }
+                    !dom.add_low(ld, true, le) || !dom.add_high(hd, true, he)
                 }
-            }
-            if contradicted && all_error_free {
+            };
+            if contradicted {
                 return ResolvedExpr::Literal(Literal::Boolean(false));
             }
             continue;
@@ -1953,15 +1992,9 @@ fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExp
         match dom.finish() {
             Some(exprs) => out.extend(exprs),
             None => {
-                if all_error_free {
-                    return ResolvedExpr::Literal(Literal::Boolean(false));
-                }
-                contradicted = true;
+                return ResolvedExpr::Literal(Literal::Boolean(false));
             }
         }
-    }
-    if contradicted {
-        out.push(ResolvedExpr::Literal(Literal::Boolean(false)));
     }
     out.extend(others);
 
@@ -2397,5 +2430,177 @@ mod tests {
             }
             other => panic!("Expected Union, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_normalize_does_not_fold_cross_family_string_bounds_on_typed_columns() {
+        let ts_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "ts".to_string(),
+            index: 0,
+            data_type: DataType::Timestamp,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let int_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "id".to_string(),
+            index: 1,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+
+        // ts BETWEEN '20200201' AND '2020-12-01' must NOT fold to FALSE
+        let between_ts = ResolvedExpr::Between {
+            expr: Box::new(ts_col.clone()),
+            low: Box::new(ResolvedExpr::Literal(Literal::String(
+                "20200201".to_string(),
+            ))),
+            high: Box::new(ResolvedExpr::Literal(Literal::String(
+                "2020-12-01".to_string(),
+            ))),
+            negated: false,
+        };
+        let norm_bt = normalize_filter_predicate(between_ts);
+        assert!(
+            !matches!(norm_bt, ResolvedExpr::Literal(Literal::Boolean(false))),
+            "Timestamp BETWEEN string bounds must not fold lexicographically to FALSE"
+        );
+
+        // ts >= '20200201' AND ts <= '2020-12-01' must NOT fold to FALSE
+        let range_ts = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(ts_col.clone()),
+                op: BinaryOp::GtEq,
+                right: Box::new(ResolvedExpr::Literal(Literal::String(
+                    "20200201".to_string(),
+                ))),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(ts_col),
+                op: BinaryOp::LtEq,
+                right: Box::new(ResolvedExpr::Literal(Literal::String(
+                    "2020-12-01".to_string(),
+                ))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let norm_rts = normalize_filter_predicate(range_ts);
+        assert!(
+            !matches!(norm_rts, ResolvedExpr::Literal(Literal::Boolean(false))),
+            "Timestamp >= / <= string bounds must not fold lexicographically to FALSE"
+        );
+
+        // int_col >= '9' AND int_col <= '10' must NOT fold to FALSE
+        let range_int = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(int_col.clone()),
+                op: BinaryOp::GtEq,
+                right: Box::new(ResolvedExpr::Literal(Literal::String("9".to_string()))),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(int_col.clone()),
+                op: BinaryOp::LtEq,
+                right: Box::new(ResolvedExpr::Literal(Literal::String("10".to_string()))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let norm_ri = normalize_filter_predicate(range_int);
+        assert!(
+            !matches!(norm_ri, ResolvedExpr::Literal(Literal::Boolean(false))),
+            "INT >= '9' AND INT <= '10' must not fold lexicographically to FALSE"
+        );
+
+        // int_col > '5' AND int_col > '10' must keep both predicates (not drop > '10')
+        let tight_int = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(int_col.clone()),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::String("5".to_string()))),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(int_col),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::String("10".to_string()))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let norm_ti = normalize_filter_predicate(tight_int);
+        assert!(
+            matches!(
+                norm_ti,
+                ResolvedExpr::BinaryOp {
+                    op: BinaryOp::And,
+                    ..
+                }
+            ),
+            "INT > '5' AND INT > '10' must not drop > '10' via string ordering, got {norm_ti:?}"
+        );
+    }
+
+    #[test]
+    fn test_normalize_and_preserves_error_raising_conjunct_order() {
+        let id_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "id".to_string(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let div_zero = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+                op: BinaryOp::Div,
+                right: Box::new(ResolvedExpr::Literal(Literal::Integer(0))),
+                result_type: DataType::Double,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(0))),
+            result_type: DataType::Boolean,
+        };
+        let pred = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(ResolvedExpr::BinaryOp {
+                    left: Box::new(id_col.clone()),
+                    op: BinaryOp::Eq,
+                    right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+                    result_type: DataType::Boolean,
+                }),
+                op: BinaryOp::And,
+                right: Box::new(ResolvedExpr::BinaryOp {
+                    left: Box::new(id_col),
+                    op: BinaryOp::Eq,
+                    right: Box::new(ResolvedExpr::Literal(Literal::Integer(2))),
+                    result_type: DataType::Boolean,
+                }),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(div_zero),
+            result_type: DataType::Boolean,
+        };
+        let normalized = normalize_filter_predicate(pred);
+        let terms = flatten_binary_owned(normalized, BinaryOp::And);
+        assert!(
+            !terms
+                .iter()
+                .any(|t| matches!(t, ResolvedExpr::Literal(Literal::Boolean(false)))),
+            "AND with non-error-free conjunct must not prepend Literal(false), got {terms:?}"
+        );
+        assert_eq!(terms.len(), 3);
     }
 }
