@@ -150,17 +150,24 @@ fn the_server_logs_to_its_log_file() {
     server.start();
     assert!(server.stop().success(), "{}", server.log_tail());
 
+    // One file per UTC day: two if the run crossed midnight.
     let files: Vec<_> = std::fs::read_dir(logs.path())
         .expect("read log dir")
         .map(|e| e.expect("entry").path())
         .collect();
-    assert_eq!(files.len(), 1, "one day's file: {files:?}");
-    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
     assert!(
-        name.starts_with("roodb.") && name.ends_with(".log"),
-        "{name}"
+        (1..=2).contains(&files.len()),
+        "one dated file per day: {files:?}"
     );
-    let text = std::fs::read_to_string(&files[0]).expect("read log");
+    let mut text = String::new();
+    for file in &files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("roodb.") && name.ends_with(".log"),
+            "{name}"
+        );
+        text.push_str(&std::fs::read_to_string(file).expect("read log"));
+    }
     assert!(text.contains("Starting RooDB"), "{text}");
     assert!(text.contains("Shutdown complete"), "{text}");
     assert!(
