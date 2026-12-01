@@ -19,13 +19,18 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::catalog::store::{replace_table, TableRecord};
-use crate::catalog::system_tables::{schema_jobs_table_def, system_table_id, SYSTEM_SCHEMA_JOBS};
-use crate::catalog::{Catalog, IndexDef, IndexState, TableDef, TableName};
+use crate::catalog::store::{
+    create_table, drop_table, put_row, replace_table, switch_table, TableRecord,
+};
+use crate::catalog::system_tables::{
+    schema_jobs_table_def, system_table_id, trigger_def_to_row, SYSTEM_SCHEMA_JOBS, SYSTEM_TRIGGERS,
+};
+use crate::catalog::{Catalog, IndexDef, IndexState, TableDef, TableName, TriggerDef};
 use crate::executor::cancel::Interrupt;
+use crate::executor::ddl::convert_datum_for_rebuild;
 use crate::executor::encoding::{
-    encode_pk_key, index_key_end, index_key_prefix, table_key_end, table_key_prefix, table_range,
-    IndexId, TableId,
+    decode_datum, encode_pk_key, encode_row_key, index_key_end, index_key_prefix, table_key_end,
+    table_key_prefix, table_range, IndexId, TableId,
 };
 use crate::executor::index_maint::{
     encode_index_key, format_duplicate_values, row_key_from_suffix, split_index_prefix,
@@ -33,13 +38,14 @@ use crate::executor::index_maint::{
 };
 use crate::executor::row::Row;
 use crate::executor::rowcodec::TableLayout;
-use crate::executor::Datum;
+use crate::executor::{Datum, ExecutorError};
 use crate::raft::{
     extract_row_version, is_mvcc_tombstone, ChangeSet, KeyExpectation, RaftNode, RowChange,
     EXPECT_FAILED, MVCC_HEADER_SIZE, NOT_PRIMARY, TABLE_CHANGED,
 };
+use crate::storage::row_id::allocate_row_id_batch;
 use crate::storage::StorageEngine;
-use crate::txn::{IsolationLevel, TransactionManager};
+use crate::txn::{IsolationLevel, MdlMode, MdlSession, TransactionManager};
 
 /// Default number of clustered rows processed per backfill chunk.
 pub const DEFAULT_DDL_BACKFILL_BATCH_SIZE: usize = 256;
@@ -88,10 +94,26 @@ pub struct SchemaJob {
     pub error: Option<String>,
 }
 
+/// Parameters for driving a `LOCK=SHARED` (or `LOCK=EXCLUSIVE`) table rebuild.
+pub struct RebuildTableParams<'a> {
+    pub job: SchemaJob,
+    pub old_def: TableDef,
+    pub new_def: TableDef,
+    pub old_name: TableName,
+    pub moved_triggers: Vec<TriggerDef>,
+    pub requested_auto_inc: Option<u64>,
+    pub strict: bool,
+    pub mdl_session: &'a MdlSession,
+    pub mdl_owner: u64,
+    pub mdl_wait: Duration,
+    pub held_exclusive_mdl: bool,
+    pub interrupt: Option<&'a Interrupt>,
+}
+
 /// Errors returned while running a schema-change job.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum DdlJobError {
-    /// Duplicate key discovered on a `UNIQUE` index (MySQL 1062).
+    /// Duplicate key discovered on a `UNIQUE` index or `PRIMARY KEY` (MySQL 1062).
     DuplicateKey(String),
     /// Interrupted by `KILL` or client disconnect (MySQL 1317).
     Interrupted,
@@ -101,6 +123,8 @@ pub enum DdlJobError {
     NotPrimary,
     /// Table was dropped or altered concurrently while job ran.
     TableChanged(String),
+    /// Structured executor error (e.g. strict conversion 1138 / 1264 / 1366 / 1406).
+    Executor(ExecutorError),
     /// Internal / storage / Raft failure.
     Internal(String),
 }
@@ -115,6 +139,7 @@ impl std::fmt::Display for DdlJobError {
             }
             Self::NotPrimary => f.write_str(NOT_PRIMARY),
             Self::TableChanged(msg) => f.write_str(msg),
+            Self::Executor(e) => write!(f, "{e}"),
             Self::Internal(msg) => f.write_str(msg),
         }
     }
@@ -694,6 +719,360 @@ impl DdlJobRunner {
         cs.forget_staged_table(new_table_id);
         cs.push(RowChange::delete(job_storage_key(job.id)));
         self.propose(cs).await.map_err(DdlJobError::Internal)
+    }
+
+    /// Execute a `LOCK=SHARED` (or `LOCK=EXCLUSIVE`) table rebuild job:
+    /// streams every live row from `old_def` into `new_def` (with a fresh
+    /// `TableId`), converts values and builds all clustered + secondary index
+    /// entries in batches, verifies all `UNIQUE` constraints, upgrades MDL to
+    /// `Exclusive` for the atomic `SwitchTable` + `Forget::Table(old_id)` swap,
+    /// and rolls back cleanly via `Forget::StagedTable(new_id)` on any failure
+    /// or `KILL` interruption.
+    pub async fn run_rebuild_table_job(
+        &self,
+        params: RebuildTableParams<'_>,
+    ) -> Result<(), DdlJobError> {
+        let Some(_guard) = self.try_claim(params.job.id) else {
+            return Ok(());
+        };
+        let SchemaJobKind::RebuildTable {
+            old_table_id,
+            new_table_id,
+        } = params.job.kind
+        else {
+            return Err(DdlJobError::Internal(
+                "run_rebuild_table_job called on non-RebuildTable job".to_string(),
+            ));
+        };
+
+        let job_snapshot = params.job.clone();
+        let result = self
+            .run_rebuild_table_inner(old_table_id, new_table_id, params)
+            .await;
+
+        if let Err(ref err) = result {
+            if !matches!(err, DdlJobError::NotPrimary) {
+                let _ = self.rollback_rebuild_job(&job_snapshot).await;
+            }
+        }
+        result
+    }
+
+    async fn run_rebuild_table_inner(
+        &self,
+        old_table_id: TableId,
+        new_table_id: TableId,
+        params: RebuildTableParams<'_>,
+    ) -> Result<(), DdlJobError> {
+        let RebuildTableParams {
+            job,
+            old_def,
+            mut new_def,
+            old_name,
+            moved_triggers,
+            requested_auto_inc,
+            strict,
+            mdl_session,
+            mdl_owner,
+            mdl_wait,
+            held_exclusive_mdl,
+            interrupt,
+        } = params;
+        let old_def = &old_def;
+        let old_name = &old_name;
+        let moved_triggers = &moved_triggers;
+        let job = &job;
+        enum ColumnSource {
+            Existing(usize),
+            NewAutoInc,
+            NewDefault(Datum),
+        }
+
+        // Build per-column source mapping before clearing legacy `missing` metadata.
+        let mut sources = Vec::with_capacity(new_def.columns.len());
+        for col in &new_def.columns {
+            if let Some(old_pos) = old_def.get_column_index_by_id(col.id) {
+                sources.push(ColumnSource::Existing(old_pos));
+            } else if col.auto_increment {
+                sources.push(ColumnSource::NewAutoInc);
+            } else if let Some(ref encoded) = col.missing {
+                let (d, _) =
+                    decode_datum(encoded).map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                sources.push(ColumnSource::NewDefault(d));
+            } else if !col.nullable {
+                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
+                    &col.data_type,
+                )));
+            } else {
+                sources.push(ColumnSource::NewDefault(Datum::Null));
+            }
+        }
+
+        // Rebuilt rows store every current column explicitly.
+        for col in &mut new_def.columns {
+            col.missing = None;
+        }
+        for idx in &mut new_def.indexes {
+            idx.state = IndexState::Public;
+        }
+
+        let old_layout = TableLayout::new(
+            old_table_id,
+            old_def
+                .row_shape()
+                .map_err(|e| DdlJobError::Internal(e.to_string()))?,
+        );
+        let new_layout = TableLayout::new(
+            new_table_id,
+            new_def
+                .row_shape()
+                .map_err(|e| DdlJobError::Internal(e.to_string()))?,
+        );
+        let pk_col_indices: Vec<usize> = new_def
+            .primary_index()
+            .map(|pk| new_def.index_column_indices(pk))
+            .unwrap_or_default();
+        let table_indexes = TableIndexes::from_table_def(&new_def);
+
+        // Preserve existing AUTO_INCREMENT counter if the same column stays AUTO_INCREMENT.
+        let new_auto_col = new_def.columns.iter().find(|c| c.auto_increment);
+        let old_stored_auto_inc = match new_auto_col {
+            Some(nc)
+                if old_def
+                    .get_column_by_id(nc.id)
+                    .is_some_and(|oc| oc.auto_increment) =>
+            {
+                self.storage
+                    .get(&crate::txn::auto_inc::storage_key(old_table_id))
+                    .await
+                    .map_err(|e| DdlJobError::Internal(e.to_string()))?
+                    .and_then(|bytes| bytes.try_into().ok().map(u64::from_le_bytes))
+            }
+            _ => None,
+        };
+
+        let mut next_auto_inc: u64 = 1;
+        let mut max_auto_inc: u64 = 0;
+        let mut row_num: u64 = 0;
+        let mut cursor: Option<Vec<u8>> = None;
+
+        // Stream all live rows from `old_table_id` into `new_table_id` in chunks.
+        loop {
+            if interrupt.is_some_and(Interrupt::is_raised) {
+                return Err(DdlJobError::Interrupted);
+            }
+            if !self.raft_node.is_leader().await {
+                return Err(DdlJobError::NotPrimary);
+            }
+
+            let scan_start = match &cursor {
+                Some(prev) => {
+                    let mut next = prev.clone();
+                    next.push(0);
+                    next
+                }
+                None => table_key_prefix(old_table_id),
+            };
+            let scan_end = table_key_end(old_table_id);
+
+            let mut scan = self
+                .storage
+                .open_scan(Some(scan_start), Some(scan_end))
+                .await
+                .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+
+            let mut batch: Vec<(Vec<u8>, Row)> = Vec::with_capacity(self.batch_size);
+            while batch.len() < self.batch_size {
+                let chunk = scan
+                    .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                    .await
+                    .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (rk, raw) in chunk {
+                    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
+                        continue;
+                    }
+                    let row = old_layout
+                        .decode(&raw[MVCC_HEADER_SIZE..])
+                        .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                    batch.push((rk, row));
+                    if batch.len() >= self.batch_size {
+                        break;
+                    }
+                }
+            }
+            drop(scan);
+
+            if batch.is_empty() {
+                break;
+            }
+
+            let mut next_row_id = if pk_col_indices.is_empty() {
+                allocate_row_id_batch(batch.len() as u64)
+            } else {
+                0
+            };
+
+            let mut changes = Vec::with_capacity(batch.len() * (1 + table_indexes.indexes.len()));
+            let mut last_old_rk = Vec::new();
+
+            for (old_rk, old_row) in batch {
+                row_num += 1;
+                let mut datums = Vec::with_capacity(new_def.columns.len());
+                for (col_idx, col) in new_def.columns.iter().enumerate() {
+                    let raw_val = match &sources[col_idx] {
+                        ColumnSource::Existing(pos) => {
+                            old_row.get(*pos).cloned().unwrap_or(Datum::Null)
+                        }
+                        ColumnSource::NewAutoInc => Datum::Null,
+                        ColumnSource::NewDefault(d) => d.clone(),
+                    };
+
+                    let datum = if col.auto_increment
+                        && (raw_val.is_null()
+                            || matches!(raw_val, Datum::Int(0) | Datum::UnsignedInt(0)))
+                    {
+                        let assigned = next_auto_inc;
+                        next_auto_inc = next_auto_inc.saturating_add(1);
+                        max_auto_inc = max_auto_inc.max(assigned);
+                        let raw_assigned = match col.data_type {
+                            crate::catalog::DataType::BigIntUnsigned => {
+                                Datum::UnsignedInt(assigned)
+                            }
+                            _ => Datum::Int(assigned as i64),
+                        };
+                        convert_datum_for_rebuild(raw_assigned, col, row_num, strict)
+                            .map_err(DdlJobError::Executor)?
+                    } else {
+                        let converted = convert_datum_for_rebuild(raw_val, col, row_num, strict)
+                            .map_err(DdlJobError::Executor)?;
+                        if col.auto_increment {
+                            match converted {
+                                Datum::Int(v) if v > 0 => {
+                                    let vu = v as u64;
+                                    max_auto_inc = max_auto_inc.max(vu);
+                                    next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                                }
+                                Datum::UnsignedInt(vu) if vu > 0 => {
+                                    max_auto_inc = max_auto_inc.max(vu);
+                                    next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                                }
+                                _ => {}
+                            }
+                        }
+                        converted
+                    };
+                    datums.push(datum);
+                }
+
+                let new_row = Row::new(datums);
+                let new_rk = if !pk_col_indices.is_empty() {
+                    let pk_values: Vec<Datum> = pk_col_indices
+                        .iter()
+                        .map(|&i| new_row.get(i).cloned().unwrap_or(Datum::Null))
+                        .collect();
+                    encode_pk_key(new_table_id, &pk_values)
+                } else {
+                    let rid = next_row_id;
+                    next_row_id += 1;
+                    encode_row_key(new_table_id, rid)
+                };
+                let new_payload = new_layout
+                    .encode(&new_row)
+                    .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                changes.push(RowChange::insert(new_rk.clone(), new_payload));
+                for idx in &table_indexes.indexes {
+                    let idx_key = encode_index_key(new_table_id, idx, &new_row, &new_rk);
+                    changes.push(RowChange::insert(idx_key, Vec::new()));
+                }
+                last_old_rk = old_rk;
+            }
+
+            let txn_id = self.alloc_txn_id().await?;
+            let cs = ChangeSet::new_with_changes(txn_id, changes);
+            match self.propose(cs).await {
+                Ok(()) => {
+                    cursor = Some(last_old_rk);
+                    tokio::task::yield_now().await;
+                }
+                Err(msg) if msg.contains("read-only") || msg.contains(NOT_PRIMARY) => {
+                    return Err(DdlJobError::NotPrimary);
+                }
+                Err(msg) if msg.contains("Duplicate entry") || msg.contains("Duplicate key") => {
+                    return Err(DdlJobError::DuplicateKey(msg));
+                }
+                Err(msg) => return Err(DdlJobError::Internal(msg)),
+            }
+        }
+
+        // Verify every secondary UNIQUE index on `new_table_id` has zero duplicates.
+        for idx_def in &new_def.indexes {
+            if !idx_def.is_primary() && idx_def.unique {
+                verify_unique_index_no_duplicates(self.storage.as_ref(), &new_def, idx_def).await?;
+            }
+        }
+
+        if interrupt.is_some_and(Interrupt::is_raised) {
+            return Err(DdlJobError::Interrupted);
+        }
+
+        // Upgrade MDL from SharedNoWrite -> Exclusive for the brief atomic swap.
+        if !held_exclusive_mdl {
+            mdl_session
+                .lock_all(
+                    mdl_owner,
+                    &[(old_name.clone(), MdlMode::Exclusive)],
+                    mdl_wait,
+                )
+                .await
+                .map_err(|_| DdlJobError::LockTimeout)?;
+        }
+
+        if interrupt.is_some_and(Interrupt::is_raised) {
+            return Err(DdlJobError::Interrupted);
+        }
+
+        let effective_auto_inc = if new_def.columns.iter().any(|c| c.auto_increment) {
+            let floor = max_auto_inc.saturating_add(1).max(1);
+            let base = old_stored_auto_inc.unwrap_or(1).max(floor);
+            Some(requested_auto_inc.map_or(base, |req| req.max(floor)))
+        } else {
+            requested_auto_inc
+        };
+
+        let mut record = TableRecord { def: new_def };
+        let txn_id = self.alloc_txn_id().await?;
+        let mut cs = ChangeSet::new(txn_id);
+        if *old_name == record.def.name {
+            let mut change = switch_table(old_table_id, &record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+        } else {
+            record.def.version = record.def.version.saturating_add(1);
+            cs.push(drop_table(old_name, old_table_id));
+            let mut change = create_table(&record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+            for trigger in moved_triggers {
+                cs.push(put_row(SYSTEM_TRIGGERS, &trigger_def_to_row(trigger)));
+            }
+        }
+        cs.forget_table(old_table_id);
+        cs.push(RowChange::delete(job_storage_key(job.id)));
+
+        self.propose(cs).await.map_err(|msg| {
+            if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
+                DdlJobError::NotPrimary
+            } else {
+                DdlJobError::Internal(msg)
+            }
+        })
     }
 
     async fn delete_job_row(&self, job_id: u64) -> Result<(), DdlJobError> {

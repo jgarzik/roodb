@@ -585,6 +585,793 @@ pub fn apply_alter_table_ops(
     Ok(requested_auto_inc)
 }
 
+/// Returns `true` if applying `ops` with `algorithm` to `def` requires a full
+/// table rebuild under a new `TableId` (rather than metadata-only or online
+/// `AddIndexes` backfill).
+pub(crate) fn alter_ops_need_rebuild(
+    def: &TableDef,
+    ops: &[AlterTableOp],
+    algorithm: AlterAlgorithm,
+) -> bool {
+    if algorithm == AlterAlgorithm::Copy {
+        return true;
+    }
+    let mut probe = def.clone();
+    match apply_alter_table_ops(&mut probe, ops, AlterAlgorithm::Default, AlterLock::Default) {
+        Err(ExecutorError::Mysql { code: 1235, .. }) => true,
+        Ok(_) => {
+            // Shrinking a composite secondary index via DROP COLUMN also needs
+            // a rebuild so stored `[a][b][pk]` keys match `[a][pk]`.
+            def.indexes.iter().any(|old_idx| {
+                !old_idx.is_primary()
+                    && probe.indexes.iter().any(|new_idx| {
+                        new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                    })
+            })
+        }
+        Err(_) => false,
+    }
+}
+
+/// Apply `ops` to a cloned `TableDef` in table-rebuild mode, supporting all
+/// schema changes that rewrite rows under a new `TableId` (`ADD/DROP PRIMARY
+/// KEY`, dropping PK or composite-index columns, arbitrary column type changes,
+/// adding `AUTO_INCREMENT`, and explicit `ALGORITHM=COPY`).
+pub(crate) fn apply_alter_table_ops_for_rebuild(
+    def: &mut TableDef,
+    ops: &[AlterTableOp],
+    algorithm: AlterAlgorithm,
+    lock: AlterLock,
+) -> ExecutorResult<Option<u64>> {
+    match algorithm {
+        AlterAlgorithm::Instant => {
+            return Err(ExecutorError::mysql(
+                1845,
+                "0A000",
+                "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.",
+            ));
+        }
+        AlterAlgorithm::Inplace => {
+            return Err(ExecutorError::mysql(
+                1845,
+                "0A000",
+                "ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.",
+            ));
+        }
+        AlterAlgorithm::Default | AlterAlgorithm::Copy => {}
+    }
+    if lock == AlterLock::None {
+        return Err(ExecutorError::mysql(
+            1846,
+            "0A000",
+            "LOCK=NONE is not supported for this operation. Try LOCK=SHARED or LOCK=EXCLUSIVE.",
+        ));
+    }
+    let renames_table = ops
+        .iter()
+        .any(|op| matches!(op, AlterTableOp::RenameTable { .. }));
+    if renames_table && lock == AlterLock::Shared {
+        return Err(ExecutorError::mysql(
+            1846,
+            "0A000",
+            "LOCK=SHARED is not supported for this operation. Try LOCK=EXCLUSIVE.",
+        ));
+    }
+
+    let add_pk_spec = |def: &mut TableDef, spec: &IndexSpec| -> ExecutorResult<()> {
+        if def.primary_index().is_some() {
+            return Err(ExecutorError::mysql(
+                1068,
+                "42000",
+                "Multiple primary key defined",
+            ));
+        }
+        if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+            return Err(ExecutorError::mysql(
+                1069,
+                "42000",
+                format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+            ));
+        }
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+            .map_err(sql_to_exec_error)?;
+        // MySQL automatically forces PRIMARY KEY columns to NOT NULL.
+        for part in &spec.parts {
+            if let Some(col) = def
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+            {
+                col.nullable = false;
+            }
+        }
+        def.apply_index_spec(spec).map_err(catalog_index_error)?;
+        Ok(())
+    };
+
+    let mut requested_auto_inc: Option<u64> = None;
+
+    for op in ops {
+        match op {
+            AlterTableOp::AddColumn {
+                column,
+                place,
+                inline_primary_key,
+                inline_unique,
+            } => {
+                let table_name = def.name.clone();
+                let mut col = column.clone();
+                if *inline_primary_key {
+                    col.nullable = false;
+                }
+                def.alter_add_column_rebuild(col, place)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if *inline_primary_key {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: column.name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: true,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    add_pk_spec(def, &spec)?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: column.name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::DropColumn { name } => {
+                let table_name = def.name.clone();
+                def.alter_drop_column_rebuild(name)
+                    .map_err(|e| alter_error(e, &table_name, true))?;
+            }
+
+            AlterTableOp::ModifyColumn {
+                name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                let col_id = col.id;
+                let col_name = col.name.clone();
+                let is_part_of_pk = def
+                    .primary_index()
+                    .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.id == col_id)
+                    .expect("column just looked up");
+                col.nullable = if *inline_primary_key || is_part_of_pk {
+                    false
+                } else {
+                    *nullable
+                };
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        let spec = IndexSpec {
+                            name: None,
+                            parts: vec![crate::catalog::IndexPartSpec {
+                                column: col_name.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            }],
+                            unique: true,
+                            is_primary: true,
+                            visible: true,
+                            comment: String::new(),
+                        };
+                        add_pk_spec(def, &spec)?;
+                    }
+                }
+                if let Some(p) = place {
+                    def.alter_move_column(&col_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: col_name,
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::ChangeColumn {
+                old_name,
+                new_name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(old_name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col_id = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                    .map(|c| c.id)
+                    .ok_or_else(|| {
+                        alter_error(
+                            AlterError::NoSuchColumn(old_name.clone()),
+                            &table_name,
+                            false,
+                        )
+                    })?;
+                let is_part_of_pk = def
+                    .primary_index()
+                    .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.id == col_id)
+                    .expect("column just looked up");
+                col.nullable = if *inline_primary_key || is_part_of_pk {
+                    false
+                } else {
+                    *nullable
+                };
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        let spec = IndexSpec {
+                            name: None,
+                            parts: vec![crate::catalog::IndexPartSpec {
+                                column: new_name.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            }],
+                            unique: true,
+                            is_primary: true,
+                            visible: true,
+                            comment: String::new(),
+                        };
+                        add_pk_spec(def, &spec)?;
+                    }
+                }
+                if let Some(p) = place {
+                    def.alter_move_column(new_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: new_name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::RenameColumn { old_name, new_name } => {
+                let table_name = def.name.clone();
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AlterColumnSetDefault { name, default } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = Some(default.clone());
+            }
+
+            AlterTableOp::AlterColumnDropDefault { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = None;
+            }
+
+            AlterTableOp::AlterColumnSetNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = false;
+            }
+
+            AlterTableOp::AlterColumnDropNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = true;
+            }
+
+            AlterTableOp::AlterColumnSetDataType { name, data_type } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AddIndex(spec) => {
+                if spec.is_primary {
+                    add_pk_spec(def, spec)?;
+                } else {
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::DropIndex { name } => {
+                def.drop_index(name)
+                    .map_err(|_| ExecutorError::CantDropKey(name.clone()))?;
+            }
+
+            AlterTableOp::RenameIndex { old_name, new_name } => {
+                if old_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        "Incorrect index name 'PRIMARY'",
+                    ));
+                }
+                if new_name.is_empty() || new_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        format!("Incorrect index name '{new_name}'"),
+                    ));
+                }
+                let table_name = def.name.clone();
+                def.rename_index(old_name, new_name).map_err(|e| match e {
+                    CatalogError::IndexNotFound(_) => ExecutorError::mysql(
+                        1176,
+                        "42000",
+                        format!("Key '{old_name}' doesn't exist in table '{table_name}'"),
+                    ),
+                    CatalogError::IndexExists(n) => ExecutorError::DuplicateKeyName(n),
+                    CatalogError::InvalidName(m) => ExecutorError::mysql(1280, "42000", m),
+                    other => ExecutorError::Internal(other.to_string()),
+                })?;
+            }
+
+            AlterTableOp::AlterIndexVisibility { name, visible } => {
+                if name.eq_ignore_ascii_case("PRIMARY") {
+                    if !*visible {
+                        return Err(ExecutorError::mysql(
+                            3522,
+                            "HY000",
+                            "A primary key index cannot be invisible",
+                        ));
+                    }
+                    if def.primary_index().is_none() {
+                        return Err(ExecutorError::mysql(
+                            1176,
+                            "42000",
+                            format!("Key 'PRIMARY' doesn't exist in table '{}'", def.name),
+                        ));
+                    }
+                } else {
+                    let table_name = def.name.clone();
+                    let idx = def
+                        .indexes
+                        .iter_mut()
+                        .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            ExecutorError::mysql(
+                                1176,
+                                "42000",
+                                format!("Key '{name}' doesn't exist in table '{table_name}'"),
+                            )
+                        })?;
+                    idx.visible = *visible;
+                }
+            }
+
+            AlterTableOp::AddConstraint(constraint) => match constraint {
+                Constraint::PrimaryKey(cols) => {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: cols
+                            .iter()
+                            .map(|c| crate::catalog::IndexPartSpec {
+                                column: c.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            })
+                            .collect(),
+                        unique: true,
+                        is_primary: true,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    add_pk_spec(def, &spec)?;
+                }
+                _ => def.add_constraint(constraint.clone()),
+            },
+
+            AlterTableOp::DropPrimaryKey => {
+                def.drop_primary_key()
+                    .map_err(|_| ExecutorError::CantDropKey("PRIMARY".to_string()))?;
+            }
+
+            AlterTableOp::DropForeignKey { name } => {
+                def.constraints.retain(|c| {
+                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
+                        !n.eq_ignore_ascii_case(name)
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            AlterTableOp::DropConstraint { name } => {
+                let _ = def.drop_index(name);
+            }
+
+            AlterTableOp::RenameTable { new_name } => {
+                def.name = new_name.clone();
+            }
+
+            AlterTableOp::AutoIncrement(n) => {
+                requested_auto_inc = Some(*n);
+            }
+        }
+    }
+
+    // Re-validate all remaining indexes against any changed column types
+    // (e.g. changing an indexed VARCHAR to TEXT without a prefix length -> 1170).
+    for idx in &def.indexes {
+        let parts = idx
+            .parts
+            .iter()
+            .filter_map(|p| {
+                def.get_column_by_id(p.column_id)
+                    .map(|col| crate::catalog::IndexPartSpec {
+                        column: col.name.clone(),
+                        descending: p.descending,
+                        prefix_len: p.prefix_len,
+                    })
+            })
+            .collect();
+        let spec = IndexSpec {
+            name: if idx.is_primary() {
+                None
+            } else {
+                Some(idx.name.clone())
+            },
+            parts,
+            unique: idx.unique,
+            is_primary: idx.is_primary(),
+            visible: idx.visible,
+            comment: idx.comment.clone(),
+        };
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+            .map_err(sql_to_exec_error)?;
+    }
+
+    Ok(requested_auto_inc)
+}
+
+/// Strictly convert a datum into `col`'s target type during a table rebuild,
+/// enforcing NOT NULL (1138), integer bounds (1264), string parse (1366), and
+/// VARCHAR length (1406) when `strict` is enabled.
+pub(crate) fn convert_datum_for_rebuild(
+    val: Datum,
+    col: &crate::catalog::ColumnDef,
+    row_num: u64,
+    strict: bool,
+) -> ExecutorResult<Datum> {
+    use crate::catalog::DataType;
+
+    if val.is_null() {
+        if !col.nullable {
+            return Err(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            ));
+        }
+        return Ok(Datum::Null);
+    }
+
+    let range_err = || {
+        ExecutorError::DataOutOfRange(format!(
+            "Out of range value for column '{}' at row {row_num}",
+            col.name
+        ))
+    };
+
+    match &col.data_type {
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
+            let (min, max) = match col.data_type {
+                DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64),
+                DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64),
+                DataType::Int => (i32::MIN as i64, i32::MAX as i64),
+                DataType::BigInt => (i64::MIN, i64::MAX),
+                _ => unreachable!(),
+            };
+            let parsed: i64 = match &val {
+                Datum::Int(i) => *i,
+                Datum::UnsignedInt(u) => {
+                    if *u > max as u64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(max))
+                        };
+                    }
+                    *u as i64
+                }
+                Datum::Float(f) => {
+                    let r = f.round();
+                    if !r.is_finite() || r < min as f64 || r > max as f64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
+                        };
+                    }
+                    r as i64
+                }
+                Datum::Bool(b) => i64::from(*b),
+                Datum::Decimal { value, scale } => {
+                    let factor = 10i128.pow(*scale as u32);
+                    let rounded =
+                        (*value + if *value >= 0 { factor / 2 } else { -factor / 2 }) / factor;
+                    if rounded < i128::from(min) || rounded > i128::from(max) {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(if rounded < 0 { min } else { max }))
+                        };
+                    }
+                    rounded as i64
+                }
+                Datum::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        i
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        let r = f.round();
+                        if !r.is_finite() || r < min as f64 || r > max as f64 {
+                            return if strict {
+                                Err(range_err())
+                            } else {
+                                Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
+                            };
+                        }
+                        r as i64
+                    } else if strict {
+                        return Err(ExecutorError::mysql(
+                            1366,
+                            "HY000",
+                            format!(
+                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
+                                trimmed, col.name
+                            ),
+                        ));
+                    } else {
+                        0
+                    }
+                }
+                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
+                    Datum::Int(i) => i,
+                    _ => 0,
+                },
+            };
+            if parsed < min || parsed > max {
+                if strict {
+                    return Err(range_err());
+                }
+                return Ok(Datum::Int(parsed.clamp(min, max)));
+            }
+            Ok(Datum::Int(parsed))
+        }
+        DataType::BigIntUnsigned => {
+            let parsed: u64 = match &val {
+                Datum::UnsignedInt(u) => *u,
+                Datum::Int(i) => {
+                    if *i < 0 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(0))
+                        };
+                    }
+                    *i as u64
+                }
+                Datum::Float(f) => {
+                    let r = f.round();
+                    if !r.is_finite() || r < 0.0 || r > u64::MAX as f64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(if r < 0.0 { 0 } else { u64::MAX }))
+                        };
+                    }
+                    r as u64
+                }
+                Datum::Bool(b) => u64::from(*b),
+                Datum::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(u) = trimmed.parse::<u64>() {
+                        u
+                    } else if trimmed.parse::<i64>().is_ok() {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(0))
+                        };
+                    } else if strict {
+                        return Err(ExecutorError::mysql(
+                            1366,
+                            "HY000",
+                            format!(
+                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
+                                trimmed, col.name
+                            ),
+                        ));
+                    } else {
+                        0
+                    }
+                }
+                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
+                    Datum::UnsignedInt(u) => u,
+                    _ => 0,
+                },
+            };
+            Ok(Datum::UnsignedInt(parsed))
+        }
+        DataType::Varchar(max_len) => {
+            let s = match val {
+                Datum::String(s) => s,
+                Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                other => other.to_display_string(),
+            };
+            if s.chars().count() > *max_len as usize {
+                if strict {
+                    return Err(ExecutorError::mysql(
+                        1406,
+                        "22001",
+                        format!("Data too long for column '{}' at row {row_num}", col.name),
+                    ));
+                }
+                let truncated: String = s.chars().take(*max_len as usize).collect();
+                return Ok(Datum::String(truncated));
+            }
+            Ok(Datum::String(s))
+        }
+        DataType::Text => Ok(match val {
+            Datum::String(s) => Datum::String(s),
+            Datum::Bytes(b) => Datum::String(String::from_utf8_lossy(&b).into_owned()),
+            other => Datum::String(other.to_display_string()),
+        }),
+        DataType::Blob => Ok(match val {
+            Datum::Bytes(b) => Datum::Bytes(b),
+            Datum::String(s) => Datum::Bytes(s.into_bytes()),
+            other => Datum::Bytes(other.to_display_string().into_bytes()),
+        }),
+        other => super::eval::coerce_to_column_type(val, other),
+    }
+}
+
 /// Check whether any live committed row in `old_def` contains `NULL` in any
 /// column whose ID is in `col_ids`. Used when `ALTER TABLE` tightens a column
 /// from `NULL` to `NOT NULL` to enforce MySQL error 1138.

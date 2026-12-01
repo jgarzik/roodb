@@ -516,6 +516,43 @@ impl TableDef {
         Ok(())
     }
 
+    /// Add a column as part of a full table rebuild (permits `AUTO_INCREMENT`).
+    pub fn alter_add_column_rebuild(
+        &mut self,
+        col: ColumnDef,
+        place: &ColumnPlace,
+    ) -> Result<(), AlterError> {
+        if self.column_position(&col.name).is_ok() {
+            return Err(AlterError::DuplicateColumn(col.name));
+        }
+        let position = self.place(place)?;
+        self.add_column(col, Some(position));
+        Ok(())
+    }
+
+    /// Drop a column as part of a full table rebuild (permits dropping primary
+    /// key and clustered unique key columns, shrinking or dropping any index
+    /// that references the column).
+    pub fn alter_drop_column_rebuild(&mut self, name: &str) -> Result<(), AlterError> {
+        let position = self.column_position(name)?;
+        let col_id = self.columns[position].id;
+        let name = self.columns[position].name.clone();
+        if self.columns.len() == 1 {
+            return Err(AlterError::LastColumn);
+        }
+        self.columns.remove(position);
+        for index in &mut self.indexes {
+            index.parts.retain(|part| part.column_id != col_id);
+        }
+        self.indexes.retain(|index| !index.parts.is_empty());
+        let names = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
+        self.constraints.retain(|constraint| match constraint {
+            Constraint::ForeignKey { columns, .. } => !names(columns),
+            Constraint::PrimaryKey(_) | Constraint::Unique(_) | Constraint::Check(_) => true,
+        });
+        Ok(())
+    }
+
     /// Drop a column. Its values stay in the rows that have them and are
     /// passed over from now on: the column's number is not used again. A
     /// secondary index loses the column, and goes when it has no other.
@@ -608,6 +645,18 @@ impl TableDef {
             )));
         }
         column.data_type = data_type;
+        Ok(())
+    }
+
+    /// Change a column's type unconditionally during a full table rebuild
+    /// (row conversion and range checks happen while copying rows).
+    pub fn alter_column_type_rebuild(
+        &mut self,
+        name: &str,
+        data_type: DataType,
+    ) -> Result<(), AlterError> {
+        let position = self.column_position(name)?;
+        self.columns[position].data_type = data_type;
         Ok(())
     }
 
@@ -948,6 +997,16 @@ impl TableDef {
             .iter()
             .position(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| CatalogError::IndexNotFound(name.to_string()))?;
+        Ok(self.indexes.remove(pos))
+    }
+
+    /// Drop the explicit `PRIMARY` index as part of a full table rebuild.
+    pub fn drop_primary_key(&mut self) -> CatalogResult<IndexDef> {
+        let pos = self
+            .indexes
+            .iter()
+            .position(|idx| idx.is_primary())
+            .ok_or_else(|| CatalogError::IndexNotFound("PRIMARY".to_string()))?;
         Ok(self.indexes.remove(pos))
     }
 

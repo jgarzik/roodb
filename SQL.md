@@ -160,18 +160,18 @@ ALTER TABLE name operation [, operation ...]
 | Operation | |
 |-----------|---|
 | `ADD [COLUMN] column_definition [FIRST \| AFTER column]` | Rows already there read the column as its `DEFAULT`; as the type's own default (`0`, empty) if it has none and is `NOT NULL`; otherwise as `NULL` |
-| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); a foreign key naming it is removed |
-| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | The type may change only as described below |
-| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | |
+| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); dropping a primary key or composite secondary index column on a populated table triggers a table rebuild; a foreign key naming it is removed |
+| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
+| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
 | `RENAME COLUMN old TO new` | Constraints and indexes follow |
 | `ALTER [COLUMN] name SET DEFAULT value` / `DROP DEFAULT` | |
-| `ADD [CONSTRAINT name] {UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table |
-| `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | |
+| `ADD [CONSTRAINT name] {PRIMARY KEY \| UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table (`ADD PRIMARY KEY` rebuilds the table; secondary indexes on populated permanent tables backfill online) |
+| `DROP PRIMARY KEY`, `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | `DROP PRIMARY KEY` rebuilds the table |
 | `RENAME {INDEX \| KEY} old TO new` | Renames a secondary index (1176 if missing, 1061 if duplicate, 1280 for `PRIMARY`) |
 | `ALTER INDEX name {VISIBLE \| INVISIBLE}` | Toggles secondary index visibility (3522 for `PRIMARY INVISIBLE`, 1176 if missing) |
 | `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
 | `RENAME TO new_name` | Requires `ALTER` + `DROP` on the old table and `CREATE` + `INSERT` on the new table |
-| `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; 1235 for `ALGORITHM=COPY`) |
+| `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; `ALGORITHM=COPY` rebuilds the table under `LOCK=SHARED` by default) |
 
 Adding, dropping, moving and renaming columns change the table's definition
 and no stored row, whatever the table's size: each column has a number, and
@@ -181,16 +181,21 @@ the same name is a new column that has none of them. The table keeps its
 rows, its indexes and its `AUTO_INCREMENT` counter through every form here,
 `RENAME TO` included.
 
-A column's type may be changed to one that every stored value already fits,
-stored the same way: a wider integer (`INT` to `BIGINT`), a longer string
-(`VARCHAR(10)` to `VARCHAR(20)` or `TEXT`), `FLOAT` to `DOUBLE`, or a
-`DECIMAL` with more digits before the point.
+Changing a column's type to one that every stored value already fits (a wider
+integer such as `INT` to `BIGINT`, a longer string such as `VARCHAR(10)` to
+`VARCHAR(20)` or `TEXT`, `FLOAT` to `DOUBLE`, or a `DECIMAL` with more digits
+before the point) is metadata-only.
 
-**Refused with error 1235 for now**, since they need every row rewritten or
-stored under another key (the online rebuild of a table will do them): a
-change of type other than the above; `ADD PRIMARY KEY`, `DROP PRIMARY KEY`
-and dropping a primary key column; adding an `AUTO_INCREMENT` column, or
-making an existing column `AUTO_INCREMENT`.
+Schema changes that require rewriting rows or re-keying the clustered table
+(`ADD PRIMARY KEY`, `DROP PRIMARY KEY`, dropping a primary key or composite
+secondary index column on a populated table, non-fitting column type changes,
+adding `AUTO_INCREMENT` to a column, or explicit `ALGORITHM=COPY`) run as a
+table rebuild under a fresh internal `TableId` with `LOCK=SHARED` (concurrent
+reads continue while DML writers wait). Every row is converted (enforcing strict
+range/length/NULL checks when strict `sql_mode` is enabled), all indexes and
+`UNIQUE` constraints are rebuilt and verified, and the table switches atomically
+via Raft while forgetting the old range. On any error, duplicate key (1062), or
+`KILL`, the staged table is forgotten and the original table stays untouched.
 
 Other forms (`ENGINE=`, `COMMENT=`, `CONVERT TO`, `ORDER BY`,
 partitioning) are refused.
@@ -1169,9 +1174,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
   enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
   point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and
   `IS [NOT] NULL` predicates (including covering index-only `SELECT` scans).
-- `ALTER TABLE` cannot yet change the primary key, drop a column from a
-  composite secondary index on a non-empty table, or change a column's type to
-  one its values do not already fit (see [ALTER TABLE](#alter-table)).
 - A row whose encoded primary key is larger than 65,535 bytes is refused
   (MySQL limits key length per index instead).
 

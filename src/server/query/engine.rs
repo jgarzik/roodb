@@ -1725,11 +1725,15 @@ impl QueryEngine {
         // between the planning and the locking.
         if is_ddl {
             let names = self.schema_change_names(plan);
+            let took_exclusive_for_alter = names.iter().any(|(n, m)| {
+                matches!(plan, PhysicalPlan::AlterTable { table, .. } if n == table)
+                    && *m == crate::txn::MdlMode::Exclusive
+            });
             if !self.begin_schema_change(names).await? {
                 return Ok(());
             }
-            // Online LOCK=NONE backfill for CREATE INDEX and ALTER TABLE ADD INDEX/UNIQUE
-            // on permanent tables (releases Exclusive MDL after committing WriteOnly).
+            // Online LOCK=NONE backfill for CREATE INDEX and ALTER TABLE ADD INDEX/UNIQUE,
+            // and LOCK=SHARED table rebuilds for ALTER TABLE on permanent tables.
             match plan {
                 PhysicalPlan::CreateIndex {
                     table,
@@ -1746,12 +1750,35 @@ impl QueryEngine {
                     ops,
                     algorithm,
                     lock,
-                } if !self.temp.is_temp_table(table)
-                    && crate::executor::ddl::alter_ops_add_index(ops) =>
-                {
-                    return self
-                        .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
-                        .await;
+                } if !self.temp.is_temp_table(table) => {
+                    let needs_rebuild = {
+                        let catalog = self.catalog.read();
+                        catalog.get_table(table).is_some_and(|def| {
+                            crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                        })
+                    };
+                    if needs_rebuild {
+                        return self
+                            .execute_alter_table_rebuild(
+                                table,
+                                ops,
+                                *algorithm,
+                                *lock,
+                                took_exclusive_for_alter,
+                            )
+                            .await;
+                    }
+                    if !took_exclusive_for_alter {
+                        // Predicted rebuild before locking, but schema changed:
+                        // upgrade to Exclusive before running instant/online DDL.
+                        self.lock_schema_change(&[(table.clone(), crate::txn::MdlMode::Exclusive)])
+                            .await?;
+                    }
+                    if crate::executor::ddl::alter_ops_add_index(ops) {
+                        return self
+                            .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
+                            .await;
+                    }
                 }
                 _ => {}
             }
@@ -1760,7 +1787,14 @@ impl QueryEngine {
                 Some(context) if context.txn_id != 0 => context.txn_id,
                 _ => self.lock_owner(),
             };
-            self.lock_used(owner, plan_use).await?;
+            let write_target = match plan {
+                PhysicalPlan::Insert { table, .. }
+                | PhysicalPlan::InsertSelect { table, .. }
+                | PhysicalPlan::Update { table, .. }
+                | PhysicalPlan::Delete { table, .. } => Some(table),
+                _ => None,
+            };
+            self.lock_used(owner, plan_use, write_target).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -2258,6 +2292,157 @@ impl QueryEngine {
             .run_add_indexes_job(job, Some(&self.interrupt), held_exclusive)
             .await
             .map_err(ddl_job_to_proto)?;
+        self.send_ok().await
+    }
+
+    /// Execute a table-rebuilding `ALTER TABLE` on a permanent table under
+    /// `LOCK=SHARED` (or `LOCK=EXCLUSIVE` when requested / renaming): stages
+    /// rows into a fresh `TableId` and swaps atomically via Raft `SwitchTable`
+    /// + `Forget::Table(old_id)`.
+    async fn execute_alter_table_rebuild(
+        &mut self,
+        table: &TableName,
+        ops: &[crate::planner::logical::AlterTableOp],
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+        held_exclusive_mdl: bool,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::{
+            is_system_database, is_system_table, is_system_table_id,
+        };
+        use crate::catalog::TriggerDef;
+        use crate::executor::ddl::apply_alter_table_ops_for_rebuild;
+        use crate::executor::ExecutorError;
+        use crate::raft::{ChangeSet, RowChange};
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, RebuildTableParams, SchemaJob, SchemaJobKind,
+            SchemaJobState,
+        };
+
+        let old_name = table.clone();
+        let old_def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        let mut new_def = old_def.clone();
+        let requested_auto_inc =
+            apply_alter_table_ops_for_rebuild(&mut new_def, ops, algorithm, lock)
+                .map_err(ProtocolError::Executor)?;
+
+        let moved_triggers: Vec<TriggerDef> = {
+            let catalog = self.catalog.read();
+            catalog
+                .validate_table(&new_def)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e.to_string())))?;
+            if new_def.name != old_name {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                        new_def.name.to_string(),
+                    )));
+                }
+                if !catalog.database_exists(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_def.name.database),
+                    )));
+                }
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_def.name),
+                    )));
+                }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    )));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let new_table_id = crate::executor::encoding::TableId(
+            self.raft_node
+                .alloc_ids(1)
+                .await
+                .map_err(|e| ProtocolError::Raft(e.to_string()))?,
+        );
+        new_def.id = new_table_id;
+
+        let job_id = self
+            .ddl_jobs
+            .alloc_job_id()
+            .await
+            .map_err(ddl_job_to_proto)?;
+        let job = SchemaJob {
+            id: job_id,
+            table: old_name.clone(),
+            kind: SchemaJobKind::RebuildTable {
+                old_table_id: old_def.id,
+                new_table_id,
+            },
+            state: SchemaJobState::Running,
+            cursor: None,
+            error: None,
+        };
+        let job_row = encode_job_row(&job)
+            .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+        let mut cs = ChangeSet::new(0);
+        cs.push(RowChange::insert(job_storage_key(job_id), job_row));
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        let strict = self.session.has_sql_mode("STRICT_TRANS_TABLES")
+            || self.session.has_sql_mode("STRICT_ALL_TABLES");
+        let mdl_owner = self.lock_owner();
+        let mdl_wait = self.session.metadata_lock_wait;
+
+        self.ddl_jobs
+            .run_rebuild_table_job(RebuildTableParams {
+                job,
+                old_def,
+                new_def,
+                old_name,
+                moved_triggers,
+                requested_auto_inc,
+                strict,
+                mdl_session: &self.mdl,
+                mdl_owner,
+                mdl_wait,
+                held_exclusive_mdl,
+                interrupt: Some(&self.interrupt),
+            })
+            .await
+            .map_err(ddl_job_to_proto)?;
+
         self.send_ok().await
     }
 
@@ -3022,16 +3207,29 @@ impl QueryEngine {
     /// schema change then waits until the owner has finished with them. A
     /// statement that finds a schema change holding or waiting for one of
     /// them waits its turn.
-    async fn lock_used(&mut self, owner: u64, plan_use: &PlanUse) -> ProtocolResult<()> {
+    async fn lock_used(
+        &mut self,
+        owner: u64,
+        plan_use: &PlanUse,
+        write_target: Option<&TableName>,
+    ) -> ProtocolResult<()> {
         if plan_use.used.is_empty() {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
+        let locking_read = self.read_lock.is_some();
         for (name, _) in plan_use.used.iter() {
-            self.mdl
-                .lock_shared(owner, name, wait)
-                .await
-                .map_err(metadata_lock_error)?;
+            if locking_read || write_target == Some(name) {
+                self.mdl
+                    .lock_shared_write(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            } else {
+                self.mdl
+                    .lock_shared(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            }
         }
         Ok(())
     }
@@ -3046,7 +3244,7 @@ impl QueryEngine {
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use).await?;
+        self.lock_used(owner, plan_use, None).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -3099,9 +3297,29 @@ impl QueryEngine {
                 table(&mut names, name);
             }
             PhysicalPlan::AlterTable {
-                table: name, ops, ..
+                table: name,
+                ops,
+                algorithm,
+                lock,
             } => {
-                table(&mut names, name);
+                let renames = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::planner::logical::AlterTableOp::RenameTable { .. }
+                    )
+                });
+                let use_shared_rebuild = !self.temp.is_temp_table(name)
+                    && *lock != crate::planner::logical::AlterLock::Exclusive
+                    && !renames
+                    && self.catalog.read().get_table(name).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                    });
+                if use_shared_rebuild {
+                    names.push((database_lock(&name.database), Shared));
+                    names.push((name.clone(), crate::txn::MdlMode::SharedNoWrite));
+                } else {
+                    table(&mut names, name);
+                }
                 for op in ops {
                     if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
                         table(&mut names, new_name);
@@ -5776,7 +5994,7 @@ impl QueryEngine {
         };
         if !is_temp {
             let wait = self.session.metadata_lock_wait;
-            if let Err(e) = self.mdl.lock_shared(mdl_owner, &table, wait).await {
+            if let Err(e) = self.mdl.lock_shared_write(mdl_owner, &table, wait).await {
                 self.abandon_implicit_txn().await;
                 return self
                     .send_error_from_protocol_error(&metadata_lock_error(e))
@@ -7566,6 +7784,7 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
         DdlJobError::LockTimeout => ExecutorError::LockWaitTimeout,
         DdlJobError::NotPrimary => ExecutorError::mysql(1290, "HY000", NOT_PRIMARY),
         DdlJobError::TableChanged(msg) => ExecutorError::mysql(1412, "HY000", msg),
+        DdlJobError::Executor(err) => err,
         DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
     })
 }

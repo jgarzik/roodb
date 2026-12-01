@@ -23,9 +23,10 @@ multi-core machines.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
-Remaining work to finish Phase IDX (Sub-phases A–F are complete: table/index
-identity, `ForgetRange`, secondary index maintenance/UNIQUE/reading/hints, and
-secondary index/DML locking are shipped).
+Remaining work to finish Phase IDX (Sub-phases A–H are complete: table/index
+identity, `ForgetRange`, secondary index maintenance/UNIQUE/reading/hints,
+secondary index/DML locking, `REPLACE`/`ODKU`/`LOAD DATA INFILE`, and online
+index backfill + `LOCK=SHARED` table rebuilds are shipped).
 
 **Design**
 
@@ -75,15 +76,6 @@ secondary index/DML locking are shipped).
 
 **Steps, in order** (each is deleted when done)
 
-- **H — Replicated schema-change job runner (online DDL and rebuilds)**
-  - `mysql.schema_jobs`, primary-driven runner, `ChangeSet.expect`,
-    `Forget::Index`, cancel and failover resume.
-  - Online `CREATE INDEX` / `ADD INDEX`/`UNIQUE` (`LOCK=NONE`, `WriteOnly`
-    double-write + backfill) on populated tables.
-  - Table rebuild under a new `TableId` (`ADD`/`DROP PRIMARY KEY`, drop key
-    column, non-fitting type change, add `AUTO_INCREMENT`, drop promoted
-    clustered `UNIQUE`, `ALGORITHM=COPY`) under `LOCK=SHARED` (concurrent
-    reads allowed, writers wait), removing 1235 rebuild refusals.
 - **I — Statistics and cost model**
   - Live per-table row count and data size maintained at apply; `ANALYZE TABLE`
     per-index distinct-prefix cardinality (`mysql.index_statistics`);

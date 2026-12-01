@@ -417,37 +417,131 @@ async fn a_change_that_needs_the_rows_rewritten_is_refused() {
     conn.query_drop("INSERT INTO alt_rebuild VALUES (1, 5, 'five')")
         .await
         .unwrap();
-    for sql in [
-        // The stored values do not fit the new type.
-        "ALTER TABLE alt_rebuild MODIFY COLUMN v INT",
-        "ALTER TABLE alt_rebuild MODIFY COLUMN n SMALLINT",
-        "ALTER TABLE alt_rebuild MODIFY COLUMN v VARCHAR(5)",
-        "ALTER TABLE alt_rebuild CHANGE COLUMN n m VARCHAR(10)",
-        // The rows would be stored under other keys.
-        "ALTER TABLE alt_rebuild DROP PRIMARY KEY",
-        "ALTER TABLE alt_rebuild DROP COLUMN id",
-        "ALTER TABLE alt_rebuild ADD COLUMN seq INT AUTO_INCREMENT",
-    ] {
-        let err = conn.query_drop(sql).await.expect_err(sql);
-        assert!(
-            matches!(err, mysql_async::Error::Server(ref e) if e.code == 1235),
-            "{sql}: {err}"
-        );
-    }
-    conn.query_drop("CREATE TABLE alt_rebuild_nokey (n INT, v VARCHAR(10))")
+    // Strict-mode type conversion failures roll back cleanly and leave the table intact.
+    let err = conn
+        .query_drop("ALTER TABLE alt_rebuild MODIFY COLUMN v INT")
         .await
-        .unwrap();
-    let sql = "ALTER TABLE alt_rebuild_nokey ADD PRIMARY KEY (n)";
-    let err = conn.query_drop(sql).await.expect_err(sql);
+        .expect_err("converting 'five' to INT must fail in strict mode");
     assert!(
-        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1235),
-        "{sql}: {err}"
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1366),
+        "expected 1366, got {err}"
     );
-
+    // ALGORITHM=INPLACE and LOCK=NONE on a rebuild are rejected with 1845/1846.
+    let err = conn
+        .query_drop("ALTER TABLE alt_rebuild DROP PRIMARY KEY, ALGORITHM=INPLACE")
+        .await
+        .expect_err("ALGORITHM=INPLACE on rebuild must fail");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1845),
+        "expected 1845, got {err}"
+    );
+    let err = conn
+        .query_drop("ALTER TABLE alt_rebuild DROP PRIMARY KEY, LOCK=NONE")
+        .await
+        .expect_err("LOCK=NONE on rebuild must fail");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1846),
+        "expected 1846, got {err}"
+    );
     assert_eq!(
         rows(&mut conn, "SELECT * FROM alt_rebuild WHERE id = 1").await,
         texts(&[&["1", "5", "five"]])
     );
+
+    // Valid table rebuilds succeed under a fresh TableId:
+    // 1. Narrowing integer & string types + cross-type CHANGE COLUMN
+    conn.query_drop("ALTER TABLE alt_rebuild MODIFY COLUMN n SMALLINT")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_rebuild MODIFY COLUMN v VARCHAR(5)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_rebuild CHANGE COLUMN n m VARCHAR(10)")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT id, m, v FROM alt_rebuild WHERE id = 1").await,
+        texts(&[&["1", "5", "five"]])
+    );
+
+    // 2. Adding AUTO_INCREMENT column on a populated table assigns sequential values
+    conn.query_drop("ALTER TABLE alt_rebuild ADD COLUMN seq INT AUTO_INCREMENT")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO alt_rebuild (id, m, v) VALUES (2, '6', 'six')")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT id, seq FROM alt_rebuild ORDER BY id").await,
+        texts(&[&["1", "1"], &["2", "2"]])
+    );
+
+    // 3. DROP PRIMARY KEY and DROP COLUMN on PK column
+    conn.query_drop("ALTER TABLE alt_rebuild DROP PRIMARY KEY")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_rebuild ADD PRIMARY KEY (id)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_rebuild DROP COLUMN id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT m, v, seq FROM alt_rebuild ORDER BY seq").await,
+        texts(&[&["5", "five", "1"], &["6", "six", "2"]])
+    );
+
+    // 4. ADD PRIMARY KEY on a previously keyless table + duplicate PK 1062 rollback
+    conn.query_drop("CREATE TABLE alt_rebuild_nokey (n INT, v VARCHAR(10))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO alt_rebuild_nokey VALUES (1, 'a'), (1, 'b')")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE alt_rebuild_nokey ADD PRIMARY KEY (n)")
+        .await
+        .expect_err("duplicate PK values must fail with 1062");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1062),
+        "expected 1062, got {err}"
+    );
+    // Original table untouched after rollback.
+    assert_eq!(
+        rows(&mut conn, "SELECT n, v FROM alt_rebuild_nokey ORDER BY v").await,
+        texts(&[&["1", "a"], &["1", "b"]])
+    );
+    conn.query_drop("DELETE FROM alt_rebuild_nokey WHERE v = 'b'")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_rebuild_nokey ADD PRIMARY KEY (n)")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT n, v FROM alt_rebuild_nokey WHERE n = 1").await,
+        texts(&[&["1", "a"]])
+    );
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE alt_rebuild").await.unwrap();
+    assert_eq!(
+        chk.last().unwrap().get::<String, _>("Msg_text").unwrap(),
+        "OK"
+    );
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE alt_rebuild_nokey").await.unwrap();
+    assert_eq!(
+        chk.last().unwrap().get::<String, _>("Msg_text").unwrap(),
+        "OK"
+    );
+    let job_payloads: Vec<(Vec<u8>,)> = conn
+        .query("SELECT payload FROM mysql.schema_jobs")
+        .await
+        .unwrap();
+    assert!(
+        job_payloads
+            .iter()
+            .all(|(p,)| !String::from_utf8_lossy(p).contains("alt_rebuild")),
+        "no schema_jobs row should remain for alt_rebuild tables"
+    );
+
     conn.query_drop("DROP TABLE alt_rebuild").await.unwrap();
     conn.query_drop("DROP TABLE alt_rebuild_nokey")
         .await
@@ -726,14 +820,18 @@ async fn test_alter_table_index_ops_and_algorithm_lock() {
         ),
         1845
     );
+    // Explicit ALGORITHM=COPY triggers a table rebuild and succeeds.
+    conn.query_drop("ALTER TABLE alt_i ADD COLUMN e INT, ALGORITHM=COPY")
+        .await
+        .unwrap();
     assert_eq!(
         code(
             &conn
-                .query_drop("ALTER TABLE alt_i ADD COLUMN e INT, ALGORITHM=COPY")
+                .query_drop("ALTER TABLE alt_i ADD COLUMN f INT, ALGORITHM=COPY, LOCK=NONE")
                 .await
                 .unwrap_err()
         ),
-        1235
+        1846
     );
     assert_eq!(
         code(
@@ -896,21 +994,22 @@ async fn alter_guards_composite_index_drop_not_null_and_pk_options() {
         }
     }
 
-    // 2. Dropping a column of a composite secondary index on a populated table -> 1235
+    // 2. Dropping a column of a composite secondary index on a populated table
+    // rebuilds the table and re-encodes the shrunken index cleanly.
     conn.query_drop("CREATE TABLE ci_drop (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b))")
         .await
         .unwrap();
-    conn.query_drop("INSERT INTO ci_drop VALUES (1, 10, 20)")
+    conn.query_drop("INSERT INTO ci_drop VALUES (1, 10, 20), (2, 30, 40)")
         .await
         .unwrap();
-    let err = conn
-        .query_drop("ALTER TABLE ci_drop DROP COLUMN b")
+    conn.query_drop("ALTER TABLE ci_drop DROP COLUMN b")
         .await
-        .expect_err("dropping part of composite secondary index on populated table must fail");
-    match err {
-        mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "{se:?}"),
-        other => panic!("expected 1235, got {other:?}"),
-    }
+        .unwrap();
+    let found: Vec<(i32, i32)> = conn
+        .query("SELECT id, a FROM ci_drop WHERE a = 30")
+        .await
+        .unwrap();
+    assert_eq!(found, vec![(2, 30)]);
     let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE ci_drop").await.unwrap();
     let msg: String = chk.last().unwrap().get("Msg_text").unwrap();
     assert_eq!(msg, "OK");
@@ -963,4 +1062,145 @@ async fn alter_guards_composite_index_drop_not_null_and_pk_options() {
     conn.query_drop("DROP TABLE ci_drop, ci_empty, nn_t")
         .await
         .unwrap();
+}
+
+/// Table rebuild under LOCK=SHARED allows concurrent SELECTs while blocking
+/// DML writers until the atomic swap completes, and rolls back cleanly on
+/// strict conversion errors (1264, 1406, 1138) leaving the old table intact.
+#[tokio::test]
+async fn test_table_rebuild_lock_shared_concurrency_and_error_rollbacks() {
+    use crate::test_utils::process::ServerProcess;
+    use mysql_async::prelude::Queryable;
+
+    let mut server = ServerProcess::init(&[("ROODB_DDL_BACKFILL_BATCH_SIZE", "16")]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+        .await
+        .unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    // 1. Strict conversion rollbacks: 1264 (overflow), 1406 (data too long), 1138 (NULL in PK)
+    conn.query_drop("CREATE TABLE rb_err (id INT, big BIGINT, s VARCHAR(20), KEY idx_s (s))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO rb_err VALUES (1, 999, 'abcdef'), (NULL, 5, 'hi')")
+        .await
+        .unwrap();
+
+    let err = conn
+        .query_drop("ALTER TABLE rb_err MODIFY COLUMN big TINYINT")
+        .await
+        .expect_err("999 overflows TINYINT");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1264),
+        "{err}"
+    );
+
+    let err = conn
+        .query_drop("ALTER TABLE rb_err MODIFY COLUMN s VARCHAR(3)")
+        .await
+        .expect_err("'abcdef' exceeds VARCHAR(3)");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1406),
+        "{err}"
+    );
+
+    let err = conn
+        .query_drop("ALTER TABLE rb_err ADD PRIMARY KEY (id)")
+        .await
+        .expect_err("NULL in id must fail 1138 on ADD PRIMARY KEY");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1138),
+        "{err}"
+    );
+
+    // Original rows & secondary index untouched; zero leftover jobs.
+    let got: Vec<(Option<i32>, i64, String)> = conn
+        .query("SELECT id, big, s FROM rb_err WHERE s = 'abcdef'")
+        .await
+        .unwrap();
+    assert_eq!(got, vec![(Some(1), 999, "abcdef".to_string())]);
+    let jobs_left: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(jobs_left, 0);
+
+    // 2. Concurrent LOCK=SHARED rebuild on 200 rows: reader runs concurrently
+    //    while writer waits for rebuild and commits against the rebuilt schema.
+    conn.query_drop("CREATE TABLE rb_conc (id INT NOT NULL, v INT, KEY idx_v (v))")
+        .await
+        .unwrap();
+    let mut vals = Vec::new();
+    for i in 1..=200 {
+        vals.push(format!("({i}, {})", i * 10));
+    }
+    conn.query_drop(format!("INSERT INTO rb_conc VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+
+    let opts_ddl = server.opts();
+    let opts_read = server.opts();
+    let opts_write = server.opts();
+
+    let ddl_task = tokio::spawn(async move {
+        let mut c = mysql_async::Conn::new(opts_ddl).await.unwrap();
+        c.query_drop("USE test").await.unwrap();
+        c.query_drop(
+            "ALTER TABLE rb_conc ADD PRIMARY KEY (id), MODIFY COLUMN v VARCHAR(16), LOCK=SHARED",
+        )
+        .await
+        .unwrap();
+    });
+    let read_task = tokio::spawn(async move {
+        let mut c = mysql_async::Conn::new(opts_read).await.unwrap();
+        c.query_drop("USE test").await.unwrap();
+        for _ in 0..10 {
+            let cnt: i64 = c
+                .query_first("SELECT COUNT(*) FROM rb_conc")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(cnt >= 200);
+        }
+    });
+    let write_task = tokio::spawn(async move {
+        let mut c = mysql_async::Conn::new(opts_write).await.unwrap();
+        c.query_drop("USE test").await.unwrap();
+        c.query_drop("INSERT INTO rb_conc VALUES (201, 2010)")
+            .await
+            .unwrap();
+    });
+
+    ddl_task.await.unwrap();
+    read_task.await.unwrap();
+    write_task.await.unwrap();
+
+    let count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM rb_conc")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 201);
+    let v201: String = conn
+        .query_first("SELECT v FROM rb_conc WHERE id = 201")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v201, "2010");
+    let chk: Vec<mysql_async::Row> = conn.query("CHECK TABLE rb_conc").await.unwrap();
+    assert_eq!(
+        chk.last().unwrap().get::<String, _>("Msg_text").unwrap(),
+        "OK"
+    );
+    let jobs_left: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(jobs_left, 0);
+
+    conn.query_drop("DROP TABLE rb_err, rb_conc").await.unwrap();
 }

@@ -124,6 +124,10 @@ impl NameGate {
         self.word.fetch_and(!CLOSED, Ordering::AcqRel);
     }
 
+    fn is_open(&self) -> bool {
+        self.word.load(Ordering::Acquire) & CLOSED == 0
+    }
+
     /// The number of shared holders on the fast side.
     fn holders(&self) -> u64 {
         self.word.load(Ordering::Acquire) & !CLOSED
@@ -145,8 +149,8 @@ struct SessionLocks {
     /// gate's word itself.
     known: Vec<MdlTarget>,
     /// Shared locks held on the fast side, known nowhere else: the owner,
-    /// and the name's place in `known`.
-    fast: Vec<(u64, usize)>,
+    /// the name's place in `known`, and the fast-side mode (`Shared` or `SharedWrite`).
+    fast: Vec<(u64, usize, MdlMode)>,
     /// Owners of this session that hold (or wait for) something in the
     /// lock table: locks taken there, and fast ones moved there when a
     /// gate was closed.
@@ -199,6 +203,30 @@ impl MdlSession {
         name: &TableName,
         timeout: Duration,
     ) -> Result<(), MdlError> {
+        self.lock_fast(owner, name, MdlMode::Shared, timeout).await
+    }
+
+    /// Lock `name` in `SharedWrite` mode for `owner` (DML writers and locking
+    /// reads). Compatible with `Shared` and `SharedWrite`; waits for
+    /// `SharedNoWrite` (`LOCK=SHARED` rebuilds) and `Exclusive` DDL.
+    pub async fn lock_shared_write(
+        &self,
+        owner: u64,
+        name: &TableName,
+        timeout: Duration,
+    ) -> Result<(), MdlError> {
+        self.lock_fast(owner, name, MdlMode::SharedWrite, timeout)
+            .await
+    }
+
+    async fn lock_fast(
+        &self,
+        owner: u64,
+        name: &TableName,
+        mode: MdlMode,
+        timeout: Duration,
+    ) -> Result<(), MdlError> {
+        debug_assert!(matches!(mode, MdlMode::Shared | MdlMode::SharedWrite));
         let beside: Vec<u64>;
         {
             let mut held = self.state.held.lock();
@@ -212,26 +240,38 @@ impl MdlSession {
                     held.known.len() - 1
                 }
             };
-            if held.fast.contains(&(owner, slot)) {
-                return Ok(());
-            }
-            // Counted and noted under the session's mutex, so that whoever
-            // closes the gate and then asks this session what it holds
-            // sees either both or neither.
-            if held.known[slot].gate.enter() {
-                held.fast.push((owner, slot));
+            if let Some(pos) = held
+                .fast
+                .iter()
+                .position(|&(o, s, _)| o == owner && s == slot)
+            {
+                let existing = held.fast[pos].2;
+                if existing.covers(mode) {
+                    return Ok(());
+                }
+                if held.known[slot].gate.is_open() {
+                    held.fast[pos].2 = existing.combine(mode);
+                    return Ok(());
+                }
+                // Gate closed while we held fast Shared; move to lock table via
+                // slow path below (close_gate already drained or will drain).
+            } else if held.known[slot].gate.enter() {
+                // Counted and noted under the session's mutex, so that whoever
+                // closes the gate and then asks this session what it holds
+                // sees either both or neither.
+                held.fast.push((owner, slot, mode));
                 return Ok(());
             }
             // The session's other owners that have locks in the table: if
-            // one of them holds this name, this owner is given it beside
-            // them, without waiting its turn.
+            // one of them holds this name in a covering mode, this owner is
+            // given it beside them, without waiting its turn.
             beside = held.in_table.clone();
             if !held.in_table.contains(&owner) {
                 held.in_table.push(owner);
             }
         }
         self.locks
-            .lock_shared_beside(owner, name, &beside, timeout)
+            .lock_shared_beside(owner, name, mode, &beside, timeout)
             .await
     }
 
@@ -276,7 +316,7 @@ impl MdlSession {
                 fast,
                 in_table,
             } = &mut *held;
-            fast.retain(|&(owner, slot)| {
+            fast.retain(|&(owner, slot, _)| {
                 if goes(owner) {
                     known[slot].gate.leave();
                 }
@@ -309,7 +349,7 @@ impl Drop for MdlSession {
         // session's owner drops this, never whoever looks through the
         // sessions: they hold the list, not the session.)
         let held = std::mem::take(&mut *self.state.held.lock());
-        for (_, slot) in held.fast {
+        for (_, slot, _) in held.fast {
             held.known[slot].gate.leave();
         }
         for owner in held.in_table {
@@ -318,22 +358,52 @@ impl Drop for MdlSession {
     }
 }
 
-/// How a name is locked. Ordered by strength.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// How a name is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdlMode {
-    /// The table is in use and must stay as it is.
+    /// Read-only access (`SELECT`, `SHOW`, `EXPLAIN`). Compatible with
+    /// `Shared`, `SharedWrite`, and `SharedNoWrite`.
     Shared,
-    /// The table is being changed, created or removed.
+    /// DML write access (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `LOAD DATA`,
+    /// locking reads). Compatible with `Shared` and `SharedWrite`; blocked by
+    /// `SharedNoWrite` (`LOCK=SHARED` rebuild) and `Exclusive`.
+    SharedWrite,
+    /// Table rebuild (`ALTER TABLE ... LOCK=SHARED`). Compatible with `Shared`
+    /// readers while blocking DML writers (`SharedWrite`) and other DDL.
+    SharedNoWrite,
+    /// The table is being changed exclusively, created, or removed.
     Exclusive,
 }
 
 impl MdlMode {
     fn compatible(self, other: MdlMode) -> bool {
-        self == MdlMode::Shared && other == MdlMode::Shared
+        use MdlMode::*;
+        matches!(
+            (self, other),
+            (Shared, Shared | SharedWrite | SharedNoWrite)
+                | (SharedWrite, Shared | SharedWrite)
+                | (SharedNoWrite, Shared)
+        )
     }
 
     fn covers(self, wanted: MdlMode) -> bool {
-        self >= wanted
+        use MdlMode::*;
+        match self {
+            Exclusive => true,
+            SharedWrite => matches!(wanted, Shared | SharedWrite),
+            SharedNoWrite => matches!(wanted, Shared | SharedNoWrite),
+            Shared => wanted == Shared,
+        }
+    }
+
+    fn combine(self, other: MdlMode) -> MdlMode {
+        if self.covers(other) {
+            self
+        } else if other.covers(self) {
+            other
+        } else {
+            MdlMode::Exclusive
+        }
     }
 }
 
@@ -403,7 +473,7 @@ impl Table {
 
     fn grant(&mut self, owner: u64, mode: MdlMode) {
         match self.holders.iter_mut().find(|(holder, _)| *holder == owner) {
-            Some((_, held)) => *held = (*held).max(mode),
+            Some((_, held)) => *held = held.combine(mode),
             None => self.holders.push((owner, mode)),
         }
     }
@@ -519,8 +589,8 @@ enum Taken {
     Nothing,
     /// The owner did not hold the name before.
     New,
-    /// The owner held the name shared and now holds it exclusive.
-    Upgraded,
+    /// The owner held the name in the given mode and upgraded it.
+    Upgraded(MdlMode),
 }
 
 /// The metadata lock table of one node.
@@ -659,14 +729,14 @@ impl MetadataLocks {
             };
             let mut index = 0;
             while index < held.fast.len() {
-                let (owner, at) = held.fast[index];
+                let (owner, at, fast_mode) = held.fast[index];
                 if at != slot {
                     index += 1;
                     continue;
                 }
                 held.fast.swap_remove(index);
                 gate.leave();
-                state.grant(owner, name, MdlMode::Shared);
+                state.grant(owner, name, fast_mode);
                 if !held.in_table.contains(&owner) {
                     held.in_table.push(owner);
                 }
@@ -706,6 +776,7 @@ impl MetadataLocks {
         &self,
         owner: u64,
         name: &TableName,
+        mode: MdlMode,
         beside: &[u64],
         timeout: Duration,
     ) -> Result<(), MdlError> {
@@ -713,13 +784,12 @@ impl MetadataLocks {
             let mut state = self.state.lock();
             let beside_one = state.tables.get(name).is_some_and(|table| {
                 table.held_by(owner).is_none()
-                    && table
-                        .holders
-                        .iter()
-                        .any(|(holder, _)| *holder != owner && beside.contains(holder))
+                    && table.holders.iter().any(|(holder, held_mode)| {
+                        *holder != owner && beside.contains(holder) && held_mode.covers(mode)
+                    })
             });
             if beside_one {
-                state.grant(owner, name, MdlMode::Shared);
+                state.grant(owner, name, mode);
                 // Those who wait for the name now wait for this owner too.
                 let mut changes = Changes::default();
                 state.settle(name, &mut changes);
@@ -727,7 +797,7 @@ impl MetadataLocks {
                 return Ok(());
             }
         }
-        self.lock(owner, name, MdlMode::Shared, timeout).await
+        self.lock(owner, name, mode, timeout).await
     }
 
     /// Lock several names for `owner`, each in the mode given with it, all
@@ -747,12 +817,11 @@ impl MetadataLocks {
     ) -> Result<(), MdlError> {
         let mut wanted: Vec<(&TableName, MdlMode)> =
             names.iter().map(|(name, mode)| (name, *mode)).collect();
-        wanted.sort_unstable();
-        // Sorted, so of two requests for one name the later is the stronger.
+        wanted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         wanted.dedup_by(|later, earlier| {
             let same = later.0 == earlier.0;
             if same {
-                earlier.1 = later.1;
+                earlier.1 = earlier.1.combine(later.1);
             }
             same
         });
@@ -830,7 +899,7 @@ impl MetadataLocks {
         let taken;
         let (id, granted) = {
             let mut state = self.state.lock();
-            if mode == MdlMode::Exclusive {
+            if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
                 self.close_gate(&mut state, name);
             }
             let (held, blockers) = match state.tables.get(name) {
@@ -841,7 +910,7 @@ impl MetadataLocks {
                 return Ok(Taken::Nothing);
             }
             taken = match held {
-                Some(_) => Taken::Upgraded,
+                Some(prev) => Taken::Upgraded(prev),
                 None => Taken::New,
             };
             if blockers.is_empty() {
@@ -936,7 +1005,7 @@ impl MetadataLocks {
             match what {
                 Taken::Nothing => continue,
                 Taken::New => state.withdraw(owner, name, None),
-                Taken::Upgraded => state.withdraw(owner, name, Some(MdlMode::Shared)),
+                Taken::Upgraded(prev) => state.withdraw(owner, name, Some(prev)),
             }
             state.settle(name, &mut changes);
         }
@@ -1697,6 +1766,62 @@ mod tests {
         m.release_all(9);
         other.await.unwrap().unwrap();
         b.release(3);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn shared_no_write_allows_readers_blocks_writers_and_upgrades_to_exclusive() {
+        let (_, m) = locks();
+        let (reader_sess, writer_sess, ddl_sess) = (m.session(), m.session(), m.session());
+        let t = target(&m, "t");
+
+        // An existing SharedWrite writer must finish before SharedNoWrite is granted.
+        writer_sess
+            .lock_shared_write(1, &t.name, LONG)
+            .await
+            .unwrap();
+        let ddl = {
+            let (ddl_sess, t) = (ddl_sess.clone(), t.clone());
+            tokio::spawn(async move {
+                ddl_sess
+                    .lock_all(10, &[(t.name.clone(), MdlMode::SharedNoWrite)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 1).await;
+        writer_sess.release(1);
+        ddl.await.unwrap().unwrap();
+
+        // While SharedNoWrite is held, concurrent Shared readers are granted immediately.
+        reader_sess.lock_shared(2, &t.name, LONG).await.unwrap();
+
+        // While SharedNoWrite is held, new SharedWrite writers must wait.
+        let queued_writer = {
+            let (writer_sess, t) = (writer_sess.clone(), t.clone());
+            tokio::spawn(async move { writer_sess.lock_shared_write(3, &t.name, LONG).await })
+        };
+        until_waiting(&m, 1).await;
+        assert!(!queued_writer.is_finished());
+
+        // Upgrading SharedNoWrite -> Exclusive waits only for the active Shared
+        // reader (owner 2), not for the queued SharedWrite writer (owner 3).
+        let upgrade = {
+            let (ddl_sess, t) = (ddl_sess.clone(), t.clone());
+            tokio::spawn(async move {
+                ddl_sess
+                    .lock_all(10, &[(t.name.clone(), Exclusive)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 2).await;
+        reader_sess.release(2);
+        upgrade.await.unwrap().unwrap();
+        assert!(!queued_writer.is_finished());
+
+        // Once DDL finishes and releases Exclusive, the queued writer proceeds.
+        ddl_sess.release(10);
+        queued_writer.await.unwrap().unwrap();
+        writer_sess.release(3);
         assert_eq!(m.counts(), (0, 0));
     }
 }
