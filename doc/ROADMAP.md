@@ -77,11 +77,6 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **E — Reading through indexes and index hints**
-  - `KeySchema` for every public visible index (`PointGet`, `MultiGet`,
-    `RangeScan`, `MultiRange`, `LIKE 'prefix%'`, `IS [NOT] NULL`),
-    placeholder-aware `KeySpan` bounds, batched MVCC secondary index scans,
-    covering index-only scans, and `USE`/`FORCE`/`IGNORE INDEX` hints.
 - **F — Index/gap locking and DML through indexes**
   - Secondary index locking reads (lock order: index entry → row) and
     insert-intention locks on every index gap; `UPDATE`/`DELETE` via all
@@ -309,6 +304,7 @@ item.
 - Dense bitmaps and Roaring bitmaps for large clustered integer `IN` sets.
 - Automatic background statistics, column histograms and lightweight
   cost-model calibration.
+- MySQL optimizer comment hints (`/*+ INDEX(...) */`, `/*+ NO_INDEX(...) */`).
 - Correlated-subquery memoization and `EXISTS` semi-join rewrites (pull
   earlier only if an MTS test hits a timeout).
 - Mid-query adaptive algorithm switching and moving connections to quieter

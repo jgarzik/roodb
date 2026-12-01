@@ -54,16 +54,19 @@ impl PredicatePushdown {
                         table,
                         columns,
                         filter: None,
+                        index_hints,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(predicate),
+                        index_hints,
                     },
                     // Merge filter into scan if scan already has filter (AND them)
                     LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(existing),
+                        index_hints,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
@@ -73,6 +76,7 @@ impl PredicatePushdown {
                             right: Box::new(predicate),
                             result_type: DataType::Boolean,
                         }),
+                        index_hints,
                     },
                     // Otherwise keep the filter
                     other => LogicalPlan::Filter {
@@ -372,10 +376,12 @@ impl PredicateNormalize {
                 table,
                 columns,
                 filter,
+                index_hints,
             } => LogicalPlan::Scan {
                 table,
                 columns,
                 filter: filter.map(normalize_filter_predicate),
+                index_hints,
             },
 
             LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
@@ -2079,6 +2085,7 @@ mod tests {
                 nullable: false,
             }],
             filter: None,
+            index_hints: Vec::new(),
         }
     }
 

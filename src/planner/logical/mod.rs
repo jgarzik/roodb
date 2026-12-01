@@ -313,6 +313,49 @@ pub enum ResolvedSelectItem {
     Columns(Vec<ResolvedColumn>),
 }
 
+/// Kind of MySQL table index hint (`USE` / `FORCE` / `IGNORE INDEX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintKind {
+    Use,
+    Force,
+    Ignore,
+}
+
+/// Scope of a MySQL table index hint (`FOR JOIN` / `ORDER BY` / `GROUP BY`, or all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintScope {
+    All,
+    Join,
+    OrderBy,
+    GroupBy,
+}
+
+/// Resolved MySQL index hint attached to a table reference, carrying resolved
+/// [`crate::executor::encoding::IndexId`]s (`ROWS` = 0 for `PRIMARY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIndexHint {
+    pub kind: IndexHintKind,
+    pub scope: IndexHintScope,
+    pub indexes: Vec<crate::executor::encoding::IndexId>,
+}
+
+impl ResolvedIndexHint {
+    #[inline]
+    pub fn applies_to_join(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::Join)
+    }
+
+    #[inline]
+    pub fn applies_to_order_by(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::OrderBy)
+    }
+
+    #[inline]
+    pub fn applies_to_group_by(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::GroupBy)
+    }
+}
+
 /// Resolved table reference
 #[derive(Debug, Clone)]
 pub struct ResolvedTableRef {
@@ -327,6 +370,8 @@ pub struct ResolvedTableRef {
     pub columns: Vec<(String, DataType, bool)>, // (name, type, nullable)
     /// Set for derived tables (subquery in FROM) and view expansions
     pub inner_query: Option<Box<ResolvedSelect>>,
+    /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
+    pub index_hints: Vec<ResolvedIndexHint>,
 }
 
 /// Resolved ORDER BY item
@@ -666,6 +711,8 @@ pub enum LogicalPlan {
         columns: Vec<OutputColumn>,
         /// Optional pushed-down filter predicate
         filter: Option<ResolvedExpr>,
+        /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints for this scan
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     /// Filter rows based on a predicate

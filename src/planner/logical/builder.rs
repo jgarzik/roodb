@@ -543,6 +543,7 @@ impl LogicalPlanBuilder {
                 .unwrap_or_else(|| crate::catalog::TableName::bare(table.name.clone())),
             columns,
             filter: None,
+            index_hints: table.index_hints.clone(),
         }
     }
 

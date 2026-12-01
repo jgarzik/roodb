@@ -458,14 +458,20 @@ enforced.
   (its alias, if it has one); a name the query does not have is error
   3568. Several names may be given (`OF a, b`). `NOWAIT` and
   `SKIP LOCKED` are supported.
-- `SQL_CALC_FOUND_ROWS` and index hints (`USE INDEX`, `FORCE INDEX`) are
-  accepted and ignored. `FOUND_ROWS()` returns the number of rows the
-  previous `SELECT` returned.
+- `SQL_CALC_FOUND_ROWS` is accepted and ignored. `FOUND_ROWS()` returns the
+  number of rows the previous `SELECT` returned.
+- Table index hints (`{USE | FORCE | IGNORE} {INDEX | KEY} [FOR {JOIN | ORDER BY | GROUP BY}] (index_list)`)
+  are supported on `SELECT` table references (`PRIMARY` names the primary key;
+  `USE INDEX ()` disables index access and forces a table scan; unknown or
+  `INVISIBLE` index names fail with error 1176; empty `FORCE INDEX ()` or
+  `IGNORE INDEX ()` fails with error 1064). Optimizer comment hints
+  (`/*+ ... */`) are not yet supported.
 - `SELECT ... INTO @var` is supported only inside stored procedures;
   `INTO OUTFILE` is not supported.
-- Lookups by primary key (`WHERE pk = value`, all columns of a composite
-  key) and primary-key ranges (`BETWEEN`, `<`, `>`) read only the matching
-  rows; every other predicate scans the table.
+- Queries can use the primary key and any `VISIBLE` secondary index for
+  point lookups, `IN` lists, ranges (`=`, `<=>`, `<`, `<=`, `>`, `>=`,
+  `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, and covering
+  index-only scans (`Using index` in `EXPLAIN`).
 
 ### INSERT
 

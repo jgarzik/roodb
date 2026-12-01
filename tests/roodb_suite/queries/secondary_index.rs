@@ -516,3 +516,196 @@ async fn test_secondary_index_type_parity_matrix_and_string_to_num() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_index_hints_use_force_ignore() {
+    let server = TestServer::start("sec_idx_hints").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE hinted (
+            id INT PRIMARY KEY,
+            a INT,
+            b INT,
+            note VARCHAR(32),
+            KEY idx_a (a),
+            KEY idx_b (b),
+            KEY idx_inv (a, b) INVISIBLE
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO hinted VALUES
+         (1, 10, 100, 'n1'),
+         (2, 10, 200, 'n2'),
+         (3, 20, 100, 'n3'),
+         (4, NULL, NULL, 'n4')",
+    )
+    .await
+    .unwrap();
+
+    // Baseline: PK wins when both id and a are constrained
+    let (_ty, key, _) =
+        explain_full(&mut conn, "SELECT * FROM hinted WHERE id = 1 AND a = 10").await;
+    assert_eq!(key.as_deref(), Some("PRIMARY"));
+
+    // USE INDEX (idx_a) restricts planner to idx_a
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted USE INDEX (idx_a) WHERE id = 1 AND a = 10",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_a"));
+    let rows: Vec<(i32, i32, i32, String)> = conn
+        .query("SELECT * FROM hinted USE INDEX (idx_a) WHERE id = 1 AND a = 10")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 10, 100, "n1".to_string())]);
+
+    // USE KEY synonym works identically
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted USE KEY (idx_b) WHERE a = 10 AND b = 100",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_b"));
+
+    // USE INDEX () disables all index access -> full table scan (ALL)
+    let (ty, key, _) =
+        explain_full(&mut conn, "SELECT * FROM hinted USE INDEX () WHERE id = 1").await;
+    assert_eq!(ty, "ALL");
+    assert_eq!(key, None);
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM hinted USE INDEX () WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1,)]);
+
+    // IGNORE INDEX (PRIMARY) forces fallback to idx_a
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted IGNORE INDEX (PRIMARY) WHERE id = 1 AND a = 10",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_a"));
+
+    // IGNORE INDEX (idx_a, idx_b) falls back to ALL
+    let (ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted IGNORE INDEX (idx_a, idx_b) WHERE a = 10 AND b = 100",
+    )
+    .await;
+    assert_eq!(ty, "ALL");
+    assert_eq!(key, None);
+
+    // Non-covering IS NOT NULL normally skips secondary index, FORCE INDEX forces it
+    let (ty, key, _) = explain_full(&mut conn, "SELECT * FROM hinted WHERE a IS NOT NULL").await;
+    assert_eq!(ty, "ALL");
+    assert_eq!(key, None);
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted FORCE INDEX (idx_a) WHERE a IS NOT NULL",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_a"));
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM hinted FORCE INDEX (idx_a) WHERE a IS NOT NULL ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1,), (2,), (3,)]);
+
+    // FOR JOIN restricts scan path; FOR ORDER BY / FOR GROUP BY do not disable scan path
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted USE INDEX FOR JOIN (idx_b) WHERE a = 10 AND b = 100",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_b"));
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted IGNORE INDEX FOR ORDER BY (PRIMARY) WHERE id = 1",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("PRIMARY"));
+
+    // Chained hints: USE INDEX (idx_a, idx_b) IGNORE INDEX (idx_a) -> idx_b
+    let (_ty, key, _) = explain_full(
+        &mut conn,
+        "SELECT * FROM hinted USE INDEX (idx_a, idx_b) IGNORE INDEX (idx_a) WHERE a = 10 AND b = 100",
+    )
+    .await;
+    assert_eq!(key.as_deref(), Some("idx_b"));
+
+    // Unknown index -> MySQL 1176 (42000)
+    let err = conn
+        .query_drop("SELECT * FROM hinted USE INDEX (no_such_idx) WHERE a = 10")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(se.code, 1176, "expected 1176, got {se:?}");
+            assert_eq!(se.state, "42000");
+        }
+        other => panic!("expected server error 1176, got {other:?}"),
+    }
+
+    // Invisible index -> MySQL 1176 (42000)
+    let err = conn
+        .query_drop("SELECT * FROM hinted USE INDEX (idx_inv) WHERE a = 10")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(
+                se.code, 1176,
+                "expected 1176 for invisible index, got {se:?}"
+            );
+            assert_eq!(se.state, "42000");
+        }
+        other => panic!("expected server error 1176, got {other:?}"),
+    }
+
+    // Empty FORCE INDEX () and IGNORE INDEX () -> MySQL 1064 syntax/parse error
+    for bad in [
+        "SELECT * FROM hinted FORCE INDEX () WHERE a = 10",
+        "SELECT * FROM hinted IGNORE INDEX () WHERE a = 10",
+    ] {
+        let err = conn.query_drop(bad).await.unwrap_err();
+        match err {
+            mysql_async::Error::Server(se) => {
+                assert_eq!(se.code, 1064, "expected 1064 for `{bad}`, got {se:?}");
+            }
+            other => panic!("expected server error 1064 for `{bad}`, got {other:?}"),
+        }
+    }
+
+    // Unknown index in UPDATE/DELETE also returns 1176
+    let err = conn
+        .query_drop("UPDATE hinted USE INDEX (missing_k) SET note = 'x' WHERE a = 10")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1176),
+        other => panic!("expected 1176, got {other:?}"),
+    }
+
+    // Keyless table: USE INDEX (PRIMARY) -> 1176
+    conn.query_drop("CREATE TABLE keyless_h (x INT, KEY idx_x (x))")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("SELECT * FROM keyless_h USE INDEX (PRIMARY) WHERE x = 1")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1176),
+        other => panic!("expected 1176 for PRIMARY on keyless table, got {other:?}"),
+    }
+
+    conn.query_drop("DROP TABLE hinted, keyless_h")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

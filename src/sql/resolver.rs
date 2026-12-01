@@ -11,11 +11,13 @@ use std::collections::{HashMap, HashSet};
 use sqlparser::ast as sp;
 
 use crate::catalog::TableName;
-use crate::catalog::{Catalog, ColumnDef, Constraint, DataType};
+use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, IndexState, TableDef};
+use crate::executor::encoding::ROWS;
 use crate::planner::logical::{
-    BinaryOp, BooleanTestType, JoinType, Literal, ResolvedAssignment, ResolvedColumn, ResolvedExpr,
-    ResolvedJoin, ResolvedOrderByItem, ResolvedSelect, ResolvedSelectItem, ResolvedStatement,
-    ResolvedTableRef, UnaryOp,
+    BinaryOp, BooleanTestType, IndexHintKind, IndexHintScope, JoinType, Literal,
+    ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
+    ResolvedOrderByItem, ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef,
+    UnaryOp,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -1204,14 +1206,17 @@ impl<'a> Resolver<'a> {
         order_by: &[sp::OrderByExpr],
         limit: &Option<sp::Expr>,
     ) -> SqlResult<ResolvedStatement> {
-        let table_name = match &table.relation {
-            sp::TableFactor::Table { name, .. } => self.canonical(name)?,
+        let (table_name, target_hints) = match &table.relation {
+            sp::TableFactor::Table {
+                name, index_hints, ..
+            } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex UPDATE table".to_string())),
         };
 
         let table_def = self
             .table(&table_name)
             .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+        let _resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
 
         // Handle UPDATE with JOIN: rewrite JOIN ON condition to IN-subquery filter
         let join_filter = if !table.joins.is_empty() {
@@ -1278,6 +1283,7 @@ impl<'a> Resolver<'a> {
                                 alias: None,
                                 columns: joined_cols.clone(),
                                 inner_query: None,
+                                index_hints: Vec::new(),
                             }],
                             joins: vec![],
                             filter: None,
@@ -1417,8 +1423,10 @@ impl<'a> Resolver<'a> {
             _ => return Err(SqlError::Parse("DELETE requires a table".to_string())),
         };
 
-        let table_name = match &from_tables[0].relation {
-            sp::TableFactor::Table { name, .. } => self.canonical(name)?,
+        let (table_name, from_hints) = match &from_tables[0].relation {
+            sp::TableFactor::Table {
+                name, index_hints, ..
+            } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex DELETE table".to_string())),
         };
 
@@ -1504,6 +1512,7 @@ impl<'a> Resolver<'a> {
                                 alias: None,
                                 columns: joined_cols.clone(),
                                 inner_query: None,
+                                index_hints: Vec::new(),
                             }],
                             joins: vec![],
                             filter: None,
@@ -1546,6 +1555,12 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&target_table)
             .ok_or_else(|| SqlError::TableNotFound(target_table.to_string()))?;
+        if !from_hints.is_empty() {
+            let from_def = self
+                .table(&table_name)
+                .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+            let _ = self.resolve_index_hints(from_def, from_hints)?;
+        }
 
         let scope = Scope::single_table(&target_table.table, table_def);
 
@@ -2132,9 +2147,113 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve table factor to table reference
+    /// Resolve MySQL `USE`/`FORCE`/`IGNORE {INDEX | KEY} [FOR ...] (...)`
+    /// hints against a physical table's `PRIMARY` and public visible indexes.
+    fn resolve_index_hints(
+        &self,
+        table_def: &TableDef,
+        hints: &[sp::TableIndexHints],
+    ) -> SqlResult<Vec<ResolvedIndexHint>> {
+        let mut resolved = Vec::with_capacity(hints.len());
+        for hint in hints {
+            let kind = match hint.hint_type {
+                sp::TableIndexHintType::Use => IndexHintKind::Use,
+                sp::TableIndexHintType::Force => IndexHintKind::Force,
+                sp::TableIndexHintType::Ignore => IndexHintKind::Ignore,
+            };
+            if matches!(kind, IndexHintKind::Force | IndexHintKind::Ignore)
+                && hint.index_names.is_empty()
+            {
+                return Err(SqlError::Parse(format!(
+                    "{} INDEX requires at least one index name",
+                    hint.hint_type
+                )));
+            }
+            let scope = match hint.for_clause {
+                None => IndexHintScope::All,
+                Some(sp::TableIndexHintForClause::Join) => IndexHintScope::Join,
+                Some(sp::TableIndexHintForClause::OrderBy) => IndexHintScope::OrderBy,
+                Some(sp::TableIndexHintForClause::GroupBy) => IndexHintScope::GroupBy,
+            };
+            let mut indexes = Vec::with_capacity(hint.index_names.len());
+            for ident in &hint.index_names {
+                let raw = ident.value.as_str();
+                if raw.eq_ignore_ascii_case("PRIMARY") {
+                    if table_def.primary_key().is_none_or(|pk| pk.is_empty()) {
+                        return Err(SqlError::mysql(
+                            1176,
+                            "42000",
+                            format!(
+                                "Key 'PRIMARY' doesn't exist in table '{}'",
+                                table_def.name.table
+                            ),
+                        ));
+                    }
+                    indexes.push(ROWS);
+                } else if let Some(idx) = table_def.indexes.iter().find(|i| {
+                    i.state == IndexState::Public && i.visible && i.name.eq_ignore_ascii_case(raw)
+                }) {
+                    indexes.push(idx.id);
+                } else {
+                    return Err(SqlError::mysql(
+                        1176,
+                        "42000",
+                        format!(
+                            "Key '{}' doesn't exist in table '{}'",
+                            raw, table_def.name.table
+                        ),
+                    ));
+                }
+            }
+            resolved.push(ResolvedIndexHint {
+                kind,
+                scope,
+                indexes,
+            });
+        }
+        Ok(resolved)
+    }
+
+    /// Reject index hints attached to a non-table object (DUAL, CTE, view).
+    fn reject_index_hints_on_non_table(
+        &self,
+        target_name: &str,
+        hints: &[sp::TableIndexHints],
+    ) -> SqlResult<()> {
+        for hint in hints {
+            if matches!(
+                hint.hint_type,
+                sp::TableIndexHintType::Force | sp::TableIndexHintType::Ignore
+            ) && hint.index_names.is_empty()
+            {
+                return Err(SqlError::Parse(format!(
+                    "{} INDEX requires at least one index name",
+                    hint.hint_type
+                )));
+            }
+            if let Some(ident) = hint.index_names.first() {
+                return Err(SqlError::mysql(
+                    1176,
+                    "42000",
+                    format!(
+                        "Key '{}' doesn't exist in table '{}'",
+                        ident.value, target_name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a TableFactor (physical table, view, or derived table)
     fn resolve_table_factor(&self, table: &sp::TableFactor) -> SqlResult<ResolvedTableRef> {
         match table {
-            sp::TableFactor::Table { name, alias, .. } => {
+            sp::TableFactor::Table {
+                name,
+                alias,
+                index_hints,
+                ..
+            } => {
                 // A name written without a database may be DUAL or a CTE;
                 // otherwise it is a table or view of the current database.
                 let written = match name.0.as_slice() {
@@ -2151,12 +2270,14 @@ impl<'a> Resolver<'a> {
                     .as_deref()
                     .is_some_and(|w| w.eq_ignore_ascii_case("dual"))
                 {
+                    self.reject_index_hints_on_non_table("dual", index_hints)?;
                     return Ok(ResolvedTableRef {
                         name: "dual".to_string(),
                         table: None,
                         alias: alias_name,
                         columns: vec![],
                         inner_query: None,
+                        index_hints: Vec::new(),
                     });
                 }
 
@@ -2167,6 +2288,7 @@ impl<'a> Resolver<'a> {
                         .as_ref()
                         .and_then(|w| ctes.get(&w.to_lowercase()).or_else(|| ctes.get(w)));
                     if let (Some(cte_select), Some(written)) = (cte_select, written.as_ref()) {
+                        self.reject_index_hints_on_non_table(written, index_hints)?;
                         let columns: Vec<_> = cte_select
                             .columns
                             .iter()
@@ -2191,6 +2313,7 @@ impl<'a> Resolver<'a> {
                             alias: alias_name,
                             columns,
                             inner_query: Some(Box::new(cte_select.clone())),
+                            index_hints: Vec::new(),
                         });
                     }
                 }
@@ -2199,6 +2322,7 @@ impl<'a> Resolver<'a> {
 
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {
+                    let resolved_hints = self.resolve_index_hints(table_def, index_hints)?;
                     return Ok(ResolvedTableRef {
                         name: table_name.table.clone(),
                         table: Some(table_name),
@@ -2209,11 +2333,13 @@ impl<'a> Resolver<'a> {
                             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
                             .collect(),
                         inner_query: None,
+                        index_hints: resolved_hints,
                     });
                 }
 
                 // Fall back to view — expand view query as a derived table
                 if let Some(view_def) = self.catalog.get_view(&table_name) {
+                    self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
                     let depth = self.view_depth.get();
                     if depth >= 32 {
                         return Err(SqlError::InvalidOperation(format!(
@@ -2278,6 +2404,7 @@ impl<'a> Resolver<'a> {
                             alias: Some(effective_alias),
                             columns,
                             inner_query: Some(Box::new(inner_select)),
+                            index_hints: Vec::new(),
                         });
                     }
                 }
@@ -2323,6 +2450,7 @@ impl<'a> Resolver<'a> {
                     alias: Some(alias_name),
                     columns,
                     inner_query: Some(Box::new(inner_select)),
+                    index_hints: Vec::new(),
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),

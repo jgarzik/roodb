@@ -1115,15 +1115,52 @@ impl PhysicalPlanner {
     }
 
     /// Select the best index access path across `PRIMARY` and all `Public`
-    /// visible secondary indexes using rule-based ranking.
+    /// visible secondary indexes using rule-based ranking, honouring any
+    /// `USE`/`FORCE`/`IGNORE INDEX` hints targeting access-path (`JOIN`) scope.
     /// Returns `None` if no index narrows the scan, or `Some((schema, ext, covering))`.
     fn select_best_access(
         table: &TableName,
         filter: &ResolvedExpr,
         required_cols: Option<&[usize]>,
+        index_hints: &[crate::planner::logical::ResolvedIndexHint],
         catalog: SchemaView<'_>,
     ) -> Option<(KeySchema, AccessExtraction, bool)> {
-        let candidates = Self::candidate_key_schemas(table, catalog);
+        use crate::planner::logical::IndexHintKind;
+
+        let mut use_or_force: Option<Vec<IndexId>> = None;
+        let mut ignored: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
+        let mut forced: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
+        for hint in index_hints {
+            if !hint.applies_to_join() {
+                continue;
+            }
+            match hint.kind {
+                IndexHintKind::Use => {
+                    use_or_force
+                        .get_or_insert_with(Vec::new)
+                        .extend(hint.indexes.iter().copied());
+                }
+                IndexHintKind::Force => {
+                    forced.extend(hint.indexes.iter().copied());
+                    use_or_force
+                        .get_or_insert_with(Vec::new)
+                        .extend(hint.indexes.iter().copied());
+                }
+                IndexHintKind::Ignore => {
+                    ignored.extend(hint.indexes.iter().copied());
+                }
+            }
+        }
+
+        let candidates: Vec<KeySchema> = Self::candidate_key_schemas(table, catalog)
+            .into_iter()
+            .filter(|s| {
+                use_or_force
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&s.index_id))
+                    && !ignored.contains(&s.index_id)
+            })
+            .collect();
         let mut best: Option<(CandidateRank, KeySchema, AccessExtraction, bool)> = None;
 
         for schema in candidates {
@@ -1137,8 +1174,13 @@ impl PhysicalPlanner {
             }
             let covering =
                 Self::is_index_covering(table, &schema, &ext.residual, required_cols, catalog);
-            // Avoid full non-NULL scan over a non-covering secondary index.
-            if !schema.is_primary() && !covering && Self::is_not_null_only(&ext) {
+            // Avoid full non-NULL scan over a non-covering secondary index
+            // unless the query explicitly forced this index.
+            if !schema.is_primary()
+                && !covering
+                && !forced.contains(&schema.index_id)
+                && Self::is_not_null_only(&ext)
+            {
                 continue;
             }
             let rank = Self::rank_candidate(&schema, &ext, covering);
@@ -1453,6 +1495,7 @@ impl PhysicalPlanner {
                 table,
                 columns,
                 filter,
+                index_hints,
             } => {
                 let required_cols = needed.and_then(|set| {
                     let cols: Vec<usize> =
@@ -1472,9 +1515,13 @@ impl PhysicalPlanner {
 
                     // Unified KeySpan extraction across PRIMARY and every public
                     // visible secondary index (rule-based selection until I3).
-                    if let Some((schema, ext, covering)) =
-                        Self::select_best_access(&table, f, required_cols.as_deref(), catalog)
-                    {
+                    if let Some((schema, ext, covering)) = Self::select_best_access(
+                        &table,
+                        f,
+                        required_cols.as_deref(),
+                        &index_hints,
+                        catalog,
+                    ) {
                         return Ok(Self::lower_access_path(
                             table,
                             columns,
@@ -2309,6 +2356,7 @@ mod tests {
             table: TableName::bare("users"),
             columns: vec![],
             filter: Some(filter),
+            index_hints: Vec::new(),
         };
         let plan = PhysicalPlanner::plan(logical, &catalog).unwrap();
         match plan {
