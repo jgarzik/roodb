@@ -38,6 +38,7 @@ pub struct SubqueryContext {
     pub mvcc: Arc<crate::txn::MvccStorage>,
     pub catalog: Arc<parking_lot::RwLock<crate::catalog::Catalog>>,
     pub user_variables: UserVariables,
+    pub params: Arc<[Datum]>,
 }
 
 /// Set the subquery execution context (called by ExecutorEngine before query execution)
@@ -111,12 +112,6 @@ pub fn set_no_unsigned_subtraction(vars: &UserVariables, val: bool) {
     }
 }
 
-/// Get the NO_UNSIGNED_SUBTRACTION flag from UserVariables
-fn no_unsigned_subtraction(vars: &UserVariables) -> bool {
-    let r = vars.read();
-    matches!(r.get(NO_UNSIGNED_SUB_VAR), Some(Datum::Bool(true)))
-}
-
 /// Set the ERROR_FOR_DIVISION_BY_ZERO flag for a session (stored in UserVariables)
 pub fn set_error_for_division_by_zero(vars: &UserVariables, val: bool) {
     let mut w = vars.write();
@@ -167,6 +162,39 @@ impl Drop for StrictDmlGuard {
     }
 }
 
+/// Session sql_mode flags hoisted once per batch/statement so hot-path
+/// binary evaluation does not lock `UserVariables` on every operator.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StrictFlags {
+    pub strict_trans_tables: bool,
+    pub strict_dml: bool,
+    pub no_unsigned_subtraction: bool,
+    pub error_for_division_by_zero: bool,
+}
+
+impl StrictFlags {
+    /// Snapshot all strict/sql_mode flags under a single read lock.
+    pub fn from_vars(vars: &UserVariables) -> Self {
+        let r = vars.read();
+        Self {
+            strict_trans_tables: matches!(r.get(STRICT_TRANS_VAR), Some(Datum::Bool(true))),
+            strict_dml: matches!(r.get(STRICT_DML_CONTEXT_VAR), Some(Datum::Bool(true))),
+            no_unsigned_subtraction: matches!(r.get(NO_UNSIGNED_SUB_VAR), Some(Datum::Bool(true))),
+            error_for_division_by_zero: matches!(
+                r.get(ERROR_DIV_ZERO_VAR),
+                Some(Datum::Bool(true))
+            ),
+        }
+    }
+
+    pub(crate) fn from_opt_vars(vars: Option<&UserVariables>) -> Self {
+        match vars {
+            Some(v) => Self::from_vars(v),
+            None => Self::default(),
+        }
+    }
+}
+
 /// Check if we're in a strict DML context (INSERT/UPDATE with strict mode)
 fn in_strict_dml_context(vars: Option<&UserVariables>) -> bool {
     match vars {
@@ -200,6 +228,42 @@ pub fn evaluate(expr: &ResolvedExpr, row: &Row, vars: &UserVariables) -> Executo
                 vars.write().insert(name.clone(), rval.clone());
             }
             Ok(rval)
+        }
+
+        ResolvedExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => {
+            let lval = evaluate(left, row, vars)?;
+            match lval.as_bool() {
+                Some(false) => Ok(Datum::Bool(false)),
+                Some(true) => {
+                    let rval = evaluate(right, row, vars)?;
+                    eval_and(&lval, &rval)
+                }
+                None => {
+                    let rval = evaluate(right, row, vars)?;
+                    eval_and(&lval, &rval)
+                }
+            }
+        }
+
+        ResolvedExpr::BinaryOp {
+            left,
+            op: BinaryOp::Or,
+            right,
+            ..
+        } => {
+            let lval = evaluate(left, row, vars)?;
+            match lval.as_bool() {
+                Some(true) => Ok(Datum::Bool(true)),
+                Some(false) | None => {
+                    let rval = evaluate(right, row, vars)?;
+                    eval_or(&lval, &rval)
+                }
+            }
         }
 
         ResolvedExpr::BinaryOp {
@@ -422,6 +486,28 @@ fn eval_binary_op_ex(
     right: &Datum,
     vars: Option<&UserVariables>,
 ) -> ExecutorResult<Datum> {
+    let flags = if matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::IntDiv
+    ) {
+        StrictFlags::from_opt_vars(vars)
+    } else {
+        StrictFlags::default()
+    };
+    eval_binary_op_with_flags(op, left, right, flags)
+}
+
+pub(crate) fn eval_binary_op_with_flags(
+    op: &BinaryOp,
+    left: &Datum,
+    right: &Datum,
+    flags: StrictFlags,
+) -> ExecutorResult<Datum> {
     // Handle NULL propagation for most operations
     // Geometry in arithmetic/DIV is always an error (MySQL: "Incorrect arguments to ...")
     if matches!(
@@ -509,8 +595,8 @@ fn eval_binary_op_ex(
             | BinaryOp::Div
             | BinaryOp::Mod
             | BinaryOp::IntDiv
-    ) && in_strict_dml_context(vars)
-        && vars.is_some_and(is_strict_trans_tables)
+    ) && flags.strict_dml
+        && flags.strict_trans_tables
     {
         for operand in [left, right] {
             if let Datum::String(s) = operand {
@@ -549,7 +635,7 @@ fn eval_binary_op_ex(
     match op {
         // Arithmetic
         BinaryOp::Add => eval_add(left, right),
-        BinaryOp::Sub => eval_sub(left, right, vars),
+        BinaryOp::Sub => eval_sub(left, right, flags.no_unsigned_subtraction),
         BinaryOp::Mul => eval_mul(left, right),
         BinaryOp::Div => eval_div(left, right),
         BinaryOp::Mod => eval_mod(left, right),
@@ -787,12 +873,12 @@ fn eval_add(left: &Datum, right: &Datum) -> ExecutorResult<Datum> {
     }
 }
 
-fn eval_sub(left: &Datum, right: &Datum, vars: Option<&UserVariables>) -> ExecutorResult<Datum> {
+fn eval_sub(left: &Datum, right: &Datum, no_unsigned_sub: bool) -> ExecutorResult<Datum> {
     let left = promote_to_numeric(left);
     let right = promote_to_numeric(right);
 
     // When NO_UNSIGNED_SUBTRACTION is active, mixed/unsigned subtraction produces signed result
-    if vars.is_some_and(no_unsigned_subtraction) {
+    if no_unsigned_sub {
         match (left.as_ref(), right.as_ref()) {
             (Datum::UnsignedInt(a), Datum::UnsignedInt(b)) => {
                 let result = (*a as i128) - (*b as i128);
@@ -1609,7 +1695,7 @@ pub fn coerce_to_column_type(
 }
 
 /// CAST(expr AS type)
-fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> ExecutorResult<Datum> {
+pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> ExecutorResult<Datum> {
     use crate::catalog::DataType;
 
     if val.is_null() {
@@ -1977,7 +2063,16 @@ pub fn eval_function(
     vars: Option<&UserVariables>,
 ) -> ExecutorResult<Datum> {
     let name_upper = name.to_uppercase();
-    match name_upper.as_str() {
+    eval_function_upper(&name_upper, args, vars)
+}
+
+/// Evaluate a scalar function whose name is already uppercased.
+pub(crate) fn eval_function_upper(
+    name_upper: &str,
+    args: &[Datum],
+    vars: Option<&UserVariables>,
+) -> ExecutorResult<Datum> {
+    match name_upper {
         // String functions
         "UPPER" | "UCASE" => {
             if args.len() != 1 {
@@ -3393,7 +3488,7 @@ pub fn eval_function(
             let s = args[0].to_display_string();
             match parse_to_parts(&s) {
                 Some(p) => {
-                    let val = match name_upper.as_str() {
+                    let val = match name_upper {
                         "YEAR" => p.year,
                         "MONTH" => p.month as i64,
                         "DAYOFMONTH" | "DAY" => p.day as i64,
@@ -5225,7 +5320,7 @@ pub fn eval_function(
                     None => continue,
                 };
                 let value = crate::executor::json::datum_to_json(&pair[1]);
-                match name_upper.as_str() {
+                match name_upper {
                     "JSON_SET" => crate::executor::json::json_set(&mut doc, &path, value),
                     "JSON_INSERT" => crate::executor::json::json_insert(&mut doc, &path, value),
                     "JSON_REPLACE" => crate::executor::json::json_replace(&mut doc, &path, value),
@@ -5506,12 +5601,12 @@ pub fn eval_function(
 
         // Check for user-defined functions via __udf_NAME in user variables
         _ => {
-            if let Some(udf_result) = try_eval_udf(name, args, vars) {
+            if let Some(udf_result) = try_eval_udf(name_upper, args, vars) {
                 return udf_result;
             }
             Err(ExecutorError::InvalidOperation(format!(
                 "unknown function: {}",
-                name
+                name_upper
             )))
         }
     }
@@ -6798,7 +6893,7 @@ fn aes_ecb_decrypt(ciphertext: &[u8], key: &[u8]) -> Option<Vec<u8>> {
 /// Checks: type, properties, required, items, minimum, maximum, minLength, maxLength, enum.
 /// Substitute outer-ref column references in a ResolvedSelect's filter
 /// with literal values from the given row.
-fn substitute_outer_refs_in_select(
+pub(crate) fn substitute_outer_refs_in_select(
     select: &mut crate::planner::logical::ResolvedSelect,
     row: &super::row::Row,
 ) {
@@ -6885,7 +6980,7 @@ fn datum_to_literal(datum: &Datum) -> Literal {
 /// Run a correlated subquery synchronously from within an async context.
 /// Captures the thread-local SubqueryContext and passes it to a new thread
 /// with its own tokio runtime (avoids nested block_on panic).
-fn run_correlated_subquery_values(
+pub(crate) fn run_correlated_subquery_values(
     select: crate::planner::logical::ResolvedSelect,
 ) -> ExecutorResult<Vec<Datum>> {
     // Capture context from thread-local BEFORE spawning
@@ -6906,14 +7001,14 @@ fn run_correlated_subquery_values(
         .map_err(|_| ExecutorError::Internal("Correlated subquery thread panicked".to_string()))?
 }
 
-fn run_correlated_subquery_scalar(
+pub(crate) fn run_correlated_subquery_scalar(
     select: crate::planner::logical::ResolvedSelect,
 ) -> ExecutorResult<Datum> {
     let values = run_correlated_subquery_values(select)?;
     Ok(values.into_iter().next().unwrap_or(Datum::Null))
 }
 
-fn run_correlated_subquery_exists(
+pub(crate) fn run_correlated_subquery_exists(
     select: crate::planner::logical::ResolvedSelect,
 ) -> ExecutorResult<bool> {
     let values = run_correlated_subquery_values(select)?;
@@ -6954,7 +7049,8 @@ async fn execute_inline_subquery_values(
         Some(txn_ctx),
         ctx.user_variables.clone(),
     );
-    let mut executor = engine.build(physical)?;
+    let compiled = super::exec_expr::CompiledPlan::compile(physical);
+    let mut executor = engine.build_compiled(&compiled, ctx.params.clone())?;
     executor.open().await?;
 
     let mut values = Vec::new();
@@ -8327,20 +8423,32 @@ mod tests {
 
         // Without the flag: UnsignedInt(MAX) - Int(1) should succeed
         set_no_unsigned_subtraction(&vars, false);
-        let result = eval_sub(&Datum::UnsignedInt(u64::MAX), &Datum::Int(1), Some(&vars));
+        let result = eval_sub(
+            &Datum::UnsignedInt(u64::MAX),
+            &Datum::Int(1),
+            StrictFlags::from_vars(&vars).no_unsigned_subtraction,
+        );
         assert!(result.is_ok(), "Without flag, should succeed");
         assert_eq!(result.unwrap(), Datum::UnsignedInt(u64::MAX - 1));
 
         // With the flag: UnsignedInt(MAX) - Int(1) should overflow (> i64::MAX)
         set_no_unsigned_subtraction(&vars, true);
-        let result = eval_sub(&Datum::UnsignedInt(u64::MAX), &Datum::Int(1), Some(&vars));
+        let result = eval_sub(
+            &Datum::UnsignedInt(u64::MAX),
+            &Datum::Int(1),
+            StrictFlags::from_vars(&vars).no_unsigned_subtraction,
+        );
         assert!(
             result.is_err(),
             "With NO_UNSIGNED_SUBTRACTION, u64::MAX - 1 should overflow"
         );
 
         // With the flag: UnsignedInt(1) - Int(2) should return -1
-        let result = eval_sub(&Datum::UnsignedInt(1), &Datum::Int(2), Some(&vars));
+        let result = eval_sub(
+            &Datum::UnsignedInt(1),
+            &Datum::Int(2),
+            StrictFlags::from_vars(&vars).no_unsigned_subtraction,
+        );
         assert!(result.is_ok(), "With flag, 1 - 2 should succeed");
         assert_eq!(result.unwrap(), Datum::Int(-1));
     }

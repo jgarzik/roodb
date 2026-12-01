@@ -3,6 +3,7 @@
 //! Implements nested loop join for all join types.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -12,7 +13,8 @@ use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -24,8 +26,10 @@ pub struct NestedLoopJoin {
     right: Box<dyn Executor>,
     /// Join type
     join_type: JoinType,
-    /// Optional join condition
-    condition: Option<ResolvedExpr>,
+    /// Optional compiled join condition
+    condition: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// Materialized right side rows
     right_rows: Vec<Row>,
     /// Current left row
@@ -67,11 +71,35 @@ impl NestedLoopJoin {
         right_width: usize,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            left,
+            right,
+            join_type,
+            condition.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
+            left_width,
+            right_width,
+            user_variables,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        condition: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        left_width: usize,
+        right_width: usize,
+        user_variables: UserVariables,
+    ) -> Self {
         NestedLoopJoin {
             left,
             right,
             join_type,
             condition,
+            params,
             right_rows: Vec::new(),
             current_left: None,
             left_batch: VecDeque::new(),
@@ -96,7 +124,10 @@ impl NestedLoopJoin {
     fn matches(&self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
-                let result = evaluate(cond, combined, &self.user_variables)?;
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
+                let result = evaluate(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true), // No condition = cross join

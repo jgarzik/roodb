@@ -46,7 +46,8 @@ enum PlanError {
 struct InsertTriggerInfo {
     table_name: TableName,
     column_names: Vec<String>,
-    values: Vec<Vec<crate::planner::logical::ResolvedExpr>>,
+    values: Vec<Vec<Arc<crate::executor::exec_expr::ExecExpr>>>,
+    params: Arc<[Datum]>,
 }
 
 /// Protocol-neutral statement execution for one client session.
@@ -116,7 +117,7 @@ pub struct QueryEngine {
 /// locked and still as they were.
 #[derive(Debug, Clone, Default)]
 struct PlanUse {
-    used: Vec<(TableName, crate::catalog::ObjectStamp)>,
+    used: Arc<[(TableName, crate::catalog::ObjectStamp)]>,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -126,7 +127,7 @@ impl PlanUse {
     /// What the statement `resolver` has resolved uses, as `catalog` (the
     /// catalog it was resolved against) has it.
     fn of(resolver: &Resolver<'_>, catalog: &Catalog) -> Self {
-        let used = resolver
+        let used: Arc<[(TableName, crate::catalog::ObjectStamp)]> = resolver
             .used_tables()
             .into_iter()
             .map(|name| {
@@ -451,14 +452,14 @@ impl QueryEngine {
                 .await;
         };
 
-        // Plan cache: reuse the cached plan unless the schema changed since.
-        // Only what this execution needs is copied out of the statement.
+        // Plan cache: reuse the compiled plan unless the schema changed since.
+        // Only Arc handles are bumped; no PhysicalPlan or ResolvedExpr cloning.
         let cached = match &ps.cached_plan {
             Some(cp) if cp.schema_version == self.catalog.read().schema_version() => Some((
-                cp.physical.clone(),
-                cp.required_privileges.clone(),
+                Arc::clone(&cp.compiled),
+                Arc::clone(&cp.required_privileges),
                 PlanUse {
-                    used: cp.used.clone(),
+                    used: Arc::clone(&cp.used),
                     planned_at: cp.schema_version,
                 },
             )),
@@ -469,17 +470,13 @@ impl QueryEngine {
             Ok(read_lock) => read_lock,
             Err(message) => return self.send_error(3568, "HY000", &message).await,
         };
-        let Some((mut physical, required_privileges, plan_use)) = cached else {
+        let Some((compiled, required_privileges, plan_use)) = cached else {
             // Cache miss: build the plan from the AST with placeholders kept
             let parsed_stmt = ps.parsed_stmt.clone();
             return self
                 .handle_prepared_query(statement_id, &parsed_stmt, params)
                 .await;
         };
-
-        if let Err(e) = physical.substitute_params(params) {
-            return self.send_error_from_protocol_error(&e.into()).await;
-        }
 
         if !required_privileges.is_empty() {
             if let Err(e) = self.check_authorization(&required_privileges).await {
@@ -489,7 +486,16 @@ impl QueryEngine {
             }
         }
 
-        match self.run_plan(physical, plan_use).await? {
+        let bound_params: Arc<[Datum]> = if params.is_empty() {
+            crate::executor::exec_expr::empty_params()
+        } else {
+            Arc::from(params)
+        };
+
+        match self
+            .run_compiled_plan(&compiled, bound_params, plan_use)
+            .await?
+        {
             Ran::Done => Ok(()),
             // The catalog moved after the cached plan was checked: plan
             // the statement again.
@@ -547,9 +553,14 @@ impl QueryEngine {
             _ => {}
         }
 
-        // Resolve with placeholder mode (? becomes Literal::Placeholder(n))
-        // Then build the plan template, cache it, substitute params, and execute.
-        type Planned = (PhysicalPlan, Vec<RequiredPrivilege>, PlanUse, u64);
+        // Resolve with placeholder mode (? becomes Literal::Placeholder(n)),
+        // compile once into Arc<CompiledPlan>, cache it, and execute with bound params.
+        type Planned = (
+            Arc<crate::executor::exec_expr::CompiledPlan>,
+            Arc<[RequiredPrivilege]>,
+            PlanUse,
+            u64,
+        );
         let plan_result: Result<Planned, PlanError> = (|| {
             let catalog_guard = self.catalog.read();
             let schema_version = catalog_guard.schema_version();
@@ -561,7 +572,9 @@ impl QueryEngine {
                 .map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
-            let required_privileges = self.extract_required_privileges(&resolved, &catalog_guard);
+            let required_privileges: Arc<[RequiredPrivilege]> = self
+                .extract_required_privileges(&resolved, &catalog_guard)
+                .into();
 
             TypeChecker::check(&resolved).map_err(PlanError::Sql)?;
 
@@ -571,30 +584,25 @@ impl QueryEngine {
 
             let physical =
                 PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+            let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
 
-            Ok((physical, required_privileges, plan_use, schema_version))
+            Ok((compiled, required_privileges, plan_use, schema_version))
         })();
 
-        let (plan_template, required_privileges, plan_use, schema_version) = match plan_result {
+        let (compiled, required_privileges, plan_use, schema_version) = match plan_result {
             Ok(planned) => planned,
             Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
             Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
         };
 
-        // Cache the plan template (with Placeholder literals) for future executions
+        // Cache the compiled plan for future executions (zero cloning on hit)
         if let Some(ps_mut) = self.prepared_stmts.get_mut(statement_id) {
             ps_mut.cached_plan = Some(CachedPlan {
-                physical: plan_template.clone(),
-                required_privileges: required_privileges.clone(),
+                compiled: Arc::clone(&compiled),
+                required_privileges: Arc::clone(&required_privileges),
                 schema_version,
-                used: plan_use.used.clone(),
+                used: Arc::clone(&plan_use.used),
             });
-        }
-
-        // Substitute params into a copy of the plan for this execution
-        let mut physical = plan_template;
-        if let Err(e) = physical.substitute_params(params) {
-            return self.send_error_from_protocol_error(&e.into()).await;
         }
 
         // Check authorization
@@ -606,7 +614,16 @@ impl QueryEngine {
             }
         }
 
-        match self.run_plan(physical, plan_use).await? {
+        let bound_params: Arc<[Datum]> = if params.is_empty() {
+            crate::executor::exec_expr::empty_params()
+        } else {
+            Arc::from(params)
+        };
+
+        match self
+            .run_compiled_plan(&compiled, bound_params, plan_use)
+            .await?
+        {
             Ran::Done => Ok(()),
             // The catalog moved between planning and locking: once more.
             Ran::Stale => {
@@ -1177,8 +1194,25 @@ impl QueryEngine {
     /// Execute a plan, reporting an execution failure to the client as a
     /// statement error. The session stays usable.
     async fn run_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile(plan);
+        self.run_compiled_plan(
+            &compiled,
+            crate::executor::exec_expr::empty_params(),
+            plan_use,
+        )
+        .await
+    }
+
+    /// Execute a precompiled plan with bound parameters, reporting an
+    /// execution failure to the client as a statement error.
+    async fn run_compiled_plan(
+        &mut self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
+        plan_use: PlanUse,
+    ) -> ProtocolResult<Ran> {
         let start = Instant::now();
-        let result = match self.execute_plan(plan, plan_use).await {
+        let result = match self.execute_compiled_plan(compiled, params, plan_use).await {
             Ok(ran) => Ok(ran),
             Err(e) => {
                 warn!("Query execution error: {}", e);
@@ -1441,32 +1475,52 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Execute a physical plan and send results
+    /// Execute a compiled physical plan and send results.
     /// Run a plan, with the tables it uses locked. `Ran::Stale` if the
     /// catalog changed between the planning and the locking: then nothing
     /// was done.
-    async fn execute_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
+    async fn execute_compiled_plan(
+        &mut self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
+        plan_use: PlanUse,
+    ) -> ProtocolResult<Ran> {
         let mut stale = false;
-        self.execute_plan_locked(plan, &plan_use, &mut stale)
+        self.execute_plan_locked(compiled, params, &plan_use, &mut stale)
             .await?;
         Ok(if stale { Ran::Stale } else { Ran::Done })
     }
 
     async fn execute_plan_locked(
         &mut self,
-        plan: PhysicalPlan,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: Arc<[Datum]>,
         plan_use: &PlanUse,
         stale: &mut bool,
     ) -> ProtocolResult<()> {
-        let plan = match self.drop_temp_tables(plan) {
-            TempDrop::Plan(plan) => *plan,
-            TempDrop::Done => return self.send_ok().await,
-            TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
-            TempDrop::NoSuchIndex(name) => {
-                let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
-                return self.send_error(1091, "42000", &message).await;
+        let owned_replacement;
+        let compiled = if matches!(
+            compiled.physical,
+            PhysicalPlan::DropTable { .. }
+                | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::DropIndex { .. }
+        ) {
+            match self.drop_temp_tables(compiled.physical.clone()) {
+                TempDrop::Plan(plan) => {
+                    owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
+                    &owned_replacement
+                }
+                TempDrop::Done => return self.send_ok().await,
+                TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
+                TempDrop::NoSuchIndex(name) => {
+                    let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
+                    return self.send_error(1091, "42000", &message).await;
+                }
             }
+        } else {
+            compiled
         };
+        let plan = &compiled.physical;
 
         // Check if this is a query that returns rows
         let returns_rows = matches!(
@@ -1549,7 +1603,7 @@ impl QueryEngine {
         // it was when the plan was made: a schema change may have got in
         // between the planning and the locking.
         if is_ddl {
-            let names = self.schema_change_names(&plan);
+            let names = self.schema_change_names(plan);
             if !self.begin_schema_change(names).await? {
                 return Ok(());
             }
@@ -1583,9 +1637,6 @@ impl QueryEngine {
         }
 
         if returns_rows {
-            // Get column definitions before building executor
-            let columns = plan.output_columns();
-
             // Build and execute (with Raft for DDL replication)
             let engine = ExecutorEngine::with_raft(
                 mvcc,
@@ -1594,9 +1645,10 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             );
-            let mut executor = engine.build_async(plan).await?;
+            let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&columns, &mut *executor).await?;
+            self.send_result_set(&compiled.output_columns, &mut *executor)
+                .await?;
             if let Some(txn_id) = implicit_txn_id {
                 self.txn_manager.commit(txn_id).await?;
                 self.implicit_txns.retain(|id| *id != txn_id);
@@ -1604,9 +1656,9 @@ impl QueryEngine {
             Ok(())
         } else {
             // Extract trigger info from INSERT plans before building executor
-            let insert_trigger_info = self.extract_insert_trigger_info(&plan);
+            let insert_trigger_info = self.extract_insert_trigger_info(compiled, &params);
             // DDL runs here too, but only DML counts rows
-            let command = match &plan {
+            let command = match plan {
                 PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. } => {
                     OkCommand::Insert
                 }
@@ -1623,7 +1675,7 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             );
-            let mut executor = engine.build_async(plan).await?;
+            let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
             let mut affected = 0u64;
@@ -2248,7 +2300,7 @@ impl QueryEngine {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
-        for (name, _) in &plan_use.used {
+        for (name, _) in plan_use.used.iter() {
             self.mdl
                 .lock_shared(owner, name, wait)
                 .await
@@ -5068,14 +5120,18 @@ impl QueryEngine {
     }
 
     /// Extract trigger-relevant info from an INSERT physical plan.
-    /// Returns (table_name, column_names, row_values) if triggers exist.
-    fn extract_insert_trigger_info(&self, plan: &PhysicalPlan) -> Option<InsertTriggerInfo> {
+    /// Returns (table_name, column_names, compiled_row_values, params) if triggers exist.
+    fn extract_insert_trigger_info(
+        &self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+        params: &Arc<[Datum]>,
+    ) -> Option<InsertTriggerInfo> {
         if let PhysicalPlan::Insert {
             table,
             columns,
             values,
             ..
-        } = plan
+        } = &compiled.physical
         {
             // Stored triggers belong to stored tables, never to a session's
             // temporary one.
@@ -5100,10 +5156,21 @@ impl QueryEngine {
                 .is_empty();
 
             if has_before || has_after {
+                let mut cursor = 0usize;
+                let mut compiled_values = Vec::with_capacity(values.len());
+                for row in values {
+                    let mut c_row = Vec::with_capacity(row.len());
+                    for _ in row {
+                        c_row.push(Arc::clone(&compiled.exprs[cursor]));
+                        cursor += 1;
+                    }
+                    compiled_values.push(c_row);
+                }
                 Some(InsertTriggerInfo {
                     table_name: table.clone(),
                     column_names: columns.iter().map(|c| c.name.clone()).collect(),
-                    values: values.clone(),
+                    values: compiled_values,
+                    params: Arc::clone(params),
                 })
             } else {
                 None
@@ -5117,7 +5184,7 @@ impl QueryEngine {
     /// Resolves the trigger body with NEW bindings and executes through the full pipeline.
     async fn fire_insert_triggers(&mut self, info: &InsertTriggerInfo) -> ProtocolResult<()> {
         use crate::catalog::{TriggerEvent, TriggerTiming};
-        use crate::executor::eval::evaluate;
+        use crate::executor::exec_expr::{evaluate, EvalCtx};
         use crate::executor::row::Row;
         use crate::executor::trigger::{datum_to_sp_value, substitute_new_refs};
 
@@ -5153,12 +5220,13 @@ impl QueryEngine {
 
         // For each inserted row, fire all triggers
         for value_row in &info.values {
+            let eval_ctx = EvalCtx::new(&empty_row, &info.params, &user_vars);
             // Evaluate the row expressions to get actual values
             let mut new_values = std::collections::HashMap::new();
             for (col_idx, expr) in value_row.iter().enumerate() {
                 if col_idx < info.column_names.len() {
-                    let datum = evaluate(expr, &empty_row, &user_vars)
-                        .unwrap_or(crate::executor::datum::Datum::Null);
+                    let datum =
+                        evaluate(expr, &eval_ctx).unwrap_or(crate::executor::datum::Datum::Null);
                     let sp_val = datum_to_sp_value(&datum);
                     new_values.insert(info.column_names[col_idx].clone(), sp_val);
                 }

@@ -16,6 +16,7 @@ pub mod encoding;
 pub mod engine;
 pub mod error;
 pub mod eval;
+pub mod exec_expr;
 pub mod explain_exec;
 pub mod filter;
 pub mod geometry;

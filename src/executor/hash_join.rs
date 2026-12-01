@@ -4,6 +4,7 @@
 //! left (probe) row for O(n+m) equi-join performance.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -13,7 +14,8 @@ use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
@@ -34,7 +36,9 @@ pub struct HashJoin {
     /// Column indices in right input that form the equi-join key
     right_keys: Vec<usize>,
     /// Remaining non-equi condition (evaluated on combined row)
-    condition: Option<ResolvedExpr>,
+    condition: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     left_width: usize,
     right_width: usize,
 
@@ -76,6 +80,33 @@ impl HashJoin {
         right_width: usize,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            condition.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
+            left_width,
+            right_width,
+            user_variables,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        join_type: JoinType,
+        left_keys: Vec<usize>,
+        right_keys: Vec<usize>,
+        condition: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        left_width: usize,
+        right_width: usize,
+        user_variables: UserVariables,
+    ) -> Self {
         HashJoin {
             left,
             right,
@@ -83,6 +114,7 @@ impl HashJoin {
             left_keys,
             right_keys,
             condition,
+            params,
             left_width,
             right_width,
             hash_table: HashMap::new(),
@@ -125,7 +157,10 @@ impl HashJoin {
     fn check_condition(&self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
-                let result = evaluate(cond, combined, &self.user_variables)?;
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
+                let result = evaluate(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true),

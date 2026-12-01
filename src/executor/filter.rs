@@ -2,14 +2,18 @@
 //!
 //! Filters rows based on a predicate expression.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
+use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -17,8 +21,10 @@ use super::Executor;
 pub struct Filter {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Filter predicate
-    predicate: ResolvedExpr,
+    /// Compiled filter predicate
+    predicate: Arc<ExecExpr>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// User variables
     user_variables: UserVariables,
     /// Reusable input batch buffer
@@ -32,9 +38,25 @@ impl Filter {
         predicate: ResolvedExpr,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            input,
+            ExecExpr::compile_arc(&predicate),
+            empty_params(),
+            user_variables,
+        )
+    }
+
+    /// Create a filter executor from a precompiled expression and parameter slice.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        predicate: Arc<ExecExpr>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         Filter {
             input,
             predicate,
+            params,
             user_variables,
             in_batch: Vec::new(),
         }
@@ -49,6 +71,7 @@ impl Executor for Filter {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
         let mut pulls = 0usize;
         loop {
             if pulls > 0 {
@@ -61,7 +84,8 @@ impl Executor for Filter {
             }
             pulls += 1;
             for row in self.in_batch.drain(..) {
-                let result = evaluate(&self.predicate, &row, &self.user_variables)?;
+                let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let result = evaluate(&self.predicate, &ctx)?;
                 if result.as_bool().unwrap_or(false) {
                     out.push(row);
                 }

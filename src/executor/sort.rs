@@ -2,14 +2,18 @@
 //!
 //! Implements ORDER BY by collecting all rows, sorting them, then emitting.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
+use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -17,8 +21,10 @@ use super::Executor;
 pub struct Sort {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Order by expressions with ascending flag
-    order_by: Vec<(ResolvedExpr, bool)>,
+    /// Compiled order by expressions with ascending flag
+    order_by: Vec<(Arc<ExecExpr>, bool)>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// Collected and sorted rows
     rows: Vec<Row>,
     /// Current position in sorted rows
@@ -34,9 +40,24 @@ impl Sort {
         order_by: Vec<(ResolvedExpr, bool)>,
         user_variables: UserVariables,
     ) -> Self {
+        let compiled = order_by
+            .iter()
+            .map(|(expr, asc)| (ExecExpr::compile_arc(expr), *asc))
+            .collect();
+        Self::from_compiled(input, compiled, empty_params(), user_variables)
+    }
+
+    /// Create a sort executor from precompiled expressions and parameters.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        order_by: Vec<(Arc<ExecExpr>, bool)>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         Sort {
             input,
             order_by,
+            params,
             rows: Vec::new(),
             position: 0,
             user_variables,
@@ -70,6 +91,7 @@ impl Executor for Sort {
         // Note: We need to handle errors during sort, but Rust's sort_by
         // doesn't support fallible comparisons. We evaluate sort keys upfront.
         let order_by = &self.order_by;
+        let strict = StrictFlags::from_vars(&self.user_variables);
 
         // Precompute sort keys for each row, yielding periodically on large inputs
         let mut keyed_rows: Vec<(Vec<super::datum::Datum>, Row)> =
@@ -78,9 +100,10 @@ impl Executor for Sort {
             if i > 0 && i.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
                 super::cancel::yield_checkpoint().await?;
             }
+            let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
             let mut keys = Vec::with_capacity(order_by.len());
             for (expr, _) in order_by {
-                keys.push(evaluate(expr, &row, &self.user_variables)?);
+                keys.push(evaluate(expr, &ctx)?);
             }
             keyed_rows.push((keys, row));
         }

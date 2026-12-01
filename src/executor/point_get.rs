@@ -13,9 +13,11 @@ use crate::txn::MvccStorage;
 use crate::server::session::UserVariables;
 
 use super::context::TransactionContext;
+use super::datum::Datum;
 use super::encoding::encode_pk_key;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -25,8 +27,10 @@ pub struct PointGet {
     table: crate::catalog::TableName,
     /// The table's ID: what its keys begin with
     layout: TableLayout,
-    /// Primary key value expression
-    key_expr: ResolvedExpr,
+    /// Compiled primary key value expression
+    key_expr: Arc<ExecExpr>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// The key column's type, if known.
     key_type: Option<crate::catalog::DataType>,
     /// MVCC-aware storage
@@ -51,10 +55,34 @@ impl PointGet {
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
     ) -> Self {
+        Self::from_compiled(
+            table,
+            layout,
+            ExecExpr::compile_arc(&key_expr),
+            empty_params(),
+            key_type,
+            mvcc,
+            txn_context,
+            user_variables,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        key_expr: Arc<ExecExpr>,
+        params: Arc<[Datum]>,
+        key_type: Option<crate::catalog::DataType>,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+    ) -> Self {
         PointGet {
             table,
             layout,
             key_expr,
+            params,
             key_type,
             mvcc,
             txn_context,
@@ -68,10 +96,24 @@ impl PointGet {
 #[async_trait]
 impl Executor for PointGet {
     async fn open(&mut self) -> ExecutorResult<()> {
-        // Evaluate the key expression to get the PK value
-        // Use an empty row since the key expression is a literal
-        let empty_row = Row::empty();
-        let key_datum = evaluate(&self.key_expr, &empty_row, &self.user_variables)?;
+        // Fast path: avoid locking UserVariables for simple Literal/Param keys.
+        let key_datum = match self.key_expr.as_ref() {
+            ExecExpr::Literal(d) => d.clone(),
+            ExecExpr::Param(idx) => self.params.get(*idx).cloned().ok_or_else(|| {
+                super::error::ExecutorError::Internal(format!(
+                    "Missing parameter for placeholder index {} (got {} params)",
+                    idx,
+                    self.params.len()
+                ))
+            })?,
+            _ => {
+                let empty_row = Row::empty();
+                let strict = StrictFlags::from_vars(&self.user_variables);
+                let ctx =
+                    EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+                evaluate(&self.key_expr, &ctx)?
+            }
+        };
         // In the key column's type. A value the column cannot hold (2.5 in
         // an integer column) is the key of no row.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {

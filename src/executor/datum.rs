@@ -434,6 +434,16 @@ pub(crate) enum ExactNum {
 }
 
 impl ExactNum {
+    pub(crate) fn to_f64(self) -> f64 {
+        match self {
+            ExactNum::NaN => f64::NAN,
+            ExactNum::NegInf => f64::NEG_INFINITY,
+            ExactNum::PosInf => f64::INFINITY,
+            ExactNum::FiniteFloat(bits) => f64::from_bits(bits),
+            ExactNum::Exact { value, scale } => value as f64 / 10f64.powi(i32::from(scale)),
+        }
+    }
+
     pub(crate) fn from_datum(datum: &Datum) -> Option<Self> {
         match datum {
             Datum::Int(i) => Some(ExactNum::Exact {

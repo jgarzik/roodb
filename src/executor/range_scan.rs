@@ -15,9 +15,11 @@ use crate::txn::MvccStorage;
 use crate::server::session::UserVariables;
 
 use super::context::{RowStream, TransactionContext};
+use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -28,15 +30,17 @@ pub struct RangeScan {
     /// The table's ID: what its keys begin with
     layout: TableLayout,
     /// Start PK bound expression (None = table start)
-    start_expr: Option<ResolvedExpr>,
+    start_expr: Option<Arc<ExecExpr>>,
     /// End PK bound expression (None = table end)
-    end_expr: Option<ResolvedExpr>,
+    end_expr: Option<Arc<ExecExpr>>,
     /// Whether start bound is inclusive
     inclusive_start: bool,
     /// Whether end bound is inclusive
     inclusive_end: bool,
     /// Remaining filter predicate not pushed to storage bounds
-    remaining_filter: Option<ResolvedExpr>,
+    remaining_filter: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// The key column's type, if known.
     key_type: Option<crate::catalog::DataType>,
     /// MVCC-aware storage
@@ -64,11 +68,48 @@ pub struct RangeScanBounds {
     pub key_type: Option<crate::catalog::DataType>,
 }
 
+/// Compiled configuration for a range scan's bounds.
+pub struct CompiledRangeScanBounds {
+    pub start_expr: Option<Arc<ExecExpr>>,
+    pub end_expr: Option<Arc<ExecExpr>>,
+    pub inclusive_start: bool,
+    pub inclusive_end: bool,
+    pub remaining_filter: Option<Arc<ExecExpr>>,
+    pub key_type: Option<crate::catalog::DataType>,
+}
+
 impl RangeScan {
     pub fn new(
         table: crate::catalog::TableName,
         layout: TableLayout,
         bounds: RangeScanBounds,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+    ) -> Self {
+        Self::from_compiled(
+            table,
+            layout,
+            CompiledRangeScanBounds {
+                start_expr: bounds.start_expr.as_ref().map(ExecExpr::compile_arc),
+                end_expr: bounds.end_expr.as_ref().map(ExecExpr::compile_arc),
+                inclusive_start: bounds.inclusive_start,
+                inclusive_end: bounds.inclusive_end,
+                remaining_filter: bounds.remaining_filter.as_ref().map(ExecExpr::compile_arc),
+                key_type: bounds.key_type,
+            },
+            empty_params(),
+            mvcc,
+            txn_context,
+            user_variables,
+        )
+    }
+
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        bounds: CompiledRangeScanBounds,
+        params: Arc<[Datum]>,
         mvcc: Arc<MvccStorage>,
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
@@ -81,6 +122,7 @@ impl RangeScan {
             inclusive_start: bounds.inclusive_start,
             inclusive_end: bounds.inclusive_end,
             remaining_filter: bounds.remaining_filter,
+            params,
             key_type: bounds.key_type,
             mvcc,
             txn_context,
@@ -104,6 +146,9 @@ impl RangeScan {
 impl Executor for RangeScan {
     async fn open(&mut self) -> ExecutorResult<()> {
         let empty_row = Row::empty();
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let bound_ctx =
+            EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
 
         use super::key::{for_bound, Bound};
         let key_type = self.key_type.as_ref();
@@ -111,7 +156,7 @@ impl Executor for RangeScan {
         // Compute start bound, in the key column's type
         let mut empty = false;
         let start_key = if let Some(ref expr) = self.start_expr {
-            let datum = evaluate(expr, &empty_row, &self.user_variables)?;
+            let datum = evaluate(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_start, key_type, true) {
                 Bound::At { value, inclusive } => {
                     let key = encode_pk_key(self.layout.id, &[value]);
@@ -134,7 +179,7 @@ impl Executor for RangeScan {
 
         // Compute end bound (storage scan end is always exclusive)
         let end_key = if let Some(ref expr) = self.end_expr {
-            let datum = evaluate(expr, &empty_row, &self.user_variables)?;
+            let datum = evaluate(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_end, key_type, false) {
                 Bound::At { value, inclusive } => {
                     let key = encode_pk_key(self.layout.id, &[value]);
@@ -190,6 +235,11 @@ impl Executor for RangeScan {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let strict = if self.remaining_filter.is_some() {
+            StrictFlags::from_vars(&self.user_variables)
+        } else {
+            StrictFlags::default()
+        };
         let mut scanned = 0usize;
         loop {
             while self.position < self.raw_pairs.len() {
@@ -202,7 +252,9 @@ impl Executor for RangeScan {
                 self.position += 1;
 
                 if let Some(filter) = &self.remaining_filter {
-                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    let ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    let result = evaluate(filter, &ctx)?;
                     if !result.as_bool().unwrap_or(false) {
                         continue;
                     }

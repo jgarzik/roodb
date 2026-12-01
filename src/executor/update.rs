@@ -17,7 +17,8 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -26,19 +27,21 @@ pub struct Update {
     /// Table name
     table: crate::catalog::TableName,
     layout: TableLayout,
-    /// Assignments: (column, new_value)
-    assignments: Vec<(ResolvedColumn, ResolvedExpr)>,
-    /// Optional filter predicate
-    filter: Option<ResolvedExpr>,
+    /// Assignments: (column, compiled new_value)
+    assignments: Vec<(ResolvedColumn, Arc<ExecExpr>)>,
+    /// Optional compiled filter predicate
+    filter: Option<Arc<ExecExpr>>,
     /// PK value for PointGet fast path (O(1) instead of full scan)
-    key_value: Option<ResolvedExpr>,
+    key_value: Option<Arc<ExecExpr>>,
     key_type: Option<crate::catalog::DataType>,
     /// ORDER BY expressions for UPDATE ... ORDER BY ... LIMIT
-    order_by: Vec<(ResolvedExpr, bool)>,
+    order_by: Vec<(Arc<ExecExpr>, bool)>,
     /// LIMIT for UPDATE ... LIMIT n
     limit: Option<usize>,
     /// Primary key column indices (positions in the full table row)
     pk_column_indices: Vec<usize>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context (for MVCC visibility and versioning)
@@ -69,9 +72,52 @@ pub struct UpdateParams {
     pub user_variables: UserVariables,
 }
 
+/// Parameters for creating an Update executor from precompiled expressions.
+pub struct CompiledUpdateParams {
+    pub table: crate::catalog::TableName,
+    pub layout: TableLayout,
+    pub assignments: Vec<(ResolvedColumn, Arc<ExecExpr>)>,
+    pub filter: Option<Arc<ExecExpr>>,
+    pub key_value: Option<Arc<ExecExpr>>,
+    pub key_type: Option<crate::catalog::DataType>,
+    pub order_by: Vec<(Arc<ExecExpr>, bool)>,
+    pub limit: Option<usize>,
+    pub pk_column_indices: Vec<usize>,
+    pub params: Arc<[Datum]>,
+    pub mvcc: Arc<MvccStorage>,
+    pub txn_context: Option<TransactionContext>,
+    pub user_variables: UserVariables,
+}
+
 impl Update {
     /// Create a new update executor
     pub fn new(p: UpdateParams) -> Self {
+        Self::from_compiled(CompiledUpdateParams {
+            table: p.table,
+            layout: p.layout,
+            assignments: p
+                .assignments
+                .into_iter()
+                .map(|(c, e)| (c, ExecExpr::compile_arc(&e)))
+                .collect(),
+            filter: p.filter.as_ref().map(ExecExpr::compile_arc),
+            key_value: p.key_value.as_ref().map(ExecExpr::compile_arc),
+            key_type: p.key_type,
+            order_by: p
+                .order_by
+                .iter()
+                .map(|(e, asc)| (ExecExpr::compile_arc(e), *asc))
+                .collect(),
+            limit: p.limit,
+            pk_column_indices: p.pk_column_indices,
+            params: empty_params(),
+            mvcc: p.mvcc,
+            txn_context: p.txn_context,
+            user_variables: p.user_variables,
+        })
+    }
+
+    pub fn from_compiled(p: CompiledUpdateParams) -> Self {
         Update {
             table: p.table,
             layout: p.layout,
@@ -82,6 +128,7 @@ impl Update {
             order_by: p.order_by,
             limit: p.limit,
             pk_column_indices: p.pk_column_indices,
+            params: p.params,
             mvcc: p.mvcc,
             txn_context: p.txn_context,
             rows_updated: 0,
@@ -160,8 +207,11 @@ impl Update {
 
     /// PointGet fast path: O(1) single-key lookup + update
     async fn next_point_get(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
         let key_expr = self.key_value.as_ref().unwrap();
-        let key_datum = evaluate(key_expr, &Row::empty(), &self.user_variables)?;
+        let empty_row = Row::empty();
+        let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+        let key_datum = evaluate(key_expr, &key_ctx)?;
         // In the key column's type. A value the column cannot hold is the
         // key of no row: nothing to change, and nothing to lock.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
@@ -213,13 +263,17 @@ impl Update {
         if let Some((data, row_version)) = result {
             let mut row = self.layout.decode(&data)?;
             if let Some(filter) = &self.filter {
-                let result = evaluate(filter, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let result = evaluate(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
                     return Ok(());
                 }
             }
             for (col, expr) in &self.assignments {
-                let mut new_value = evaluate(expr, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut new_value = evaluate(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -234,6 +288,7 @@ impl Update {
 
     /// Full scan path: scan all rows in the table
     async fn next_full_scan(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
         let prefix = table_key_prefix(self.layout.id);
         let end = table_key_end(self.layout.id);
         // The scan reads the whole table, so the whole table is what must
@@ -395,7 +450,9 @@ impl Update {
                 };
                 let row = self.layout.decode(&value)?;
                 if let Some(filter) = &self.filter {
-                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    let eval_ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    let result = evaluate(filter, &eval_ctx)?;
                     if !result.as_bool().unwrap_or(false) {
                         // READ COMMITTED keeps locks only on the rows it
                         // changes. (REPEATABLE READ keeps every row it read as
@@ -421,9 +478,10 @@ impl Update {
             let user_vars = &self.user_variables;
             let mut sort_keys: Vec<Vec<Datum>> = Vec::with_capacity(matching.len());
             for (_key, _val, _ver, row) in &matching {
+                let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
                 for (expr, _asc) in order_by {
-                    keys.push(evaluate(expr, row, user_vars)?);
+                    keys.push(evaluate(expr, &eval_ctx)?);
                 }
                 sort_keys.push(keys);
             }
@@ -451,7 +509,9 @@ impl Update {
         // Perform the updates
         for (key, _value, row_version, mut row) in matching {
             for (col, expr) in &self.assignments {
-                let mut new_value = evaluate(expr, &row, &self.user_variables)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut new_value = evaluate(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }

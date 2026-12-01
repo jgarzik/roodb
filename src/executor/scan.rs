@@ -18,7 +18,8 @@ use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -28,8 +29,10 @@ pub struct TableScan {
     table: crate::catalog::TableName,
     /// The table's ID: what its keys begin with
     layout: TableLayout,
-    /// Optional filter predicate (pushed down)
-    filter: Option<ResolvedExpr>,
+    /// Optional compiled filter predicate (pushed down)
+    filter: Option<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context (for MVCC visibility)
@@ -56,18 +59,16 @@ impl TableScan {
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
     ) -> Self {
-        TableScan {
+        Self::from_compiled(
             table,
             layout,
-            filter,
+            filter.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
             mvcc,
             txn_context,
-            stream: None,
-            raw_pairs: Vec::new(),
-            position: 0,
             user_variables,
-            schema_column_types: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     /// Create a new table scan with schema column types for lazy row padding
@@ -80,10 +81,35 @@ impl TableScan {
         user_variables: UserVariables,
         schema_column_types: Vec<DataType>,
     ) -> Self {
+        Self::from_compiled(
+            table,
+            layout,
+            filter.as_ref().map(ExecExpr::compile_arc),
+            empty_params(),
+            mvcc,
+            txn_context,
+            user_variables,
+            schema_column_types,
+        )
+    }
+
+    /// Create a table scan from a precompiled filter expression and parameter slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled(
+        table: crate::catalog::TableName,
+        layout: TableLayout,
+        filter: Option<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        mvcc: Arc<MvccStorage>,
+        txn_context: Option<TransactionContext>,
+        user_variables: UserVariables,
+        schema_column_types: Vec<DataType>,
+    ) -> Self {
         TableScan {
             table,
             layout,
             filter,
+            params,
             mvcc,
             txn_context,
             stream: None,
@@ -124,6 +150,11 @@ impl Executor for TableScan {
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         let expected_cols = self.schema_column_types.len();
+        let strict = if self.filter.is_some() {
+            StrictFlags::from_vars(&self.user_variables)
+        } else {
+            StrictFlags::default()
+        };
         let mut scanned = 0usize;
         loop {
             while self.position < self.raw_pairs.len() {
@@ -146,7 +177,9 @@ impl Executor for TableScan {
                 }
 
                 if let Some(filter) = &self.filter {
-                    let result = evaluate(filter, &row, &self.user_variables)?;
+                    let ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    let result = evaluate(filter, &ctx)?;
                     if !result.as_bool().unwrap_or(false) {
                         continue;
                     }

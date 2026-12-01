@@ -2,14 +2,18 @@
 //!
 //! Projects (transforms) rows by evaluating expressions.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
 
+use super::datum::Datum;
 use super::error::ExecutorResult;
-use super::eval::evaluate;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -17,8 +21,10 @@ use super::Executor;
 pub struct Project {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Expressions to evaluate (with aliases)
-    expressions: Vec<(ResolvedExpr, String)>,
+    /// Compiled expressions to evaluate
+    expressions: Vec<Arc<ExecExpr>>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
     /// User variables
     user_variables: UserVariables,
     /// Reusable input batch buffer
@@ -32,9 +38,24 @@ impl Project {
         expressions: Vec<(ResolvedExpr, String)>,
         user_variables: UserVariables,
     ) -> Self {
+        let compiled = expressions
+            .iter()
+            .map(|(expr, _)| ExecExpr::compile_arc(expr))
+            .collect();
+        Self::from_compiled(input, compiled, empty_params(), user_variables)
+    }
+
+    /// Create a project executor from precompiled expressions and parameters.
+    pub fn from_compiled(
+        input: Box<dyn Executor>,
+        expressions: Vec<Arc<ExecExpr>>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
         Project {
             input,
             expressions,
+            params,
             user_variables,
             in_batch: Vec::new(),
         }
@@ -54,12 +75,13 @@ impl Executor for Project {
         if self.in_batch.is_empty() {
             return Ok(());
         }
+        let strict = StrictFlags::from_vars(&self.user_variables);
         out.reserve(self.in_batch.len());
         for input_row in self.in_batch.drain(..) {
+            let ctx = EvalCtx::with_strict(&input_row, &self.params, &self.user_variables, strict);
             let mut values = Vec::with_capacity(self.expressions.len());
-            for (expr, _alias) in &self.expressions {
-                let datum = evaluate(expr, &input_row, &self.user_variables)?;
-                values.push(datum);
+            for expr in &self.expressions {
+                values.push(evaluate(expr, &ctx)?);
             }
             out.push(Row::new(values));
         }

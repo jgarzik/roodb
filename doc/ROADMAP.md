@@ -100,17 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-5. Thin compiled `ExecExpr` and prepared predicates:
-   - Compile `ResolvedExpr` once per `PhysicalPlan` / `CachedPlan` into an
-     `ExecExpr` evaluated against `(&Row, &[Datum], &UserVariables)`,
-     eliminating prepared-statement plan cloning and `substitute_params`.
-   - Prepared membership sets for invariant `IN` lists and materialized
-     `IN (SELECT ...)` subqueries: single equality (folded), small sorted
-     array (`<= 32`), and hash set over canonical collation-aware keys
-     (`> 32`), with a memory cap that degrades cleanly to a sorted array
-     rather than falling back to linear scan.
-   - Safe short-circuit evaluation for `AND` and `OR` (preserving 3VL),
-     and once-compiled constant `REGEXP` patterns.
 6. Selective row decoding (filter-before-decode):
    - Add early exit to `rowcodec::decode_columns()` once past the highest
      wanted column ID (storage block CRC32 already checks on-disk

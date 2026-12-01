@@ -600,6 +600,36 @@ impl CanonicalKey {
         matches!(self.0, CanonicalKeyRepr::Null)
     }
 
+    /// Approximate memory footprint in bytes (stack + owned heap buffer).
+    pub fn approx_bytes(&self) -> usize {
+        let heap = match &self.0 {
+            CanonicalKeyRepr::String(b)
+            | CanonicalKeyRepr::Bytes(b)
+            | CanonicalKeyRepr::Geometry(b) => b.capacity(),
+            CanonicalKeyRepr::Json(_) => 64,
+            _ => 0,
+        };
+        std::mem::size_of::<Self>() + heap
+    }
+
+    /// Project a numeric key into the `KeyDomain::Float` domain (matching
+    /// MySQL `DOUBLE` promotion when a `Float` probes an exact numeric set).
+    pub(crate) fn to_float_key(&self) -> Option<Self> {
+        let f = match &self.0 {
+            CanonicalKeyRepr::Number(n) => n.to_f64(),
+            CanonicalKeyRepr::FloatBits(bits) => f64::from_bits(*bits),
+            _ => return None,
+        };
+        let bits = if f.is_nan() {
+            f64::NAN.to_bits()
+        } else if f == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            f.to_bits()
+        };
+        Some(Self(CanonicalKeyRepr::FloatBits(bits)))
+    }
+
     fn rank(&self) -> u8 {
         match self.0 {
             CanonicalKeyRepr::Null => 0,
