@@ -22,12 +22,34 @@ A further Linux job starts the server with a TDS port and connects to it with
 `sqlcmd` over Microsoft ODBC Driver 18, on both TDS transports.
 
 `.github/workflows/windows-installer.yml` builds the Windows MSI from
-`packaging/windows/roodb.wxs` with WiX (pinned version), then on a clean
-Windows runner installs it, initialises a data directory, writes and reads
-rows through the installed server with the runner's `mysql.exe` (over TLS),
-restarts it and reads them again, and uninstalls. Every run uploads the MSI
-(`roodb-msi`) and the msiexec and server logs (`smoke-logs`); read them with
-`gh run download`. Locally, check the `.wxs` is well-formed XML; the MSI is
+`packaging/windows/roodb.wxs` with WiX (pinned version, with its Util
+extension), a second MSI of a lower version from the same binaries, and the
+`suite` test binary. Then, on a fresh runner each, it runs the installer
+scenarios of `tests/roodb_suite/windows_installer.rs` (`cfg(windows)`,
+`#[ignore]`d, run by name; they install and remove the real MSI and drive
+the real service, so never run them on a machine you care about):
+
+| Scenario | Proves |
+|----------|--------|
+| `fresh_install` | installed files, `PATH`, product entry, ACLs and service SID; service registered stopped and on demand; `roodb_init --generate-tls`; start, verified-TLS login, write; loopback-only listeners; stop, start, read; uninstall keeps data, certificates, config and logs; reinstall reads the same rows |
+| `upgrade` | lower version installed, initialised, set to start automatically, running, config edited; newer MSI over it: one product entry, start type and config kept, service running again, same rows |
+| `downgrade_refused` | the lower MSI does not replace the newer one |
+| `failed_starts` | start before initialisation (exit code 3, reason in the log) and with an unknown config key (exit code 2): the service ends Stopped |
+
+Each check prints a `PASS:` line to the job log. Every run uploads
+`roodb-msi` (the MSI and its `.sha256`), `installer-scenarios` (the lower
+MSI and `suite.exe`) and, per scenario, `diagnostics-<scenario>`: msiexec
+verbose logs, `sc` output (`qc`, `queryex`, `qfailure`, `showsid`), System
+and Application events since the start, `icacls`, directory listings, the
+uninstall registry entries, `netstat`, `roodb.toml` and the server's log
+files (never keys or passwords). Read them with `gh run view --log-failed`
+and `gh run download <run-id> -n diagnostics-<scenario>`.
+
+On Linux, before pushing Windows changes, run
+`cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
+(needs the `x86_64-pc-windows-gnu` Rust target and `gcc-mingw-w64-x86-64`):
+it type-checks `src/service.rs`, the scenarios and every `cfg(windows)` path.
+CI builds the MSVC target. Check the `.wxs` is well-formed XML; the MSI is
 only built on the runner.
 
 Every commit also updates the documentation it affects, so that no document

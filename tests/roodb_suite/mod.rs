@@ -29,5 +29,7 @@ pub mod raft_cluster;
 pub mod restart;
 pub mod tds;
 pub mod types;
+#[cfg(windows)]
+pub mod windows_installer;
 
 pub use harness::TestServer;

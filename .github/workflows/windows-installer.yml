@@ -1,9 +1,11 @@
 name: Windows installer
 
-# Build the Windows MSI (packaging/windows/roodb.wxs) and check the installed
-# product on a clean runner: install, initialise, serve an authenticated
-# write and read across a restart, uninstall. Every run uploads the MSI and
-# its logs, pass or fail.
+# Build the Windows MSI (packaging/windows/roodb.wxs) and prove the
+# installed product on clean runners, one per scenario, by running the
+# Rust scenarios in tests/roodb_suite/windows_installer.rs: a fresh install
+# through uninstall and reinstall, an upgrade, a refused downgrade, and
+# failed starts. Every run uploads the MSIs, their checksums, and each
+# scenario's diagnostics, pass or fail.
 
 on:
   push:
@@ -24,26 +26,47 @@ env:
   WIX_VERSION: 7.0.1
 
 jobs:
-  msi:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --bins
 
-      - name: Product version
+      - name: Product version, and a lower one for the upgrade scenarios
         id: version
         run: |
           $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($meta.packages | Where-Object name -eq 'roodb').version
           if (-not $version) { throw 'no version in Cargo.toml' }
+          $v = [version]$version
+          $old = if ($v.Build -gt 0) { "$($v.Major).$($v.Minor).$($v.Build - 1)" }
+                 elseif ($v.Minor -gt 0) { "$($v.Major).$($v.Minor - 1).65534" }
+                 else { "$($v.Major - 1).255.65534" }
           "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "RooDB $version"
+          "old=$old" >> $env:GITHUB_OUTPUT
+          Write-Host "RooDB $version; lower version for upgrade tests: $old"
+
+      - name: Build the programs and the test suite
+        run: |
+          cargo build --release --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The suite binary runs the installer scenarios on runners that
+          # have no Rust toolchain.
+          $messages = cargo test --release --test suite --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $suite = $messages | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'suite' -and $_.executable } |
+            Select-Object -Last 1 -ExpandProperty executable
+          if (-not $suite) { throw 'no suite executable' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $suite dist\suite.exe
 
       - name: Install WiX
         run: |
@@ -54,181 +77,143 @@ jobs:
           wix --version
           wix extension list -g
 
-      - name: Build the MSI
+      - name: Build the MSIs
         run: |
-          $version = '${{ steps.version.outputs.version }}'
-          $msi = "roodb-$version-x64.msi"
+          function Build-Msi([string]$version) {
+            $msi = "dist\roodb-$version-x64.msi"
+            wix build -acceptEula wix7 -arch x64 -ext WixToolset.Util.wixext `
+              -d "Version=$version" `
+              -d "BinDir=$PWD\target\release" `
+              -d "RepoDir=$PWD" `
+              -o $msi packaging\windows\roodb.wxs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+            "$hash  $(Split-Path $msi -Leaf)" | Set-Content -NoNewline -Encoding ascii "$msi.sha256"
+            Get-Item $msi | Format-List Name, Length
+            Get-Content "$msi.sha256"
+          }
+          Build-Msi '${{ steps.version.outputs.version }}'
+          # Same binaries, lower product version: the "older" MSI of the
+          # upgrade and downgrade scenarios.
+          New-Item -ItemType Directory -Force dist\old | Out-Null
+          $old = '${{ steps.version.outputs.old }}'
           wix build -acceptEula wix7 -arch x64 -ext WixToolset.Util.wixext `
-            -d "Version=$version" `
+            -d "Version=$old" `
             -d "BinDir=$PWD\target\release" `
             -d "RepoDir=$PWD" `
-            -o $msi packaging\windows\roodb.wxs
+            -o "dist\old\roodb-$old-x64.msi" packaging\windows\roodb.wxs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item $msi | Format-List Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload the MSI
+        uses: actions/upload-artifact@v4
         with:
           name: roodb-msi
-          path: roodb-*-x64.msi
+          path: |
+            dist/roodb-*-x64.msi
+            dist/roodb-*-x64.msi.sha256
           if-no-files-found: error
 
-  smoke:
-    needs: msi
+      - name: Upload what the scenarios need
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-scenarios
+          path: |
+            dist/suite.exe
+            dist/old/*.msi
+          if-no-files-found: error
+
+  scenario:
+    needs: build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh_install, upgrade, downgrade_refused, failed_starts]
     defaults:
       run:
         shell: pwsh
-    env:
-      ROODB_ROOT_PASSWORD: Ci-win-Passw0rd
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: roodb-msi
           path: msi
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-scenarios
+          path: scenarios
 
-      - name: Set up
+      - name: Run the ${{ matrix.scenario }} scenario
         run: |
-          $work = Join-Path $env:RUNNER_TEMP 'roodb-smoke'
-          New-Item -ItemType Directory -Force $work | Out-Null
-          "WORK=$work" >> $env:GITHUB_ENV
-          "MSI=$((Get-ChildItem msi\*.msi | Select-Object -First 1).FullName)" >> $env:GITHUB_ENV
-          "INSTALL_DIR=$(Join-Path $env:ProgramFiles 'RooDB')" >> $env:GITHUB_ENV
+          $diag = Join-Path $env:RUNNER_TEMP 'diag'
+          New-Item -ItemType Directory -Force $diag | Out-Null
+          "DIAG=$diag" >> $env:GITHUB_ENV
+          (Get-Date).ToUniversalTime().ToString('o') | Set-Content "$diag\started.txt"
+          $env:ROODB_MSI = (Get-ChildItem msi\*.msi | Select-Object -First 1).FullName
+          $env:ROODB_MSI_OLD = (Get-ChildItem scenarios\old\*.msi | Select-Object -First 1).FullName
+          $env:ROODB_DIAG_DIR = $diag
+          Write-Host "MSI: $env:ROODB_MSI"
+          Write-Host "older MSI: $env:ROODB_MSI_OLD"
+          & scenarios\suite.exe --ignored --exact --nocapture --test-threads=1 `
+            "roodb_suite::windows_installer::${{ matrix.scenario }}"
+          exit $LASTEXITCODE
 
-          # The MySQL client that comes with the runner image
-          $mysql = (Get-Command mysql.exe -ErrorAction SilentlyContinue).Source
-          if (-not $mysql) {
-            $mysql = Get-ChildItem 'C:\Program Files\MySQL' -Recurse -Filter mysql.exe -ErrorAction SilentlyContinue |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $mysql) { throw 'mysql.exe not found on the runner' }
-          & $mysql --version
-          "MYSQL=$mysql" >> $env:GITHUB_ENV
-          openssl version
-
-      - name: Install the MSI
-        run: |
-          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
-            '/i', "`"$env:MSI`"", '/qn', '/l*v', "`"$env:WORK\install.log`"")
-          Write-Host "msiexec /i exit code: $($p.ExitCode)"
-          if ($p.ExitCode -ne 0) { exit 1 }
-
-          Get-ChildItem $env:INSTALL_DIR | Format-Table Name, Length
-          foreach ($file in 'roodb.exe', 'roodb_init.exe', 'LICENSE.txt') {
-            if (-not (Test-Path (Join-Path $env:INSTALL_DIR $file))) { throw "not installed: $file" }
-          }
-          $path = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' |
-            ForEach-Object { $_.TrimEnd('\') }
-          if ($path -notcontains $env:INSTALL_DIR) { throw "the system PATH lacks $env:INSTALL_DIR" }
-          Write-Host "PASS: files installed, $env:INSTALL_DIR on the system PATH"
-
-          $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
-            Where-Object DisplayName -eq 'RooDB'
-          if (-not $entry) { throw 'RooDB is not in the installed programs' }
-          $entry | Format-List DisplayName, DisplayVersion, Publisher, InstallLocation
-          Write-Host 'PASS: listed in installed programs'
-
-      - name: Initialise
-        run: |
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 `
-            -keyout "$env:WORK\server.key" -out "$env:WORK\server.crt" `
-            -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:INSTALL_DIR\roodb_init.exe" --data-dir "$env:WORK\data"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host 'PASS: initialised'
-
-      # One step: a process started in a step may not outlive it.
-      - name: Write, restart, read
-        run: |
-          function Start-RooDB([string]$tag) {
-            $env:RUST_LOG = 'roodb=debug,info'
-            $p = Start-Process -FilePath "$env:INSTALL_DIR\roodb.exe" -PassThru -NoNewWindow `
-              -RedirectStandardOutput "$env:WORK\roodb-$tag.out.log" `
-              -RedirectStandardError "$env:WORK\roodb-$tag.err.log" `
-              -ArgumentList @(
-                '--bind', '127.0.0.1',
-                '--data-dir', "`"$env:WORK\data`"",
-                '--cert-path', "`"$env:WORK\server.crt`"",
-                '--key-path', "`"$env:WORK\server.key`"",
-                '--raft-ca-cert-path', "`"$env:WORK\server.crt`"")
-            for ($i = 0; $i -lt 60; $i++) {
-              if ($p.HasExited) {
-                Get-Content "$env:WORK\roodb-$tag.out.log", "$env:WORK\roodb-$tag.err.log" -Tail 100
-                throw "roodb ($tag) exited with code $($p.ExitCode)"
-              }
-              try {
-                [System.Net.Sockets.TcpClient]::new('127.0.0.1', 3307).Close()
-                Write-Host "RooDB ($tag) listening after $($i / 2) s"
-                return $p
-              } catch { Start-Sleep -Milliseconds 500 }
-            }
-            Get-Content "$env:WORK\roodb-$tag.out.log", "$env:WORK\roodb-$tag.err.log" -Tail 100
-            throw "RooDB ($tag) did not open port 3307"
-          }
-          function Stop-RooDB($p) {
-            # A hard stop: a graceful one is not wired up on Windows yet,
-            # and the next start then replays the log.
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            $p.WaitForExit(30000) | Out-Null
-          }
-          function Invoke-Sql([string]$sql) {
-            $out = & $env:MYSQL -h 127.0.0.1 -P 3307 -u root "-p$env:ROODB_ROOT_PASSWORD" `
-              --ssl-mode=REQUIRED --batch --skip-column-names -e $sql 2>&1
-            $code = $LASTEXITCODE
-            $out | ForEach-Object { Write-Host "  | $_" }
-            if ($code -ne 0) { throw "mysql exit code $code for: $sql" }
-            ($out | Where-Object { $_ -is [string] -and $_ -notmatch '^mysql: \[Warning\]' }) -join "`n"
-          }
-
-          $server = Start-RooDB 'first'
-          try {
-            Invoke-Sql 'CREATE DATABASE smoke; CREATE TABLE smoke.t (id INT PRIMARY KEY, name VARCHAR(20)); INSERT INTO smoke.t VALUES (1, ''one''), (2, ''two'')' | Out-Null
-            $rows = Invoke-Sql 'SELECT name FROM smoke.t ORDER BY id'
-            if ($rows -ne "one`ntwo") { throw "read back '$rows'" }
-            Write-Host 'PASS: authenticated write and read over TLS'
-          } finally { Stop-RooDB $server }
-
-          $server = Start-RooDB 'second'
-          try {
-            $rows = Invoke-Sql 'SELECT name FROM smoke.t ORDER BY id'
-            if ($rows -ne "one`ntwo") { throw "after the restart, read back '$rows'" }
-            Write-Host 'PASS: the rows survive a restart'
-          } finally { Stop-RooDB $server }
-
-      - name: Uninstall
-        run: |
-          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
-            '/x', "`"$env:MSI`"", '/qn', '/l*v', "`"$env:WORK\uninstall.log`"")
-          Write-Host "msiexec /x exit code: $($p.ExitCode)"
-          if ($p.ExitCode -ne 0) { exit 1 }
-
-          if (Test-Path $env:INSTALL_DIR) {
-            Get-ChildItem $env:INSTALL_DIR -Recurse
-            throw "left behind: $env:INSTALL_DIR"
-          }
-          $path = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' |
-            ForEach-Object { $_.TrimEnd('\') }
-          if ($path -contains $env:INSTALL_DIR) { throw "the system PATH still has $env:INSTALL_DIR" }
-          $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
-            Where-Object DisplayName -eq 'RooDB'
-          if ($entry) { throw 'RooDB is still in the installed programs' }
-          if (-not (Test-Path "$env:WORK\data")) { throw 'the data directory is gone' }
-          Write-Host 'PASS: program files, PATH entry and product entry removed; data kept'
-
-      - name: Logs
+      # Never key files or passwords: the key and the CA are not copied,
+      # and the password exists only in the test's process.
+      - name: Collect diagnostics
         if: always()
         run: |
-          Get-ChildItem $env:WORK -Recurse -ErrorAction SilentlyContinue |
-            Format-Table FullName, Length -AutoSize | Out-String -Width 300
-          foreach ($log in Get-ChildItem $env:WORK -Filter *.log -ErrorAction SilentlyContinue) {
-            Write-Host "===== $($log.Name) (last 80 lines)"
-            Get-Content $log.FullName -Tail 80
+          $diag = $env:DIAG
+          if (-not $diag) { $diag = Join-Path $env:RUNNER_TEMP 'diag'; New-Item -ItemType Directory -Force $diag | Out-Null }
+          $state = Join-Path $env:ProgramData 'RooDB'
+          $install = Join-Path $env:ProgramFiles 'RooDB'
+          function Save([string]$name, [scriptblock]$what) {
+            try { & $what 2>&1 | Out-String -Width 300 | Set-Content "$diag\$name" }
+            catch { "failed: $_" | Set-Content "$diag\$name" }
           }
+          Save 'sc.txt' {
+            'sc qc'; sc.exe qc RooDB
+            'sc queryex'; sc.exe queryex RooDB
+            'sc qfailure'; sc.exe qfailure RooDB
+            'sc qfailureflag'; sc.exe qfailureflag RooDB
+            'sc showsid'; sc.exe showsid RooDB
+            'sc sdshow'; sc.exe sdshow RooDB
+          }
+          $since = [datetime]::Parse((Get-Content "$diag\started.txt" -ErrorAction SilentlyContinue))
+          Save 'events-system.txt' {
+            Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -in 'Service Control Manager', 'MsiInstaller' -or $_.Message -match 'RooDB' } |
+              Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message
+          }
+          Save 'events-application.txt' {
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -in 'MsiInstaller', 'Application Error', 'Windows Error Reporting' -or $_.Message -match 'roodb' } |
+              Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message
+          }
+          Save 'icacls.txt' {
+            foreach ($p in $state, "$state\data", "$state\certs", "$state\logs", "$state\roodb.toml", "$state\certs\server.key", $install) {
+              if (Test-Path $p) { icacls $p }
+            }
+          }
+          Save 'listing.txt' {
+            foreach ($p in $state, $install) {
+              "== $p"
+              if (Test-Path $p) { Get-ChildItem $p -Recurse -Force | Format-Table FullName, Length, LastWriteTime -AutoSize }
+            }
+          }
+          Save 'uninstall-entries.txt' {
+            Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+              Where-Object DisplayName -eq 'RooDB' |
+              Format-List PSChildName, DisplayName, DisplayVersion, Publisher, InstallLocation
+          }
+          Save 'netstat.txt' { netstat -ano -p TCP; netstat -ano -p TCPv6 }
+          if (Test-Path "$state\roodb.toml") { Copy-Item "$state\roodb.toml" $diag }
+          if (Test-Path "$state\logs") { Copy-Item "$state\logs" "$diag\roodb-logs" -Recurse }
+          Get-ChildItem $diag -Recurse | Format-Table FullName, Length -AutoSize | Out-String -Width 300
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smoke-logs
-          path: ${{ runner.temp }}/roodb-smoke/*.log
+          name: diagnostics-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/diag
           if-no-files-found: ignore

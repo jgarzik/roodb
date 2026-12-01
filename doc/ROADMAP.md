@@ -60,20 +60,10 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-7. Installer scenarios in Rust (`tests/roodb_suite/windows_installer.rs`,
-   `cfg(windows)`, `#[ignore]`, run by name from the workflow), one job
-   each on a fresh runner: fresh install through uninstall and reinstall;
-   upgrade from a lower-versioned MSI of the same revision with the
-   service running; downgrade refused; start before initialization and
-   with a broken config. Every job uploads its diagnostics, never keys or
-   passwords. The PowerShell smoke test goes.
 8. Release: on a `v*` tag, once every scenario passes, a draft release
    with `roodb-<version>-x64.msi` and its `.sha256`, marked unsigned. The
    first tag waits for MIG.
-9. README.md quick start for Windows;
-   CLAUDE.md and CONTRIBUTING.md (the cross-target check
-   `cargo clippy --target x86_64-pc-windows-gnu --all-targets`, the
-   workflow and its artifacts).
+9. README.md quick start for Windows; CLAUDE.md.
 
 **Waiting on something else**
 
