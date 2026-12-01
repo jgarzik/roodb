@@ -18,10 +18,14 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::catalog::DataType;
 use crate::executor::datum::Datum;
+use crate::executor::encoding::{IndexId, ROWS};
+use crate::executor::error::ExecutorResult;
 use crate::executor::eval::eval_unary_op;
+use crate::executor::exec_expr::{evaluate, EvalCtx, ExecExpr};
 use crate::executor::key::{
     encode_part, for_bound, for_lookup, Binary, Bound, Collation, KeyPart, Lookup, Toward,
 };
@@ -39,6 +43,8 @@ pub struct KeyColumnSpec {
     pub col_index: usize,
     /// Declared column data type.
     pub data_type: DataType,
+    /// Whether the column may contain `NULL` values.
+    pub nullable: bool,
     /// True for `DESC` key parts (bytes inverted in storage).
     pub descending: bool,
     /// Optional prefix length in chars (strings) or bytes (`KEY (name(10))`).
@@ -52,6 +58,7 @@ impl std::fmt::Debug for KeyColumnSpec {
         f.debug_struct("KeyColumnSpec")
             .field("col_index", &self.col_index)
             .field("data_type", &self.data_type)
+            .field("nullable", &self.nullable)
             .field("descending", &self.descending)
             .field("prefix", &self.prefix)
             .field("collation", &self.collation.name())
@@ -60,15 +67,34 @@ impl std::fmt::Debug for KeyColumnSpec {
 }
 
 impl KeyColumnSpec {
-    /// Ascending, whole-value, binary-collation key column.
+    /// Ascending, whole-value, non-nullable, binary-collation key column.
     pub fn plain(col_index: usize, data_type: DataType) -> Self {
         Self {
             col_index,
             data_type,
+            nullable: false,
             descending: false,
             prefix: None,
             collation: &Binary,
         }
+    }
+
+    #[must_use]
+    pub fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = nullable;
+        self
+    }
+
+    #[must_use]
+    pub fn with_descending(mut self, descending: bool) -> Self {
+        self.descending = descending;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: Option<usize>) -> Self {
+        self.prefix = prefix;
+        self
     }
 
     pub fn to_key_part(&self) -> KeyPart<'static> {
@@ -90,7 +116,7 @@ impl KeyColumnSpec {
         )
     }
 
-    fn is_prefix_truncated(&self) -> bool {
+    pub fn is_prefix_truncated(&self) -> bool {
         self.prefix.is_some()
     }
 }
@@ -98,21 +124,50 @@ impl KeyColumnSpec {
 /// Ordered schema of a single-column or composite key.
 #[derive(Debug, Clone)]
 pub struct KeySchema {
+    /// Storage index ID (`ROWS` = 0 for primary key, `>= 1` for secondary indexes).
+    pub index_id: IndexId,
+    /// SQL index name (`"PRIMARY"` or secondary index name).
+    pub index_name: String,
     pub parts: Vec<KeyColumnSpec>,
-    /// Whether a full key (all parts fixed) uniquely identifies at most one row.
+    /// Whether a full key (all parts fixed, non-NULL) uniquely identifies at most one row.
     pub unique: bool,
 }
 
 impl KeySchema {
     pub fn new(parts: Vec<KeyColumnSpec>, unique: bool) -> Self {
-        Self { parts, unique }
+        Self {
+            index_id: ROWS,
+            index_name: "PRIMARY".to_string(),
+            parts,
+            unique,
+        }
+    }
+
+    pub fn for_index(
+        index_id: IndexId,
+        index_name: String,
+        parts: Vec<KeyColumnSpec>,
+        unique: bool,
+    ) -> Self {
+        Self {
+            index_id,
+            index_name,
+            parts,
+            unique,
+        }
     }
 
     pub fn single(col_index: usize, data_type: DataType, unique: bool) -> Self {
         Self {
+            index_id: ROWS,
+            index_name: "PRIMARY".to_string(),
             parts: vec![KeyColumnSpec::plain(col_index, data_type)],
             unique,
         }
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.index_id == ROWS
     }
 
     pub fn len(&self) -> usize {
@@ -174,12 +229,14 @@ impl BoundVal {
 
     /// Canonicalize an exclusive bound on a discrete integer column to an
     /// inclusive bound (`> n` -> `>= n + 1`, `< n` -> `<= n - 1`).
+    /// `Excluded(Datum::Null)` is preserved verbatim as the non-NULL lower sentinel.
     /// Returns `None` if the resulting bound is impossible (empty set).
     fn canonicalize(self, spec: &KeyColumnSpec, lower: bool) -> Option<Self> {
         if !spec.is_integer_type() {
             return Some(self);
         }
         match self {
+            BoundVal::Excluded(Datum::Null) => Some(BoundVal::Excluded(Datum::Null)),
             BoundVal::Excluded(d) => {
                 let stepped = Self::step_integer(&d, &spec.data_type, lower)?;
                 Some(BoundVal::Included(stepped))
@@ -200,6 +257,14 @@ impl PartInterval {
     pub fn full() -> Self {
         Self {
             low: BoundVal::Unbounded,
+            high: BoundVal::Unbounded,
+        }
+    }
+
+    /// All non-NULL values: `(NULL, +inf)`.
+    pub fn not_null() -> Self {
+        Self {
+            low: BoundVal::Excluded(Datum::Null),
             high: BoundVal::Unbounded,
         }
     }
@@ -227,6 +292,10 @@ impl PartInterval {
     /// Returns `(Option<PartInterval>, exact)`:
     /// - `None` means the bound is impossible (empty set).
     /// - `exact` is `false` when prefix truncation requires a residual check.
+    ///
+    /// For nullable columns, upper-only bounds (`< v`, `<= v`) and `Bound::Open`
+    /// exclude `NULL` via `BoundVal::Excluded(Datum::Null)` because SQL
+    /// comparisons never match `NULL`.
     pub fn from_comparison(
         datum: Datum,
         lower: bool,
@@ -242,7 +311,14 @@ impl PartInterval {
         let bound = for_bound(datum, inclusive, Some(&spec.data_type), lower);
         match bound {
             Bound::Nothing => (None, true),
-            Bound::Open => (Some(Self::full()), exact),
+            Bound::Open => {
+                let iv = if spec.nullable {
+                    Self::not_null()
+                } else {
+                    Self::full()
+                };
+                (Some(iv), exact)
+            }
             Bound::At { value, inclusive } => {
                 let bv = if inclusive {
                     BoundVal::Included(value)
@@ -252,7 +328,12 @@ impl PartInterval {
                 let iv = if lower {
                     Self::new(bv, BoundVal::Unbounded, spec)
                 } else {
-                    Self::new(BoundVal::Unbounded, bv, spec)
+                    let low = if spec.nullable {
+                        BoundVal::Excluded(Datum::Null)
+                    } else {
+                        BoundVal::Unbounded
+                    };
+                    Self::new(low, bv, spec)
                 };
                 (iv, exact)
             }
@@ -272,8 +353,84 @@ impl PartInterval {
         }
     }
 
+    /// Build an interval for `col <=> datum` (NULL-safe equality).
+    pub fn from_null_safe_eq(datum: Datum, spec: &KeyColumnSpec) -> (Option<Self>, bool) {
+        if datum.is_null() {
+            Self::from_is_null(spec)
+        } else {
+            Self::from_point(datum, spec)
+        }
+    }
+
+    /// Build an exact interval for `col IS NULL`.
+    pub fn from_is_null(spec: &KeyColumnSpec) -> (Option<Self>, bool) {
+        if spec.nullable {
+            (Some(Self::point(Datum::Null)), true)
+        } else {
+            (None, true)
+        }
+    }
+
+    /// Build an exact interval for `col IS NOT NULL`.
+    pub fn from_is_not_null(spec: &KeyColumnSpec) -> (Option<Self>, bool) {
+        if spec.nullable {
+            (Some(Self::not_null()), true)
+        } else {
+            (Some(Self::full()), true)
+        }
+    }
+
+    /// Build a range interval from `col LIKE pattern` on a string column when
+    /// `pattern` begins with a non-empty literal prefix before the first
+    /// unescaped `%` or `_`.
+    ///
+    /// Returns `None` if `pattern` is not sargable (e.g. non-string column or
+    /// leading wildcard `%abc` / `_abc`).
+    pub fn from_like_prefix(pattern: &str, spec: &KeyColumnSpec) -> Option<(Option<Self>, bool)> {
+        if !matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+            return None;
+        }
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut prefix = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' if i + 1 < chars.len() => {
+                    prefix.push(chars[i + 1]);
+                    i += 2;
+                }
+                '%' | '_' => break,
+                c => {
+                    prefix.push(c);
+                    i += 1;
+                }
+            }
+        }
+        if prefix.is_empty() {
+            return None;
+        }
+        let rest = &chars[i..];
+        if rest.is_empty() {
+            // No wildcards at all: exact equality on literal string.
+            return Some((
+                Some(Self::point(Datum::String(prefix))),
+                !spec.is_prefix_truncated(),
+            ));
+        }
+        let only_pct = rest.iter().all(|&c| c == '%');
+        let exact = only_pct && !spec.is_prefix_truncated();
+        let high = match next_utf8_prefix(&prefix) {
+            Some(upper) => BoundVal::Excluded(Datum::String(upper)),
+            None => BoundVal::Unbounded,
+        };
+        let iv = Self::new(BoundVal::Included(Datum::String(prefix)), high, spec);
+        Some((iv, exact))
+    }
+
     pub fn is_full(&self) -> bool {
-        matches!(self.low, BoundVal::Unbounded) && matches!(self.high, BoundVal::Unbounded)
+        (matches!(self.low, BoundVal::Unbounded)
+            || matches!(self.low, BoundVal::Included(Datum::Null)))
+            && matches!(self.high, BoundVal::Unbounded)
     }
 
     pub fn as_point(&self) -> Option<&Datum> {
@@ -510,7 +667,7 @@ impl KeySpan {
             BoundVal::Excluded(v) => {
                 let mut k = base.clone();
                 encode_part(&mut k, v, &kp);
-                if is_prefix_trunc {
+                if is_prefix_trunc && !v.is_null() {
                     // Truncated prefix cannot safely exclude matching prefixes.
                     k
                 } else {
@@ -529,7 +686,7 @@ impl KeySpan {
             BoundVal::Excluded(v) => {
                 let mut k = base.clone();
                 encode_part(&mut k, v, &kp);
-                if is_prefix_trunc {
+                if is_prefix_trunc && !v.is_null() {
                     next_prefix_bytes(&k, table_end)
                 } else {
                     k
@@ -777,14 +934,749 @@ impl RangeSet {
     }
 }
 
+/// Compute the smallest valid UTF-8 string strictly greater than every UTF-8
+/// string starting with `prefix`. Because UTF-8 byte order equals Unicode scalar
+/// (`char`) order, incrementing the last scalar value `< char::MAX` produces an
+/// exact exclusive upper bound. Returns `None` if every char is `char::MAX`.
+fn next_utf8_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let code = c as u32;
+        if code < char::MAX as u32 {
+            let next_code = if code == 0xD7FF { 0xE000 } else { code + 1 };
+            let next_char = char::from_u32(next_code)?;
+            chars.push(next_char);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// Convert a static [`Datum`] back into a literal [`ResolvedExpr`] when
+/// representable (for lowering single-point / multi-point / range spans to
+/// `PointGet`, `MultiGet`, and `RangeScan`).
+pub fn datum_to_key_expr(d: &Datum) -> Option<ResolvedExpr> {
+    let lit = match d {
+        Datum::Null => Literal::Null,
+        Datum::Bool(b) => Literal::Boolean(*b),
+        Datum::Int(i) => Literal::Integer(*i),
+        Datum::UnsignedInt(u) => Literal::UnsignedInteger(*u),
+        Datum::Float(f) => Literal::Float(*f),
+        Datum::String(s) => Literal::String(s.clone()),
+        Datum::Bytes(b) => Literal::Blob(b.clone()),
+        Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
+        _ => return None,
+    };
+    Some(ResolvedExpr::Literal(lit))
+}
+
+/// Returns `true` if `expr` can safely be evaluated once in `Executor::open()`
+/// against `Row::empty()` (no column references, user variables, assignments,
+/// subqueries, window functions, or volatile/nondeterministic functions).
+/// `Literal::Placeholder` is allowed so prepared statements use index paths.
+pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            ResolvedExpr::Literal(_) => {}
+            ResolvedExpr::Column(_)
+            | ResolvedExpr::UserVariable { .. }
+            | ResolvedExpr::ScalarSubquery { .. }
+            | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::ExistsSubquery { .. }
+            | ResolvedExpr::WindowFunction { .. } => return false,
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
+            ResolvedExpr::BinaryOp {
+                left, op, right, ..
+            } => {
+                if matches!(op, BinaryOp::Assign) {
+                    return false;
+                }
+                stack.push(left);
+                stack.push(right);
+            }
+            ResolvedExpr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            ResolvedExpr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for item in list {
+                    stack.push(item);
+                }
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for c in conditions {
+                    stack.push(c);
+                }
+                for r in results {
+                    stack.push(r);
+                }
+                if let Some(e) = else_result {
+                    stack.push(e);
+                }
+            }
+            ResolvedExpr::Function { name, args, .. } => {
+                if is_volatile_function(name) {
+                    return false;
+                }
+                for arg in args {
+                    stack.push(arg);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_volatile_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "RAND"
+            | "UUID"
+            | "UUID_SHORT"
+            | "RANDOM_BYTES"
+            | "NOW"
+            | "CURRENT_TIMESTAMP"
+            | "SYSDATE"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "CURDATE"
+            | "CURRENT_DATE"
+            | "CURTIME"
+            | "CURRENT_TIME"
+            | "UTC_DATE"
+            | "UTC_TIME"
+            | "UTC_TIMESTAMP"
+            | "UNIX_TIMESTAMP"
+            | "CONNECTION_ID"
+            | "LAST_INSERT_ID"
+            | "FOUND_ROWS"
+            | "ROW_COUNT"
+            | "GET_LOCK"
+            | "RELEASE_LOCK"
+            | "IS_FREE_LOCK"
+            | "IS_USED_LOCK"
+            | "SLEEP"
+            | "BENCHMARK"
+    )
+}
+
+/// One key-part predicate evaluated at runtime in `Executor::open()` (for
+/// prepared `?` parameters and constant non-literal expressions).
+#[derive(Debug, Clone)]
+pub enum DynamicPartPred {
+    Static(Vec<PartInterval>),
+    Eq(ResolvedExpr),
+    NullSafeEq(ResolvedExpr),
+    Gt(ResolvedExpr),
+    GtEq(ResolvedExpr),
+    Lt(ResolvedExpr),
+    LtEq(ResolvedExpr),
+    Between {
+        low: ResolvedExpr,
+        high: ResolvedExpr,
+    },
+    InList(Vec<ResolvedExpr>),
+}
+
+impl DynamicPartPred {
+    fn guarantees_point(&self) -> bool {
+        match self {
+            DynamicPartPred::Static(ivs) => ivs.iter().all(|iv| iv.as_point().is_some()),
+            DynamicPartPred::Eq(_)
+            | DynamicPartPred::NullSafeEq(_)
+            | DynamicPartPred::InList(_) => true,
+            DynamicPartPred::Gt(_)
+            | DynamicPartPred::GtEq(_)
+            | DynamicPartPred::Lt(_)
+            | DynamicPartPred::LtEq(_)
+            | DynamicPartPred::Between { .. } => false,
+        }
+    }
+
+    pub fn push_exprs<F: FnMut(&ResolvedExpr)>(&self, push: &mut F) {
+        match self {
+            DynamicPartPred::Static(_) => {}
+            DynamicPartPred::Eq(e)
+            | DynamicPartPred::NullSafeEq(e)
+            | DynamicPartPred::Gt(e)
+            | DynamicPartPred::GtEq(e)
+            | DynamicPartPred::Lt(e)
+            | DynamicPartPred::LtEq(e) => push(e),
+            DynamicPartPred::Between { low, high } => {
+                push(low);
+                push(high);
+            }
+            DynamicPartPred::InList(list) => {
+                for item in list {
+                    push(item);
+                }
+            }
+        }
+    }
+
+    pub fn take_compiled<F: FnMut() -> Arc<ExecExpr>>(
+        &self,
+        take: &mut F,
+    ) -> CompiledDynamicPartPred {
+        match self {
+            DynamicPartPred::Static(ivs) => CompiledDynamicPartPred::Static(ivs.clone()),
+            DynamicPartPred::Eq(_) => CompiledDynamicPartPred::Eq(take()),
+            DynamicPartPred::NullSafeEq(_) => CompiledDynamicPartPred::NullSafeEq(take()),
+            DynamicPartPred::Gt(_) => CompiledDynamicPartPred::Gt(take()),
+            DynamicPartPred::GtEq(_) => CompiledDynamicPartPred::GtEq(take()),
+            DynamicPartPred::Lt(_) => CompiledDynamicPartPred::Lt(take()),
+            DynamicPartPred::LtEq(_) => CompiledDynamicPartPred::LtEq(take()),
+            DynamicPartPred::Between { .. } => CompiledDynamicPartPred::Between {
+                low: take(),
+                high: take(),
+            },
+            DynamicPartPred::InList(list) => {
+                CompiledDynamicPartPred::InList((0..list.len()).map(|_| take()).collect())
+            }
+        }
+    }
+}
+
+/// Compiled form of [`DynamicPartPred`], holding pre-compiled [`ExecExpr`]s.
+#[derive(Debug, Clone)]
+pub enum CompiledDynamicPartPred {
+    Static(Vec<PartInterval>),
+    Eq(Arc<ExecExpr>),
+    NullSafeEq(Arc<ExecExpr>),
+    Gt(Arc<ExecExpr>),
+    GtEq(Arc<ExecExpr>),
+    Lt(Arc<ExecExpr>),
+    LtEq(Arc<ExecExpr>),
+    Between {
+        low: Arc<ExecExpr>,
+        high: Arc<ExecExpr>,
+    },
+    InList(Vec<Arc<ExecExpr>>),
+}
+
+impl CompiledDynamicPartPred {
+    fn eval_intervals(
+        &self,
+        spec: &KeyColumnSpec,
+        eval_ctx: &EvalCtx<'_>,
+    ) -> ExecutorResult<Vec<PartInterval>> {
+        match self {
+            CompiledDynamicPartPred::Static(ivs) => Ok(ivs.clone()),
+            CompiledDynamicPartPred::Eq(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_point(d, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::NullSafeEq(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_null_safe_eq(d, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::Gt(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_comparison(d, true, false, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::GtEq(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_comparison(d, true, true, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::Lt(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_comparison(d, false, false, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::LtEq(e) => {
+                let d = evaluate(e, eval_ctx)?;
+                let (iv, _) = PartInterval::from_comparison(d, false, true, spec);
+                Ok(iv.into_iter().collect())
+            }
+            CompiledDynamicPartPred::Between { low, high } => {
+                let ld = evaluate(low, eval_ctx)?;
+                let hd = evaluate(high, eval_ctx)?;
+                let (low_iv, _) = PartInterval::from_comparison(ld, true, true, spec);
+                let (high_iv, _) = PartInterval::from_comparison(hd, false, true, spec);
+                let combined = match (low_iv, high_iv) {
+                    (Some(a), Some(b)) => a.intersect(&b, spec),
+                    _ => None,
+                };
+                Ok(combined.into_iter().collect())
+            }
+            CompiledDynamicPartPred::InList(list) => {
+                let mut out = Vec::with_capacity(list.len());
+                for item in list {
+                    let d = evaluate(item, eval_ctx)?;
+                    let (iv, _) = PartInterval::from_point(d, spec);
+                    if let Some(iv) = iv {
+                        out.push(iv);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Runtime-evaluated range tree over a [`KeySchema`] (supports prepared `?`
+/// parameters across single-column, composite, `IN`, `BETWEEN`, `AND`, and `OR`).
+#[derive(Debug, Clone)]
+pub enum DynamicRangeExpr {
+    Static(RangeSet),
+    And {
+        /// Key-part predicates in ascending part order `0..k`.
+        per_part: Vec<(usize, Vec<DynamicPartPred>)>,
+        /// Optional nested `OR` branches to intersect.
+        ors: Vec<DynamicRangeExpr>,
+    },
+    Or(Vec<DynamicRangeExpr>),
+}
+
+impl DynamicRangeExpr {
+    pub fn push_exprs<F: FnMut(&ResolvedExpr)>(&self, push: &mut F) {
+        match self {
+            DynamicRangeExpr::Static(_) => {}
+            DynamicRangeExpr::And { per_part, ors } => {
+                for (_, preds) in per_part {
+                    for p in preds {
+                        p.push_exprs(push);
+                    }
+                }
+                for sub in ors {
+                    sub.push_exprs(push);
+                }
+            }
+            DynamicRangeExpr::Or(branches) => {
+                for b in branches {
+                    b.push_exprs(push);
+                }
+            }
+        }
+    }
+
+    pub fn take_compiled<F: FnMut() -> Arc<ExecExpr>>(
+        &self,
+        take: &mut F,
+    ) -> CompiledDynamicRangeExpr {
+        match self {
+            DynamicRangeExpr::Static(rs) => CompiledDynamicRangeExpr::Static(rs.clone()),
+            DynamicRangeExpr::And { per_part, ors } => CompiledDynamicRangeExpr::And {
+                per_part: per_part
+                    .iter()
+                    .map(|(idx, preds)| {
+                        (*idx, preds.iter().map(|p| p.take_compiled(take)).collect())
+                    })
+                    .collect(),
+                ors: ors.iter().map(|sub| sub.take_compiled(take)).collect(),
+            },
+            DynamicRangeExpr::Or(branches) => CompiledDynamicRangeExpr::Or(
+                branches.iter().map(|b| b.take_compiled(take)).collect(),
+            ),
+        }
+    }
+
+    /// If this dynamic expression is a single equality `col = expr` on a
+    /// single-column unique key (and not `<=>`), return `Some(expr)` for `PointGet`.
+    pub fn as_single_point(&self, schema: &KeySchema) -> Option<ResolvedExpr> {
+        if schema.len() != 1 || !schema.unique {
+            return None;
+        }
+        let DynamicRangeExpr::And { per_part, ors } = self else {
+            return None;
+        };
+        if !ors.is_empty() || per_part.len() != 1 {
+            return None;
+        }
+        let (part_idx, preds) = &per_part[0];
+        if *part_idx != 0 || preds.len() != 1 {
+            return None;
+        }
+        match &preds[0] {
+            DynamicPartPred::Eq(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// If every branch resolves to full key-point tuples on `schema` (e.g.
+    /// `id IN (?, ?)`, `a = ? AND b = ?`, `(a = ? AND b = ?) OR (a = ? AND b = ?)`),
+    /// return the tuple expressions for `MultiGet`.
+    /// Never lowers `NullSafeEq` (`<=>`) because `MultiGet` uses `key::for_point`
+    /// which treats `NULL` as no-match.
+    pub fn as_multi_points(&self, schema: &KeySchema) -> Option<Vec<Vec<ResolvedExpr>>> {
+        match self {
+            DynamicRangeExpr::Static(rs) => {
+                let pts = rs.all_full_points(schema)?;
+                pts.iter()
+                    .map(|tuple| {
+                        if tuple.iter().any(Datum::is_null) {
+                            return None;
+                        }
+                        tuple.iter().map(datum_to_key_expr).collect()
+                    })
+                    .collect()
+            }
+            DynamicRangeExpr::And { per_part, ors } => {
+                if !ors.is_empty() || per_part.len() != schema.len() {
+                    return None;
+                }
+                let mut per_part_exprs: Vec<Vec<ResolvedExpr>> = Vec::with_capacity(schema.len());
+                let mut total: usize = 1;
+                for (expected_idx, (part_idx, preds)) in per_part.iter().enumerate() {
+                    if *part_idx != expected_idx || preds.len() != 1 {
+                        return None;
+                    }
+                    let exprs: Vec<ResolvedExpr> = match &preds[0] {
+                        DynamicPartPred::Eq(e) => vec![e.clone()],
+                        DynamicPartPred::InList(list) => list.clone(),
+                        DynamicPartPred::Static(ivs) => {
+                            let mut pts = Vec::with_capacity(ivs.len());
+                            for iv in ivs {
+                                let d = iv.as_point()?;
+                                if d.is_null() {
+                                    return None;
+                                }
+                                pts.push(datum_to_key_expr(d)?);
+                            }
+                            pts
+                        }
+                        _ => return None,
+                    };
+                    if exprs.is_empty() {
+                        return None;
+                    }
+                    total = total.checked_mul(exprs.len())?;
+                    if total > MAX_COMPOSITE_SPANS {
+                        return None;
+                    }
+                    per_part_exprs.push(exprs);
+                }
+                let mut tuples: Vec<Vec<ResolvedExpr>> = vec![Vec::with_capacity(schema.len())];
+                for part_vals in per_part_exprs {
+                    let mut next = Vec::with_capacity(tuples.len() * part_vals.len());
+                    for prefix in &tuples {
+                        for val in &part_vals {
+                            let mut t = prefix.clone();
+                            t.push(val.clone());
+                            next.push(t);
+                        }
+                    }
+                    tuples = next;
+                }
+                Some(tuples)
+            }
+            DynamicRangeExpr::Or(branches) => {
+                let mut out = Vec::new();
+                for br in branches {
+                    let pts = br.as_multi_points(schema)?;
+                    if out.len().saturating_add(pts.len()) > MAX_COMPOSITE_SPANS {
+                        return None;
+                    }
+                    out.extend(pts);
+                }
+                (!out.is_empty()).then_some(out)
+            }
+        }
+    }
+
+    /// If this dynamic expression is a single contiguous range on a 1-column,
+    /// ascending, non-nullable, non-prefixed key with at most one lower bound
+    /// and at most one upper bound, return `(start, inc_start, end, inc_end)`
+    /// for `RangeScan`.
+    pub fn as_single_range(
+        &self,
+        schema: &KeySchema,
+    ) -> Option<(Option<ResolvedExpr>, bool, Option<ResolvedExpr>, bool)> {
+        if schema.len() != 1
+            || schema.parts[0].descending
+            || schema.parts[0].is_prefix_truncated()
+            || schema.parts[0].nullable
+        {
+            return None;
+        }
+        let DynamicRangeExpr::And { per_part, ors } = self else {
+            return None;
+        };
+        if !ors.is_empty() || per_part.len() != 1 || per_part[0].0 != 0 {
+            return None;
+        }
+        let mut start: Option<(ResolvedExpr, bool)> = None;
+        let mut end: Option<(ResolvedExpr, bool)> = None;
+        for pred in &per_part[0].1 {
+            match pred {
+                DynamicPartPred::Gt(e) => {
+                    if start.is_some() {
+                        return None;
+                    }
+                    start = Some((e.clone(), false));
+                }
+                DynamicPartPred::GtEq(e) => {
+                    if start.is_some() {
+                        return None;
+                    }
+                    start = Some((e.clone(), true));
+                }
+                DynamicPartPred::Lt(e) => {
+                    if end.is_some() {
+                        return None;
+                    }
+                    end = Some((e.clone(), false));
+                }
+                DynamicPartPred::LtEq(e) => {
+                    if end.is_some() {
+                        return None;
+                    }
+                    end = Some((e.clone(), true));
+                }
+                DynamicPartPred::Between { low, high } => {
+                    if start.is_some() || end.is_some() {
+                        return None;
+                    }
+                    start = Some((low.clone(), true));
+                    end = Some((high.clone(), true));
+                }
+                DynamicPartPred::Static(ivs) if ivs.len() == 1 => {
+                    let iv = &ivs[0];
+                    match &iv.low {
+                        BoundVal::Unbounded => {}
+                        BoundVal::Included(d) => {
+                            if start.is_some() || d.is_null() {
+                                return None;
+                            }
+                            start = Some((datum_to_key_expr(d)?, true));
+                        }
+                        BoundVal::Excluded(d) => {
+                            if start.is_some() || d.is_null() {
+                                return None;
+                            }
+                            start = Some((datum_to_key_expr(d)?, false));
+                        }
+                    }
+                    match &iv.high {
+                        BoundVal::Unbounded => {}
+                        BoundVal::Included(d) => {
+                            if end.is_some() || d.is_null() {
+                                return None;
+                            }
+                            end = Some((datum_to_key_expr(d)?, true));
+                        }
+                        BoundVal::Excluded(d) => {
+                            if end.is_some() || d.is_null() {
+                                return None;
+                            }
+                            end = Some((datum_to_key_expr(d)?, false));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if start.is_none() && end.is_none() {
+            return None;
+        }
+        let (sk, is) = match start {
+            Some((e, inc)) => (Some(e), inc),
+            None => (None, false),
+        };
+        let (ek, ie) = match end {
+            Some((e, inc)) => (Some(e), inc),
+            None => (None, false),
+        };
+        Some((sk, is, ek, ie))
+    }
+
+    pub fn span_count_hint(&self) -> usize {
+        match self {
+            DynamicRangeExpr::Static(rs) => rs.spans.len(),
+            DynamicRangeExpr::And { .. } => 1,
+            DynamicRangeExpr::Or(branches) => branches.iter().map(Self::span_count_hint).sum(),
+        }
+    }
+}
+
+/// Compiled form of [`DynamicRangeExpr`], evaluated once in `MultiRange::open()`.
+#[derive(Debug, Clone)]
+pub enum CompiledDynamicRangeExpr {
+    Static(RangeSet),
+    And {
+        per_part: Vec<(usize, Vec<CompiledDynamicPartPred>)>,
+        ors: Vec<CompiledDynamicRangeExpr>,
+    },
+    Or(Vec<CompiledDynamicRangeExpr>),
+}
+
+impl CompiledDynamicRangeExpr {
+    pub fn evaluate(&self, schema: &KeySchema, eval_ctx: &EvalCtx<'_>) -> ExecutorResult<RangeSet> {
+        match self {
+            CompiledDynamicRangeExpr::Static(rs) => Ok(rs.clone()),
+            CompiledDynamicRangeExpr::Or(branches) => {
+                let mut combined = RangeSet::empty();
+                for br in branches {
+                    let sub = br.evaluate(schema, eval_ctx)?;
+                    combined = combined.union(&sub, schema);
+                }
+                Ok(combined)
+            }
+            CompiledDynamicRangeExpr::And { per_part, ors } => {
+                let mut current = RangeSet::full();
+                for (part_idx, preds) in per_part {
+                    let spec = &schema.parts[*part_idx];
+                    let mut part_intervals: Option<Vec<PartInterval>> = None;
+                    for pred in preds {
+                        let ivs = pred.eval_intervals(spec, eval_ctx)?;
+                        if ivs.is_empty() {
+                            return Ok(RangeSet::empty());
+                        }
+                        part_intervals = match part_intervals {
+                            None => Some(coalesce_intervals(ivs, spec)),
+                            Some(existing) => {
+                                let mut inter = Vec::new();
+                                for a in &existing {
+                                    for b in &ivs {
+                                        if let Some(m) = a.intersect(b, spec) {
+                                            inter.push(m);
+                                        }
+                                    }
+                                }
+                                if inter.is_empty() {
+                                    return Ok(RangeSet::empty());
+                                }
+                                Some(coalesce_intervals(inter, spec))
+                            }
+                        };
+                    }
+                    let Some(ivs) = part_intervals else {
+                        break;
+                    };
+                    if !current
+                        .spans
+                        .iter()
+                        .all(|s| s.prefix_eq.len() == *part_idx && s.tail.is_none())
+                    {
+                        break;
+                    }
+                    if current.spans.len().saturating_mul(ivs.len()) > MAX_COMPOSITE_SPANS {
+                        break;
+                    }
+                    let mut next_spans = Vec::with_capacity(current.spans.len() * ivs.len());
+                    for span in &current.spans {
+                        for iv in &ivs {
+                            next_spans.push(KeySpan::from_prefix_and_tail(
+                                span.prefix_eq.clone(),
+                                Some(iv.clone()),
+                            ));
+                        }
+                    }
+                    current = RangeSet::from_spans(next_spans, schema);
+                    if !current
+                        .spans
+                        .iter()
+                        .all(|s| s.prefix_eq.len() == part_idx + 1 && s.tail.is_none())
+                    {
+                        break;
+                    }
+                }
+                for sub in ors {
+                    let sub_rs = sub.evaluate(schema, eval_ctx)?;
+                    current = current.intersect(&sub_rs, schema);
+                    if current.is_empty() {
+                        return Ok(RangeSet::empty());
+                    }
+                }
+                Ok(current)
+            }
+        }
+    }
+}
+
+/// Source of key spans carried by `PhysicalPlan::MultiRange`.
+#[derive(Debug, Clone)]
+pub enum RangeSource {
+    /// Static constants resolved at plan time.
+    Static(RangeSet),
+    /// Runtime-constant expressions (e.g. `?` parameters) resolved at `open()`.
+    Dynamic(DynamicRangeExpr),
+}
+
+impl RangeSource {
+    pub fn as_static(&self) -> Option<&RangeSet> {
+        match self {
+            RangeSource::Static(rs) => Some(rs),
+            RangeSource::Dynamic(_) => None,
+        }
+    }
+
+    pub fn span_count_hint(&self) -> usize {
+        match self {
+            RangeSource::Static(rs) => rs.spans.len(),
+            RangeSource::Dynamic(dyn_expr) => dyn_expr.span_count_hint(),
+        }
+    }
+
+    pub fn push_exprs<F: FnMut(&ResolvedExpr)>(&self, push: &mut F) {
+        if let RangeSource::Dynamic(dyn_expr) = self {
+            dyn_expr.push_exprs(push);
+        }
+    }
+
+    pub fn take_compiled<F: FnMut() -> Arc<ExecExpr>>(&self, take: &mut F) -> CompiledRangeSource {
+        match self {
+            RangeSource::Static(rs) => CompiledRangeSource::Static(rs.clone()),
+            RangeSource::Dynamic(dyn_expr) => {
+                CompiledRangeSource::Dynamic(dyn_expr.take_compiled(take))
+            }
+        }
+    }
+}
+
+/// Compiled form of [`RangeSource`] held by the `MultiRange` executor.
+#[derive(Debug, Clone)]
+pub enum CompiledRangeSource {
+    Static(RangeSet),
+    Dynamic(CompiledDynamicRangeExpr),
+}
+
+impl CompiledRangeSource {
+    pub fn resolve(&self, schema: &KeySchema, eval_ctx: &EvalCtx<'_>) -> ExecutorResult<RangeSet> {
+        match self {
+            CompiledRangeSource::Static(rs) => Ok(rs.clone()),
+            CompiledRangeSource::Dynamic(dyn_expr) => dyn_expr.evaluate(schema, eval_ctx),
+        }
+    }
+}
+
 /// Result of extracting an access path from a filter predicate against a [`KeySchema`].
 #[derive(Debug, Clone)]
 pub struct AccessExtraction {
-    pub range_set: RangeSet,
-    /// Conjuncts NOT completely proven by `range_set` (must remain as residual filter).
+    pub source: RangeSource,
+    /// Conjuncts NOT completely proven by `source` (must remain as residual filter).
     pub residual: Vec<ResolvedExpr>,
-    /// True iff `range_set` is non-full (either empty or narrower than a full scan).
+    /// True iff `source` is non-full (either empty or narrower than a full scan).
     pub narrowed: bool,
+}
+
+impl AccessExtraction {
+    /// Return the static [`RangeSet`] if all extracted bounds were compile-time
+    /// constants.
+    pub fn as_static(&self) -> Option<&RangeSet> {
+        self.source.as_static()
+    }
 }
 
 fn try_const_datum(expr: &ResolvedExpr) -> Option<Datum> {
@@ -857,66 +1749,186 @@ fn flatten_or_refs<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) 
     }
 }
 
+enum AtomicConstraint {
+    Static {
+        part_idx: usize,
+        intervals: Vec<PartInterval>,
+        exact: bool,
+    },
+    Dynamic {
+        part_idx: usize,
+        pred: DynamicPartPred,
+        exact: bool,
+    },
+}
+
+impl AtomicConstraint {
+    fn part_idx(&self) -> usize {
+        match self {
+            AtomicConstraint::Static { part_idx, .. }
+            | AtomicConstraint::Dynamic { part_idx, .. } => *part_idx,
+        }
+    }
+}
+
 /// Extract a single-part constraint from an atomic predicate on key part `p`.
-/// Returns `Some((part_idx, intervals, exact))` if the predicate constrains a
-/// key column with constant values.
+/// Handles static constants, placeholders / safe constant expressions,
+/// `LIKE 'prefix%'`, `IS [NOT] NULL`, and `<=>`.
 fn extract_atomic_part_constraint(
     expr: &ResolvedExpr,
     schema: &KeySchema,
-) -> Option<(usize, Vec<PartInterval>, bool)> {
+) -> Option<AtomicConstraint> {
     match expr {
+        ResolvedExpr::IsNull { expr: lhs, negated } => {
+            let ResolvedExpr::Column(c) = lhs.as_ref() else {
+                return None;
+            };
+            if c.is_outer_ref {
+                return None;
+            }
+            let part_idx = schema.part_position(c.index)?;
+            let spec = &schema.parts[part_idx];
+            let (iv, exact) = if *negated {
+                PartInterval::from_is_not_null(spec)
+            } else {
+                PartInterval::from_is_null(spec)
+            };
+            // On a non-nullable column, `IS NOT NULL` is always full (doesn't narrow).
+            if iv.as_ref().is_some_and(PartInterval::is_full) {
+                return None;
+            }
+            Some(AtomicConstraint::Static {
+                part_idx,
+                intervals: iv.into_iter().collect(),
+                exact,
+            })
+        }
+        ResolvedExpr::BinaryOp {
+            left,
+            op: BinaryOp::Like,
+            right,
+            ..
+        } => {
+            let ResolvedExpr::Column(c) = left.as_ref() else {
+                return None;
+            };
+            if c.is_outer_ref {
+                return None;
+            }
+            let part_idx = schema.part_position(c.index)?;
+            let spec = &schema.parts[part_idx];
+            let Datum::String(pattern) = try_const_datum(right)? else {
+                return None;
+            };
+            let (iv, exact) = PartInterval::from_like_prefix(&pattern, spec)?;
+            Some(AtomicConstraint::Static {
+                part_idx,
+                intervals: iv.into_iter().collect(),
+                exact,
+            })
+        }
         ResolvedExpr::BinaryOp {
             left, op, right, ..
         } => {
-            let (col_idx, effective_op, const_val) = if let (ResolvedExpr::Column(c), Some(d)) =
-                (left.as_ref(), try_const_datum(right))
+            let (col_idx, effective_op, bound_expr) = if let ResolvedExpr::Column(c) = left.as_ref()
             {
                 if c.is_outer_ref {
                     return None;
                 }
-                (c.index, *op, d)
-            } else if let (Some(d), ResolvedExpr::Column(c)) =
-                (try_const_datum(left), right.as_ref())
-            {
+                (c.index, *op, right.as_ref())
+            } else if let ResolvedExpr::Column(c) = right.as_ref() {
                 if c.is_outer_ref {
                     return None;
                 }
                 let flipped = match op {
                     BinaryOp::Eq => BinaryOp::Eq,
+                    BinaryOp::Spaceship => BinaryOp::Spaceship,
                     BinaryOp::Lt => BinaryOp::Gt,
                     BinaryOp::LtEq => BinaryOp::GtEq,
                     BinaryOp::Gt => BinaryOp::Lt,
                     BinaryOp::GtEq => BinaryOp::LtEq,
                     _ => return None,
                 };
-                (c.index, flipped, d)
+                (c.index, flipped, left.as_ref())
             } else {
                 return None;
             };
             let part_idx = schema.part_position(col_idx)?;
             let spec = &schema.parts[part_idx];
-            match effective_op {
-                BinaryOp::Eq => {
-                    let (iv, exact) = PartInterval::from_point(const_val, spec);
-                    Some((part_idx, iv.into_iter().collect(), exact))
+            if let Some(const_val) = try_const_datum(bound_expr) {
+                match effective_op {
+                    BinaryOp::Eq => {
+                        let (iv, exact) = PartInterval::from_point(const_val, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    BinaryOp::Spaceship => {
+                        let (iv, exact) = PartInterval::from_null_safe_eq(const_val, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    BinaryOp::Gt => {
+                        let (iv, exact) =
+                            PartInterval::from_comparison(const_val, true, false, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    BinaryOp::GtEq => {
+                        let (iv, exact) =
+                            PartInterval::from_comparison(const_val, true, true, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    BinaryOp::Lt => {
+                        let (iv, exact) =
+                            PartInterval::from_comparison(const_val, false, false, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    BinaryOp::LtEq => {
+                        let (iv, exact) =
+                            PartInterval::from_comparison(const_val, false, true, spec);
+                        Some(AtomicConstraint::Static {
+                            part_idx,
+                            intervals: iv.into_iter().collect(),
+                            exact,
+                        })
+                    }
+                    _ => None,
                 }
-                BinaryOp::Gt => {
-                    let (iv, exact) = PartInterval::from_comparison(const_val, true, false, spec);
-                    Some((part_idx, iv.into_iter().collect(), exact))
-                }
-                BinaryOp::GtEq => {
-                    let (iv, exact) = PartInterval::from_comparison(const_val, true, true, spec);
-                    Some((part_idx, iv.into_iter().collect(), exact))
-                }
-                BinaryOp::Lt => {
-                    let (iv, exact) = PartInterval::from_comparison(const_val, false, false, spec);
-                    Some((part_idx, iv.into_iter().collect(), exact))
-                }
-                BinaryOp::LtEq => {
-                    let (iv, exact) = PartInterval::from_comparison(const_val, false, true, spec);
-                    Some((part_idx, iv.into_iter().collect(), exact))
-                }
-                _ => None,
+            } else if is_safe_constant_bound(bound_expr) {
+                let exact = !spec.is_prefix_truncated();
+                let pred = match effective_op {
+                    BinaryOp::Eq => DynamicPartPred::Eq(bound_expr.clone()),
+                    BinaryOp::Spaceship => DynamicPartPred::NullSafeEq(bound_expr.clone()),
+                    BinaryOp::Gt => DynamicPartPred::Gt(bound_expr.clone()),
+                    BinaryOp::GtEq => DynamicPartPred::GtEq(bound_expr.clone()),
+                    BinaryOp::Lt => DynamicPartPred::Lt(bound_expr.clone()),
+                    BinaryOp::LtEq => DynamicPartPred::LtEq(bound_expr.clone()),
+                    _ => return None,
+                };
+                Some(AtomicConstraint::Dynamic {
+                    part_idx,
+                    pred,
+                    exact,
+                })
+            } else {
+                None
             }
         }
         ResolvedExpr::Between {
@@ -933,15 +1945,30 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
-            let ld = try_const_datum(low)?;
-            let hd = try_const_datum(high)?;
-            let (low_iv, ex1) = PartInterval::from_comparison(ld, true, true, spec);
-            let (high_iv, ex2) = PartInterval::from_comparison(hd, false, true, spec);
-            let combined = match (low_iv, high_iv) {
-                (Some(a), Some(b)) => a.intersect(&b, spec),
-                _ => None,
-            };
-            Some((part_idx, combined.into_iter().collect(), ex1 && ex2))
+            if let (Some(ld), Some(hd)) = (try_const_datum(low), try_const_datum(high)) {
+                let (low_iv, ex1) = PartInterval::from_comparison(ld, true, true, spec);
+                let (high_iv, ex2) = PartInterval::from_comparison(hd, false, true, spec);
+                let combined = match (low_iv, high_iv) {
+                    (Some(a), Some(b)) => a.intersect(&b, spec),
+                    _ => None,
+                };
+                Some(AtomicConstraint::Static {
+                    part_idx,
+                    intervals: combined.into_iter().collect(),
+                    exact: ex1 && ex2,
+                })
+            } else if is_safe_constant_bound(low) && is_safe_constant_bound(high) {
+                Some(AtomicConstraint::Dynamic {
+                    part_idx,
+                    pred: DynamicPartPred::Between {
+                        low: low.as_ref().clone(),
+                        high: high.as_ref().clone(),
+                    },
+                    exact: !spec.is_prefix_truncated(),
+                })
+            } else {
+                None
+            }
         }
         ResolvedExpr::InList {
             expr: lhs,
@@ -956,34 +1983,48 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
-            let mut intervals = Vec::with_capacity(list.len());
-            let mut all_exact = true;
-            for item in list {
-                let d = try_const_datum(item)?;
-                let (iv, ex) = PartInterval::from_point(d, spec);
-                all_exact &= ex;
-                if let Some(iv) = iv {
-                    intervals.push(iv);
+            if list.iter().all(|item| try_const_datum(item).is_some()) {
+                let mut intervals = Vec::with_capacity(list.len());
+                let mut all_exact = true;
+                for item in list {
+                    let d = try_const_datum(item)?;
+                    let (iv, ex) = PartInterval::from_point(d, spec);
+                    all_exact &= ex;
+                    if let Some(iv) = iv {
+                        intervals.push(iv);
+                    }
                 }
+                Some(AtomicConstraint::Static {
+                    part_idx,
+                    intervals,
+                    exact: all_exact,
+                })
+            } else if !list.is_empty() && list.iter().all(is_safe_constant_bound) {
+                Some(AtomicConstraint::Dynamic {
+                    part_idx,
+                    pred: DynamicPartPred::InList(list.clone()),
+                    exact: !spec.is_prefix_truncated(),
+                })
+            } else {
+                None
             }
-            Some((part_idx, intervals, all_exact))
         }
         _ => None,
     }
 }
 
-/// Extract a [`RangeSet`] and proof-based residual filter from `filter` against `schema`.
+/// Extract a [`RangeSource`] and proof-based residual filter from `filter` against `schema`.
 ///
 /// Handles:
 /// - `Literal(Boolean(false))` -> empty `RangeSet` (proven contradiction)
-/// - Conjunctions (`AND`) across leading and composite key parts
+/// - Conjunctions (`AND`) across leading and composite key parts (static & placeholder)
+/// - `LIKE 'prefix%'` on string columns, `IS NULL`, `IS NOT NULL`, and `<=>`
 /// - Disjunctions (`OR`) whose every branch narrows the key (producing a union
-///   of `RangeSet`s, e.g. `(id >= 1 AND id <= 5) OR (id >= 10 AND id <= 20)`
-///   or `(a = 1 AND b = 2) OR (a = 3 AND b = 4)`).
+///   of `RangeSet`s or `DynamicRangeExpr::Or`).
 pub fn extract_access_path(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtraction {
     if schema.is_empty() {
         return AccessExtraction {
-            range_set: RangeSet::full(),
+            source: RangeSource::Static(RangeSet::full()),
             residual: vec![filter.clone()],
             narrowed: false,
         };
@@ -991,13 +2032,13 @@ pub fn extract_access_path(filter: &ResolvedExpr, schema: &KeySchema) -> AccessE
 
     if matches!(filter, ResolvedExpr::Literal(Literal::Boolean(false))) {
         return AccessExtraction {
-            range_set: RangeSet::empty(),
+            source: RangeSource::Static(RangeSet::empty()),
             residual: Vec::new(),
             narrowed: true,
         };
     }
 
-    // Handle top-level OR: if EVERY branch narrows the key, union their RangeSets.
+    // Handle top-level OR: if EVERY branch narrows the key, union their RangeSources.
     if matches!(
         filter,
         ResolvedExpr::BinaryOp {
@@ -1007,40 +2048,69 @@ pub fn extract_access_path(filter: &ResolvedExpr, schema: &KeySchema) -> AccessE
     ) {
         let mut branches = Vec::new();
         flatten_or_refs(filter, &mut branches);
-        let mut combined = RangeSet::empty();
-        let mut all_narrowed = true;
+        let mut subs = Vec::with_capacity(branches.len());
+        let mut any_dynamic = false;
         let mut all_exact_no_residual = true;
         for br in &branches {
             let sub = extract_conjunction(br, schema);
             if !sub.narrowed {
-                all_narrowed = false;
-                break;
+                return AccessExtraction {
+                    source: RangeSource::Static(RangeSet::full()),
+                    residual: vec![filter.clone()],
+                    narrowed: false,
+                };
             }
             if !sub.residual.is_empty() {
                 all_exact_no_residual = false;
             }
-            combined = combined.union(&sub.range_set, schema);
-            if combined.spans.len() > MAX_COMPOSITE_SPANS {
-                all_narrowed = false;
-                break;
+            if matches!(sub.source, RangeSource::Dynamic(_)) {
+                any_dynamic = true;
             }
+            subs.push(sub);
         }
-        if all_narrowed && !combined.is_full() {
-            let residual = if all_exact_no_residual {
-                Vec::new()
-            } else {
-                vec![filter.clone()]
-            };
+        let residual = if all_exact_no_residual {
+            Vec::new()
+        } else {
+            vec![filter.clone()]
+        };
+        if !any_dynamic {
+            let mut combined = RangeSet::empty();
+            for sub in subs {
+                if let RangeSource::Static(rs) = sub.source {
+                    combined = combined.union(&rs, schema);
+                    if combined.spans.len() > MAX_COMPOSITE_SPANS {
+                        return AccessExtraction {
+                            source: RangeSource::Static(RangeSet::full()),
+                            residual: vec![filter.clone()],
+                            narrowed: false,
+                        };
+                    }
+                }
+            }
+            if !combined.is_full() {
+                return AccessExtraction {
+                    source: RangeSource::Static(combined),
+                    residual,
+                    narrowed: true,
+                };
+            }
             return AccessExtraction {
-                range_set: combined,
-                residual,
-                narrowed: true,
+                source: RangeSource::Static(RangeSet::full()),
+                residual: vec![filter.clone()],
+                narrowed: false,
             };
         }
+        let dyn_branches: Vec<DynamicRangeExpr> = subs
+            .into_iter()
+            .map(|sub| match sub.source {
+                RangeSource::Static(rs) => DynamicRangeExpr::Static(rs),
+                RangeSource::Dynamic(de) => de,
+            })
+            .collect();
         return AccessExtraction {
-            range_set: RangeSet::full(),
-            residual: vec![filter.clone()],
-            narrowed: false,
+            source: RangeSource::Dynamic(DynamicRangeExpr::Or(dyn_branches)),
+            residual,
+            narrowed: true,
         };
     }
 
@@ -1058,30 +2128,51 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
         .any(|c| matches!(c, ResolvedExpr::Literal(Literal::Boolean(false))))
     {
         return AccessExtraction {
-            range_set: RangeSet::empty(),
+            source: RangeSource::Static(RangeSet::empty()),
             residual: Vec::new(),
             narrowed: true,
         };
     }
 
-    // Collect constraints per key part index, remembering which conjunct index
-    // produced each constraint so we know exactly which conjuncts are proven!
-    struct PartConstraint {
+    struct StaticPartConstraint {
         conjunct_idx: usize,
         intervals: Vec<PartInterval>,
         exact: bool,
     }
 
-    let mut per_part: Vec<Vec<PartConstraint>> = (0..schema.len()).map(|_| Vec::new()).collect();
-    let mut or_sub_extractions: Vec<(usize, RangeSet, bool)> = Vec::new();
+    struct DynPartConstraint {
+        conjunct_idx: usize,
+        pred: DynamicPartPred,
+        exact: bool,
+    }
+
+    enum PartItem {
+        Static(StaticPartConstraint),
+        Dynamic(DynPartConstraint),
+    }
+
+    let mut per_part: Vec<Vec<PartItem>> = (0..schema.len()).map(|_| Vec::new()).collect();
+    let mut or_sub_extractions: Vec<(usize, RangeSource, bool)> = Vec::new();
 
     for (ci, conj) in conjuncts.iter().enumerate() {
-        if let Some((part_idx, intervals, exact)) = extract_atomic_part_constraint(conj, schema) {
-            per_part[part_idx].push(PartConstraint {
-                conjunct_idx: ci,
-                intervals,
-                exact,
-            });
+        if let Some(constraint) = extract_atomic_part_constraint(conj, schema) {
+            let p = constraint.part_idx();
+            match constraint {
+                AtomicConstraint::Static {
+                    intervals, exact, ..
+                } => per_part[p].push(PartItem::Static(StaticPartConstraint {
+                    conjunct_idx: ci,
+                    intervals,
+                    exact,
+                })),
+                AtomicConstraint::Dynamic { pred, exact, .. } => {
+                    per_part[p].push(PartItem::Dynamic(DynPartConstraint {
+                        conjunct_idx: ci,
+                        pred,
+                        exact,
+                    }))
+                }
+            }
         } else if matches!(
             conj,
             ResolvedExpr::BinaryOp {
@@ -1089,126 +2180,220 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
                 ..
             }
         ) {
-            // A nested OR inside an AND (e.g. `((id >= 1 AND id <= 5) OR (id >= 10 AND id <= 20)) AND status = 1`)
             let sub = extract_access_path(conj, schema);
             if sub.narrowed {
-                or_sub_extractions.push((ci, sub.range_set, sub.residual.is_empty()));
+                or_sub_extractions.push((ci, sub.source, sub.residual.is_empty()));
             }
+        }
+    }
+
+    // Check whether any leading key part (before the first gap) or nested OR
+    // contains a dynamic bound expression.
+    let mut has_dynamic = or_sub_extractions
+        .iter()
+        .any(|(_, src, _)| matches!(src, RangeSource::Dynamic(_)));
+    for items in &per_part {
+        if items.is_empty() {
+            break;
+        }
+        if items.iter().any(|i| matches!(i, PartItem::Dynamic(_))) {
+            has_dynamic = true;
+            break;
         }
     }
 
     let mut proven = vec![false; conjuncts.len()];
 
-    // Walk key parts 0, 1, ..., k in order.
-    // A part `p` can constrain `current_spans` as long as every existing span has
-    // exact point values on parts `0..p`.
-    let mut current = RangeSet::full();
-    let mut narrowed = false;
+    if !has_dynamic {
+        // Pure static path: full compile-time normalization, coalescing, and
+        // contradiction detection.
+        let mut current = RangeSet::full();
+        let mut narrowed = false;
 
-    for (p, constraints) in per_part.iter().enumerate() {
-        if constraints.is_empty() {
-            break;
+        for (p, items) in per_part.iter().enumerate() {
+            if items.is_empty() {
+                break;
+            }
+            let spec = &schema.parts[p];
+
+            let mut part_intervals: Option<Vec<PartInterval>> = None;
+            for item in items {
+                let PartItem::Static(c) = item else {
+                    unreachable!()
+                };
+                if c.intervals.is_empty() {
+                    return AccessExtraction {
+                        source: RangeSource::Static(RangeSet::empty()),
+                        residual: Vec::new(),
+                        narrowed: true,
+                    };
+                }
+                part_intervals = match part_intervals {
+                    None => Some(coalesce_intervals(c.intervals.clone(), spec)),
+                    Some(existing) => {
+                        let mut inter = Vec::new();
+                        for a in &existing {
+                            for b in &c.intervals {
+                                if let Some(m) = a.intersect(b, spec) {
+                                    inter.push(m);
+                                }
+                            }
+                        }
+                        if inter.is_empty() {
+                            return AccessExtraction {
+                                source: RangeSource::Static(RangeSet::empty()),
+                                residual: Vec::new(),
+                                narrowed: true,
+                            };
+                        }
+                        Some(coalesce_intervals(inter, spec))
+                    }
+                };
+            }
+
+            let Some(ivs) = part_intervals else {
+                break;
+            };
+
+            if !current
+                .spans
+                .iter()
+                .all(|s| s.prefix_eq.len() == p && s.tail.is_none())
+            {
+                break;
+            }
+            if current.spans.len().saturating_mul(ivs.len()) > MAX_COMPOSITE_SPANS {
+                break;
+            }
+
+            let mut next_spans = Vec::with_capacity(current.spans.len() * ivs.len());
+            for span in &current.spans {
+                for iv in &ivs {
+                    next_spans.push(KeySpan::from_prefix_and_tail(
+                        span.prefix_eq.clone(),
+                        Some(iv.clone()),
+                    ));
+                }
+            }
+            current = RangeSet::from_spans(next_spans, schema);
+            narrowed = !current.is_full();
+
+            for item in items {
+                if let PartItem::Static(c) = item {
+                    if c.exact {
+                        proven[c.conjunct_idx] = true;
+                    }
+                }
+            }
+
+            if !current
+                .spans
+                .iter()
+                .all(|s| s.prefix_eq.len() == p + 1 && s.tail.is_none())
+            {
+                break;
+            }
         }
-        let spec = &schema.parts[p];
 
-        // Intersect all constraints on part `p` into a normalized list of disjoint intervals.
-        let mut part_intervals: Option<Vec<PartInterval>> = None;
-        for c in constraints {
-            if c.intervals.is_empty() {
-                // Proven contradiction on this key column!
+        for (ci, src, sub_exact) in or_sub_extractions {
+            let RangeSource::Static(sub_rs) = src else {
+                unreachable!()
+            };
+            current = current.intersect(&sub_rs, schema);
+            narrowed = !current.is_full();
+            if sub_exact {
+                proven[ci] = true;
+            }
+            if current.is_empty() {
                 return AccessExtraction {
-                    range_set: RangeSet::empty(),
+                    source: RangeSource::Static(RangeSet::empty()),
                     residual: Vec::new(),
                     narrowed: true,
                 };
             }
-            part_intervals = match part_intervals {
-                None => Some(coalesce_intervals(c.intervals.clone(), spec)),
-                Some(existing) => {
-                    let mut inter = Vec::new();
-                    for a in &existing {
-                        for b in &c.intervals {
-                            if let Some(m) = a.intersect(b, spec) {
-                                inter.push(m);
-                            }
-                        }
-                    }
-                    if inter.is_empty() {
+        }
+
+        if !narrowed {
+            return AccessExtraction {
+                source: RangeSource::Static(RangeSet::full()),
+                residual: conjuncts.into_iter().cloned().collect(),
+                narrowed: false,
+            };
+        }
+
+        let residual: Vec<ResolvedExpr> = conjuncts
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !proven[*i])
+            .map(|(_, c)| c.clone())
+            .collect();
+
+        return AccessExtraction {
+            source: RangeSource::Static(current),
+            residual,
+            narrowed: true,
+        };
+    }
+
+    // Dynamic path (at least one leading key part or nested OR has a
+    // placeholder / runtime-constant expression).
+    let mut dyn_parts: Vec<(usize, Vec<DynamicPartPred>)> = Vec::new();
+    for (p, items) in per_part.into_iter().enumerate() {
+        if items.is_empty() {
+            break;
+        }
+        let mut preds = Vec::with_capacity(items.len());
+        let mut any_point = false;
+        for item in items {
+            match item {
+                PartItem::Static(c) => {
+                    if c.intervals.is_empty() {
                         return AccessExtraction {
-                            range_set: RangeSet::empty(),
+                            source: RangeSource::Static(RangeSet::empty()),
                             residual: Vec::new(),
                             narrowed: true,
                         };
                     }
-                    Some(coalesce_intervals(inter, spec))
+                    if c.exact {
+                        proven[c.conjunct_idx] = true;
+                    }
+                    let pred = DynamicPartPred::Static(c.intervals);
+                    if pred.guarantees_point() {
+                        any_point = true;
+                    }
+                    preds.push(pred);
                 }
-            };
-        }
-
-        let Some(ivs) = part_intervals else {
-            break;
-        };
-
-        // Can we attach `ivs` at part `p` onto `current`?
-        // Every span in `current` must have `prefix_eq.len() == p` and `tail == None`.
-        if !current
-            .spans
-            .iter()
-            .all(|s| s.prefix_eq.len() == p && s.tail.is_none())
-        {
-            break;
-        }
-        if current.spans.len().saturating_mul(ivs.len()) > MAX_COMPOSITE_SPANS {
-            break;
-        }
-
-        let mut next_spans = Vec::with_capacity(current.spans.len() * ivs.len());
-        for span in &current.spans {
-            for iv in &ivs {
-                next_spans.push(KeySpan::from_prefix_and_tail(
-                    span.prefix_eq.clone(),
-                    Some(iv.clone()),
-                ));
+                PartItem::Dynamic(c) => {
+                    if c.exact {
+                        proven[c.conjunct_idx] = true;
+                    }
+                    if c.pred.guarantees_point() {
+                        any_point = true;
+                    }
+                    preds.push(c.pred);
+                }
             }
         }
-        current = RangeSet::from_spans(next_spans, schema);
-        narrowed = !current.is_full();
-
-        for c in constraints {
-            if c.exact {
-                proven[c.conjunct_idx] = true;
-            }
-        }
-
-        // Only continue to part `p + 1` if EVERY span now has part `p` fixed to a point.
-        if !current
-            .spans
-            .iter()
-            .all(|s| s.prefix_eq.len() == p + 1 && s.tail.is_none())
-        {
+        dyn_parts.push((p, preds));
+        if !any_point {
             break;
         }
     }
 
-    // Intersect any nested OR range sets found inside the AND.
-    for (ci, sub_rs, sub_exact) in or_sub_extractions {
-        current = current.intersect(&sub_rs, schema);
-        narrowed = !current.is_full();
+    let mut dyn_ors = Vec::with_capacity(or_sub_extractions.len());
+    for (ci, src, sub_exact) in or_sub_extractions {
         if sub_exact {
             proven[ci] = true;
         }
-        if current.is_empty() {
-            return AccessExtraction {
-                range_set: RangeSet::empty(),
-                residual: Vec::new(),
-                narrowed: true,
-            };
+        match src {
+            RangeSource::Static(rs) => dyn_ors.push(DynamicRangeExpr::Static(rs)),
+            RangeSource::Dynamic(de) => dyn_ors.push(de),
         }
     }
 
-    if !narrowed {
+    if dyn_parts.is_empty() && dyn_ors.is_empty() {
         return AccessExtraction {
-            range_set: RangeSet::full(),
+            source: RangeSource::Static(RangeSet::full()),
             residual: conjuncts.into_iter().cloned().collect(),
             narrowed: false,
         };
@@ -1222,7 +2407,10 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
         .collect();
 
     AccessExtraction {
-        range_set: current,
+        source: RangeSource::Dynamic(DynamicRangeExpr::And {
+            per_part: dyn_parts,
+            ors: dyn_ors,
+        }),
         residual,
         narrowed: true,
     }
@@ -1292,9 +2480,9 @@ mod tests {
         let ext = extract_access_path(&dense_in, &schema);
         assert!(ext.narrowed);
         assert!(ext.residual.is_empty());
-        assert_eq!(ext.range_set.spans.len(), 1);
+        assert_eq!(ext.as_static().unwrap().spans.len(), 1);
         assert_eq!(
-            ext.range_set.spans[0].tail,
+            ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(1)),
                 high: BoundVal::Included(Datum::Int(5)),
@@ -1311,7 +2499,7 @@ mod tests {
         assert!(ext.narrowed);
         assert!(ext.residual.is_empty());
         assert_eq!(
-            ext.range_set.all_full_points(&schema),
+            ext.as_static().unwrap().all_full_points(&schema),
             Some(vec![
                 vec![Datum::Int(1)],
                 vec![Datum::Int(10)],
@@ -1327,14 +2515,14 @@ mod tests {
         );
         let ext = extract_access_path(&empty_gap, &schema);
         assert!(ext.narrowed);
-        assert!(ext.range_set.is_empty());
+        assert!(ext.as_static().unwrap().is_empty());
         assert!(ext.residual.is_empty());
 
         // Fractional equality on INT PK: id = 2.5 -> empty!
         let frac = bin(id, BinaryOp::Eq, ResolvedExpr::Literal(Literal::Float(2.5)));
         let ext = extract_access_path(&frac, &schema);
         assert!(ext.narrowed);
-        assert!(ext.range_set.is_empty());
+        assert!(ext.as_static().unwrap().is_empty());
     }
 
     #[test]
@@ -1380,7 +2568,7 @@ mod tests {
         assert!(ext.narrowed);
         assert_eq!(ext.residual.len(), 1, "only non-key d > 5 stays residual");
         assert_eq!(
-            ext.range_set.all_full_points(&schema),
+            ext.as_static().unwrap().all_full_points(&schema),
             Some(vec![
                 vec![Datum::Int(1), Datum::Int(10), Datum::String("x".into())],
                 vec![Datum::Int(1), Datum::Int(20), Datum::String("x".into())],
@@ -1410,10 +2598,13 @@ mod tests {
         );
         let ext = extract_access_path(&partial, &schema);
         assert!(ext.narrowed);
-        assert_eq!(ext.range_set.spans.len(), 1);
-        assert_eq!(ext.range_set.spans[0].prefix_eq, vec![Datum::Int(1)]);
+        assert_eq!(ext.as_static().unwrap().spans.len(), 1);
         assert_eq!(
-            ext.range_set.spans[0].tail,
+            ext.as_static().unwrap().spans[0].prefix_eq,
+            vec![Datum::Int(1)]
+        );
+        assert_eq!(
+            ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(5)),
                 high: BoundVal::Included(Datum::Int(8)),
@@ -1429,7 +2620,8 @@ mod tests {
         let prefix = vec![b't', 0, 0, 0, 0, 0, 0, 0, 1];
         let table_end = vec![b't', 0, 0, 0, 0, 0, 0, 0, 2];
         let ranges = ext
-            .range_set
+            .as_static()
+            .unwrap()
             .to_storage_ranges(&prefix, &table_end, &schema);
         assert_eq!(ranges.len(), 1);
         let key_in = KeySpan::point(vec![
@@ -1460,6 +2652,7 @@ mod tests {
                 KeyColumnSpec {
                     col_index: 0,
                     data_type: DataType::Int,
+                    nullable: false,
                     descending: true,
                     prefix: None,
                     collation: &Binary,
@@ -1467,6 +2660,7 @@ mod tests {
                 KeyColumnSpec {
                     col_index: 1,
                     data_type: DataType::Varchar(64),
+                    nullable: false,
                     descending: false,
                     prefix: Some(4),
                     collation: &Binary,
@@ -1490,7 +2684,8 @@ mod tests {
         let prefix = vec![b't', 1];
         let table_end = vec![b't', 2];
         let ranges = ext
-            .range_set
+            .as_static()
+            .unwrap()
             .to_storage_ranges(&prefix, &table_end, &schema);
         assert_eq!(ranges.len(), 1);
         let k20 = KeySpan::point(vec![Datum::Int(20), Datum::String("a".into())])
@@ -1560,16 +2755,16 @@ mod tests {
         let ext = extract_access_path(&pred, &schema);
         assert!(ext.narrowed);
         assert!(ext.residual.is_empty());
-        assert_eq!(ext.range_set.spans.len(), 2);
+        assert_eq!(ext.as_static().unwrap().spans.len(), 2);
         assert_eq!(
-            ext.range_set.spans[0].tail,
+            ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(10)),
                 high: BoundVal::Included(Datum::Int(30)),
             })
         );
         assert_eq!(
-            ext.range_set.spans[1].tail,
+            ext.as_static().unwrap().spans[1].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(100)),
                 high: BoundVal::Included(Datum::Int(110)),
@@ -1587,11 +2782,11 @@ mod tests {
         let ext = extract_access_path(&pred, &tiny_schema);
         assert!(ext.narrowed);
         assert!(
-            !ext.range_set.is_empty(),
+            !ext.as_static().unwrap().is_empty(),
             "TINYINT UNSIGNED id > 150 must not collapse to Empty"
         );
         assert_eq!(
-            ext.range_set.spans[0].tail,
+            ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(151)),
                 high: BoundVal::Unbounded,
@@ -1604,15 +2799,218 @@ mod tests {
         let ext_u32 = extract_access_path(&pred_u32, &int_schema);
         assert!(ext_u32.narrowed);
         assert!(
-            !ext_u32.range_set.is_empty(),
+            !ext_u32.as_static().unwrap().is_empty(),
             "INT UNSIGNED id > 2147483647 must not collapse to Empty"
         );
         assert_eq!(
-            ext_u32.range_set.spans[0].tail,
+            ext_u32.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(2_147_483_648)),
                 high: BoundVal::Unbounded,
             })
         );
+    }
+
+    #[test]
+    fn like_prefix_and_is_null_bounds_asc_and_desc() {
+        let str_schema = KeySchema::for_index(
+            1,
+            "idx_name".to_string(),
+            vec![KeyColumnSpec::plain(0, DataType::Varchar(32)).with_nullable(true)],
+            false,
+        );
+        let name = col(0, "name", DataType::Varchar(32));
+
+        // LIKE 'abc%' -> exact [abc, abd)
+        let like_pct = bin(
+            name.clone(),
+            BinaryOp::Like,
+            ResolvedExpr::Literal(Literal::String("abc%".to_string())),
+        );
+        let ext = extract_access_path(&like_pct, &str_schema);
+        assert!(ext.narrowed);
+        assert!(ext.residual.is_empty());
+        assert_eq!(
+            ext.as_static().unwrap().spans[0].tail,
+            Some(PartInterval {
+                low: BoundVal::Included(Datum::String("abc".to_string())),
+                high: BoundVal::Excluded(Datum::String("abd".to_string())),
+            })
+        );
+
+        // LIKE 'abc_z%' -> narrowed [abc, abd) with residual kept
+        let like_wild = bin(
+            name.clone(),
+            BinaryOp::Like,
+            ResolvedExpr::Literal(Literal::String("abc_z%".to_string())),
+        );
+        let ext = extract_access_path(&like_wild, &str_schema);
+        assert!(ext.narrowed);
+        assert_eq!(ext.residual.len(), 1);
+
+        // Leading wildcard '%abc' -> not narrowed
+        let leading = bin(
+            name.clone(),
+            BinaryOp::Like,
+            ResolvedExpr::Literal(Literal::String("%abc".to_string())),
+        );
+        assert!(!extract_access_path(&leading, &str_schema).narrowed);
+
+        // Nullable INT index: ASC and DESC for IS NULL, IS NOT NULL, and `< 5`
+        for descending in [false, true] {
+            let schema = KeySchema::for_index(
+                1,
+                "idx_a".to_string(),
+                vec![KeyColumnSpec::plain(0, DataType::Int)
+                    .with_nullable(true)
+                    .with_descending(descending)],
+                false,
+            );
+            let a = col(0, "a", DataType::Int);
+            let prefix = b"t\0\0\0\0\0\0\0\x01\0\0\0\x01";
+            let end = b"t\0\0\0\0\0\0\0\x01\0\0\0\x02";
+
+            let mut k_null = prefix.to_vec();
+            encode_part(&mut k_null, &Datum::Null, &schema.parts[0].to_key_part());
+            let mut k_3 = prefix.to_vec();
+            encode_part(&mut k_3, &Datum::Int(3), &schema.parts[0].to_key_part());
+            let mut k_10 = prefix.to_vec();
+            encode_part(&mut k_10, &Datum::Int(10), &schema.parts[0].to_key_part());
+
+            // a IS NULL matches ONLY k_null
+            let is_null = ResolvedExpr::IsNull {
+                expr: Box::new(a.clone()),
+                negated: false,
+            };
+            let ext = extract_access_path(&is_null, &schema);
+            assert!(ext.narrowed && ext.residual.is_empty());
+            let ranges = ext
+                .as_static()
+                .unwrap()
+                .to_storage_ranges(prefix, end, &schema);
+            assert_eq!(ranges.len(), 1);
+            let r_start = ranges[0].start.as_deref().unwrap();
+            let r_end = ranges[0].end.as_deref().unwrap();
+            assert!(k_null.as_slice() >= r_start && k_null.as_slice() < r_end);
+            assert!(!(k_3.as_slice() >= r_start && k_3.as_slice() < r_end));
+
+            // a IS NOT NULL excludes k_null and includes k_3, k_10
+            let is_not_null = ResolvedExpr::IsNull {
+                expr: Box::new(a.clone()),
+                negated: true,
+            };
+            let ext = extract_access_path(&is_not_null, &schema);
+            assert!(ext.narrowed && ext.residual.is_empty());
+            let ranges = ext
+                .as_static()
+                .unwrap()
+                .to_storage_ranges(prefix, end, &schema);
+            assert_eq!(ranges.len(), 1);
+            let r_start = ranges[0].start.as_deref().unwrap();
+            let r_end = ranges[0].end.as_deref().unwrap();
+            assert!(!(k_null.as_slice() >= r_start && k_null.as_slice() < r_end));
+            assert!(k_3.as_slice() >= r_start && k_3.as_slice() < r_end);
+            assert!(k_10.as_slice() >= r_start && k_10.as_slice() < r_end);
+
+            // a < 5 on nullable column MUST exclude k_null, include k_3, exclude k_10
+            let lt5 = bin(a.clone(), BinaryOp::Lt, int_lit(5));
+            let ext = extract_access_path(&lt5, &schema);
+            assert!(ext.narrowed && ext.residual.is_empty());
+            let ranges = ext
+                .as_static()
+                .unwrap()
+                .to_storage_ranges(prefix, end, &schema);
+            assert_eq!(ranges.len(), 1);
+            let r_start = ranges[0].start.as_deref().unwrap();
+            let r_end = ranges[0].end.as_deref().unwrap();
+            assert!(
+                !(k_null.as_slice() >= r_start && k_null.as_slice() < r_end),
+                "a < 5 must not match NULL (desc={descending})"
+            );
+            assert!(k_3.as_slice() >= r_start && k_3.as_slice() < r_end);
+            assert!(!(k_10.as_slice() >= r_start && k_10.as_slice() < r_end));
+
+            // a IS NULL AND a = 5 -> empty contradiction
+            let contra = bin(is_null, BinaryOp::And, bin(a, BinaryOp::Eq, int_lit(5)));
+            let ext = extract_access_path(&contra, &schema);
+            assert!(ext.narrowed && ext.as_static().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn dynamic_placeholder_extraction_and_evaluation() {
+        use crate::executor::row::Row;
+        use parking_lot::RwLock;
+        use std::collections::HashMap;
+
+        let schema = KeySchema::new(
+            vec![
+                KeyColumnSpec::plain(0, DataType::Int),
+                KeyColumnSpec::plain(1, DataType::Int),
+            ],
+            true,
+        );
+        let a = col(0, "a", DataType::Int);
+        let b = col(1, "b", DataType::Int);
+        let p0 = ResolvedExpr::Literal(Literal::Placeholder(0));
+        let p1 = ResolvedExpr::Literal(Literal::Placeholder(1));
+        let p2 = ResolvedExpr::Literal(Literal::Placeholder(2));
+
+        // Composite prepared: a = ? AND b >= ? AND b < ?
+        let pred = bin(
+            bin(a.clone(), BinaryOp::Eq, p0.clone()),
+            BinaryOp::And,
+            bin(
+                bin(b.clone(), BinaryOp::GtEq, p1.clone()),
+                BinaryOp::And,
+                bin(b.clone(), BinaryOp::Lt, p2.clone()),
+            ),
+        );
+        let ext = extract_access_path(&pred, &schema);
+        assert!(ext.narrowed);
+        assert!(ext.residual.is_empty());
+        let mut exprs = Vec::new();
+        ext.source
+            .push_exprs(&mut |e| exprs.push(ExecExpr::compile_arc(e)));
+        let mut idx = 0;
+        let compiled = ext.source.take_compiled(&mut || {
+            let e = Arc::clone(&exprs[idx]);
+            idx += 1;
+            e
+        });
+
+        let empty = Row::empty();
+        let vars = Arc::new(RwLock::new(HashMap::new()));
+        let params = [Datum::Int(7), Datum::Int(10), Datum::Int(20)];
+        let ctx = EvalCtx::new(&empty, &params, &vars);
+        let rs = compiled.resolve(&schema, &ctx).unwrap();
+        assert_eq!(rs.spans.len(), 1);
+        assert_eq!(rs.spans[0].prefix_eq, vec![Datum::Int(7)]);
+        assert_eq!(
+            rs.spans[0].tail,
+            Some(PartInterval {
+                low: BoundVal::Included(Datum::Int(10)),
+                high: BoundVal::Included(Datum::Int(19)),
+            })
+        );
+
+        // Inverted bounds at runtime: b >= 20 AND b < 10 -> empty RangeSet!
+        let params_empty = [Datum::Int(7), Datum::Int(20), Datum::Int(10)];
+        let ctx_empty = EvalCtx::new(&empty, &params_empty, &vars);
+        assert!(compiled.resolve(&schema, &ctx_empty).unwrap().is_empty());
+
+        // Composite point prepared: a = ? AND b = ? lowers to MultiGet points
+        let pt_pred = bin(
+            bin(a, BinaryOp::Eq, p0),
+            BinaryOp::And,
+            bin(b, BinaryOp::Eq, p1),
+        );
+        let ext_pt = extract_access_path(&pt_pred, &schema);
+        let RangeSource::Dynamic(dyn_pt) = &ext_pt.source else {
+            panic!("expected dynamic source");
+        };
+        let pts = dyn_pt.as_multi_points(&schema).unwrap();
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].len(), 2);
     }
 }

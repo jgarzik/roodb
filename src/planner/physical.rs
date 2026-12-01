@@ -7,7 +7,9 @@ use crate::catalog::TableName;
 use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, SchemaView, TableDef};
 use crate::executor::datum::Datum;
 use crate::planner::error::PlannerResult;
-use crate::planner::key_span::{extract_access_path, BoundVal, KeyColumnSpec, KeySchema, RangeSet};
+use crate::planner::key_span::{
+    datum_to_key_expr, extract_access_path, BoundVal, KeyColumnSpec, KeySchema, RangeSource,
+};
 use crate::planner::logical::expr::{AggregateFunc, OutputColumn};
 use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
 use crate::planner::logical::{Literal, LogicalPlan};
@@ -75,15 +77,15 @@ pub enum PhysicalPlan {
         required_cols: Option<Vec<usize>>,
     },
 
-    /// Multi-range streaming scan over disjoint/composite key spans
+    /// Multi-range streaming scan over disjoint/composite key spans (static or placeholder-dynamic)
     MultiRange {
         table: TableName,
         columns: Vec<OutputColumn>,
-        /// Disjoint, coalesced key spans
-        range_set: RangeSet,
-        /// Key schema used to encode `range_set` into storage byte ranges
+        /// Static `RangeSet` or placeholder-evaluated `DynamicRangeExpr`
+        range_source: RangeSource,
+        /// Key schema used to encode spans into storage byte ranges
         key_schema: KeySchema,
-        /// Residual filter predicates not proven by `range_set`
+        /// Residual filter predicates not proven by `range_source`
         remaining_filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
@@ -759,23 +761,6 @@ fn collect_equi_keys(
     }
 }
 
-/// Result of extracting PK range bounds from a filter expression
-pub struct RangeBounds {
-    pub start_key: Option<ResolvedExpr>,
-    pub end_key: Option<ResolvedExpr>,
-    pub inclusive_start: bool,
-    pub inclusive_end: bool,
-    pub remaining_filter: Option<ResolvedExpr>,
-}
-
-/// Helper enum for PK range bound extraction
-enum BoundType {
-    GtEq(ResolvedExpr),
-    Gt(ResolvedExpr),
-    LtEq(ResolvedExpr),
-    Lt(ResolvedExpr),
-}
-
 /// Physical planner - converts logical plans to physical plans
 pub struct PhysicalPlanner;
 
@@ -846,22 +831,6 @@ impl PhysicalPlanner {
         Some(KeySchema::new(parts, true))
     }
 
-    /// Convert a coerced key [`Datum`] into an exact [`ResolvedExpr::Literal`].
-    fn datum_to_key_expr(d: &Datum) -> Option<ResolvedExpr> {
-        let lit = match d {
-            Datum::Null => Literal::Null,
-            Datum::Bool(b) => Literal::Boolean(*b),
-            Datum::Int(i) => Literal::Integer(*i),
-            Datum::UnsignedInt(u) => Literal::UnsignedInteger(*u),
-            Datum::Float(f) => Literal::Float(*f),
-            Datum::String(s) => Literal::String(s.clone()),
-            Datum::Bytes(b) => Literal::Blob(b.clone()),
-            Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
-            _ => return None,
-        };
-        Some(ResolvedExpr::Literal(lit))
-    }
-
     fn combine_and(parts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
         parts
             .into_iter()
@@ -873,101 +842,156 @@ impl PhysicalPlanner {
             })
     }
 
-    /// Extract a single-column PK equality (including `?` placeholders) plus
-    /// any remaining conjuncts from a filter expression.
-    fn extract_point_get_with_residual(
-        table_name: &TableName,
-        filter: &ResolvedExpr,
-        catalog: SchemaView<'_>,
-    ) -> Option<(ResolvedExpr, Option<ResolvedExpr>)> {
-        let table_def = catalog.get_table(table_name)?;
-        let pk_cols = table_def.primary_key()?;
-        if pk_cols.len() != 1 {
-            return None;
-        }
-        let pk_col_index = table_def.get_column_index(&pk_cols[0])?;
-
-        let mut conjuncts = Vec::new();
-        Self::flatten_and(filter, &mut conjuncts);
-
-        let mut found: Option<ResolvedExpr> = None;
-        let mut residual = Vec::new();
-        for part in conjuncts {
-            if found.is_none() {
-                if let ResolvedExpr::BinaryOp {
-                    left,
-                    op: BinaryOp::Eq,
-                    right,
-                    ..
-                } = part
-                {
-                    if let ResolvedExpr::Column(col) = left.as_ref() {
-                        if !col.is_outer_ref
-                            && col.index == pk_col_index
-                            && matches!(right.as_ref(), ResolvedExpr::Literal(_))
-                        {
-                            found = Some(right.as_ref().clone());
-                            continue;
+    /// Lower a narrowed [`AccessExtraction`] over `schema` into a physical scan
+    /// operator (`Empty`, `PointGet`, `MultiGet`, `RangeScan`, or `MultiRange`).
+    fn lower_access_path(
+        table: TableName,
+        columns: Vec<OutputColumn>,
+        schema: KeySchema,
+        ext: crate::planner::key_span::AccessExtraction,
+        required_cols: Option<Vec<usize>>,
+    ) -> PhysicalPlan {
+        let remaining_filter = Self::combine_and(ext.residual);
+        match ext.source {
+            RangeSource::Static(range_set) => {
+                if range_set.is_empty() {
+                    return PhysicalPlan::Empty { columns };
+                }
+                if let Some(points) = range_set.all_full_points(&schema) {
+                    let has_null = points.iter().flatten().any(Datum::is_null);
+                    if !has_null {
+                        if points.len() == 1 && schema.len() == 1 && schema.unique {
+                            if let Some(kv) = datum_to_key_expr(&points[0][0]) {
+                                return PhysicalPlan::PointGet {
+                                    table,
+                                    columns,
+                                    key_value: kv,
+                                    key_type: schema.parts[0].data_type.clone(),
+                                    remaining_filter,
+                                    required_cols,
+                                };
+                            }
                         }
-                    }
-                    if let ResolvedExpr::Column(col) = right.as_ref() {
-                        if !col.is_outer_ref
-                            && col.index == pk_col_index
-                            && matches!(left.as_ref(), ResolvedExpr::Literal(_))
-                        {
-                            found = Some(left.as_ref().clone());
-                            continue;
+                        let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                            .iter()
+                            .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
+                            .collect();
+                        if let Some(keys) = maybe_keys {
+                            let key_types =
+                                schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                            return PhysicalPlan::MultiGet {
+                                table,
+                                columns,
+                                keys,
+                                key_types,
+                                remaining_filter,
+                                required_cols,
+                            };
                         }
                     }
                 }
-            }
-            residual.push(part.clone());
-        }
-        found.map(|kv| (kv, Self::combine_and(residual)))
-    }
 
-    /// Extract a single-column PK `IN (?, ?, ...)` (with literals and/or `?`
-    /// placeholders) plus any remaining conjuncts.
-    fn extract_multi_get_params(
-        table_name: &TableName,
-        filter: &ResolvedExpr,
-        catalog: SchemaView<'_>,
-    ) -> Option<(Vec<Vec<ResolvedExpr>>, Option<ResolvedExpr>)> {
-        let table_def = catalog.get_table(table_name)?;
-        let pk_cols = table_def.primary_key()?;
-        if pk_cols.len() != 1 {
-            return None;
-        }
-        let pk_col_index = table_def.get_column_index(&pk_cols[0])?;
-
-        let mut conjuncts = Vec::new();
-        Self::flatten_and(filter, &mut conjuncts);
-
-        let mut found: Option<Vec<Vec<ResolvedExpr>>> = None;
-        let mut residual = Vec::new();
-        for part in conjuncts {
-            if found.is_none() {
-                if let ResolvedExpr::InList {
-                    expr,
-                    list,
-                    negated: false,
-                } = part
+                // Single contiguous non-NULL range on an ascending 1-col non-prefixed key -> RangeScan.
+                if range_set.spans.len() == 1
+                    && schema.len() == 1
+                    && !schema.parts[0].descending
+                    && !schema.parts[0].is_prefix_truncated()
                 {
-                    if let ResolvedExpr::Column(col) = expr.as_ref() {
-                        if !col.is_outer_ref
-                            && col.index == pk_col_index
-                            && !list.is_empty()
-                            && list.iter().all(Self::is_safe_constant_bound)
-                        {
-                            found = Some(list.iter().map(|e| vec![e.clone()]).collect());
-                            continue;
+                    if let Some(ref tail) = range_set.spans[0].tail {
+                        let has_null_bound = matches!(
+                            (&tail.low, &tail.high),
+                            (
+                                BoundVal::Included(Datum::Null) | BoundVal::Excluded(Datum::Null),
+                                _
+                            ) | (
+                                _,
+                                BoundVal::Included(Datum::Null) | BoundVal::Excluded(Datum::Null)
+                            )
+                        );
+                        if !has_null_bound {
+                            let (start_key, inclusive_start) = match &tail.low {
+                                BoundVal::Unbounded => (None, false),
+                                BoundVal::Included(d) => (datum_to_key_expr(d), true),
+                                BoundVal::Excluded(d) => (datum_to_key_expr(d), false),
+                            };
+                            let (end_key, inclusive_end) = match &tail.high {
+                                BoundVal::Unbounded => (None, false),
+                                BoundVal::Included(d) => (datum_to_key_expr(d), true),
+                                BoundVal::Excluded(d) => (datum_to_key_expr(d), false),
+                            };
+                            if start_key.is_some() || end_key.is_some() {
+                                return PhysicalPlan::RangeScan {
+                                    key_type: schema.parts[0].data_type.clone(),
+                                    table,
+                                    columns,
+                                    start_key,
+                                    end_key,
+                                    inclusive_start,
+                                    inclusive_end,
+                                    remaining_filter,
+                                    required_cols,
+                                };
+                            }
                         }
                     }
                 }
+
+                PhysicalPlan::MultiRange {
+                    table,
+                    columns,
+                    range_source: RangeSource::Static(range_set),
+                    key_schema: schema,
+                    remaining_filter,
+                    required_cols,
+                }
             }
-            residual.push(part.clone());
+            RangeSource::Dynamic(dyn_expr) => {
+                if let Some(kv) = dyn_expr.as_single_point(&schema) {
+                    return PhysicalPlan::PointGet {
+                        table,
+                        columns,
+                        key_value: kv,
+                        key_type: schema.parts[0].data_type.clone(),
+                        remaining_filter,
+                        required_cols,
+                    };
+                }
+                if let Some(keys) = dyn_expr.as_multi_points(&schema) {
+                    let key_types = schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                    return PhysicalPlan::MultiGet {
+                        table,
+                        columns,
+                        keys,
+                        key_types,
+                        remaining_filter,
+                        required_cols,
+                    };
+                }
+                if let Some((start_key, inclusive_start, end_key, inclusive_end)) =
+                    dyn_expr.as_single_range(&schema)
+                {
+                    return PhysicalPlan::RangeScan {
+                        key_type: schema.parts[0].data_type.clone(),
+                        table,
+                        columns,
+                        start_key,
+                        end_key,
+                        inclusive_start,
+                        inclusive_end,
+                        remaining_filter,
+                        required_cols,
+                    };
+                }
+                PhysicalPlan::MultiRange {
+                    table,
+                    columns,
+                    range_source: RangeSource::Dynamic(dyn_expr),
+                    key_schema: schema,
+                    remaining_filter,
+                    required_cols,
+                }
+            }
         }
-        found.map(|keys| (keys, Self::combine_and(residual)))
     }
 
     /// Extract PK point or multi-get access path for `UPDATE` / `DELETE` (when
@@ -991,18 +1015,54 @@ impl PhysicalPlanner {
         if let Some(pk_schema) = Self::pk_key_schema(table, catalog) {
             let ext = extract_access_path(&f, &pk_schema);
             if ext.narrowed {
-                if ext.range_set.is_empty() {
-                    return (
-                        None,
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        Some(ResolvedExpr::Literal(Literal::Boolean(false))),
-                    );
-                }
-                if let Some(points) = ext.range_set.all_full_points(&pk_schema) {
-                    if points.len() == 1 && pk_schema.len() == 1 {
-                        if let Some(kv) = Self::datum_to_key_expr(&points[0][0]) {
+                match ext.source {
+                    RangeSource::Static(range_set) => {
+                        if range_set.is_empty() {
+                            return (
+                                None,
+                                None,
+                                Vec::new(),
+                                Vec::new(),
+                                Some(ResolvedExpr::Literal(Literal::Boolean(false))),
+                            );
+                        }
+                        if let Some(points) = range_set.all_full_points(&pk_schema) {
+                            if !points.iter().flatten().any(Datum::is_null) {
+                                if points.len() == 1 && pk_schema.len() == 1 {
+                                    if let Some(kv) = datum_to_key_expr(&points[0][0]) {
+                                        return (
+                                            Some(kv),
+                                            Some(pk_schema.parts[0].data_type.clone()),
+                                            Vec::new(),
+                                            Vec::new(),
+                                            Self::combine_and(ext.residual),
+                                        );
+                                    }
+                                } else {
+                                    let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                                        .iter()
+                                        .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
+                                        .collect();
+                                    if let Some(keys) = maybe_keys {
+                                        let key_types = pk_schema
+                                            .parts
+                                            .iter()
+                                            .map(|p| p.data_type.clone())
+                                            .collect();
+                                        return (
+                                            None,
+                                            None,
+                                            keys,
+                                            key_types,
+                                            Self::combine_and(ext.residual),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RangeSource::Dynamic(dyn_expr) => {
+                        if let Some(kv) = dyn_expr.as_single_point(&pk_schema) {
                             return (
                                 Some(kv),
                                 Some(pk_schema.parts[0].data_type.clone()),
@@ -1011,17 +1071,7 @@ impl PhysicalPlanner {
                                 Self::combine_and(ext.residual),
                             );
                         }
-                    } else {
-                        let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
-                            .iter()
-                            .map(|tuple| {
-                                tuple
-                                    .iter()
-                                    .map(Self::datum_to_key_expr)
-                                    .collect::<Option<Vec<_>>>()
-                            })
-                            .collect();
-                        if let Some(keys) = maybe_keys {
+                        if let Some(keys) = dyn_expr.as_multi_points(&pk_schema) {
                             let key_types = pk_schema
                                 .parts
                                 .iter()
@@ -1033,468 +1083,7 @@ impl PhysicalPlanner {
                 }
             }
         }
-        if let (Some((kv, rem)), Some(kt)) = (
-            Self::extract_point_get_with_residual(table, &f, catalog),
-            Self::single_key_type(table, catalog),
-        ) {
-            return (Some(kv), Some(kt), Vec::new(), Vec::new(), rem);
-        }
-        if let (Some((keys, rem)), Some(kt)) = (
-            Self::extract_multi_get_params(table, &f, catalog),
-            Self::single_key_type(table, catalog),
-        ) {
-            return (None, None, keys, vec![kt], rem);
-        }
         (None, None, Vec::new(), Vec::new(), Some(f))
-    }
-
-    /// The type of the table's primary key column, if the key is a single
-    /// column.
-    fn single_key_type(table_name: &TableName, catalog: SchemaView<'_>) -> Option<DataType> {
-        let table_def = catalog.get_table(table_name)?;
-        let pk_cols = table_def.primary_key()?;
-        if pk_cols.len() != 1 {
-            return None;
-        }
-        table_def
-            .get_column(&pk_cols[0])
-            .map(|column| column.data_type.clone())
-    }
-
-    /// Check if a filter expression is a point lookup on the primary key.
-    /// Returns the key value expression if it is.
-    pub fn extract_point_get(
-        table_name: &TableName,
-        filter: &ResolvedExpr,
-        catalog: &Catalog,
-    ) -> Option<ResolvedExpr> {
-        // Get PK columns from catalog
-        let table_def = catalog.get_table(table_name)?;
-        let pk_cols = table_def.primary_key()?;
-        if pk_cols.len() != 1 {
-            return None; // Only single-column PK supported
-        }
-        let pk_col_name = &pk_cols[0];
-        let pk_col_index = table_def.get_column_index(pk_col_name)?;
-
-        // Match filter: Column(pk) = Literal or Literal = Column(pk)
-        if let ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::Eq,
-            right,
-            ..
-        } = filter
-        {
-            // Check Column = Literal
-            if let ResolvedExpr::Column(col) = left.as_ref() {
-                if !col.is_outer_ref
-                    && col.index == pk_col_index
-                    && matches!(right.as_ref(), ResolvedExpr::Literal(_))
-                {
-                    return Some(right.as_ref().clone());
-                }
-            }
-            // Check Literal = Column
-            if let ResolvedExpr::Column(col) = right.as_ref() {
-                if !col.is_outer_ref
-                    && col.index == pk_col_index
-                    && matches!(left.as_ref(), ResolvedExpr::Literal(_))
-                {
-                    return Some(left.as_ref().clone());
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Returns `true` if `expr` can safely be evaluated once in `RangeScan::open`
-    /// against `Row::empty()` (no column references, user variables, assignments,
-    /// subqueries, window functions, or volatile/nondeterministic functions).
-    /// `Literal::Placeholder` is allowed so prepared statements still use range scans.
-    fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
-        let mut stack = vec![expr];
-        while let Some(node) = stack.pop() {
-            match node {
-                ResolvedExpr::Literal(_) => {}
-                ResolvedExpr::Column(_)
-                | ResolvedExpr::UserVariable { .. }
-                | ResolvedExpr::ScalarSubquery { .. }
-                | ResolvedExpr::InSubquery { .. }
-                | ResolvedExpr::ExistsSubquery { .. }
-                | ResolvedExpr::WindowFunction { .. } => return false,
-                ResolvedExpr::UnaryOp { expr, .. }
-                | ResolvedExpr::Cast { expr, .. }
-                | ResolvedExpr::IsNull { expr, .. }
-                | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
-                ResolvedExpr::BinaryOp {
-                    left, op, right, ..
-                } => {
-                    if matches!(op, BinaryOp::Assign) {
-                        return false;
-                    }
-                    stack.push(left);
-                    stack.push(right);
-                }
-                ResolvedExpr::Between {
-                    expr, low, high, ..
-                } => {
-                    stack.push(expr);
-                    stack.push(low);
-                    stack.push(high);
-                }
-                ResolvedExpr::InList { expr, list, .. } => {
-                    stack.push(expr);
-                    for item in list {
-                        stack.push(item);
-                    }
-                }
-                ResolvedExpr::Case {
-                    operand,
-                    conditions,
-                    results,
-                    else_result,
-                    ..
-                } => {
-                    if let Some(op) = operand {
-                        stack.push(op);
-                    }
-                    for c in conditions {
-                        stack.push(c);
-                    }
-                    for r in results {
-                        stack.push(r);
-                    }
-                    if let Some(e) = else_result {
-                        stack.push(e);
-                    }
-                }
-                ResolvedExpr::Function { name, args, .. } => {
-                    if Self::is_volatile_function(name) {
-                        return false;
-                    }
-                    for arg in args {
-                        stack.push(arg);
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    fn is_volatile_function(name: &str) -> bool {
-        matches!(
-            name.to_ascii_uppercase().as_str(),
-            "RAND"
-                | "UUID"
-                | "UUID_SHORT"
-                | "RANDOM_BYTES"
-                | "NOW"
-                | "CURRENT_TIMESTAMP"
-                | "SYSDATE"
-                | "LOCALTIME"
-                | "LOCALTIMESTAMP"
-                | "CURDATE"
-                | "CURRENT_DATE"
-                | "CURTIME"
-                | "CURRENT_TIME"
-                | "UTC_DATE"
-                | "UTC_TIME"
-                | "UTC_TIMESTAMP"
-                | "UNIX_TIMESTAMP"
-                | "CONNECTION_ID"
-                | "LAST_INSERT_ID"
-                | "FOUND_ROWS"
-                | "ROW_COUNT"
-                | "GET_LOCK"
-                | "RELEASE_LOCK"
-                | "IS_FREE_LOCK"
-                | "IS_USED_LOCK"
-                | "SLEEP"
-                | "BENCHMARK"
-        )
-    }
-
-    /// Evaluate a literal-only bound expression (without placeholders) to a `Datum`.
-    fn eval_static_bound(expr: &ResolvedExpr) -> Option<crate::executor::datum::Datum> {
-        use crate::executor::datum::Datum;
-        match expr {
-            ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
-            ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
-            ResolvedExpr::UnaryOp {
-                op: super::logical::UnaryOp::Neg,
-                expr,
-                ..
-            } => Self::eval_static_bound(expr)?.negate(),
-            ResolvedExpr::UnaryOp {
-                op: super::logical::UnaryOp::Plus,
-                expr,
-                ..
-            } => Self::eval_static_bound(expr),
-            _ => None,
-        }
-    }
-
-    /// Compare two same-side bounds (both lower or both upper) in `pk_type`.
-    /// Returns `Some(true)` if `candidate` is strictly tighter than or equal to
-    /// `current` (so `candidate` replaces `current`), `Some(false)` if `current`
-    /// is strictly tighter (so `candidate` is redundant), or `None` if they
-    /// cannot be statically compared (e.g. placeholders) and both must be kept.
-    fn is_bound_tighter(
-        current: (&ResolvedExpr, bool),
-        candidate: (&ResolvedExpr, bool),
-        pk_type: &DataType,
-        lower: bool,
-    ) -> Option<bool> {
-        use crate::executor::key::{for_bound, Bound};
-        let cur_val = Self::eval_static_bound(current.0)?;
-        let cand_val = Self::eval_static_bound(candidate.0)?;
-        let cur_b = for_bound(cur_val, current.1, Some(pk_type), lower);
-        let cand_b = for_bound(cand_val, candidate.1, Some(pk_type), lower);
-        match (cur_b, cand_b) {
-            (_, Bound::Nothing) => Some(true),
-            (Bound::Nothing, _) => Some(false),
-            (Bound::Open, _) => Some(true),
-            (_, Bound::Open) => Some(false),
-            (
-                Bound::At {
-                    value: cv,
-                    inclusive: ci,
-                },
-                Bound::At {
-                    value: nv,
-                    inclusive: ni,
-                },
-            ) => {
-                let ord = nv.cmp(&cv);
-                let tighter = if lower {
-                    ord.is_gt() || (ord.is_eq() && (!ni || ci))
-                } else {
-                    ord.is_lt() || (ord.is_eq() && (!ni || ci))
-                };
-                Some(tighter)
-            }
-        }
-    }
-
-    /// Flatten nested `AND` expressions iteratively, left-to-right.
-    fn flatten_and<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) {
-        let mut stack = vec![expr];
-        while let Some(node) = stack.pop() {
-            if let ResolvedExpr::BinaryOp {
-                left,
-                op: BinaryOp::And,
-                right,
-                ..
-            } = node
-            {
-                stack.push(right);
-                stack.push(left);
-            } else {
-                out.push(node);
-            }
-        }
-    }
-
-    /// Check if a filter expression is a range scan on the primary key.
-    pub fn extract_range_scan(
-        table_name: &TableName,
-        filter: &ResolvedExpr,
-        catalog: &Catalog,
-    ) -> Option<RangeBounds> {
-        Self::extract_range_scan_view(table_name, filter, SchemaView::new(catalog))
-    }
-
-    fn extract_range_scan_view(
-        table_name: &TableName,
-        filter: &ResolvedExpr,
-        catalog: SchemaView<'_>,
-    ) -> Option<RangeBounds> {
-        // Get PK columns from catalog
-        let table_def = catalog.get_table(table_name)?;
-        let pk_cols = table_def.primary_key()?;
-        if pk_cols.len() != 1 {
-            return None; // Only single-column PK supported
-        }
-        let pk_col_name = &pk_cols[0];
-        let pk_col_index = table_def.get_column_index(pk_col_name)?;
-        let pk_type = table_def.columns[pk_col_index].data_type.clone();
-
-        let mut conjuncts = Vec::new();
-        Self::flatten_and(filter, &mut conjuncts);
-
-        let mut start: Option<(ResolvedExpr, bool)> = None;
-        let mut end: Option<(ResolvedExpr, bool)> = None;
-        let mut remaining_parts = Vec::new();
-
-        let merge_bound = |slot: &mut Option<(ResolvedExpr, bool)>,
-                           cand_expr: ResolvedExpr,
-                           cand_inc: bool,
-                           lower: bool,
-                           original_part: &ResolvedExpr,
-                           remaining: &mut Vec<ResolvedExpr>| {
-            match slot {
-                None => *slot = Some((cand_expr, cand_inc)),
-                Some((cur_expr, cur_inc)) => {
-                    match Self::is_bound_tighter(
-                        (cur_expr, *cur_inc),
-                        (&cand_expr, cand_inc),
-                        &pk_type,
-                        lower,
-                    ) {
-                        Some(true) => {
-                            *cur_expr = cand_expr;
-                            *cur_inc = cand_inc;
-                        }
-                        Some(false) => {
-                            // Existing bound already implies candidate.
-                        }
-                        None => {
-                            // Cannot statically compare (e.g. placeholders): keep
-                            // existing scan bound and retain candidate as residual.
-                            remaining.push(original_part.clone());
-                        }
-                    }
-                }
-            }
-        };
-
-        for part in conjuncts {
-            if let ResolvedExpr::Between {
-                expr,
-                low,
-                high,
-                negated: false,
-            } = part
-            {
-                if let ResolvedExpr::Column(col) = expr.as_ref() {
-                    if !col.is_outer_ref
-                        && col.index == pk_col_index
-                        && Self::is_safe_constant_bound(low)
-                        && Self::is_safe_constant_bound(high)
-                    {
-                        let low_pred = ResolvedExpr::BinaryOp {
-                            left: expr.clone(),
-                            op: BinaryOp::GtEq,
-                            right: low.clone(),
-                            result_type: DataType::Boolean,
-                        };
-                        let high_pred = ResolvedExpr::BinaryOp {
-                            left: expr.clone(),
-                            op: BinaryOp::LtEq,
-                            right: high.clone(),
-                            result_type: DataType::Boolean,
-                        };
-                        merge_bound(
-                            &mut start,
-                            low.as_ref().clone(),
-                            true,
-                            true,
-                            &low_pred,
-                            &mut remaining_parts,
-                        );
-                        merge_bound(
-                            &mut end,
-                            high.as_ref().clone(),
-                            true,
-                            false,
-                            &high_pred,
-                            &mut remaining_parts,
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            if let Some(bound_type) = Self::extract_pk_bound(part, pk_col_index) {
-                match bound_type {
-                    BoundType::GtEq(v) => {
-                        merge_bound(&mut start, v, true, true, part, &mut remaining_parts)
-                    }
-                    BoundType::Gt(v) => {
-                        merge_bound(&mut start, v, false, true, part, &mut remaining_parts)
-                    }
-                    BoundType::LtEq(v) => {
-                        merge_bound(&mut end, v, true, false, part, &mut remaining_parts)
-                    }
-                    BoundType::Lt(v) => {
-                        merge_bound(&mut end, v, false, false, part, &mut remaining_parts)
-                    }
-                }
-            } else {
-                remaining_parts.push(part.clone());
-            }
-        }
-
-        if start.is_none() && end.is_none() {
-            return None;
-        }
-
-        let (start_key, inclusive_start) = match start {
-            Some((k, inc)) => (Some(k), inc),
-            None => (None, false),
-        };
-        let (end_key, inclusive_end) = match end {
-            Some((k, inc)) => (Some(k), inc),
-            None => (None, false),
-        };
-        let remaining_filter =
-            remaining_parts
-                .into_iter()
-                .reduce(|acc, expr| ResolvedExpr::BinaryOp {
-                    left: Box::new(acc),
-                    op: BinaryOp::And,
-                    right: Box::new(expr),
-                    result_type: DataType::Boolean,
-                });
-
-        Some(RangeBounds {
-            start_key,
-            end_key,
-            inclusive_start,
-            inclusive_end,
-            remaining_filter,
-        })
-    }
-
-    /// Extract a constant PK bound from a comparison expression.
-    fn extract_pk_bound(expr: &ResolvedExpr, pk_col_index: usize) -> Option<BoundType> {
-        if let ResolvedExpr::BinaryOp {
-            left, op, right, ..
-        } = expr
-        {
-            // Column op Constant
-            if let ResolvedExpr::Column(col) = left.as_ref() {
-                if !col.is_outer_ref
-                    && col.index == pk_col_index
-                    && Self::is_safe_constant_bound(right)
-                {
-                    match op {
-                        BinaryOp::GtEq => return Some(BoundType::GtEq(right.as_ref().clone())),
-                        BinaryOp::Gt => return Some(BoundType::Gt(right.as_ref().clone())),
-                        BinaryOp::LtEq => return Some(BoundType::LtEq(right.as_ref().clone())),
-                        BinaryOp::Lt => return Some(BoundType::Lt(right.as_ref().clone())),
-                        _ => {}
-                    }
-                }
-            }
-            // Constant op Column (reversed)
-            if let ResolvedExpr::Column(col) = right.as_ref() {
-                if !col.is_outer_ref
-                    && col.index == pk_col_index
-                    && Self::is_safe_constant_bound(left)
-                {
-                    match op {
-                        BinaryOp::GtEq => return Some(BoundType::LtEq(left.as_ref().clone())),
-                        BinaryOp::Gt => return Some(BoundType::Lt(left.as_ref().clone())),
-                        BinaryOp::LtEq => return Some(BoundType::GtEq(left.as_ref().clone())),
-                        BinaryOp::Lt => return Some(BoundType::Gt(left.as_ref().clone())),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Plan a single logical node, propagating the set of output column
@@ -1529,144 +1118,21 @@ impl PhysicalPlanner {
                         return Ok(PhysicalPlan::Empty { columns });
                     }
 
-                    // 1. Generalized KeySpan extraction (handles 1-col & composite PKs,
-                    //    constants, IN lists, folded OR chains, disjoint/overlapping ranges,
-                    //    discrete integer coalescing, and proof-based residual elimination).
+                    // Unified KeySpan extraction (handles 1-col & composite keys,
+                    // static constants and `?` placeholders, IN lists, LIKE 'prefix%',
+                    // IS [NOT] NULL, folded OR chains, disjoint/overlapping ranges,
+                    // discrete integer coalescing, and proof-based residual elimination).
                     if let Some(pk_schema) = Self::pk_key_schema(&table, catalog) {
                         let ext = extract_access_path(f, &pk_schema);
                         if ext.narrowed {
-                            if ext.range_set.is_empty() {
-                                return Ok(PhysicalPlan::Empty { columns });
-                            }
-                            let remaining_filter = Self::combine_and(ext.residual);
-
-                            if let Some(points) = ext.range_set.all_full_points(&pk_schema) {
-                                if points.len() == 1 && pk_schema.len() == 1 {
-                                    if let Some(kv) = Self::datum_to_key_expr(&points[0][0]) {
-                                        return Ok(PhysicalPlan::PointGet {
-                                            table,
-                                            columns,
-                                            key_value: kv,
-                                            key_type: pk_schema.parts[0].data_type.clone(),
-                                            remaining_filter,
-                                            required_cols,
-                                        });
-                                    }
-                                }
-                                let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
-                                    .iter()
-                                    .map(|tuple| {
-                                        tuple
-                                            .iter()
-                                            .map(Self::datum_to_key_expr)
-                                            .collect::<Option<Vec<_>>>()
-                                    })
-                                    .collect();
-                                if let Some(keys) = maybe_keys {
-                                    let key_types = pk_schema
-                                        .parts
-                                        .iter()
-                                        .map(|p| p.data_type.clone())
-                                        .collect();
-                                    return Ok(PhysicalPlan::MultiGet {
-                                        table,
-                                        columns,
-                                        keys,
-                                        key_types,
-                                        remaining_filter,
-                                        required_cols,
-                                    });
-                                }
-                            }
-
-                            // Single contiguous range on a single-column PK -> RangeScan.
-                            if ext.range_set.spans.len() == 1 && pk_schema.len() == 1 {
-                                if let Some(ref tail) = ext.range_set.spans[0].tail {
-                                    let (start_key, inclusive_start) = match &tail.low {
-                                        BoundVal::Unbounded => (None, false),
-                                        BoundVal::Included(d) => (Self::datum_to_key_expr(d), true),
-                                        BoundVal::Excluded(d) => {
-                                            (Self::datum_to_key_expr(d), false)
-                                        }
-                                    };
-                                    let (end_key, inclusive_end) = match &tail.high {
-                                        BoundVal::Unbounded => (None, false),
-                                        BoundVal::Included(d) => (Self::datum_to_key_expr(d), true),
-                                        BoundVal::Excluded(d) => {
-                                            (Self::datum_to_key_expr(d), false)
-                                        }
-                                    };
-                                    if start_key.is_some() || end_key.is_some() {
-                                        return Ok(PhysicalPlan::RangeScan {
-                                            key_type: pk_schema.parts[0].data_type.clone(),
-                                            table,
-                                            columns,
-                                            start_key,
-                                            end_key,
-                                            inclusive_start,
-                                            inclusive_end,
-                                            remaining_filter,
-                                            required_cols,
-                                        });
-                                    }
-                                }
-                            }
-
-                            // Multiple disjoint ranges or composite key range -> MultiRange.
-                            return Ok(PhysicalPlan::MultiRange {
+                            return Ok(Self::lower_access_path(
                                 table,
                                 columns,
-                                range_set: ext.range_set,
-                                key_schema: pk_schema,
-                                remaining_filter,
+                                pk_schema,
+                                ext,
                                 required_cols,
-                            });
+                            ));
                         }
-                    }
-
-                    // 2. Placeholder-aware fallback (e.g. prepared `id = ?`, `id IN (?, ?)`,
-                    //    `id BETWEEN ? AND ?`).
-                    let key_type = Self::single_key_type(&table, catalog);
-                    if let (Some((key_value, remaining_filter)), Some(kt)) = (
-                        Self::extract_point_get_with_residual(&table, f, catalog),
-                        key_type.clone(),
-                    ) {
-                        return Ok(PhysicalPlan::PointGet {
-                            table,
-                            columns,
-                            key_value,
-                            key_type: kt,
-                            remaining_filter,
-                            required_cols,
-                        });
-                    }
-                    if let (Some((keys, remaining_filter)), Some(kt)) = (
-                        Self::extract_multi_get_params(&table, f, catalog),
-                        key_type.clone(),
-                    ) {
-                        return Ok(PhysicalPlan::MultiGet {
-                            table,
-                            columns,
-                            keys,
-                            key_types: vec![kt],
-                            remaining_filter,
-                            required_cols,
-                        });
-                    }
-                    if let (Some(rb), Some(kt)) =
-                        (Self::extract_range_scan_view(&table, f, catalog), key_type)
-                    {
-                        return Ok(PhysicalPlan::RangeScan {
-                            key_type: kt,
-                            table,
-                            columns,
-                            start_key: rb.start_key,
-                            end_key: rb.end_key,
-                            inclusive_start: rb.inclusive_start,
-                            inclusive_end: rb.inclusive_end,
-                            remaining_filter: rb.remaining_filter,
-                            required_cols,
-                        });
                     }
                 }
                 Ok(PhysicalPlan::TableScan {
@@ -2454,18 +1920,11 @@ mod tests {
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
             result_type: DataType::Boolean,
         };
-        assert!(PhysicalPlanner::extract_point_get(
-            &TableName::bare("users"),
-            &eq_filter,
-            &catalog
-        )
-        .is_none());
-        assert!(PhysicalPlanner::extract_range_scan(
-            &TableName::bare("users"),
-            &gt_filter,
-            &catalog
-        )
-        .is_none());
+        let pk_schema =
+            PhysicalPlanner::pk_key_schema(&TableName::bare("users"), SchemaView::new(&catalog))
+                .unwrap();
+        assert!(!extract_access_path(&eq_filter, &pk_schema).narrowed);
+        assert!(!extract_access_path(&gt_filter, &pk_schema).narrowed);
     }
 
     #[test]
@@ -2496,16 +1955,25 @@ mod tests {
             }),
             result_type: DataType::Boolean,
         };
-        let rb = PhysicalPlanner::extract_range_scan(&TableName::bare("users"), &filter, &catalog)
-            .expect("placeholder range scan should extract");
-        assert!(matches!(
-            rb.start_key,
-            Some(ResolvedExpr::Literal(Literal::Placeholder(0)))
-        ));
-        assert!(
-            rb.remaining_filter.is_some(),
-            "second placeholder bound must not be dropped"
-        );
+        let logical = LogicalPlan::Scan {
+            table: TableName::bare("users"),
+            columns: vec![],
+            filter: Some(filter),
+        };
+        let plan = PhysicalPlanner::plan(logical, &catalog).unwrap();
+        match plan {
+            PhysicalPlan::MultiRange {
+                range_source: RangeSource::Dynamic(_),
+                remaining_filter,
+                ..
+            } => {
+                // Both placeholder bounds are evaluated and intersected dynamically in MultiRange::open().
+                assert!(remaining_filter.is_none());
+            }
+            other => {
+                panic!("Expected dynamic MultiRange for repeated placeholder bounds, got {other:?}")
+            }
+        }
     }
 
     #[test]
@@ -2608,11 +2076,11 @@ mod tests {
         ) {
             PhysicalPlan::Project { input, .. } => match *input {
                 PhysicalPlan::MultiRange {
-                    range_set,
+                    range_source,
                     remaining_filter,
                     ..
                 } => {
-                    assert_eq!(range_set.spans.len(), 2);
+                    assert_eq!(range_source.as_static().unwrap().spans.len(), 2);
                     assert!(remaining_filter.is_none());
                 }
                 other => panic!("Expected MultiRange, got {:?}", other),

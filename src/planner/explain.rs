@@ -118,7 +118,7 @@ impl ExplainOutput {
             PhysicalPlan::MultiRange {
                 table,
                 columns,
-                range_set,
+                range_source,
                 remaining_filter,
                 ..
             } => {
@@ -129,7 +129,7 @@ impl ExplainOutput {
                     prefix,
                     table,
                     col_names.join(", "),
-                    range_set.spans.len(),
+                    range_source.span_count_hint(),
                 )
                 .unwrap();
                 if let Some(f) = remaining_filter {

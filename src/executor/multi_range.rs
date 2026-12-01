@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::planner::key_span::{KeySchema, RangeSet};
+use crate::planner::key_span::{CompiledRangeSource, KeySchema};
 use crate::server::session::UserVariables;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
@@ -28,7 +28,7 @@ use super::Executor;
 pub struct MultiRange {
     table: crate::catalog::TableName,
     layout: TableLayout,
-    range_set: RangeSet,
+    range_source: CompiledRangeSource,
     key_schema: KeySchema,
     remaining_filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
@@ -48,7 +48,7 @@ impl MultiRange {
     pub fn from_compiled(
         table: crate::catalog::TableName,
         layout: TableLayout,
-        range_set: RangeSet,
+        range_source: CompiledRangeSource,
         key_schema: KeySchema,
         remaining_filter: Option<Arc<ExecExpr>>,
         params: Arc<[Datum]>,
@@ -60,7 +60,7 @@ impl MultiRange {
         Self {
             table,
             layout,
-            range_set,
+            range_source,
             key_schema,
             remaining_filter,
             params,
@@ -83,11 +83,18 @@ impl Executor for MultiRange {
         self.raw_pairs.clear();
         self.position = 0;
 
+        let empty_row = Row::empty();
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let eval_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+        let range_set = self.range_source.resolve(&self.key_schema, &eval_ctx)?;
+        if range_set.is_empty() {
+            self.stream = None;
+            return Ok(());
+        }
+
         let prefix = table_key_prefix(self.layout.id);
         let end = table_key_end(self.layout.id);
-        let storage_ranges = self
-            .range_set
-            .to_storage_ranges(&prefix, &end, &self.key_schema);
+        let storage_ranges = range_set.to_storage_ranges(&prefix, &end, &self.key_schema);
 
         if storage_ranges.is_empty() {
             self.stream = None;

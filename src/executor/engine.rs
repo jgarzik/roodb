@@ -825,18 +825,20 @@ impl ExecutorEngine {
             PhysicalPlan::MultiRange {
                 table,
                 columns: _,
-                range_set,
+                range_source,
                 key_schema,
                 remaining_filter,
                 required_cols,
             } => {
+                let compiled_source =
+                    range_source.take_compiled(&mut || Self::take_expr(exprs, cursor));
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 Ok(Box::new(MultiRange::from_compiled(
                     table.clone(),
                     self.table_layout(table)?,
-                    range_set.clone(),
+                    compiled_source,
                     key_schema.clone(),
                     rem_filter,
                     Arc::clone(params),

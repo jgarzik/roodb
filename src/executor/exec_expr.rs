@@ -1622,8 +1622,11 @@ fn compile_plan_exprs(
             }
         }
         PhysicalPlan::MultiRange {
-            remaining_filter, ..
+            range_source,
+            remaining_filter,
+            ..
         } => {
+            range_source.push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
             if let Some(rf) = remaining_filter {
                 push_compiled(rf, out, has_subqueries, has_param_in);
             }

@@ -234,7 +234,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::MultiRange {
             table,
-            range_set,
+            range_source,
             remaining_filter,
             ..
         } => {
@@ -247,7 +247,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             } else {
                 e.join("; ")
             };
-            let rows_est = (range_set.spans.len().max(1) * 10).to_string();
+            let rows_est = (range_source.span_count_hint().max(1) * 10).to_string();
             let filtered = if remaining_filter.is_some() {
                 "10.00"
             } else {
