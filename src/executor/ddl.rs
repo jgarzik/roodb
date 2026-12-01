@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use crate::catalog::system_tables::{is_system_table, is_system_table_id, SYSTEM_TRIGGERS};
-use crate::catalog::{Catalog, ColumnDef, Constraint, IndexDef, TableDef};
+use crate::catalog::{Catalog, CatalogError, ColumnDef, Constraint, TableDef};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
 use crate::storage::row_id::allocate_row_id_batch;
 
@@ -155,11 +155,8 @@ impl CreateTable {
                 .read()
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            // The table is one record: its definition, and no indexes yet.
-            let record = crate::catalog::store::TableRecord {
-                def: table_def,
-                indexes: Vec::new(),
-            };
+            // The table is one record: its definition, including any PK/UNIQUE indexes.
+            let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::create_table(&record));
             raft_node
@@ -372,7 +369,7 @@ impl TruncateTable {
             return Ok(None);
         }
 
-        let (old_def, indexes) = {
+        let old_def = {
             let catalog = self.catalog.read();
             let def = catalog
                 .get_table(&self.table)
@@ -381,8 +378,7 @@ impl TruncateTable {
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
             }
-            let indexes = catalog.table_indexes(&self.table);
-            (def, indexes)
+            def
         };
         let old_id = old_def.id;
 
@@ -395,10 +391,7 @@ impl TruncateTable {
             );
             let mut new_def = old_def;
             new_def.id = new_id;
-            let record = crate::catalog::store::TableRecord {
-                def: new_def,
-                indexes,
-            };
+            let record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::switch_table(old_id, &record));
             changeset.forget_table(old_id);
@@ -422,7 +415,7 @@ impl TruncateTable {
                     .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             }
             let mut catalog = self.catalog.write();
-            catalog.set_table(new_def, indexes);
+            catalog.set_table(new_def);
         }
 
         self.done = true;
@@ -497,9 +490,9 @@ impl CreateIndex {
             return Ok(None);
         }
 
-        // The table as it is now, with its indexes. Everything is checked
-        // here, before anything is proposed.
-        let (def, mut indexes) = {
+        // The table as it is now. Everything is checked here, before anything
+        // is proposed.
+        let mut def = {
             let catalog = self.catalog.read();
             let Some(def) = catalog.get_table(&self.table) else {
                 return Err(ExecutorError::TableNotFound(self.table.to_string()));
@@ -507,28 +500,26 @@ impl CreateIndex {
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
             }
-            if catalog.get_index(&self.name).is_some() {
-                return Err(ExecutorError::DuplicateKeyName(self.name.clone()));
-            }
-            (def.clone(), catalog.table_indexes(&self.table))
+            def.clone()
         };
 
         let column_names: Vec<String> = self.columns.iter().map(|(n, _)| n.clone()).collect();
-
-        let mut index_def = IndexDef::new(&self.name, &self.table, column_names);
-        if self.unique {
-            index_def = index_def.unique();
-        }
+        def.add_index_by_names(Some(self.name.clone()), &column_names, self.unique)
+            .map_err(|e| match e {
+                CatalogError::IndexExists(name) => ExecutorError::DuplicateKeyName(name),
+                CatalogError::ColumnNotFound(table, column) => {
+                    ExecutorError::ColumnNotFound { table, column }
+                }
+                other => ExecutorError::Internal(other.to_string()),
+            })?;
 
         if def.is_temporary {
             // A temporary table is known to its session and nowhere else:
             // its index goes to the catalog, never to the log.
-            indexes.push(index_def);
-            self.catalog.write().set_table(def, indexes);
+            self.catalog.write().set_table(def);
         } else if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
-            indexes.push(index_def);
-            let record = crate::catalog::store::TableRecord { def, indexes };
+            let record = crate::catalog::store::TableRecord { def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::replace_table(&record));
             raft_node
@@ -537,10 +528,7 @@ impl CreateIndex {
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
         } else {
             // No Raft - update catalog directly (for tests without Raft)
-            let mut catalog = self.catalog.write();
-            catalog
-                .create_index(index_def)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            self.catalog.write().set_table(def);
         }
 
         self.done = true;
@@ -598,23 +586,20 @@ impl DropIndex {
             // The index is part of its table's record.
             let record = {
                 let catalog = self.catalog.read();
-                let Some(index) = catalog.get_index(&self.name) else {
+                let Some((table, _)) = catalog.find_index_by_name(&self.name) else {
                     return Err(ExecutorError::CantDropKey(self.name.clone()));
                 };
-                let table = index.table.clone();
-                let Some(def) = catalog.get_table(&table) else {
-                    return Err(ExecutorError::TableNotFound(table.to_string()));
-                };
-                let mut indexes = catalog.table_indexes(&table);
-                indexes.retain(|index| index.name != self.name);
-                crate::catalog::store::TableRecord {
-                    def: def.clone(),
-                    indexes,
-                }
+                let mut def = catalog
+                    .get_table(table)
+                    .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?
+                    .clone();
+                def.drop_index(&self.name)
+                    .map_err(|_| ExecutorError::CantDropKey(self.name.clone()))?;
+                crate::catalog::store::TableRecord { def }
             };
             if record.def.is_temporary {
                 // A temporary table's indexes live in the catalog only.
-                self.catalog.write().set_table(record.def, record.indexes);
+                self.catalog.write().set_table(record.def);
             } else {
                 let mut changeset = ChangeSet::new(0);
                 changeset.push(crate::catalog::store::replace_table(&record));
@@ -628,7 +613,7 @@ impl DropIndex {
             let mut catalog = self.catalog.write();
             catalog
                 .drop_index(&self.name)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                .map_err(|_| ExecutorError::CantDropKey(self.name.clone()))?;
         }
 
         self.done = true;
@@ -969,10 +954,7 @@ impl CreateTableAs {
                 .read()
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            let record = crate::catalog::store::TableRecord {
-                def: table_def,
-                indexes: Vec::new(),
-            };
+            let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::create_table(&record));
 

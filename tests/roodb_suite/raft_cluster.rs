@@ -529,10 +529,7 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
         for column in columns {
             def = def.column(ColumnDef::new(*column, DataType::Int));
         }
-        TableRecord {
-            def,
-            indexes: Vec::new(),
-        }
+        TableRecord { def }
     };
     let propose = |change| node.propose_changes(ChangeSet::new_with_changes(0, vec![change]));
     let id_now = || catalog.read().get_table(&"racing".into()).map(|def| def.id);
@@ -581,7 +578,6 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
     // silently undoing the first.
     let read = || TableRecord {
         def: catalog.read().get_table(&"racing".into()).unwrap().clone(),
-        indexes: Vec::new(),
     };
     let (mut one, mut other) = (read(), read());
     one.def = one.def.column(ColumnDef::new("c", DataType::Int));
@@ -739,7 +735,6 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
         def: TableDef::new("forget_me")
             .with_id(tid)
             .column(ColumnDef::new("a", DataType::Int)),
-        indexes: Vec::new(),
     };
     leader
         .propose_changes(ChangeSet::new_with_changes(
@@ -872,7 +867,6 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
             def: TableDef::new("replay_forget")
                 .with_id(tid2)
                 .column(ColumnDef::new("a", DataType::Int)),
-            indexes: Vec::new(),
         };
         node.propose_changes(ChangeSet::new_with_changes(
             1,

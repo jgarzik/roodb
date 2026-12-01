@@ -291,6 +291,94 @@ pub enum Constraint {
     Check(String),
 }
 
+/// A single column entry in an index definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexPart {
+    /// Stable column ID (`ColumnDef::id`) within the owning table.
+    pub column_id: u32,
+    /// `true` for `DESC`, `false` for `ASC`.
+    pub descending: bool,
+    /// Optional prefix length in characters (for string/binary prefix indexes).
+    pub prefix_len: Option<u32>,
+}
+
+impl IndexPart {
+    /// A plain ascending, non-prefixed key part for `column_id`.
+    pub fn column(column_id: u32) -> Self {
+        Self {
+            column_id,
+            descending: false,
+            prefix_len: None,
+        }
+    }
+}
+
+/// Lifecycle state of an index within its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IndexState {
+    /// Live index: maintained on writes and visible to query planning.
+    #[default]
+    Public,
+    /// Online backfill in progress: maintained by writes, invisible to reads.
+    WriteOnly { job_id: u64 },
+}
+
+/// Index definition owned by a [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDef {
+    /// Stable index ID within the table: `ROWS` (0) for `PRIMARY`, `>= 1` for
+    /// secondary indexes. Never reused after an index is dropped.
+    pub id: crate::executor::encoding::IndexId,
+    /// Index name (`"PRIMARY"` for the primary key; unique case-insensitively
+    /// within the owning table).
+    pub name: String,
+    /// Ordered key parts referencing columns by stable [`ColumnDef::id`].
+    pub parts: Vec<IndexPart>,
+    /// Whether this index enforces uniqueness.
+    pub unique: bool,
+    /// Whether the optimizer may choose this index (`VISIBLE` / `INVISIBLE`).
+    pub visible: bool,
+    /// Optional index comment.
+    pub comment: String,
+    /// Online DDL lifecycle state.
+    pub state: IndexState,
+}
+
+impl IndexDef {
+    /// Whether this is the table's explicit `PRIMARY KEY` index (`id == ROWS`).
+    pub fn is_primary(&self) -> bool {
+        self.id == crate::executor::encoding::ROWS
+    }
+
+    /// Whether this index is live (`Public`).
+    pub fn is_public(&self) -> bool {
+        matches!(self.state, IndexState::Public)
+    }
+
+    /// Whether query planning may read from this index (`Public` and `VISIBLE`).
+    pub fn is_readable(&self) -> bool {
+        self.is_public() && self.visible
+    }
+}
+
+/// Which key orders and identifies a table's clustered rows (`IndexId = ROWS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusteredKey {
+    /// Explicit `PRIMARY KEY` (`IndexId = ROWS`).
+    Primary(Vec<IndexPart>),
+    /// First `Public` `UNIQUE` index whose columns are all `NOT NULL` and non-prefixed.
+    Unique {
+        index_id: crate::executor::encoding::IndexId,
+        parts: Vec<IndexPart>,
+    },
+    /// Generated hidden 64-bit row ID.
+    HiddenRowId,
+}
+
+fn default_next_index_id() -> crate::executor::encoding::IndexId {
+    1
+}
+
 /// Table definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDef {
@@ -310,8 +398,16 @@ pub struct TableDef {
     pub next_column_id: u32,
     /// Column definitions
     pub columns: Vec<ColumnDef>,
-    /// Table constraints
+    /// Table constraints (FOREIGN KEY, CHECK, plus unresolved PK/UNIQUE if any)
     pub constraints: Vec<Constraint>,
+    /// The ID the next secondary index added to this table is given. Starts
+    /// at `1` (`ROWS = 0` is reserved for `PRIMARY`) and only rises: a dropped
+    /// index's ID is never reused.
+    #[serde(default = "default_next_index_id")]
+    pub next_index_id: crate::executor::encoding::IndexId,
+    /// Indexes belonging to this table (including `PRIMARY` at `id == ROWS`).
+    #[serde(default)]
+    pub indexes: Vec<IndexDef>,
     /// Whether this is a temporary table (session-scoped, not persisted)
     pub is_temporary: bool,
 }
@@ -326,6 +422,8 @@ impl TableDef {
             next_column_id: 1,
             columns: Vec::new(),
             constraints: Vec::new(),
+            next_index_id: 1,
+            indexes: Vec::new(),
             is_temporary: false,
         }
     }
@@ -398,39 +496,45 @@ impl TableDef {
 
     /// Drop a column. Its values stay in the rows that have them and are
     /// passed over from now on: the column's number is not used again. A
-    /// unique constraint loses the column, and goes when it has no other.
+    /// secondary index loses the column, and goes when it has no other.
     pub fn alter_drop_column(&mut self, name: &str) -> Result<(), AlterError> {
         let position = self.column_position(name)?;
+        let col_id = self.columns[position].id;
         let name = self.columns[position].name.clone();
-        let in_key = self
-            .primary_key()
-            .is_some_and(|key| key.iter().any(|column| column.eq_ignore_ascii_case(&name)));
-        if in_key {
-            // The rows are stored under their key.
-            return Err(AlterError::NeedsRebuild(format!(
-                "dropping the primary key column '{name}'"
-            )));
+        match self.clustered_key() {
+            ClusteredKey::Primary(parts) if parts.iter().any(|p| p.column_id == col_id) => {
+                // The rows are stored under their key.
+                return Err(AlterError::NeedsRebuild(format!(
+                    "dropping the primary key column '{name}'"
+                )));
+            }
+            ClusteredKey::Unique { parts, .. } if parts.iter().any(|p| p.column_id == col_id) => {
+                return Err(AlterError::NeedsRebuild(format!(
+                    "dropping the clustered unique key column '{name}'"
+                )));
+            }
+            _ => {}
         }
         if self.columns.len() == 1 {
             return Err(AlterError::LastColumn);
         }
         self.columns.remove(position);
-        let names = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
-        for constraint in &mut self.constraints {
-            if let Constraint::Unique(columns) = constraint {
-                columns.retain(|column| !column.eq_ignore_ascii_case(&name));
+        for index in &mut self.indexes {
+            if !index.is_primary() {
+                index.parts.retain(|part| part.column_id != col_id);
             }
         }
+        self.indexes.retain(|index| !index.parts.is_empty());
+        let names = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
         self.constraints.retain(|constraint| match constraint {
-            Constraint::Unique(columns) => !columns.is_empty(),
             Constraint::ForeignKey { columns, .. } => !names(columns),
-            Constraint::PrimaryKey(_) | Constraint::Check(_) => true,
+            Constraint::PrimaryKey(_) | Constraint::Unique(_) | Constraint::Check(_) => true,
         });
         Ok(())
     }
 
-    /// Give a column another name. Its values are stored under its number,
-    /// so nothing else changes but the constraints that name it.
+    /// Give a column another name. Its values and index parts are stored
+    /// under its number, so only foreign-key constraints that name it change.
     pub fn alter_rename_column(&mut self, old: &str, new: &str) -> Result<(), AlterError> {
         let position = self.column_position(old)?;
         if !old.eq_ignore_ascii_case(new) && self.column_position(new).is_ok() {
@@ -503,16 +607,96 @@ impl TableDef {
         RowShape::new(columns)
     }
 
-    /// Add a constraint
+    /// Add a constraint. `PrimaryKey` and `Unique` constraints whose columns
+    /// resolve to columns on this table are stored as [`IndexDef`] entries on
+    /// `self.indexes`; `ForeignKey`, `Check`, and unresolved constraints stay
+    /// in `self.constraints` (so validation reports the exact error).
+    pub fn add_constraint(&mut self, constraint: Constraint) {
+        match &constraint {
+            Constraint::PrimaryKey(cols) => {
+                if !cols.is_empty() && self.primary_index().is_none() {
+                    let parts: Option<Vec<IndexPart>> = cols
+                        .iter()
+                        .map(|name| self.get_column_ci(name).map(|c| IndexPart::column(c.id)))
+                        .collect();
+                    if let Some(parts) = parts {
+                        self.indexes.insert(
+                            0,
+                            IndexDef {
+                                id: crate::executor::encoding::ROWS,
+                                name: "PRIMARY".to_string(),
+                                parts,
+                                unique: true,
+                                visible: true,
+                                comment: String::new(),
+                                state: IndexState::Public,
+                            },
+                        );
+                        return;
+                    }
+                }
+                self.constraints.push(constraint);
+            }
+            Constraint::Unique(cols) => {
+                if !cols.is_empty() {
+                    let parts: Option<Vec<IndexPart>> = cols
+                        .iter()
+                        .map(|name| self.get_column_ci(name).map(|c| IndexPart::column(c.id)))
+                        .collect();
+                    if let Some(parts) = parts {
+                        let first_name = self
+                            .get_column_by_id(parts[0].column_id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| cols[0].clone());
+                        let name = self.default_index_name(&first_name);
+                        let id = self.allocate_index_id();
+                        self.indexes.push(IndexDef {
+                            id,
+                            name,
+                            parts,
+                            unique: true,
+                            visible: true,
+                            comment: String::new(),
+                            state: IndexState::Public,
+                        });
+                        return;
+                    }
+                }
+                self.constraints.push(constraint);
+            }
+            Constraint::ForeignKey { .. } | Constraint::Check(_) => {
+                self.constraints.push(constraint);
+            }
+        }
+    }
+
+    /// Add a constraint (builder form)
     #[must_use]
     pub fn constraint(mut self, constraint: Constraint) -> Self {
-        self.constraints.push(constraint);
+        self.add_constraint(constraint);
         self
     }
 
-    /// Get column by name
+    /// Get column by name (exact)
     pub fn get_column(&self, name: &str) -> Option<&ColumnDef> {
         self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// Get column by name (ASCII case-insensitive)
+    pub fn get_column_ci(&self, name: &str) -> Option<&ColumnDef> {
+        self.columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Get column by stable column ID
+    pub fn get_column_by_id(&self, id: u32) -> Option<&ColumnDef> {
+        self.columns.iter().find(|c| c.id == id)
+    }
+
+    /// Get column positional index by stable column ID
+    pub fn get_column_index_by_id(&self, id: u32) -> Option<usize> {
+        self.columns.iter().position(|c| c.id == id)
     }
 
     /// Get column index by name
@@ -520,46 +704,200 @@ impl TableDef {
         self.columns.iter().position(|c| c.name == name)
     }
 
-    /// Get primary key columns
-    pub fn primary_key(&self) -> Option<&[String]> {
-        for c in &self.constraints {
-            if let Constraint::PrimaryKey(cols) = c {
-                return Some(cols);
+    /// The explicit `PRIMARY KEY` index (`id == ROWS`), if any.
+    pub fn primary_index(&self) -> Option<&IndexDef> {
+        self.indexes.iter().find(|idx| idx.is_primary())
+    }
+
+    /// Look up an index on this table by name (ASCII case-insensitive).
+    pub fn get_index(&self, name: &str) -> Option<&IndexDef> {
+        self.indexes
+            .iter()
+            .find(|idx| idx.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Look up an index on this table by stable [`IndexId`].
+    pub fn get_index_by_id(&self, id: crate::executor::encoding::IndexId) -> Option<&IndexDef> {
+        self.indexes.iter().find(|idx| idx.id == id)
+    }
+
+    /// Current column names for an index's parts, in part order.
+    pub fn index_column_names(&self, index: &IndexDef) -> Vec<String> {
+        index
+            .parts
+            .iter()
+            .filter_map(|p| self.get_column_by_id(p.column_id).map(|c| c.name.clone()))
+            .collect()
+    }
+
+    /// Current column positional indices for an index's parts, in part order.
+    pub fn index_column_indices(&self, index: &IndexDef) -> Vec<usize> {
+        index
+            .parts
+            .iter()
+            .filter_map(|p| self.get_column_index_by_id(p.column_id))
+            .collect()
+    }
+
+    /// Get primary key column names (current names, derived from `PRIMARY` index).
+    pub fn primary_key(&self) -> Option<Vec<String>> {
+        self.primary_index().map(|idx| self.index_column_names(idx))
+    }
+
+    /// Which key orders and identifies this table's clustered rows (`IndexId = ROWS`):
+    /// explicit `PRIMARY`, else first `Public` `UNIQUE` index whose columns are all
+    /// `NOT NULL` and non-prefixed, else a generated hidden row ID.
+    pub fn clustered_key(&self) -> ClusteredKey {
+        if let Some(pk) = self.primary_index() {
+            return ClusteredKey::Primary(pk.parts.clone());
+        }
+        for idx in &self.indexes {
+            if !idx.is_public() || !idx.unique || idx.parts.is_empty() {
+                continue;
+            }
+            let all_not_null_full = idx.parts.iter().all(|part| {
+                part.prefix_len.is_none()
+                    && self
+                        .get_column_by_id(part.column_id)
+                        .is_some_and(|col| !col.nullable)
+            });
+            if all_not_null_full {
+                return ClusteredKey::Unique {
+                    index_id: idx.id,
+                    parts: idx.parts.clone(),
+                };
             }
         }
-        None
+        ClusteredKey::HiddenRowId
     }
-}
 
-/// Index definition
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexDef {
-    /// Index name
-    pub name: String,
-    /// Table this index belongs to
-    pub table: TableName,
-    /// Columns in the index
-    pub columns: Vec<String>,
-    /// Whether this is a unique index
-    pub unique: bool,
-}
+    /// Allocate the next monotonic secondary [`IndexId`] (`>= 1`).
+    pub fn allocate_index_id(&mut self) -> crate::executor::encoding::IndexId {
+        let id = self.next_index_id.max(1);
+        self.next_index_id = id + 1;
+        id
+    }
 
-impl IndexDef {
-    /// Create a new index definition
-    pub fn new(name: impl Into<String>, table: impl Into<TableName>, columns: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            table: table.into(),
-            columns,
-            unique: false,
+    /// Compute MySQL's default index name for an unnamed secondary index:
+    /// `first_col`, then `first_col_2`, `first_col_3`, ... until unused on this table.
+    pub fn default_index_name(&self, first_col: &str) -> String {
+        if !first_col.eq_ignore_ascii_case("PRIMARY") && self.get_index(first_col).is_none() {
+            return first_col.to_string();
+        }
+        let mut suffix = 2u32;
+        loop {
+            let candidate = format!("{first_col}_{suffix}");
+            if self.get_index(&candidate).is_none() {
+                return candidate;
+            }
+            suffix += 1;
         }
     }
 
-    /// Set unique
-    #[must_use]
-    pub fn unique(mut self) -> Self {
-        self.unique = true;
-        self
+    /// Add a secondary index with explicit [`IndexPart`]s, assigning the next
+    /// monotonic [`IndexId`].
+    pub fn add_index_def(
+        &mut self,
+        name: Option<String>,
+        parts: Vec<IndexPart>,
+        unique: bool,
+        visible: bool,
+        comment: String,
+        state: IndexState,
+    ) -> CatalogResult<crate::executor::encoding::IndexId> {
+        if parts.is_empty() {
+            return Err(CatalogError::InvalidConstraint(
+                "Index must contain at least one column".into(),
+            ));
+        }
+        for part in &parts {
+            if self.get_column_by_id(part.column_id).is_none() {
+                return Err(CatalogError::ColumnNotFound(
+                    self.name.to_string(),
+                    format!("#{}", part.column_id),
+                ));
+            }
+        }
+        let resolved_name = match name {
+            Some(n) => {
+                if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(CatalogError::InvalidName(format!(
+                        "Incorrect index name '{n}'"
+                    )));
+                }
+                if self.get_index(&n).is_some() {
+                    return Err(CatalogError::IndexExists(n));
+                }
+                n
+            }
+            None => {
+                let first_col = self
+                    .get_column_by_id(parts[0].column_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("idx");
+                self.default_index_name(first_col)
+            }
+        };
+        let id = self.allocate_index_id();
+        self.indexes.push(IndexDef {
+            id,
+            name: resolved_name,
+            parts,
+            unique,
+            visible,
+            comment,
+            state,
+        });
+        Ok(id)
+    }
+
+    /// Add a plain secondary index by column names (ascending, non-prefixed,
+    /// `Public`, `VISIBLE`).
+    pub fn add_index_by_names(
+        &mut self,
+        name: Option<String>,
+        columns: &[String],
+        unique: bool,
+    ) -> CatalogResult<crate::executor::encoding::IndexId> {
+        let mut parts = Vec::with_capacity(columns.len());
+        for col_name in columns {
+            let col = self.get_column_ci(col_name).ok_or_else(|| {
+                CatalogError::ColumnNotFound(self.name.to_string(), col_name.clone())
+            })?;
+            parts.push(IndexPart::column(col.id));
+        }
+        self.add_index_def(name, parts, unique, true, String::new(), IndexState::Public)
+    }
+
+    /// Drop a secondary index by name (case-insensitive). The index's ID is
+    /// never reused. Refuses to drop `PRIMARY`.
+    pub fn drop_index(&mut self, name: &str) -> CatalogResult<IndexDef> {
+        let pos = self
+            .indexes
+            .iter()
+            .position(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| CatalogError::IndexNotFound(name.to_string()))?;
+        Ok(self.indexes.remove(pos))
+    }
+
+    /// Rename a secondary index (case-insensitive lookup; refuses `PRIMARY`
+    /// and duplicate names).
+    pub fn rename_index(&mut self, old: &str, new: &str) -> CatalogResult<()> {
+        if new.is_empty() || new.eq_ignore_ascii_case("PRIMARY") {
+            return Err(CatalogError::InvalidName(format!(
+                "Incorrect index name '{new}'"
+            )));
+        }
+        let pos = self
+            .indexes
+            .iter()
+            .position(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(old))
+            .ok_or_else(|| CatalogError::IndexNotFound(old.to_string()))?;
+        if !old.eq_ignore_ascii_case(new) && self.get_index(new).is_some() {
+            return Err(CatalogError::IndexExists(new.to_string()));
+        }
+        self.indexes[pos].name = new.to_string();
+        Ok(())
     }
 }
 
@@ -774,8 +1112,6 @@ pub struct Catalog {
     layouts: HashMap<TableName, TableLayout>,
     /// The name of each table of `tables`, by its ID.
     names: HashMap<crate::executor::encoding::TableId, TableName>,
-    /// Indexes by name
-    indexes: HashMap<String, IndexDef>,
     /// Schema version counter (incremented on DDL operations)
     schema_version: u64,
     /// `schema_version` again, for those who do not hold the catalog.
@@ -802,7 +1138,6 @@ impl Catalog {
             tables: HashMap::new(),
             layouts: HashMap::new(),
             names: HashMap::new(),
-            indexes: HashMap::new(),
             schema_version: 0,
             version_cell: Default::default(),
             databases,
@@ -837,14 +1172,6 @@ impl Catalog {
         self.put_table(def);
     }
 
-    /// Register an index directly without validation (for rebuilding from storage)
-    ///
-    /// This bypasses the normal create_index checks and is used when
-    /// rebuilding the catalog cache from system tables on startup.
-    pub fn register_index(&mut self, def: IndexDef) {
-        self.indexes.insert(def.name.clone(), def);
-    }
-
     /// Clear all non-system tables (for testing or re-initialization)
     pub fn clear_user_tables(&mut self) {
         self.tables
@@ -853,7 +1180,6 @@ impl Catalog {
             .retain(|name, _| self.tables.contains_key(name));
         self.names
             .retain(|id, _| system_tables::is_system_table_id(*id));
-        self.indexes.clear();
     }
 
     // ============ Database operations ============
@@ -967,6 +1293,43 @@ impl Catalog {
             }
         }
 
+        // Validate table indexes: non-empty parts, valid column IDs, unique IDs
+        // and case-insensitive names within the table.
+        let mut seen_ids = HashSet::new();
+        let mut seen_names = HashSet::new();
+        for index in &def.indexes {
+            if index.parts.is_empty() {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Index '{}' must contain at least one column",
+                    index.name
+                )));
+            }
+            if !seen_ids.insert(index.id) {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Duplicate index id {} on table '{}'",
+                    index.id, def.name
+                )));
+            }
+            if !index.is_primary() && index.id >= def.next_index_id {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Index '{}' id {} is not below next_index_id {}",
+                    index.name, index.id, def.next_index_id
+                )));
+            }
+            let lower_name = index.name.to_ascii_lowercase();
+            if !seen_names.insert(lower_name) {
+                return Err(CatalogError::IndexExists(index.name.clone()));
+            }
+            for part in &index.parts {
+                if def.get_column_by_id(part.column_id).is_none() {
+                    return Err(CatalogError::ColumnNotFound(
+                        def.name.to_string(),
+                        format!("#{}", part.column_id),
+                    ));
+                }
+            }
+        }
+
         // Validate FK ref_table and ref_columns exist
         for constraint in &def.constraints {
             if let Constraint::ForeignKey {
@@ -1001,14 +1364,10 @@ impl Catalog {
         Ok(())
     }
 
-    /// Put a table and its indexes in the catalog as the log says they
-    /// are, replacing whatever was known of the table. Cannot fail: what
-    /// the log holds was validated before it was proposed.
-    pub fn set_table(&mut self, def: TableDef, indexes: Vec<IndexDef>) {
-        self.indexes.retain(|_, index| index.table != def.name);
-        for index in indexes {
-            self.indexes.insert(index.name.clone(), index);
-        }
+    /// Put a table (with its indexes) in the catalog as the log says it is,
+    /// replacing whatever was known of the table. Cannot fail: what the log
+    /// holds was validated before it was proposed.
+    pub fn set_table(&mut self, def: TableDef) {
         self.put_table(def);
         self.bump_version();
     }
@@ -1018,23 +1377,18 @@ impl Catalog {
         self.tables.get(self.names.get(&id)?)
     }
 
-    /// Take a table and its indexes out of the catalog, if it is there.
+    /// Take a table (and its indexes) out of the catalog, if it is there.
     pub fn unset_table(&mut self, name: &TableName) {
         self.take_table(name);
-        self.indexes.retain(|_, index| index.table != *name);
         self.bump_version();
     }
 
-    /// The indexes of a table, by name.
+    /// The indexes of a table (owned copies).
     pub fn table_indexes(&self, table: &TableName) -> Vec<IndexDef> {
-        let mut indexes: Vec<IndexDef> = self
-            .indexes
-            .values()
-            .filter(|index| index.table == *table)
-            .cloned()
-            .collect();
-        indexes.sort_by(|a, b| a.name.cmp(&b.name));
-        indexes
+        self.tables
+            .get(table)
+            .map(|def| def.indexes.clone())
+            .unwrap_or_default()
     }
 
     /// Create a table
@@ -1066,8 +1420,6 @@ impl Catalog {
         if self.take_table(name).is_none() {
             return Err(CatalogError::TableNotFound(name.to_string()));
         }
-        // Also drop all indexes for this table
-        self.indexes.retain(|_, idx| idx.table != *name);
         self.bump_version();
         Ok(())
     }
@@ -1168,55 +1520,61 @@ impl Catalog {
         self.tables.keys().cloned().collect()
     }
 
-    /// Get all index names as a HashSet (for efficient duplicate checking)
-    pub fn index_names(&self) -> std::collections::HashSet<String> {
-        self.indexes.keys().cloned().collect()
-    }
-
-    /// Create an index
-    pub fn create_index(&mut self, def: IndexDef) -> CatalogResult<()> {
-        // Verify table exists and get reference
-        let table = self
+    /// Create a secondary index on `table` (non-Raft / test helper).
+    pub fn create_index(
+        &mut self,
+        table: &TableName,
+        name: Option<String>,
+        columns: &[String],
+        unique: bool,
+    ) -> CatalogResult<crate::executor::encoding::IndexId> {
+        let def = self
             .tables
-            .get(&def.table)
-            .ok_or_else(|| CatalogError::TableNotFound(def.table.to_string()))?;
-        for col in &def.columns {
-            if table.get_column(col).is_none() {
-                return Err(CatalogError::ColumnNotFound(
-                    def.table.to_string(),
-                    col.clone(),
-                ));
-            }
-        }
-
-        if self.indexes.contains_key(&def.name) {
-            return Err(CatalogError::IndexExists(def.name.clone()));
-        }
-        self.indexes.insert(def.name.clone(), def);
+            .get_mut(table)
+            .ok_or_else(|| CatalogError::TableNotFound(table.to_string()))?;
+        let id = def.add_index_by_names(name, columns, unique)?;
         self.bump_version();
-        Ok(())
+        Ok(id)
     }
 
-    /// Drop an index
+    /// Drop a secondary index by name on a specific table (non-Raft / test helper).
+    pub fn drop_index_on(&mut self, table: &TableName, name: &str) -> CatalogResult<IndexDef> {
+        let def = self
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| CatalogError::TableNotFound(table.to_string()))?;
+        let removed = def.drop_index(name)?;
+        self.bump_version();
+        Ok(removed)
+    }
+
+    /// Find a secondary index by name across all tables (case-insensitive).
+    /// Used by table-less `DROP INDEX name` until `DROP INDEX name ON table` lands.
+    pub fn find_index_by_name(&self, name: &str) -> Option<(&TableName, &IndexDef)> {
+        self.tables.iter().find_map(|(table, def)| {
+            def.indexes
+                .iter()
+                .find(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(name))
+                .map(|idx| (table, idx))
+        })
+    }
+
+    /// Drop a secondary index by name without specifying its table (non-Raft / test helper).
     pub fn drop_index(&mut self, name: &str) -> CatalogResult<()> {
-        if self.indexes.remove(name).is_none() {
-            return Err(CatalogError::IndexNotFound(name.to_string()));
-        }
-        self.bump_version();
+        let table = self
+            .find_index_by_name(name)
+            .map(|(t, _)| t.clone())
+            .ok_or_else(|| CatalogError::IndexNotFound(name.to_string()))?;
+        self.drop_index_on(&table, name)?;
         Ok(())
     }
 
-    /// Get an index definition
-    pub fn get_index(&self, name: &str) -> Option<&IndexDef> {
-        self.indexes.get(name)
-    }
-
-    /// Get all indexes for a table
+    /// Get all indexes for a table (including `PRIMARY`, if present).
     pub fn get_indexes_for_table(&self, table: &TableName) -> Vec<&IndexDef> {
-        self.indexes
-            .values()
-            .filter(|idx| idx.table == *table)
-            .collect()
+        self.tables
+            .get(table)
+            .map(|def| def.indexes.iter().collect())
+            .unwrap_or_default()
     }
 
     // ============ Procedure operations ============
@@ -1419,7 +1777,7 @@ mod tests {
         // Get table
         let t = catalog.get_table(&"users".into()).unwrap();
         assert_eq!(t.columns.len(), 2);
-        assert_eq!(t.primary_key(), Some(&["id".to_string()][..]));
+        assert_eq!(t.primary_key(), Some(vec!["id".to_string()]));
 
         // List tables
         let tables = catalog.list_tables();
@@ -1486,74 +1844,221 @@ mod tests {
                 "status IN ('pending', 'complete')".to_string(),
             ));
 
-        assert_eq!(table.constraints.len(), 4);
-        assert_eq!(table.primary_key(), Some(&["id".to_string()][..]));
+        assert_eq!(table.constraints.len(), 2); // ForeignKey + Check; PK and Unique live in indexes
+        assert_eq!(table.indexes.len(), 2);
+        assert_eq!(table.primary_key(), Some(vec!["id".to_string()]));
+        let uni = table.get_index("user_id").unwrap();
+        assert!(uni.unique);
+        assert_eq!(uni.id, 1);
+        assert_eq!(table.index_column_names(uni), vec!["user_id", "status"]);
     }
 
     #[test]
     fn test_catalog_indexes() {
         let mut catalog = Catalog::new();
 
-        // Create table first
-        let table = TableDef::new("users")
+        // Create two tables
+        let users = TableDef::new("users")
             .column(ColumnDef::new("id", DataType::Int))
             .column(ColumnDef::new("email", DataType::Varchar(255)))
             .column(ColumnDef::new("name", DataType::Varchar(100)));
+        let admins = TableDef::new("admins")
+            .column(ColumnDef::new("id", DataType::Int))
+            .column(ColumnDef::new("email", DataType::Varchar(255)));
 
-        catalog.create_table(table).unwrap();
+        catalog.create_table(users).unwrap();
+        catalog.create_table(admins).unwrap();
 
-        // Create index
-        let idx = IndexDef::new("idx_email", "users", vec!["email".to_string()]).unique();
-        catalog.create_index(idx).unwrap();
+        // Create index on users
+        let email_id = catalog
+            .create_index(
+                &"users".into(),
+                Some("idx_email".to_string()),
+                &["email".to_string()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(email_id, 1);
 
-        // Get index
-        let i = catalog.get_index("idx_email").unwrap();
+        // Same index name on another table is allowed (per-table namespace)
+        let admin_email_id = catalog
+            .create_index(
+                &"admins".into(),
+                Some("idx_email".to_string()),
+                &["email".to_string()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(admin_email_id, 1);
+
+        // Get index on users
+        let users_def = catalog.get_table(&"users".into()).unwrap();
+        let i = users_def.get_index("idx_email").unwrap();
         assert!(i.unique);
-        assert_eq!(i.columns, vec!["email".to_string()]);
+        assert_eq!(i.id, 1);
+        assert_eq!(users_def.index_column_names(i), vec!["email".to_string()]);
 
         // Create another index
-        let idx2 = IndexDef::new("idx_name", "users", vec!["name".to_string()]);
-        catalog.create_index(idx2).unwrap();
+        let name_id = catalog
+            .create_index(
+                &"users".into(),
+                Some("idx_name".to_string()),
+                &["name".to_string()],
+                false,
+            )
+            .unwrap();
+        assert_eq!(name_id, 2);
 
         // Get indexes for table
         let indexes = catalog.get_indexes_for_table(&"users".into());
         assert_eq!(indexes.len(), 2);
 
-        // Duplicate index should fail
-        let idx3 = IndexDef::new("idx_email", "users", vec!["name".to_string()]);
+        // Duplicate index on same table (case-insensitive) should fail
         assert!(matches!(
-            catalog.create_index(idx3),
+            catalog.create_index(
+                &"users".into(),
+                Some("IDX_EMAIL".to_string()),
+                &["name".to_string()],
+                false,
+            ),
             Err(CatalogError::IndexExists(_))
         ));
 
         // Index on non-existent table should fail
-        let idx4 = IndexDef::new("idx_bad", "nonexistent", vec!["col".to_string()]);
         assert!(matches!(
-            catalog.create_index(idx4),
+            catalog.create_index(
+                &"nonexistent".into(),
+                Some("idx_bad".to_string()),
+                &["col".to_string()],
+                false,
+            ),
             Err(CatalogError::TableNotFound(_))
         ));
 
         // Index on non-existent column should fail
-        let idx5 = IndexDef::new("idx_bad2", "users", vec!["nonexistent".to_string()]);
         assert!(matches!(
-            catalog.create_index(idx5),
+            catalog.create_index(
+                &"users".into(),
+                Some("idx_bad2".to_string()),
+                &["nonexistent".to_string()],
+                false,
+            ),
             Err(CatalogError::ColumnNotFound(_, _))
         ));
 
-        // Drop index
-        catalog.drop_index("idx_email").unwrap();
-        assert!(catalog.get_index("idx_email").is_none());
+        // Drop index and recreate with same name: ID must be monotonic and never reused
+        catalog.drop_index_on(&"users".into(), "idx_email").unwrap();
+        assert!(catalog
+            .get_table(&"users".into())
+            .unwrap()
+            .get_index("idx_email")
+            .is_none());
+
+        let email_id_recreated = catalog
+            .create_index(
+                &"users".into(),
+                Some("idx_email".to_string()),
+                &["email".to_string()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(email_id_recreated, 3);
 
         // Drop non-existent index should fail
         assert!(matches!(
-            catalog.drop_index("idx_email"),
+            catalog.drop_index_on(&"users".into(), "no_such_idx"),
             Err(CatalogError::IndexNotFound(_))
         ));
 
-        // Drop table should also drop its indexes
+        // Drop table should also drop its indexes (leaving admins's idx_email intact)
         catalog.drop_table(&"users".into()).unwrap();
-        let indexes = catalog.get_indexes_for_table(&"users".into());
-        assert!(indexes.is_empty());
+        assert!(catalog.get_indexes_for_table(&"users".into()).is_empty());
+        assert_eq!(catalog.get_indexes_for_table(&"admins".into()).len(), 1);
+    }
+
+    #[test]
+    fn clustered_key_precedence_and_index_metadata() {
+        // 1. No PK, no UNIQUE -> HiddenRowId
+        let mut t = TableDef::new("ck")
+            .column(ColumnDef::new("a", DataType::Int).nullable(true))
+            .column(ColumnDef::new("b", DataType::Int).nullable(false))
+            .column(ColumnDef::new("c", DataType::Varchar(20)).nullable(false))
+            .column(ColumnDef::new("d", DataType::Int).nullable(false));
+        assert_eq!(t.clustered_key(), ClusteredKey::HiddenRowId);
+
+        // Nullable UNIQUE does NOT promote
+        t.add_index_by_names(Some("u_nullable".into()), &["a".into()], true)
+            .unwrap();
+        assert_eq!(t.clustered_key(), ClusteredKey::HiddenRowId);
+
+        // Prefixed NOT NULL UNIQUE does NOT promote
+        let c_id = t.get_column("c").unwrap().id;
+        t.add_index_def(
+            Some("u_prefixed".into()),
+            vec![IndexPart {
+                column_id: c_id,
+                descending: false,
+                prefix_len: Some(5),
+            }],
+            true,
+            true,
+            String::new(),
+            IndexState::Public,
+        )
+        .unwrap();
+        assert_eq!(t.clustered_key(), ClusteredKey::HiddenRowId);
+
+        // WriteOnly NOT NULL UNIQUE does NOT promote
+        let b_id = t.get_column("b").unwrap().id;
+        t.add_index_def(
+            Some("u_writeonly".into()),
+            vec![IndexPart::column(b_id)],
+            true,
+            true,
+            String::new(),
+            IndexState::WriteOnly { job_id: 7 },
+        )
+        .unwrap();
+        assert_eq!(t.clustered_key(), ClusteredKey::HiddenRowId);
+
+        // First Public non-prefixed NOT NULL UNIQUE promotes
+        let d_id = t.get_column("d").unwrap().id;
+        let u_d_id = t
+            .add_index_def(
+                Some("u_d".into()),
+                vec![IndexPart::column(d_id)],
+                true,
+                false, // even if INVISIBLE, uniqueness & NOT NULL still holds
+                "promoted".into(),
+                IndexState::Public,
+            )
+            .unwrap();
+        assert_eq!(
+            t.clustered_key(),
+            ClusteredKey::Unique {
+                index_id: u_d_id,
+                parts: vec![IndexPart::column(d_id)],
+            }
+        );
+        // Dropping a column of a promoted clustered unique key requires rebuild
+        assert!(matches!(
+            t.alter_drop_column("d"),
+            Err(AlterError::NeedsRebuild(_))
+        ));
+
+        // Explicit PRIMARY KEY takes precedence over promoted UNIQUE
+        t.add_constraint(Constraint::PrimaryKey(vec!["b".into()]));
+        assert_eq!(
+            t.clustered_key(),
+            ClusteredKey::Primary(vec![IndexPart::column(b_id)])
+        );
+        assert_eq!(
+            t.primary_index().unwrap().id,
+            crate::executor::encoding::ROWS
+        );
+        // Now dropping `d` is allowed (it's no longer the clustered key) and drops `u_d`
+        t.alter_drop_column("d").unwrap();
+        assert!(t.get_index("u_d").is_none());
     }
 
     #[test]
@@ -1630,9 +2135,9 @@ mod tests {
             shape(&table),
             named(&[("d", 5), ("id", 1), ("e", 6), ("b", 3), ("c", 4), ("a", 7)])
         );
-        assert!(table
-            .constraints
-            .contains(&Constraint::Unique(vec!["b".to_string()])));
+        let uni = table.get_index("a").unwrap();
+        assert!(uni.unique);
+        assert_eq!(table.index_column_names(uni), vec!["b".to_string()]);
         assert!(matches!(
             table.alter_drop_column("id"),
             Err(AlterError::NeedsRebuild(_))
@@ -1642,13 +2147,12 @@ mod tests {
             Err(AlterError::NoSuchColumn("nope".to_string()))
         );
 
-        // A renamed column keeps its number, and the constraints follow.
+        // A renamed column keeps its number, and the indexes follow via column_id.
         table.alter_rename_column("ID", "key").unwrap();
         table.alter_rename_column("b", "bb").unwrap();
-        assert_eq!(table.primary_key(), Some(&["key".to_string()][..]));
-        assert!(table
-            .constraints
-            .contains(&Constraint::Unique(vec!["bb".to_string()])));
+        assert_eq!(table.primary_key(), Some(vec!["key".to_string()]));
+        let uni = table.get_index("a").unwrap();
+        assert_eq!(table.index_column_names(uni), vec!["bb".to_string()]);
         assert_eq!(
             table.alter_rename_column("bb", "C"),
             Err(AlterError::DuplicateColumn("C".to_string()))

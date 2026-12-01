@@ -106,3 +106,50 @@ async fn test_create_index_multi_column() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_same_index_name_allowed_on_different_tables() {
+    let server = TestServer::start("per_table_idx_names").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE idx_t1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE idx_t2 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+
+    conn.query_drop("CREATE INDEX idx_shared ON idx_t1 (v)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE INDEX idx_shared ON idx_t2 (v)")
+        .await
+        .unwrap();
+
+    // Duplicate on the same table (case-insensitive) is still rejected (1061)
+    let err = conn
+        .query_drop("CREATE INDEX IDX_SHARED ON idx_t1 (v)")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref se) if se.code == 1061),
+        "expected 1061 duplicate key name, got {err:?}"
+    );
+
+    // Renaming a column preserves the index pointing to the new column name
+    conn.query_drop("ALTER TABLE idx_t1 RENAME COLUMN v TO v2")
+        .await
+        .unwrap();
+    let idx_rows: Vec<(String, String, String, String, String)> =
+        conn.query("SHOW INDEX FROM idx_t1").await.unwrap();
+    assert!(
+        idx_rows
+            .iter()
+            .any(|(_, _, key_name, _, col)| key_name == "idx_shared" && col == "v2"),
+        "expected idx_shared to follow renamed column v2, got {idx_rows:?}"
+    );
+
+    conn.query_drop("DROP TABLE idx_t1, idx_t2").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

@@ -412,7 +412,7 @@ impl LsmRaftStorage {
             .collect();
         for record in records {
             tracing::debug!(table = %record.def.name, "Rebuilding table from storage");
-            catalog.set_table(record.def, record.indexes);
+            catalog.set_table(record.def);
         }
 
         // Rebuild databases
@@ -1085,7 +1085,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 for op in catalog_ops {
                     match op {
                         CatalogOp::Set(record) | CatalogOp::Switch { record, .. } => {
-                            catalog.set_table(record.def, record.indexes);
+                            catalog.set_table(record.def);
                         }
                         CatalogOp::Unset(name) => catalog.unset_table(&name),
                     }
@@ -1261,7 +1261,6 @@ mod tests {
             def: TableDef::new(name)
                 .with_id(id)
                 .column(ColumnDef::new("a", DataType::Int)),
-            indexes: Vec::new(),
         }
     }
 

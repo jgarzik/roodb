@@ -682,7 +682,7 @@ impl PhysicalPlanner {
             return None;
         }
         let mut parts = Vec::with_capacity(pk_cols.len());
-        for col_name in pk_cols {
+        for col_name in &pk_cols {
             let idx = table_def.get_column_index(col_name)?;
             let dt = table_def.columns[idx].data_type.clone();
             parts.push(KeyColumnSpec::plain(idx, dt));

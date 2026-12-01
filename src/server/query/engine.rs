@@ -1285,7 +1285,9 @@ impl QueryEngine {
                 // table. (For an index that does not exist the statement
                 // fails whatever the privileges; the session's database
                 // stands in.)
-                let table = catalog.get_index(name).map(|index| index.table.clone());
+                let table = catalog
+                    .find_index_by_name(name)
+                    .map(|(table, _)| table.clone());
                 match table {
                     Some(table) => {
                         vec![RequiredPrivilege::create_index(
@@ -2035,8 +2037,8 @@ impl QueryEngine {
                 let table = self
                     .catalog
                     .read()
-                    .get_index(&name)
-                    .map(|index| index.table.clone());
+                    .find_index_by_name(&name)
+                    .map(|(table, _)| table.clone());
                 if table.is_some_and(|table| self.is_foreign_temp_table(&table)) {
                     TempDrop::NoSuchIndex(name)
                 } else {
@@ -2410,8 +2412,8 @@ impl QueryEngine {
                 let on = self
                     .catalog
                     .read()
-                    .get_index(name)
-                    .map(|index| index.table.clone());
+                    .find_index_by_name(name)
+                    .map(|(table, _)| table.clone());
                 if let Some(on) = on {
                     table(&mut names, &on);
                 }
@@ -3157,9 +3159,8 @@ impl QueryEngine {
                 }
 
                 // Apply each operation to the cloned def
-                let mut effects = AlterEffects::default();
                 for op in &alter.operations {
-                    self.apply_alter_op(&mut new_def, op, &mut effects)?;
+                    self.apply_alter_op(&mut new_def, op)?;
                 }
 
                 // A temporary table is known to this session only: its new
@@ -3179,7 +3180,7 @@ impl QueryEngine {
 
                 // The new definition is checked here, before it is proposed:
                 // what is in the log is applied as it is.
-                let indexes = {
+                {
                     let catalog = self.catalog.read();
                     catalog
                         .validate_table(&new_def)
@@ -3190,20 +3191,8 @@ impl QueryEngine {
                             new_def.name
                         )));
                     }
-                    // The table's indexes stay with it, less those dropped
-                    // here, and under its new name if it has one.
-                    let mut indexes = catalog.table_indexes(&old_table_name);
-                    indexes.retain(|index| !effects.dropped_indexes.contains(&index.name));
-                    for index in &mut indexes {
-                        index.table.clone_from(&new_def.name);
-                        effects.apply_to_columns(&mut index.columns);
-                    }
-                    // An index all of whose columns were dropped goes too.
-                    indexes.retain(|index| !index.columns.is_empty());
-                    indexes
-                };
-                self.persist_alter_table(&old_table_name, new_def, indexes)
-                    .await?;
+                }
+                self.persist_alter_table(&old_table_name, new_def).await?;
 
                 self.send_ok().await.map(|_| Some(()))
             }
@@ -3216,7 +3205,6 @@ impl QueryEngine {
         &self,
         def: &mut crate::catalog::TableDef,
         op: &sqlparser::ast::AlterTableOperation,
-        effects: &mut AlterEffects,
     ) -> ProtocolResult<()> {
         use sqlparser::ast::AlterTableOperation;
 
@@ -3254,7 +3242,6 @@ impl QueryEngine {
                         }
                         other => alter_error(other),
                     })?;
-                    effects.dropped_columns.push(ident.value.clone());
                 }
             }
 
@@ -3267,7 +3254,7 @@ impl QueryEngine {
                     return Err(needs_rebuild("adding a primary key".to_string()));
                 }
                 if let Some(c) = resolved {
-                    def.constraints.push(c);
+                    def.add_constraint(c);
                 }
             }
 
@@ -3296,9 +3283,6 @@ impl QueryEngine {
                 self.alter_column(def, &old_name.value, new_type, options)?;
                 def.alter_rename_column(&old_name.value, &new_name.value)
                     .map_err(alter_error)?;
-                effects
-                    .renamed_columns
-                    .push((old_name.value.clone(), new_name.value.clone()));
                 if let Some(position) = column_position {
                     def.alter_move_column(&new_name.value, &column_place(Some(position)))
                         .map_err(alter_error)?;
@@ -3319,9 +3303,6 @@ impl QueryEngine {
             } => {
                 def.alter_rename_column(&old_column_name.value, &new_column_name.value)
                     .map_err(alter_error)?;
-                effects
-                    .renamed_columns
-                    .push((old_column_name.value.clone(), new_column_name.value.clone()));
             }
 
             AlterTableOperation::DropPrimaryKey { .. } => {
@@ -3345,12 +3326,16 @@ impl QueryEngine {
             }
 
             AlterTableOperation::DropIndex { name } => {
-                effects.dropped_indexes.push(name.value.clone());
+                def.drop_index(&name.value).map_err(|_| {
+                    ProtocolError::Executor(crate::executor::ExecutorError::CantDropKey(
+                        name.value.clone(),
+                    ))
+                })?;
             }
 
             AlterTableOperation::DropConstraint { name, .. } => {
                 // A constraint may be backed by an index of the same name.
-                effects.dropped_indexes.push(name.value.clone());
+                let _ = def.drop_index(&name.value);
             }
 
             AlterTableOperation::AlterColumn { column_name, op } => {
@@ -3485,11 +3470,10 @@ impl QueryEngine {
         &mut self,
         old_table_name: &TableName,
         def: crate::catalog::TableDef,
-        indexes: Vec<crate::catalog::IndexDef>,
     ) -> ProtocolResult<()> {
         use crate::catalog::store;
 
-        let record = store::TableRecord { def, indexes };
+        let record = store::TableRecord { def };
         let mut changeset = ChangeSet::new(0);
         if *old_table_name == record.def.name {
             changeset.push(store::replace_table(&record));
@@ -3827,26 +3811,14 @@ impl QueryEngine {
             let shown = table_name.table.clone();
             let rows = {
                 let catalog = self.catalog.read();
-                let indexes = catalog.get_indexes_for_table(table_name);
                 let mut rows = Vec::new();
-                for idx in &indexes {
-                    for (seq, col) in idx.columns.iter().enumerate() {
-                        rows.push(vec![
-                            shown.clone(),
-                            if idx.unique { "0" } else { "1" }.to_string(),
-                            idx.name.clone(),
-                            (seq + 1).to_string(),
-                            col.clone(),
-                        ]);
-                    }
-                }
                 if let Some(table_def) = catalog.get_table(table_name) {
-                    if let Some(pk_cols) = table_def.primary_key() {
-                        for (seq, col) in pk_cols.iter().enumerate() {
+                    for idx in &table_def.indexes {
+                        for (seq, col) in table_def.index_column_names(idx).iter().enumerate() {
                             rows.push(vec![
                                 shown.clone(),
-                                "0".to_string(),
-                                "PRIMARY".to_string(),
+                                if idx.unique { "0" } else { "1" }.to_string(),
+                                idx.name.clone(),
                                 (seq + 1).to_string(),
                                 col.clone(),
                             ]);
@@ -7273,6 +7245,28 @@ fn reconstruct_create_table(td: &crate::catalog::TableDef) -> String {
         parts.push(col_str);
     }
 
+    for index in &td.indexes {
+        if !index.is_public() {
+            continue;
+        }
+        let col_list: Vec<String> = td
+            .index_column_names(index)
+            .iter()
+            .map(|c| format!("`{}`", c))
+            .collect();
+        if index.is_primary() {
+            parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
+        } else if index.unique {
+            parts.push(format!(
+                "UNIQUE KEY `{}` ({})",
+                index.name,
+                col_list.join(", ")
+            ));
+        } else {
+            parts.push(format!("KEY `{}` ({})", index.name, col_list.join(", ")));
+        }
+    }
+
     for constraint in &td.constraints {
         match constraint {
             Constraint::PrimaryKey(cols) => {
@@ -7325,34 +7319,19 @@ fn reconstruct_create_table(td: &crate::catalog::TableDef) -> String {
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
     use crate::catalog::system_tables::data_type_to_string;
-    use crate::catalog::Constraint;
 
-    // Collect primary key columns
-    let pk_cols: std::collections::HashSet<String> = td
-        .constraints
-        .iter()
-        .filter_map(|c| {
-            if let Constraint::PrimaryKey(cols) = c {
-                Some(cols.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect();
+    // Collect primary key column IDs
+    let pk_col_ids: std::collections::HashSet<u32> = td
+        .primary_index()
+        .map(|idx| idx.parts.iter().map(|p| p.column_id).collect())
+        .unwrap_or_default();
 
-    // Collect unique key columns
-    let uni_cols: std::collections::HashSet<String> = td
-        .constraints
+    // Collect unique key column IDs
+    let uni_col_ids: std::collections::HashSet<u32> = td
+        .indexes
         .iter()
-        .filter_map(|c| {
-            if let Constraint::Unique(cols) = c {
-                Some(cols.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
+        .filter(|idx| !idx.is_primary() && idx.unique && idx.is_public())
+        .flat_map(|idx| idx.parts.iter().map(|p| p.column_id))
         .collect();
 
     td.columns
@@ -7361,9 +7340,9 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
             let field = col.name.clone();
             let type_str = data_type_to_string(&col.data_type);
             let null_str = if col.nullable { "YES" } else { "NO" };
-            let key = if pk_cols.contains(&col.name) {
+            let key = if pk_col_ids.contains(&col.id) {
                 "PRI"
-            } else if uni_cols.contains(&col.name) {
+            } else if uni_col_ids.contains(&col.id) {
                 "UNI"
             } else {
                 ""
@@ -7401,35 +7380,6 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
         crate::txn::MdlError::Deadlock => crate::executor::ExecutorError::LockDeadlock,
         crate::txn::MdlError::Timeout => crate::executor::ExecutorError::LockWaitTimeout,
     })
-}
-
-/// What an `ALTER TABLE` did that the table's indexes must follow.
-#[derive(Default)]
-struct AlterEffects {
-    /// Indexes dropped by name.
-    dropped_indexes: Vec<String>,
-    /// Columns dropped.
-    dropped_columns: Vec<String>,
-    /// Columns renamed: old name, new name, in the order it was done.
-    renamed_columns: Vec<(String, String)>,
-}
-
-impl AlterEffects {
-    /// Bring a list of column names (an index's) up to date: dropped
-    /// columns leave it, renamed ones take their new names.
-    fn apply_to_columns(&self, columns: &mut Vec<String>) {
-        columns.retain(|column| {
-            !self
-                .dropped_columns
-                .iter()
-                .any(|dropped| dropped.eq_ignore_ascii_case(column))
-        });
-        for (old, new) in &self.renamed_columns {
-            for column in columns.iter_mut().filter(|c| c.eq_ignore_ascii_case(old)) {
-                column.clone_from(new);
-            }
-        }
-    }
 }
 
 /// The error for a change to a table that cannot be made without
