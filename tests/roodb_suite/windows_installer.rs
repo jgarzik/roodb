@@ -289,13 +289,16 @@ async fn connect() -> mysql_async::Conn {
 
 async fn write_rows() {
     let mut conn = connect().await;
-    conn.query_drop(
-        "CREATE DATABASE wintest; \
-         CREATE TABLE wintest.t (id INT PRIMARY KEY, name VARCHAR(20)); \
-         INSERT INTO wintest.t VALUES (1, 'one'), (2, 'two')",
-    )
-    .await
-    .expect("write rows");
+    // One statement per query: the server takes no multi-statement text.
+    for statement in [
+        "CREATE DATABASE wintest",
+        "CREATE TABLE wintest.t (id INT PRIMARY KEY, name VARCHAR(20))",
+        "INSERT INTO wintest.t VALUES (1, 'one'), (2, 'two')",
+    ] {
+        conn.query_drop(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
     conn.disconnect().await.expect("disconnect");
     pass("authenticated write over verified TLS");
 }
