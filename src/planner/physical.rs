@@ -263,6 +263,8 @@ pub enum PhysicalPlan {
         ignore: bool,
         /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
         replace: bool,
+        /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
+        on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -1798,6 +1800,7 @@ impl PhysicalPlanner {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None)?;
                 let (auto_increment_indices, pk_column_indices) =
@@ -1811,6 +1814,7 @@ impl PhysicalPlanner {
                     column_map,
                     ignore,
                     replace,
+                    on_duplicate,
                 })
             }
 

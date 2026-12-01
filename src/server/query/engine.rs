@@ -1252,23 +1252,35 @@ impl QueryEngine {
                 // it reads from
                 select_from(select)
             }
-            ResolvedStatement::Insert { table, replace, .. } => {
-                let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
-                if *replace {
-                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
-                }
-                privs
-            }
-            // INSERT (and DELETE for REPLACE) on the table, and SELECT on what the rows come from
-            ResolvedStatement::InsertSelect {
+            ResolvedStatement::Insert {
                 table,
-                source,
                 replace,
+                on_duplicate,
                 ..
             } => {
                 let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
                 if *replace {
                     privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table));
+                }
+                privs
+            }
+            // INSERT (and DELETE for REPLACE, UPDATE for ODKU) on the table, and SELECT on what the rows come from
+            ResolvedStatement::InsertSelect {
+                table,
+                source,
+                replace,
+                on_duplicate,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table));
                 }
                 privs.extend(self.extract_required_privileges(source, catalog));
                 privs

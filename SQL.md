@@ -478,18 +478,26 @@ enforced.
 
 ```
 INSERT [IGNORE] [INTO] table [(column, ...)] VALUES (expr | DEFAULT, ...) [, (...)]
+    [AS row_alias [(col_alias, ...)]]
     [ON DUPLICATE KEY UPDATE column = expr, ...]
-INSERT [INTO] table SET column = expr, ...
+INSERT [IGNORE] [INTO] table SET column = expr, ...
+    [ON DUPLICATE KEY UPDATE column = expr, ...]
 INSERT [IGNORE] [INTO] table [(column, ...)] SELECT ...
+    [ON DUPLICATE KEY UPDATE column = expr, ...]
 ```
 
 - A multi-row `INSERT` is all-or-nothing.
 - `INSERT IGNORE` skips rows that conflict on the primary key or any `UNIQUE`
   secondary index.
-- `ON DUPLICATE KEY UPDATE` applies to primary-key conflicts on
-  `INSERT ... VALUES`. The update expressions may refer to the existing
-  row's columns; the `VALUES(col)` function is not supported. It is not
-  honoured on `INSERT ... SELECT`.
+- `ON DUPLICATE KEY UPDATE` applies to conflicts on the `PRIMARY KEY` and every
+  `UNIQUE` secondary index (checked in index order: `PRIMARY` first, then
+  secondary `UNIQUE` indexes by creation order) across `INSERT ... VALUES`,
+  `INSERT ... SET`, and `INSERT ... SELECT`. Update expressions may reference
+  existing columns, proposed values via `VALUES(col)` or MySQL 8.0 row/column
+  aliases (`AS new` / `AS new(c1, ...)`), and update primary-key or indexed
+  columns. Affected-row counts follow MySQL (`1` per inserted row, `2` per
+  changed row, `0` per matched unchanged row); `LAST_INSERT_ID()` is preserved
+  on updates and honours `LAST_INSERT_ID(expr)`.
 - Omitted columns take their default, or `NULL`.
 
 ### REPLACE

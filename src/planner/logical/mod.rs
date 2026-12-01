@@ -606,6 +606,8 @@ pub enum ResolvedStatement {
         column_map: Option<Vec<usize>>,
         ignore: bool,
         replace: bool,
+        /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
+        on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -813,6 +815,7 @@ pub enum LogicalPlan {
         column_map: Option<Vec<usize>>,
         ignore: bool,
         replace: bool,
+        on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table

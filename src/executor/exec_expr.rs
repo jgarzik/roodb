@@ -1823,7 +1823,17 @@ fn compile_plan_exprs(
                 push_compiled(expr, out, has_subqueries, has_param_in);
             }
         }
-        PhysicalPlan::InsertSelect { source, .. } | PhysicalPlan::CreateTableAs { source, .. } => {
+        PhysicalPlan::InsertSelect {
+            source,
+            on_duplicate,
+            ..
+        } => {
+            compile_plan_exprs(source, out, has_subqueries, has_param_in);
+            for (_, expr) in on_duplicate {
+                push_compiled(expr, out, has_subqueries, has_param_in);
+            }
+        }
+        PhysicalPlan::CreateTableAs { source, .. } => {
             compile_plan_exprs(source, out, has_subqueries, has_param_in);
         }
         PhysicalPlan::Update {

@@ -981,6 +981,13 @@ impl<'a> Resolver<'a> {
                     Some(map)
                 };
 
+                let on_duplicate = self.resolve_odku_assignments(
+                    insert,
+                    &table,
+                    table_def,
+                    column_map.as_deref(),
+                )?;
+
                 return Ok(ResolvedStatement::InsertSelect {
                     table,
                     columns: all_columns,
@@ -988,6 +995,7 @@ impl<'a> Resolver<'a> {
                     column_map,
                     ignore: insert.ignore,
                     replace: insert.replace_into,
+                    on_duplicate,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -1123,22 +1131,19 @@ impl<'a> Resolver<'a> {
             resolved_values.push(full_row);
         }
 
-        // Resolve ON DUPLICATE KEY UPDATE assignments
-        let on_duplicate =
-            if let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on {
-                let mut resolved = Vec::new();
-                for assign in assignments {
-                    let col_name = extract_assignment_target(&assign.target)?;
-                    let col_idx = table_def
-                        .get_column_index(&col_name)
-                        .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-                    let value = self.resolve_expr(&assign.value, &scope)?;
-                    resolved.push((col_idx, value));
-                }
-                resolved
+        // Resolve ON DUPLICATE KEY UPDATE assignments (supporting VALUES(col)
+        // and MySQL 8.0 `AS row_alias [(col_aliases...)]`).
+        let specified_col_indices: Vec<usize> = column_indices.iter().map(|(i, _, _)| *i).collect();
+        let on_duplicate = self.resolve_odku_assignments(
+            insert,
+            &table,
+            table_def,
+            if insert.columns.is_empty() {
+                None
             } else {
-                Vec::new()
-            };
+                Some(&specified_col_indices)
+            },
+        )?;
 
         Ok(ResolvedStatement::Insert {
             table,
@@ -1148,6 +1153,127 @@ impl<'a> Resolver<'a> {
             replace: insert.replace_into,
             on_duplicate,
         })
+    }
+
+    /// Resolve `ON DUPLICATE KEY UPDATE` assignments for `INSERT ... VALUES`,
+    /// `INSERT ... SET`, and `INSERT ... SELECT`.
+    ///
+    /// References to the existing row resolve to column indices `0..N` while
+    /// `VALUES(col)` and MySQL 8.0 row/column aliases (`AS new [(c1, ...)]`)
+    /// resolve to `N..2*N` (where `N = table_def.columns.len()`).
+    fn resolve_odku_assignments(
+        &self,
+        insert: &sp::Insert,
+        table: &TableName,
+        table_def: &crate::catalog::TableDef,
+        specified_col_indices: Option<&[usize]>,
+    ) -> SqlResult<Vec<(usize, ResolvedExpr)>> {
+        let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on else {
+            return Ok(Vec::new());
+        };
+
+        let mut odku_scope = Scope::single_table(&table.table, table_def);
+        let offset = table_def.columns.len();
+
+        let mut values_cols = HashMap::with_capacity(offset);
+        for (idx, col_def) in table_def.columns.iter().enumerate() {
+            values_cols.insert(
+                col_def.name.to_lowercase(),
+                (
+                    col_def.name.clone(),
+                    idx,
+                    col_def.data_type.clone(),
+                    col_def.nullable || col_def.auto_increment,
+                ),
+            );
+        }
+
+        let (row_alias, alias_cols, allow_bare_col_alias) = if let Some(ref ia) =
+            insert.insert_alias
+        {
+            let alias_name = match ia.row_alias.0.last() {
+                Some(sp::ObjectNamePart::Identifier(id)) => id.value.clone(),
+                _ => ia.row_alias.to_string(),
+            };
+            if alias_name.eq_ignore_ascii_case(&table.table) {
+                return Err(SqlError::InvalidOperation(format!(
+                    "Not unique table/alias: '{}'",
+                    alias_name
+                )));
+            }
+            let explicit_col_aliases = ia.col_aliases.as_deref().filter(|cols| !cols.is_empty());
+            if let Some(col_aliases) = explicit_col_aliases {
+                let target_indices: Vec<usize> = match specified_col_indices {
+                    Some(indices) => indices.to_vec(),
+                    None => (0..table_def.columns.len()).collect(),
+                };
+                if col_aliases.len() != target_indices.len() {
+                    return Err(SqlError::InvalidOperation(format!(
+                            "Column count doesn't match value count for alias '{}' (expected {}, got {})",
+                            alias_name,
+                            target_indices.len(),
+                            col_aliases.len()
+                        )));
+                }
+                let mut map = HashMap::with_capacity(col_aliases.len());
+                for (alias_ident, &target_idx) in col_aliases.iter().zip(&target_indices) {
+                    let key = alias_ident.value.to_lowercase();
+                    if map.contains_key(&key) {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Duplicate column name '{}'",
+                            alias_ident.value
+                        )));
+                    }
+                    let col_def = &table_def.columns[target_idx];
+                    map.insert(
+                        key,
+                        (
+                            alias_ident.value.clone(),
+                            target_idx,
+                            col_def.data_type.clone(),
+                            col_def.nullable || col_def.auto_increment,
+                        ),
+                    );
+                }
+                (Some(alias_name.to_lowercase()), map, true)
+            } else {
+                (Some(alias_name.to_lowercase()), values_cols.clone(), false)
+            }
+        } else {
+            (None, HashMap::new(), false)
+        };
+
+        odku_scope.odku_new = Some(OdkuNewRow {
+            offset,
+            row_alias,
+            alias_cols,
+            allow_bare_col_alias,
+            values_cols,
+        });
+
+        let mut resolved = Vec::with_capacity(assignments.len());
+        for assign in assignments {
+            let col_name = extract_assignment_target(&assign.target)?;
+            let col_idx = table_def
+                .get_column_index(&col_name)
+                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let value = if let sp::Expr::Identifier(ident) = &assign.value {
+                if ident.value == "__ROODB_DEFAULT__" {
+                    let col_def = &table_def.columns[col_idx];
+                    if let Some(ref default_expr) = col_def.default {
+                        ResolvedExpr::Literal(parse_default_value(default_expr))
+                    } else {
+                        ResolvedExpr::Literal(Literal::Null)
+                    }
+                } else {
+                    self.resolve_expr(&assign.value, &odku_scope)?
+                }
+            } else {
+                self.resolve_expr(&assign.value, &odku_scope)?
+            };
+            resolved.push((col_idx, value));
+        }
+        Ok(resolved)
     }
 
     /// Resolve INSERT/REPLACE ... SET syntax (MySQL-specific)
@@ -1215,13 +1341,15 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let on_duplicate = self.resolve_odku_assignments(insert, table, table_def, None)?;
+
         Ok(ResolvedStatement::Insert {
             table: table.clone(),
             columns: resolved_columns,
             values: vec![full_row],
             ignore: insert.ignore,
             replace: insert.replace_into,
-            on_duplicate: Vec::new(),
+            on_duplicate,
         })
     }
 
@@ -2777,6 +2905,57 @@ impl<'a> Resolver<'a> {
                     ),
                     _ => func.name.to_string().to_uppercase(),
                 };
+                // VALUES(col) inside ON DUPLICATE KEY UPDATE refers to the
+                // proposed ("new") row's column value at `odku_new.offset + col_idx`.
+                if name == "VALUES" {
+                    if let Some(ref odku_new) = scope.odku_new {
+                        let col_expr = match &func.args {
+                            sp::FunctionArguments::List(list) if list.args.len() == 1 => {
+                                match &list.args[0] {
+                                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => e,
+                                    _ => {
+                                        return Err(SqlError::InvalidOperation(
+                                            "VALUES() requires a column name argument".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(SqlError::InvalidOperation(
+                                    "VALUES() requires exactly 1 argument".to_string(),
+                                ));
+                            }
+                        };
+                        let col_name = match col_expr {
+                            sp::Expr::Identifier(id) => id.value.clone(),
+                            sp::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                                let tbl = &parts[0].value;
+                                if !scope.tables.contains_key(&tbl.to_lowercase()) {
+                                    return Err(SqlError::TableNotFound(tbl.clone()));
+                                }
+                                parts[1].value.clone()
+                            }
+                            _ => {
+                                return Err(SqlError::InvalidOperation(
+                                    "VALUES() argument must be a column name".to_string(),
+                                ));
+                            }
+                        };
+                        let (display_name, col_idx, data_type, nullable) = odku_new
+                            .values_cols
+                            .get(&col_name.to_lowercase())
+                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+                        return Ok(ResolvedExpr::Column(ResolvedColumn {
+                            table: "VALUES".to_string(),
+                            name: display_name.clone(),
+                            index: odku_new.offset + *col_idx,
+                            data_type: data_type.clone(),
+                            nullable: *nullable,
+                            default_value: None,
+                            is_outer_ref: false,
+                        }));
+                    }
+                }
                 let distinct = matches!(
                     func.args,
                     sp::FunctionArguments::List(sp::FunctionArgumentList {
@@ -3339,6 +3518,23 @@ impl<'a> Resolver<'a> {
     ) -> SqlResult<ResolvedExpr> {
         if let Some(table_name) = table {
             let table_key = table_name.to_lowercase();
+            if let Some(ref odku_new) = scope.odku_new {
+                if odku_new.row_alias.as_deref() == Some(table_key.as_str()) {
+                    let (display_name, col_idx, data_type, nullable) = odku_new
+                        .alias_cols
+                        .get(&name.to_lowercase())
+                        .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
+                    return Ok(ResolvedExpr::Column(ResolvedColumn {
+                        table: table_name.to_string(),
+                        name: display_name.clone(),
+                        index: odku_new.offset + *col_idx,
+                        data_type: data_type.clone(),
+                        nullable: *nullable,
+                        default_value: None,
+                        is_outer_ref: is_outer,
+                    }));
+                }
+            }
             let table_info = scope
                 .tables
                 .get(&table_key)
@@ -3378,6 +3574,26 @@ impl<'a> Resolver<'a> {
                         col_info.1.clone(),
                         col_info.2,
                     ));
+                }
+            }
+            if let Some(ref odku_new) = scope.odku_new {
+                if odku_new.allow_bare_col_alias {
+                    if let Some((display_name, col_idx, data_type, nullable)) =
+                        odku_new.alias_cols.get(&name.to_lowercase())
+                    {
+                        if found.is_some() {
+                            return Err(SqlError::AmbiguousColumn(name.to_string()));
+                        }
+                        found = Some((
+                            odku_new
+                                .row_alias
+                                .clone()
+                                .unwrap_or_else(|| display_name.clone()),
+                            odku_new.offset + *col_idx,
+                            data_type.clone(),
+                            *nullable,
+                        ));
+                    }
                 }
             }
             match found {
@@ -3682,12 +3898,23 @@ fn database_name(name: &sp::ObjectName) -> String {
 // ============ Scope ============
 
 /// Scope for name resolution. Has optional outer scope for correlated subqueries.
+#[derive(Clone)]
+struct OdkuNewRow {
+    offset: usize,
+    row_alias: Option<String>,
+    alias_cols: HashMap<String, (String, usize, DataType, bool)>,
+    allow_bare_col_alias: bool,
+    values_cols: HashMap<String, (String, usize, DataType, bool)>,
+}
+
 struct Scope {
     tables: HashMap<String, TableInfo>,
     table_order: Vec<(String, usize)>, // (alias, column_offset)
     total_columns: usize,
     /// Outer scope for correlated subquery column resolution
     outer: Option<Box<Scope>>,
+    /// Candidate ("new") row binding for `ON DUPLICATE KEY UPDATE`
+    odku_new: Option<OdkuNewRow>,
 }
 
 #[derive(Clone)]
@@ -3703,6 +3930,7 @@ impl Scope {
             table_order: Vec::new(),
             total_columns: 0,
             outer: None,
+            odku_new: None,
         }
     }
 
@@ -3723,7 +3951,9 @@ impl Scope {
                 table_order: outer.table_order.clone(),
                 total_columns: outer.total_columns,
                 outer: None, // Only one level of nesting for now
+                odku_new: outer.odku_new.clone(),
             })),
+            odku_new: None,
         }
     }
 

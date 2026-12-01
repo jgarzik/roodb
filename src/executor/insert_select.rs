@@ -2,11 +2,14 @@
 //!
 //! Reads rows from a source query executor and inserts them into a table.
 
+use std::sync::Arc;
+
 use super::rowcodec::TableLayout;
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedColumn;
 use crate::raft::RowChange;
+use crate::server::session::UserVariables;
 use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 
@@ -14,10 +17,13 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
+use super::eval::StrictFlags;
+use super::exec_expr::{empty_params, ExecExpr};
 use super::index_maint::{
     find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
     TableIndexes, UniqueCheckOutcome,
 };
+use super::insert::execute_odku;
 use super::row::Row;
 use super::Executor;
 
@@ -53,6 +59,12 @@ pub struct InsertSelect {
     ignore: bool,
     /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
     replace: bool,
+    /// ON DUPLICATE KEY UPDATE assignments: (column_index, compiled_expr)
+    on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
+    /// Bound prepared-statement parameters
+    params: Arc<[Datum]>,
+    /// User variables (for strict mode and LAST_INSERT_ID(expr))
+    user_variables: UserVariables,
     /// Storage, for the table's AUTO_INCREMENT counter (None when run
     /// without a server).
     mvcc: Option<std::sync::Arc<crate::txn::MvccStorage>>,
@@ -94,6 +106,11 @@ impl InsertSelect {
             mapped_targets,
             ignore,
             replace: false,
+            on_duplicate: Vec::new(),
+            params: empty_params(),
+            user_variables: std::sync::Arc::new(parking_lot::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
             mvcc,
             indexes: TableIndexes::default(),
         }
@@ -106,6 +123,20 @@ impl InsertSelect {
         self
     }
 
+    /// Attach `ON DUPLICATE KEY UPDATE` assignments, parameters, and session variables.
+    #[must_use]
+    pub fn with_on_duplicate(
+        mut self,
+        on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
+        params: Arc<[Datum]>,
+        user_variables: UserVariables,
+    ) -> Self {
+        self.on_duplicate = on_duplicate;
+        self.params = params;
+        self.user_variables = user_variables;
+        self
+    }
+
     /// Attach maintained secondary indexes for this table.
     #[must_use]
     pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
@@ -113,7 +144,11 @@ impl InsertSelect {
         self
     }
 
-    async fn apply_source_row(&mut self, source_row: Row) -> ExecutorResult<()> {
+    async fn apply_source_row(
+        &mut self,
+        source_row: Row,
+        strict: StrictFlags,
+    ) -> ExecutorResult<()> {
         // Build a full-width row with NULLs for all table columns
         let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
 
@@ -170,6 +205,7 @@ impl InsertSelect {
         // AUTO_INCREMENT: NULL and 0 ask for the table's next value; a value
         // given moves the counter.
         let mut auto_next: Option<u64> = None;
+        let mut generated_auto_id: Option<u64> = None;
         for &idx in &self.auto_increment_indices {
             if idx >= datums.len() {
                 continue;
@@ -180,8 +216,8 @@ impl InsertSelect {
                     None => row_id & 0x0000_FFFF_FFFF_FFFF,
                 };
                 datums[idx] = Datum::Int(value as i64);
-                if self.last_insert_id == 0 {
-                    self.last_insert_id = value;
+                if generated_auto_id.is_none() {
+                    generated_auto_id = Some(value);
                 }
                 auto_next = Some(value + 1);
             } else if let Datum::Int(given) = datums[idx] {
@@ -262,6 +298,47 @@ impl InsertSelect {
                 ctx.buffer_delete(conflict.row_key);
                 self.rows_inserted += 1;
             }
+        } else if !self.on_duplicate.is_empty() {
+            let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
+            let conflicts = find_unique_conflicts(
+                pk_key_opt,
+                &self.indexes,
+                &self.layout,
+                &row,
+                self.mvcc.as_deref(),
+                ctx,
+                true,
+            )
+            .await?;
+            if let Some(conflict) = conflicts.into_iter().next() {
+                let outcome = execute_odku(
+                    &self.table,
+                    &self.layout,
+                    &self.columns,
+                    &self.pk_column_indices,
+                    &self.auto_increment_indices,
+                    &self.indexes,
+                    &self.on_duplicate,
+                    &self.params,
+                    &self.user_variables,
+                    strict,
+                    self.ignore,
+                    conflict,
+                    &row,
+                    pk_key_opt,
+                    self.mvcc.as_deref(),
+                    ctx,
+                )
+                .await?;
+                if pk_new_lock && !ctx.locks_gaps() && !ctx.has_buffered_key(&key) {
+                    ctx.unlock_record(&key);
+                }
+                if let Some(explicit_id) = outcome.explicit_last_insert_id {
+                    self.last_insert_id = explicit_id;
+                }
+                self.rows_inserted += outcome.affected_rows;
+                return Ok(());
+            }
         } else {
             // Duplicate check against intra-batch buffer and existing storage
             // (prevents INSERT IGNORE from emitting orphan secondary index entries).
@@ -270,20 +347,9 @@ impl InsertSelect {
                     true
                 } else if ctx.is_buffered_deleted(&key) {
                     false
-                } else if locked {
+                } else if locked || self.ignore {
                     match &self.mvcc {
                         Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
-                        None => false,
-                    }
-                } else if self.ignore {
-                    match &self.mvcc {
-                        Some(mvcc) => mvcc
-                            .inner()
-                            .get(&key)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw)),
                         None => false,
                     }
                 } else {
@@ -331,6 +397,11 @@ impl InsertSelect {
         ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
         maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
         ctx.buffer_write(key, value);
+        if let Some(id) = generated_auto_id {
+            if self.last_insert_id == 0 {
+                self.last_insert_id = id;
+            }
+        }
         self.rows_inserted += 1;
         Ok(())
     }
@@ -349,9 +420,12 @@ impl Executor for InsertSelect {
             return Ok(());
         }
 
-        if self.replace {
+        let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
+        let strict = StrictFlags::from_vars(&self.user_variables);
+
+        if self.replace || !self.on_duplicate.is_empty() {
             // Materialize source rows before mutating to prevent Halloween
-            // hazards when REPLACE ... SELECT reads from the target table.
+            // hazards when REPLACE / ODKU ... SELECT reads from the target table.
             let mut buffered = Vec::new();
             let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
             let mut batches = 0usize;
@@ -371,7 +445,7 @@ impl Executor for InsertSelect {
                 if idx > 0 && idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
                     super::cancel::yield_checkpoint().await?;
                 }
-                self.apply_source_row(source_row).await?;
+                self.apply_source_row(source_row, strict).await?;
             }
         } else {
             // Stream rows from source in batches with cooperative yielding
@@ -388,7 +462,7 @@ impl Executor for InsertSelect {
                 }
                 batches += 1;
                 for source_row in src_batch.drain(..) {
-                    self.apply_source_row(source_row).await?;
+                    self.apply_source_row(source_row, strict).await?;
                 }
             }
         }

@@ -1218,8 +1218,13 @@ impl ExecutorEngine {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
+                let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
+                for (col_idx, _) in on_duplicate {
+                    compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
                 Ok(Box::new(
                     InsertSelect::new(
                         table.clone(),
@@ -1234,6 +1239,11 @@ impl ExecutorEngine {
                         Some(self.mvcc.clone()),
                     )
                     .with_replace(*replace)
+                    .with_on_duplicate(
+                        compiled_on_dup,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
                     .with_indexes(self.table_indexes(table)?),
                 ))
             }

@@ -159,6 +159,7 @@ impl PredicatePushdown {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -166,6 +167,7 @@ impl PredicatePushdown {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {
@@ -311,6 +313,7 @@ impl FilterMerge {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -318,6 +321,7 @@ impl FilterMerge {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {
@@ -472,6 +476,7 @@ impl PredicateNormalize {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -479,6 +484,7 @@ impl PredicateNormalize {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {

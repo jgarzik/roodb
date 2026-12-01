@@ -664,3 +664,235 @@ async fn test_replace_set_select_no_pk_and_auto_increment() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_odku_unique_indexes_values_alias_and_affected_rows() {
+    let server = TestServer::start("odku_full").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE odku_t (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            u1 INT UNIQUE,
+            u2 INT UNIQUE,
+            val INT NOT NULL,
+            note VARCHAR(40),
+            INDEX idx_note (note)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Pure inserts: affected = 2, LAST_INSERT_ID = 1
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 100, 1, 'a'), (20, 200, 2, 'b')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Secondary UNIQUE conflict (u1 = 10) using VALUES(col) + left-to-right assignment:
+    // val becomes 1 + 5 = 6, then note uses updated val or VALUES(note).
+    // Affected = 2 (changed), LAST_INSERT_ID preserved (not overwritten by speculative auto-inc).
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 999, 5, 'x')
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val), note = CONCAT(note, '-', VALUES(note))",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Matched but UNCHANGED row => affected = 0
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 999, 5, 'x')
+         ON DUPLICATE KEY UPDATE val = val",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(0)
+    );
+
+    // MySQL 8.0 row alias `AS new` (bare `val` = existing, `new.val` = proposed)
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (20, 888, 30, 'y') AS new_row
+         ON DUPLICATE KEY UPDATE val = val + new_row.val, note = new_row.note",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // MySQL 8.0 row + column alias `AS new_row(nu1, nu2, nval, nnote)`
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (20, 777, 8, 'z') AS nr(nu1, nu2, nval, nnote)
+         ON DUPLICATE KEY UPDATE val = val + nval, note = nr.nnote",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // Index priority: row conflicts on BOTH PK (id=1) and u2 (u2=200 of row 2).
+    // PRIMARY must win over secondary UNIQUE!
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (1, 999, 200, 100, 'prio')
+         ON DUPLICATE KEY UPDATE val = val + 100, note = VALUES(note)",
+    )
+    .await
+    .unwrap();
+    type OdkuRow = (i32, Option<i32>, Option<i32>, i32, Option<String>);
+    let rows: Vec<OdkuRow> = conn
+        .query("SELECT id, u1, u2, val, note FROM odku_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, Some(10), Some(100), 106, Some("prio".to_string())),
+            (2, Some(20), Some(200), 40, Some("z".to_string())),
+        ]
+    );
+
+    // Updating PK inside ODKU (moves clustered key and secondary index entries)
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (1, 10, 100, 1, 'moved')
+         ON DUPLICATE KEY UPDATE id = 10, note = VALUES(note)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    let moved: Vec<(i32, Option<String>)> = conn
+        .query("SELECT id, note FROM odku_t WHERE u1 = 10")
+        .await
+        .unwrap();
+    assert_eq!(moved, vec![(10, Some("moved".to_string()))]);
+
+    // ODKU causing secondary UNIQUE conflict errors with 1062, and skips under IGNORE
+    let dup_err = conn
+        .query_drop(
+            "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (10, 10, 100, 1, 'dup')
+             ON DUPLICATE KEY UPDATE u1 = 20",
+        )
+        .await;
+    assert!(
+        dup_err.is_err(),
+        "ODKU conflicting on another UNIQUE must error"
+    );
+    conn.query_drop(
+        "INSERT IGNORE INTO odku_t (id, u1, u2, val, note) VALUES (10, 10, 100, 1, 'dup')
+         ON DUPLICATE KEY UPDATE u1 = 20",
+    )
+    .await
+    .unwrap();
+
+    // LAST_INSERT_ID(expr) idiom inside ODKU
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 100, 1, 'lid')
+         ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), val = val + 1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(10)
+    );
+
+    // INSERT ... SET ... ON DUPLICATE KEY UPDATE
+    conn.query_drop(
+        "INSERT INTO odku_t SET u1 = 20, u2 = 200, val = 5, note = 'set'
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val)",
+    )
+    .await
+    .unwrap();
+    let v2: i32 = conn
+        .query_first("SELECT val FROM odku_t WHERE id = 2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v2, 45);
+
+    // INSERT ... SELECT ... ON DUPLICATE KEY UPDATE (including self-reference + VALUES())
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note)
+         SELECT id, u1, u2, 5, note FROM odku_t
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(4) // 2 rows updated * 2
+    );
+
+    // Prepared statement with placeholders + VALUES(col)
+    let stmt = conn
+        .prep("INSERT INTO odku_t (id, u1, u2, val, note) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE val = val + VALUES(val)")
+        .await
+        .unwrap();
+    conn.exec_drop(&stmt, (2, 20, 200, 10, "prep"))
+        .await
+        .unwrap();
+    let final_rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, val FROM odku_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(final_rows, vec![(2, 60), (10, 112)]);
+
+    // CHECK TABLE verifies full secondary index consistency
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE odku_t").await.unwrap();
+    assert!(
+        check
+            .iter()
+            .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    conn.query_drop("DROP TABLE odku_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

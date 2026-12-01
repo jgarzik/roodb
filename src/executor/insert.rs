@@ -23,7 +23,7 @@ use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::index_maint::{
     find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
-    TableIndexes, UniqueCheckOutcome,
+    read_current_row, ConflictingRow, TableIndexes, UniqueCheckOutcome,
 };
 use super::row::Row;
 use super::Executor;
@@ -279,6 +279,7 @@ impl Executor for Insert {
             // `auto_next` is the counter after this row, recorded with the
             // row so that the stored counter follows.
             let mut auto_next: Option<u64> = None;
+            let mut generated_auto_id: Option<u64> = None;
             for &idx in &self.auto_increment_indices {
                 if idx >= datums.len() {
                     continue;
@@ -293,10 +294,8 @@ impl Executor for Insert {
                         None => row_id & 0x0000_FFFF_FFFF_FFFF,
                     };
                     datums[idx] = super::datum::Datum::Int(value as i64);
-                    // LAST_INSERT_ID() is the first value the statement
-                    // generated.
-                    if self.last_insert_id == 0 {
-                        self.last_insert_id = value;
+                    if generated_auto_id.is_none() {
+                        generated_auto_id = Some(value);
                     }
                     auto_next = Some(value + 1);
                 } else if let super::datum::Datum::Int(given) = datums[idx] {
@@ -399,6 +398,47 @@ impl Executor for Insert {
                     ctx.buffer_delete(conflict.row_key);
                     self.rows_inserted += 1;
                 }
+            } else if !self.on_duplicate.is_empty() {
+                let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
+                let conflicts = find_unique_conflicts(
+                    pk_key_opt,
+                    &self.indexes,
+                    &self.layout,
+                    &row,
+                    self.mvcc.as_deref(),
+                    ctx,
+                    true,
+                )
+                .await?;
+                if let Some(conflict) = conflicts.into_iter().next() {
+                    let outcome = execute_odku(
+                        &self.table,
+                        &self.layout,
+                        &self.columns,
+                        &self.pk_column_indices,
+                        &self.auto_increment_indices,
+                        &self.indexes,
+                        &self.on_duplicate,
+                        &self.params,
+                        &self.user_variables,
+                        strict,
+                        self.ignore,
+                        conflict,
+                        &row,
+                        pk_key_opt,
+                        self.mvcc.as_deref(),
+                        ctx,
+                    )
+                    .await?;
+                    if pk_new_lock && !ctx.locks_gaps() && !ctx.has_buffered_key(&key) {
+                        ctx.unlock_record(&key);
+                    }
+                    if let Some(explicit_id) = outcome.explicit_last_insert_id {
+                        self.last_insert_id = explicit_id;
+                    }
+                    self.rows_inserted += outcome.affected_rows;
+                    continue 'row_loop;
+                }
             } else {
                 // Check for duplicate: intra-batch buffer or existing storage
                 let is_duplicate = if !self.pk_column_indices.is_empty() {
@@ -412,18 +452,12 @@ impl Executor for Insert {
                             Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
                             None => false,
                         }
-                    } else if !self.on_duplicate.is_empty() || self.ignore {
-                        // Check storage for existing row (needed for ODKU and INSERT IGNORE
-                        // so skipped duplicate rows never emit orphan secondary index entries)
-                        if let Some(ref mvcc) = self.mvcc {
-                            mvcc.inner()
-                                .get(&key)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw))
-                        } else {
-                            false
+                    } else if self.ignore {
+                        // Check storage for existing row so skipped duplicate rows
+                        // never emit orphan secondary index entries.
+                        match &self.mvcc {
+                            Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
+                            None => false,
                         }
                     } else {
                         false
@@ -432,76 +466,7 @@ impl Executor for Insert {
                     false
                 };
 
-                if is_duplicate && !self.on_duplicate.is_empty() {
-                    // ON DUPLICATE KEY UPDATE: read existing row, apply updates
-                    let existing_data = match ctx.get_buffered(&key) {
-                        Some(Some(data)) => Some(data.clone()),
-                        _ => {
-                            // Read from raw storage — strip MVCC header
-                            if let Some(ref mvcc) = self.mvcc {
-                                let storage = mvcc.inner();
-                                storage.get(&key).await.ok().flatten().and_then(|raw| {
-                                    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
-                                    if raw.len() > MVCC_HEADER_SIZE && !is_mvcc_tombstone(&raw) {
-                                        Some(raw[MVCC_HEADER_SIZE..].to_vec())
-                                    } else {
-                                        None
-                                    }
-                                })
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let Some(data) = existing_data {
-                        if let Ok(mut existing_row) = self.layout.decode(&data) {
-                            let old_row = (!self.indexes.is_empty()).then(|| existing_row.clone());
-                            // Apply each ON DUPLICATE KEY UPDATE assignment
-                            for (col_idx, expr) in &self.on_duplicate {
-                                let dup_ctx = EvalCtx::with_strict(
-                                    &existing_row,
-                                    &self.params,
-                                    &self.user_variables,
-                                    strict,
-                                );
-                                let new_val = evaluate(expr, &dup_ctx)?;
-                                if *col_idx < existing_row.len() {
-                                    existing_row.set(*col_idx, new_val)?;
-                                }
-                            }
-                            if let Some(ref old_row) = old_row {
-                                if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
-                                    &self.indexes,
-                                    Some((&key, old_row)),
-                                    (&key, &existing_row),
-                                    self.mvcc.as_deref(),
-                                    ctx,
-                                )
-                                .await?
-                                {
-                                    if self.ignore {
-                                        continue 'row_loop;
-                                    }
-                                    return Err(super::error::ExecutorError::DuplicateKey(msg));
-                                }
-                            }
-                            let updated_value = self.layout.encode(&existing_row)?;
-                            ctx.add_change(RowChange::update(key.clone(), updated_value.clone()));
-                            if let Some(ref old_row) = old_row {
-                                maintain_indexes(
-                                    &self.indexes,
-                                    Some((&key, old_row)),
-                                    Some((&key, &existing_row)),
-                                    ctx,
-                                );
-                            }
-                            ctx.buffer_write(key, updated_value);
-                            self.rows_inserted += 1;
-                            continue 'row_loop;
-                        }
-                    }
-                    // Fallback: insert normally if we couldn't read existing row
-                } else if is_duplicate {
+                if is_duplicate {
                     if pk_new_lock {
                         ctx.unlock_record(&key);
                     }
@@ -547,6 +512,11 @@ impl Executor for Insert {
             maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
             // Buffer for read-your-writes within this transaction
             ctx.buffer_write(key, value);
+            if let Some(id) = generated_auto_id {
+                if self.last_insert_id == 0 {
+                    self.last_insert_id = id;
+                }
+            }
             self.rows_inserted += 1;
         }
 
@@ -574,6 +544,241 @@ impl Executor for Insert {
     fn is_ignore_duplicates(&self) -> bool {
         self.ignore
     }
+}
+
+/// Result of applying `ON DUPLICATE KEY UPDATE` to a conflicting existing row.
+pub(crate) struct OdkuOutcome {
+    /// MySQL affected-row increment: `2` when updated with changed values,
+    /// `0` when matched with identical values or skipped under `IGNORE`.
+    pub affected_rows: u64,
+    /// Non-`None` if an assignment called `LAST_INSERT_ID(expr)`.
+    pub explicit_last_insert_id: Option<u64>,
+}
+
+/// Apply `ON DUPLICATE KEY UPDATE` assignments to a locked `conflict` row,
+/// evaluating existing columns at `0..N` and candidate (`VALUES(col)` /
+/// `AS new`) columns at `N..2*N`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_odku(
+    table: &crate::catalog::TableName,
+    layout: &TableLayout,
+    columns: &[ResolvedColumn],
+    pk_column_indices: &[usize],
+    auto_increment_indices: &[usize],
+    indexes: &TableIndexes,
+    on_duplicate: &[(usize, Arc<ExecExpr>)],
+    params: &[Datum],
+    user_variables: &UserVariables,
+    strict: StrictFlags,
+    ignore: bool,
+    conflict: ConflictingRow,
+    candidate_row: &Row,
+    already_locked_pk: Option<&[u8]>,
+    mvcc: Option<&MvccStorage>,
+    ctx: &mut TransactionContext,
+) -> ExecutorResult<OdkuOutcome> {
+    let col_count = columns.len();
+    let old_rk = conflict.row_key;
+    let old_row = conflict.row;
+
+    // Build `[existing_row[0..N], candidate_row[0..N]]` so assignments read
+    // the progressively updated existing row at `0..N` and the proposed new
+    // row (`VALUES(col)` / `AS new`) at `N..2*N`.
+    let mut eval_datums = Vec::with_capacity(col_count * 2);
+    for i in 0..col_count {
+        eval_datums.push(old_row.get(i).cloned().unwrap_or(Datum::Null));
+    }
+    for i in 0..col_count {
+        eval_datums.push(candidate_row.get(i).cloned().unwrap_or(Datum::Null));
+    }
+    let mut eval_row = Row::new(eval_datums);
+
+    let prev_last_id = user_variables
+        .read()
+        .get("__sys_last_insert_id")
+        .and_then(|d| d.as_int());
+
+    for (col_idx, expr) in on_duplicate {
+        let dup_ctx = EvalCtx::with_strict(&eval_row, params, user_variables, strict);
+        let raw_val = match evaluate(expr, &dup_ctx) {
+            Ok(v) => v,
+            Err(_) if ignore => {
+                return Ok(OdkuOutcome {
+                    affected_rows: 0,
+                    explicit_last_insert_id: None,
+                })
+            }
+            Err(e) => return Err(e),
+        };
+        let mut new_val = if *col_idx < col_count {
+            let col_type = &columns[*col_idx].data_type;
+            match super::eval::coerce_to_column_type(raw_val.clone(), col_type) {
+                Ok(d) => d,
+                Err(super::error::ExecutorError::DataOutOfRange(_))
+                    if !strict.strict_trans_tables =>
+                {
+                    super::eval::clamp_to_type_boundary(&raw_val, col_type)
+                }
+                Err(_) if ignore => {
+                    return Ok(OdkuOutcome {
+                        affected_rows: 0,
+                        explicit_last_insert_id: None,
+                    })
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            raw_val
+        };
+        if *col_idx < col_count && !columns[*col_idx].nullable && new_val.is_null() {
+            if ignore {
+                new_val = if let Some(ref default_expr) = columns[*col_idx].default_value {
+                    Datum::from_literal(&parse_default_value(default_expr))
+                } else {
+                    Datum::default_for_type(&columns[*col_idx].data_type)
+                };
+            } else {
+                return Err(super::error::ExecutorError::NullValue(format!(
+                    "Column '{}' cannot be null",
+                    columns[*col_idx].name
+                )));
+            }
+        }
+        if *col_idx < col_count {
+            eval_row.set(*col_idx, new_val)?;
+        }
+    }
+
+    let new_last_id = user_variables
+        .read()
+        .get("__sys_last_insert_id")
+        .and_then(|d| d.as_int());
+    let explicit_last_insert_id = if new_last_id != prev_last_id {
+        new_last_id.filter(|&v| v > 0).map(|v| v as u64)
+    } else {
+        None
+    };
+
+    let updated_row = Row::new(
+        (0..col_count)
+            .map(|i| eval_row.get(i).cloned().unwrap_or(Datum::Null))
+            .collect(),
+    );
+    let old_bytes = layout.encode(&old_row)?;
+    let updated_bytes = layout.encode(&updated_row)?;
+    if updated_bytes == old_bytes {
+        return Ok(OdkuOutcome {
+            affected_rows: 0,
+            explicit_last_insert_id,
+        });
+    }
+
+    let new_rk = if !pk_column_indices.is_empty() {
+        let pk_values: Vec<_> = pk_column_indices
+            .iter()
+            .map(|&idx| updated_row.get(idx).unwrap().clone())
+            .collect();
+        encode_pk_key(layout.id, &pk_values)
+    } else {
+        old_rk.clone()
+    };
+
+    let mut auto_next: Option<u64> = None;
+    for &idx in auto_increment_indices {
+        if let Some(Datum::Int(given)) = updated_row.get_opt(idx) {
+            if *given > 0 {
+                if let Some(mvcc) = mvcc {
+                    mvcc.observe_auto_increment(layout.id, *given as u64)
+                        .await?;
+                }
+                auto_next = Some(*given as u64 + 1);
+            }
+        }
+    }
+
+    let mut moved_pk_new_lock = false;
+    if new_rk != old_rk {
+        if ctx.locks_rows() && already_locked_pk != Some(new_rk.as_slice()) {
+            moved_pk_new_lock = ctx.lock_for_insert(&new_rk, true).await?;
+        }
+        if read_current_row(&new_rk, mvcc, ctx).await?.is_some() {
+            if moved_pk_new_lock {
+                ctx.unlock_record(&new_rk);
+            }
+            if ignore {
+                return Ok(OdkuOutcome {
+                    affected_rows: 0,
+                    explicit_last_insert_id: None,
+                });
+            }
+            return Err(super::error::ExecutorError::DuplicateKey(format!(
+                "Duplicate entry '{}' for key '{}.PRIMARY'",
+                format_pk_duplicate_values(pk_column_indices, &updated_row),
+                table
+            )));
+        }
+    }
+
+    match lock_and_check_indexes(
+        indexes,
+        Some((&old_rk, &old_row)),
+        (&new_rk, &updated_row),
+        mvcc,
+        ctx,
+    )
+    .await
+    {
+        Ok(UniqueCheckOutcome::Ok) => {}
+        Ok(UniqueCheckOutcome::Duplicate(msg)) => {
+            if moved_pk_new_lock {
+                ctx.unlock_record(&new_rk);
+            }
+            if ignore {
+                return Ok(OdkuOutcome {
+                    affected_rows: 0,
+                    explicit_last_insert_id: None,
+                });
+            }
+            return Err(super::error::ExecutorError::DuplicateKey(msg));
+        }
+        Err(e) => {
+            if moved_pk_new_lock {
+                ctx.unlock_record(&new_rk);
+            }
+            return Err(e);
+        }
+    }
+
+    if new_rk == old_rk {
+        ctx.add_change(
+            RowChange::update(old_rk.clone(), updated_bytes.clone()).with_auto_inc(auto_next),
+        );
+        maintain_indexes(
+            indexes,
+            Some((&old_rk, &old_row)),
+            Some((&old_rk, &updated_row)),
+            ctx,
+        );
+        ctx.buffer_write(old_rk, updated_bytes);
+    } else {
+        ctx.add_change(RowChange::delete(old_rk.clone()));
+        ctx.buffer_delete(old_rk.clone());
+        ctx.add_change(
+            RowChange::insert(new_rk.clone(), updated_bytes.clone()).with_auto_inc(auto_next),
+        );
+        maintain_indexes(
+            indexes,
+            Some((&old_rk, &old_row)),
+            Some((&new_rk, &updated_row)),
+            ctx,
+        );
+        ctx.buffer_write(new_rk, updated_bytes);
+    }
+
+    Ok(OdkuOutcome {
+        affected_rows: 2,
+        explicit_last_insert_id,
+    })
 }
 
 #[cfg(test)]

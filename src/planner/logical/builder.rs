@@ -59,6 +59,7 @@ impl LogicalPlanBuilder {
                 column_map,
                 ignore,
                 replace,
+                on_duplicate,
             } => {
                 let source_plan = Self::build(*source)?;
                 Ok(LogicalPlan::InsertSelect {
@@ -68,6 +69,7 @@ impl LogicalPlanBuilder {
                     column_map,
                     ignore,
                     replace,
+                    on_duplicate,
                 })
             }
             ResolvedStatement::Update {
