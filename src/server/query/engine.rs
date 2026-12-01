@@ -787,20 +787,23 @@ impl QueryEngine {
             return Ok(result);
         }
 
+        let trimmed = sql.trim();
+        let starts_with_ci = |prefix: &str| -> bool {
+            trimmed.len() >= prefix.len()
+                && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
+
         // Handle DO statement — evaluate expression, discard result, send OK
         // Errors are propagated (e.g., overflow), but successful results are discarded.
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("DO ") {
-                let expr_sql = sql.trim()[3..].trim().trim_end_matches(';');
-                let select_sql = format!("SELECT {}", expr_sql);
-                match self.execute_sql_silent(&select_sql).await {
-                    Ok(_) => return self.send_ok().await,
-                    Err(e) => {
-                        return self
-                            .send_error(codes::ER_DATA_OUT_OF_RANGE, states::GENERAL_ERROR, &e)
-                            .await;
-                    }
+        if starts_with_ci("DO ") {
+            let expr_sql = trimmed[3..].trim().trim_end_matches(';');
+            let select_sql = format!("SELECT {}", expr_sql);
+            match self.execute_sql_silent(&select_sql).await {
+                Ok(_) => return self.send_ok().await,
+                Err(e) => {
+                    return self
+                        .send_error(codes::ER_DATA_OUT_OF_RANGE, states::GENERAL_ERROR, &e)
+                        .await;
                 }
             }
         }
@@ -812,28 +815,26 @@ impl QueryEngine {
 
         // Handle CREATE FUNCTION and DROP FUNCTION via text intercept
         // (MySQL CREATE FUNCTION with BEGIN/END body doesn't parse cleanly in sqlparser)
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("DROP FUNCTION ") {
-                let rest = sql.trim()[14..].trim().trim_end_matches(';').trim();
-                let (if_exists, name) = if rest.to_uppercase().starts_with("IF EXISTS ") {
+        if starts_with_ci("DROP FUNCTION ") {
+            let rest = trimmed[14..].trim().trim_end_matches(';').trim();
+            let (if_exists, name) =
+                if rest.len() >= 10 && rest.as_bytes()[..10].eq_ignore_ascii_case(b"IF EXISTS ") {
                     (true, rest[10..].trim())
                 } else {
                     (false, rest)
                 };
-                return self
-                    .handle_drop_procedure(&name.to_lowercase(), if_exists)
-                    .await;
-            }
-            if upper.starts_with("CREATE FUNCTION ") {
-                return self.handle_create_function_text(sql).await;
-            }
-            if upper.starts_with("LOAD DATA ") {
-                return self.handle_load_data(sql).await;
-            }
-            if upper.starts_with("REPLACE ") {
-                return self.handle_replace(sql).await;
-            }
+            return self
+                .handle_drop_procedure(&name.to_lowercase(), if_exists)
+                .await;
+        }
+        if starts_with_ci("CREATE FUNCTION ") {
+            return self.handle_create_function_text(sql).await;
+        }
+        if starts_with_ci("LOAD DATA ") {
+            return self.handle_load_data(sql).await;
+        }
+        if starts_with_ci("REPLACE ") {
+            return self.handle_replace(sql).await;
         }
 
         // Handle CREATE TEMPORARY TABLE
@@ -857,11 +858,8 @@ impl QueryEngine {
         }
 
         // Handle SET @var = expr (user variables)
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("SET @") && !upper.starts_with("SET @@") {
-                return self.handle_set_user_variable(sql).await;
-            }
+        if starts_with_ci("SET @") && !starts_with_ci("SET @@") {
+            return self.handle_set_user_variable(sql).await;
         }
 
         // Handle SET sql_mode (track in session)
@@ -884,42 +882,28 @@ impl QueryEngine {
         }
 
         // Handle statements as no-ops for MySQL compatibility
+        if starts_with_ci("SET NAMES")
+            || starts_with_ci("SET CHARACTER SET")
+            || starts_with_ci("SET CHARACTER_SET")
+            || starts_with_ci("SET @@")
+            || starts_with_ci("SET SESSION ")
+            || starts_with_ci("SET GLOBAL ")
+            || starts_with_ci("LOCK TABLE")
+            || starts_with_ci("LOCK TABLES")
+            || starts_with_ci("UNLOCK TABLE")
+            || starts_with_ci("UNLOCK TABLES")
+            || starts_with_ci("FLUSH ")
         {
-            let upper = sql.trim().to_uppercase();
-            // SET NAMES, SET CHARACTER SET, etc.
-            if upper.starts_with("SET NAMES")
-                || upper.starts_with("SET CHARACTER SET")
-                || upper.starts_with("SET CHARACTER_SET")
-                || upper.starts_with("SET @@")
-                || upper.starts_with("SET SESSION ")
-                || upper.starts_with("SET GLOBAL ")
-            {
-                return self.send_ok().await;
-            }
-            // LOCK/UNLOCK TABLES — no-op (MVCC provides isolation)
-            if upper.starts_with("LOCK TABLE")
-                || upper.starts_with("LOCK TABLES")
-                || upper.starts_with("UNLOCK TABLE")
-                || upper.starts_with("UNLOCK TABLES")
-            {
-                return self.send_ok().await;
-            }
-            // FLUSH — no-op
-            if upper.starts_with("FLUSH ") {
-                return self.send_ok().await;
-            }
-            // DROP FUNCTION IF EXISTS — no-op (functions not yet implemented)
-            if upper.starts_with("DROP FUNCTION") && upper.contains("IF EXISTS") {
-                return self.send_ok().await;
-            }
-            // CREATE TRIGGER — parsed and stored via normal pipeline
-            if upper.starts_with("CREATE TRIGGER ") {
-                return self.handle_create_trigger_sql(sql).await;
-            }
-            // DROP TRIGGER
-            if upper.starts_with("DROP TRIGGER ") {
-                return self.handle_drop_trigger_sql(sql).await;
-            }
+            return self.send_ok().await;
+        }
+        if starts_with_ci("DROP FUNCTION") && trimmed.to_uppercase().contains("IF EXISTS") {
+            return self.send_ok().await;
+        }
+        if starts_with_ci("CREATE TRIGGER ") {
+            return self.handle_create_trigger_sql(sql).await;
+        }
+        if starts_with_ci("DROP TRIGGER ") {
+            return self.handle_drop_trigger_sql(sql).await;
         }
 
         // Handle INFORMATION_SCHEMA and performance_schema queries
@@ -928,32 +912,30 @@ impl QueryEngine {
         }
 
         // Handle CHECK TABLE as no-op
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("CHECK TABLE") || upper.starts_with("CHECKSUM TABLE") {
-                let table_name = {
-                    let re = regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap();
-                    re.captures(sql.trim())
-                        .and_then(|c| c.get(1))
-                        .map(|m| m.as_str().to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                };
-                let qualified = match self.session.database.as_deref() {
-                    Some(db) => format!("{}.{}", db, table_name),
-                    None => table_name.clone(),
-                };
-                return self
-                    .send_custom_result_set(
-                        &["Table", "Op", "Msg_type", "Msg_text"],
-                        &[vec![
-                            qualified,
-                            "check".to_string(),
-                            "status".to_string(),
-                            "OK".to_string(),
-                        ]],
-                    )
-                    .await;
-            }
+        if starts_with_ci("CHECK TABLE") || starts_with_ci("CHECKSUM TABLE") {
+            static CHECK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap()
+            });
+            let table_name = CHECK_RE
+                .captures(trimmed)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let qualified = match self.session.database.as_deref() {
+                Some(db) => format!("{}.{}", db, table_name),
+                None => table_name.clone(),
+            };
+            return self
+                .send_custom_result_set(
+                    &["Table", "Op", "Msg_type", "Msg_text"],
+                    &[vec![
+                        qualified,
+                        "check".to_string(),
+                        "status".to_string(),
+                        "OK".to_string(),
+                    ]],
+                )
+                .await;
         }
 
         // Parse
@@ -1786,6 +1768,17 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a transaction command.
     async fn try_handle_transaction_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
+        let first_word = sql_trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("BEGIN")
+            && !first_word.eq_ignore_ascii_case("START")
+            && !first_word.eq_ignore_ascii_case("COMMIT")
+            && !first_word.eq_ignore_ascii_case("ROLLBACK")
+            && !first_word.eq_ignore_ascii_case("SAVEPOINT")
+            && !first_word.eq_ignore_ascii_case("RELEASE")
+            && !first_word.eq_ignore_ascii_case("SET")
+        {
+            return Ok(None);
+        }
         let sql_upper = sql_trimmed.to_uppercase();
 
         // BEGIN / START TRANSACTION
@@ -2209,11 +2202,16 @@ impl QueryEngine {
     /// `ALTER CLUSTER SET PRIMARY id`: hand the primary role to a node.
     async fn try_handle_alter_cluster(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let statement = sql.trim().trim_end_matches(';').trim();
-        let upper = statement.to_uppercase();
-        let mut words = upper.split_whitespace();
-        if (words.next(), words.next()) != (Some("ALTER"), Some("CLUSTER")) {
+        let mut raw_words = statement.split_whitespace();
+        let (Some(w0), Some(w1)) = (raw_words.next(), raw_words.next()) else {
+            return Ok(None);
+        };
+        if !w0.eq_ignore_ascii_case("ALTER") || !w1.eq_ignore_ascii_case("CLUSTER") {
             return Ok(None);
         }
+        let upper = statement.to_uppercase();
+        let mut words = upper.split_whitespace();
+        let _ = (words.next(), words.next());
         /// What an `ALTER CLUSTER` statement asks for.
         enum Change {
             Remove(u64),
@@ -2664,9 +2662,12 @@ impl QueryEngine {
     /// Handle UNION queries by parsing with sqlparser, executing each side,
     /// and concatenating results.
     async fn try_handle_union(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // Quick check before expensive parsing
-        let upper = sql.to_uppercase();
-        if !upper.contains(" UNION ") {
+        // Quick zero-allocation check before expensive parsing
+        let has_union = sql
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b" UNION "));
+        if !has_union {
             return Ok(None);
         }
 
@@ -2814,7 +2815,10 @@ impl QueryEngine {
         }
 
         // Check if DISTINCT (UNION without ALL)
-        let is_all = upper.contains("UNION ALL");
+        let is_all = sql
+            .as_bytes()
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
         if !is_all {
             // UNION DISTINCT: remove duplicate rows using canonical keys
             let mut seen = std::collections::HashSet::new();
@@ -2914,10 +2918,13 @@ impl QueryEngine {
     /// not to the system tables, and its rows are kept in this session's
     /// memory: nothing about it is logged or replicated.
     async fn try_handle_create_temporary_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-        if !upper.starts_with("CREATE TEMPORARY TABLE ") {
+        let trimmed = sql.trim();
+        if trimmed.len() < 23
+            || !trimmed.as_bytes()[..23].eq_ignore_ascii_case(b"CREATE TEMPORARY TABLE ")
+        {
             return Ok(None);
         }
+        let upper = trimmed.to_uppercase();
 
         // Rewrite to regular CREATE TABLE for parsing (case-insensitive removal)
         let trimmed_sql = sql.trim();
@@ -3049,8 +3056,8 @@ impl QueryEngine {
     }
 
     async fn alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-        if !upper.starts_with("ALTER TABLE ") {
+        let trimmed = sql.trim();
+        if trimmed.len() < 12 || !trimmed.as_bytes()[..12].eq_ignore_ascii_case(b"ALTER TABLE ") {
             return Ok(None);
         }
 
@@ -3469,6 +3476,14 @@ impl QueryEngine {
     ///   DEALLOCATE PREPARE stmt_name / DROP PREPARE stmt_name
     async fn try_handle_sql_prepare(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let trimmed = sql.trim().trim_end_matches(';');
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("PREPARE")
+            && !first_word.eq_ignore_ascii_case("EXECUTE")
+            && !first_word.eq_ignore_ascii_case("DEALLOCATE")
+            && !first_word.eq_ignore_ascii_case("DROP")
+        {
+            return Ok(None);
+        }
         let upper = trimmed.to_uppercase();
 
         if upper.starts_with("PREPARE ") {
@@ -3559,9 +3574,7 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a USE command.
     async fn try_handle_use_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("USE ") {
+        if sql_trimmed.len() < 4 || !sql_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"USE ") {
             return Ok(None);
         }
 
@@ -3645,14 +3658,14 @@ impl QueryEngine {
     /// Returns Some(()) if handled, None if not a SHOW command.
     async fn try_handle_show_command(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("SHOW ")
-            && !sql_upper.starts_with("DESCRIBE ")
-            && !sql_upper.starts_with("DESC ")
+        let first_word = sql_trimmed.split_whitespace().next().unwrap_or("");
+        if !first_word.eq_ignore_ascii_case("SHOW")
+            && !first_word.eq_ignore_ascii_case("DESCRIBE")
+            && !first_word.eq_ignore_ascii_case("DESC")
         {
             return Ok(None);
         }
+        let sql_upper = sql_trimmed.to_uppercase();
 
         // SHOW DATABASES
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
@@ -4231,12 +4244,14 @@ impl QueryEngine {
     /// Try to handle SELECT DATABASE() query
     /// Handle queries against INFORMATION_SCHEMA and performance_schema virtual tables
     async fn try_handle_information_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let upper = sql.trim().to_uppercase();
-
-        // Only intercept SELECT queries that reference these schemas
-        if !upper.contains("INFORMATION_SCHEMA") && !upper.contains("PERFORMANCE_SCHEMA") {
+        let has_schema = sql.as_bytes().windows(18).any(|w| {
+            w.eq_ignore_ascii_case(b"INFORMATION_SCHEMA")
+                || w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA")
+        });
+        if !has_schema {
             return Ok(None);
         }
+        let upper = sql.trim().to_uppercase();
 
         // INFORMATION_SCHEMA.ENGINES
         if upper.contains("INFORMATION_SCHEMA.ENGINES")
@@ -4600,7 +4615,11 @@ impl QueryEngine {
     /// Extract the value from SET sql_mode / SET @@sql_mode / SET SESSION sql_mode.
     /// Returns None if the SQL is not a sql_mode SET statement.
     fn extract_sql_mode_value(sql: &str) -> Option<String> {
-        let upper = sql.trim().to_uppercase();
+        let trimmed = sql.trim();
+        if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"SET ") {
+            return None;
+        }
+        let upper = trimmed.to_uppercase();
         // Match: SET SQL_MODE, SET @@SQL_MODE, SET @@SESSION.SQL_MODE, SET SESSION SQL_MODE
         let rest = {
             let r = upper.strip_prefix("SET ")?;
@@ -4639,8 +4658,7 @@ impl QueryEngine {
         // DATABASE() is handled by the eval pipeline — no special intercept needed.
 
         // Simple pattern matching for SELECT @@variable queries
-        let sql_upper = sql.to_uppercase();
-        if !sql_upper.contains("@@") {
+        if !sql.contains("@@") {
             return Ok(None);
         }
 
