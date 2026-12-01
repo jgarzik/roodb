@@ -14,6 +14,10 @@
 //!   (`RunErrorKind::exit_code`; 2 also for a bad config file or log),
 //!   which the service control manager records in the System event log.
 //!
+//! The config, and the directory holding it, must be such that only
+//! administrators could have written them, or the service refuses to
+//! start (exit code 8): see `check_config_trust`.
+//!
 //! A panic is not caught: it ends the process without a stopped state,
 //! which the service control manager treats as a crash (and restarts the
 //! service, if its recovery settings say so).
@@ -48,6 +52,270 @@ const WAIT_HINT: Duration = Duration::from_secs(10);
 static ARGS: OnceLock<ServerArgs> = OnceLock::new();
 
 define_windows_service!(ffi_service_main, service_main);
+
+/// Exit code of a service whose config could have been written by someone
+/// other than an administrator (see `check_config_trust`).
+pub const UNTRUSTED_CONFIG_EXIT_CODE: u8 = 8;
+
+/// SIDs that may own the config directory and write to it and the config:
+/// SYSTEM, Administrators, TrustedInstaller, and OWNER RIGHTS (whose
+/// rights are the owner's, already one of these).
+const TRUSTED: [&str; 4] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    "S-1-3-4",
+];
+
+/// NT SERVICE\RooDB: may write (it writes the data and logs), may not own.
+const SERVICE_SID: &str = "S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154";
+
+/// Access rights that let a holder change a directory's contents or a
+/// file, or the object's security: write/add file, append/add
+/// subdirectory, write extended attributes, delete child, write
+/// attributes, delete, write DAC, write owner, generic all, generic write,
+/// maximum allowed.
+const WRITE_RIGHTS: u32 = 0x2
+    | 0x4
+    | 0x10
+    | 0x40
+    | 0x100
+    | 0x1_0000
+    | 0x4_0000
+    | 0x8_0000
+    | 0x1000_0000
+    | 0x4000_0000
+    | 0x0200_0000;
+
+/// A file's or directory's own owner and the SIDs its DACL lets write it.
+struct Security {
+    reparse_point: bool,
+    owner: String,
+    /// `None` for a NULL DACL (everyone, everything).
+    writers: Option<Vec<String>>,
+}
+
+/// A SID as a string ("S-1-5-18").
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_string(sid: windows_sys::Win32::Security::PSID) -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the caller vouches for `sid`; `text` is allocated by the
+    // call and freed here.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
+/// Read `path`'s own security, not following a reparse point at its end.
+fn security(path: &std::path::Path) -> std::io::Result<Security> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| {
+        // SAFETY: plain out-parameter.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is open; `info` is valid for writes.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let reparse_point = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `handle` is open with READ_CONTROL; the out-pointers are
+        // valid; `owner` and `dacl` point into `descriptor`, freed below.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        let read = (|| {
+            // SAFETY: `owner` is a valid SID inside `descriptor`.
+            let owner = unsafe { sid_string(owner) }?;
+            if dacl.is_null() {
+                return Ok(Security {
+                    reparse_point,
+                    owner,
+                    writers: None,
+                });
+            }
+            let mut writers = Vec::new();
+            // SAFETY: `dacl` is a valid ACL inside `descriptor`.
+            let count = unsafe { (*dacl).AceCount };
+            for index in 0..u32::from(count) {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: `index` is below the ACL's count.
+                if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: every ACE starts with an ACE_HEADER.
+                let header = unsafe { &*(ace as *const ACE_HEADER) };
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                    continue; // applies to children only
+                }
+                match header.AceType {
+                    // ACCESS_ALLOWED_ACE_TYPE
+                    0 => {
+                        // SAFETY: an ACCESS_ALLOWED_ACE, its SID at SidStart.
+                        let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                        if allowed.Mask & WRITE_RIGHTS != 0 {
+                            let sid = std::ptr::addr_of!(allowed.SidStart) as PSID;
+                            // SAFETY: SidStart begins the ACE's SID.
+                            writers.push(unsafe { sid_string(sid) }?);
+                        }
+                    }
+                    // ACCESS_DENIED_ACE_TYPE and the audit and alarm types
+                    // grant nothing.
+                    1 | 2 | 3 | 6 | 7 | 8 | 10 | 13 | 14 | 15 | 16 => {}
+                    // Any other allowing type (object, callback, compound)
+                    // is not expected here: count it as an unknown writer.
+                    other => writers.push(format!("(ACE type {other})")),
+                }
+            }
+            Ok(Security {
+                reparse_point,
+                owner,
+                writers: Some(writers),
+            })
+        })();
+        // SAFETY: allocated with LocalAlloc by GetSecurityInfo.
+        unsafe { LocalFree(descriptor) };
+        read
+    })();
+    // SAFETY: opened above, closed once.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+/// Why `path` cannot be trusted, if it cannot: a reparse point, a DACL
+/// that lets someone else write it, or (when `owner_matters`) an owner
+/// other than SYSTEM, Administrators or TrustedInstaller.
+fn distrust(path: &std::path::Path, owner_matters: bool) -> Option<String> {
+    let security = match security(path) {
+        Ok(security) => security,
+        Err(e) => {
+            return Some(format!(
+                "cannot read the security of {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    if security.reparse_point {
+        return Some(format!(
+            "{} is a reparse point (a link or junction), not a real file or folder",
+            path.display()
+        ));
+    }
+    if owner_matters && !TRUSTED.contains(&security.owner.as_str()) {
+        return Some(format!(
+            "{} is owned by {}, not by SYSTEM, Administrators or TrustedInstaller",
+            path.display(),
+            security.owner
+        ));
+    }
+    let untrusted: Vec<String> = match security.writers {
+        None => vec!["everyone (no DACL)".to_string()],
+        Some(writers) => writers
+            .into_iter()
+            .filter(|sid| !TRUSTED.contains(&sid.as_str()) && sid != SERVICE_SID)
+            .collect(),
+    };
+    if !untrusted.is_empty() {
+        return Some(format!(
+            "{} can be written by {}",
+            path.display(),
+            untrusted.join(", ")
+        ));
+    }
+    None
+}
+
+/// Refuse a config that someone other than an administrator could have
+/// written.
+///
+/// `%ProgramData%` lets any user create a folder. Someone without
+/// administrator rights could make `%ProgramData%\RooDB` before RooDB is
+/// installed, as a folder or as a junction to one of their choosing, and
+/// put a config, certificates or a database of their own in it; the
+/// installer keeps an existing config. (The installer refuses such a
+/// folder too; this is the service's own check.)
+///
+/// The directory holding the config must be a real directory, owned by
+/// SYSTEM, Administrators or TrustedInstaller, which nobody else but the
+/// service may write to; the config itself must be a real file nobody else
+/// may write. Then only administrators can have put anything in the
+/// directory: its subdirectories (data, certs, logs) were made under that
+/// protection, by the installer or an administrator.
+pub fn check_config_trust(config: &std::path::Path) -> Result<(), String> {
+    let config = std::path::absolute(config)
+        .map_err(|e| format!("cannot resolve {}: {e}", config.display()))?;
+    let dir = config
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", config.display()))?;
+    let reason = distrust(dir, true).or_else(|| distrust(&config, false));
+    match reason {
+        None => Ok(()),
+        Some(reason) => Err(format!(
+            "the service does not trust its config: {reason}. Anyone could have written \
+             the config and the files beside it. Check them, then give the folder to \
+             Administrators (icacls \"{dir}\" /setowner *S-1-5-32-544) and remove other \
+             write access.",
+            dir = dir.display()
+        )),
+    }
+}
 
 /// Run as the service. Returns once the service has stopped.
 pub fn run(args: ServerArgs) -> ExitCode {
@@ -198,6 +466,15 @@ fn service_main(_arguments: Vec<OsString>) {
 /// Resolve the settings, start the log and run the server; the exit code.
 fn serve(args: ServerArgs, stop: Arc<tokio::sync::Notify>, reporter: &Arc<Reporter>) -> u8 {
     let config_error = RunErrorKind::Config.exit_code();
+    // Checked before the config is read: it says where the log goes.
+    if let Some(config) = &args.common.config {
+        if let Err(reason) = check_config_trust(config) {
+            // No log yet; the exit code says it, and this goes nowhere
+            // under the service control manager, but is the reason.
+            eprintln!("ERROR: {reason}");
+            return UNTRUSTED_CONFIG_EXIT_CODE;
+        }
+    }
     let Settings { server, log } = match args.resolve() {
         Ok(settings) => settings,
         Err(_) => return config_error,

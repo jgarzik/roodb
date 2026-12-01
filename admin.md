@@ -192,6 +192,7 @@ SIGTERM or SIGINT (Ctrl-C) stops the server in order: it stops accepting connect
 | `5` | The data directory or log could not be opened, read or closed |
 | `6` | A port could not be bound (in use, or not permitted) |
 | `7` | The node could not form, join or rejoin its cluster |
+| `8` | Windows service only: the config file or its folder could have been written by someone other than an administrator (see Windows) |
 
 The reason is logged and printed to standard error. Run as the Windows service, the same code is the service-specific exit code (`sc query RooDB` shows it), and a configuration error also covers a config file or log file the service cannot use.
 
@@ -425,6 +426,13 @@ RooDB for Windows is an x64 MSI installer, `roodb-<version>-x64.msi` (Windows 10
 
 The service is installed **stopped**, set to start **manually**: nothing runs until you have initialised the database and started it. It runs as a virtual account with no rights beyond its own directories; it is restarted automatically if it crashes, but not after a start that fails (that needs you to fix something first). `%ProgramData%\RooDB` and everything created in it is accessible to SYSTEM, Administrators and the service only (the service can only read `certs`).
 
+Because any user may create folders in `%ProgramData%`, someone without administrator rights could make `%ProgramData%\RooDB` before RooDB is first installed, as a folder holding a configuration, certificates or a database of their own, or as a junction to a folder of their choosing. So:
+
+- the installer refuses to install (the msiexec log says why) if `%ProgramData%\RooDB` already exists and is a link or junction, or is not owned by SYSTEM, Administrators or TrustedInstaller. A folder an earlier installation made passes, so upgrades and reinstalls are not affected;
+- the service refuses to start (exit code 8) unless the folder holding its configuration is a real folder owned by SYSTEM, Administrators or TrustedInstaller that nobody but those and the service may write to, and the configuration file is a real file nobody else may write.
+
+If you made the folder yourself, check what is in it, then make Administrators its owner (`icacls "%ProgramData%\RooDB" /setowner *S-1-5-32-544`) and remove any write access for other users.
+
 The installer adds **no firewall rule**, and the configuration it writes listens on `127.0.0.1` only. The package contains no password, key or certificate.
 
 ### Install
@@ -488,7 +496,7 @@ Edit `%ProgramData%\RooDB\roodb.toml` as an Administrator (the keys are in Confi
 
 The service logs to `%ProgramData%\RooDB\logs\roodb.<date>.log`, one file per day (UTC), keeping 14 (`log_keep_days`); `log_level` sets the detail.
 
-If the service does not start, `sc.exe queryex RooDB` shows `SERVICE_EXIT_CODE` (see Stopping and Exit Codes: 3 means not initialised, 4 a certificate problem, 6 a port in use, 2 a configuration problem), and the System event log has an entry from the Service Control Manager. The reason is in the log file, except when `roodb.toml` itself cannot be read or parsed: then run the server in a console to see the message,
+If the service does not start, `sc.exe queryex RooDB` shows `SERVICE_EXIT_CODE` (see Stopping and Exit Codes: 3 means not initialised, 4 a certificate problem, 6 a port in use, 2 a configuration problem, and 8, for the service only, that `roodb.toml` or its folder could have been written by someone other than an administrator: see above), and the System event log has an entry from the Service Control Manager. The reason is in the log file, except when `roodb.toml` itself cannot be read or parsed: then run the server in a console to see the message,
 
 ```powershell
 roodb --config "$env:ProgramData\RooDB\roodb.toml"

@@ -26,6 +26,9 @@
     Version  the product version (major.minor.patch)
     BinDir   the directory holding the release binaries
     RepoDir  the repository root (for LICENSE and packaging files)
+    CheckStateDirScript
+             packaging\windows\check-state-dir.ps1, UTF-16LE, base64
+             (as powershell -EncodedCommand takes it)
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -42,6 +45,18 @@
         DowngradeErrorMessage="A newer version of RooDB is already installed. Uninstall it first to install this one." />
 
     <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      Refuse a %ProgramData%\RooDB that someone other than an administrator
+      could have made before the first install (a folder they own, or a
+      junction elsewhere): see check-state-dir.ps1. Runs as SYSTEM before
+      any folder is created or any permission set; a refusal fails the
+      installation, the reason in the msiexec log.
+    -->
+    <SetProperty Id="CheckStateDir" Before="CheckStateDir" Sequence="execute"
+        Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $(var.CheckStateDirScript)" />
+    <CustomAction Id="CheckStateDir" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
+        Execute="deferred" Impersonate="no" Return="check" />
 
     <!--
       The service's start type as the operator left it, read before an
@@ -79,6 +94,7 @@
     <CustomAction Id="StartAfterUpgrade" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
         Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="CheckStateDir" Before="CreateFolders" Condition="NOT REMOVE" />
       <Custom Action="RestoreStartAuto" After="StartServices"
           Condition="NOT REMOVE AND ROODB_START_TYPE = &quot;#2&quot; AND NOT ROODB_DELAYED_AUTOSTART = &quot;#1&quot;" />
       <Custom Action="RestoreStartDelayed" After="RestoreStartAuto"

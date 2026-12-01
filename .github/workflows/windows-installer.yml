@@ -79,12 +79,15 @@ jobs:
 
       - name: Build the MSIs
         run: |
+          $script = Get-Content -Raw packaging\windows\check-state-dir.ps1
+          $check = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
           function Build-Msi([string]$version) {
             $msi = "dist\roodb-$version-x64.msi"
             wix build -acceptEula wix7 -arch x64 -ext WixToolset.Util.wixext `
               -d "Version=$version" `
               -d "BinDir=$PWD\target\release" `
               -d "RepoDir=$PWD" `
+              -d "CheckStateDirScript=$check" `
               -o $msi packaging\windows\roodb.wxs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
@@ -101,6 +104,7 @@ jobs:
             -d "Version=$old" `
             -d "BinDir=$PWD\target\release" `
             -d "RepoDir=$PWD" `
+            -d "CheckStateDirScript=$check" `
             -o "dist\old\roodb-$old-x64.msi" packaging\windows\roodb.wxs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -129,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [fresh_install, upgrade, downgrade_refused, failed_starts]
+        scenario: [fresh_install, upgrade, downgrade_refused, failed_starts, squatted_state_refused]
     defaults:
       run:
         shell: pwsh

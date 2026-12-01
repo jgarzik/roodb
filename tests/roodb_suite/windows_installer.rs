@@ -346,7 +346,7 @@ fn assert_loopback_only() {
     pass("client and Raft ports listen on loopback only");
 }
 
-fn icacls(path: &Path) -> String {
+fn acl_text(path: &Path) -> String {
     let output = Command::new("icacls.exe")
         .arg(path)
         .output()
@@ -382,7 +382,7 @@ fn check_installed_layout() {
         state_dir().join("data"),
         state_dir().join("certs"),
     ] {
-        let acl = icacls(&dir);
+        let acl = acl_text(&dir);
         println!("{acl}");
         assert!(
             acl.contains("NT SERVICE\\RooDB"),
@@ -611,7 +611,46 @@ fn failed_starts() {
     pass("start with a broken config: Stopped, exit code 2");
     std::fs::write(config_path(), config).expect("restore roodb.toml");
 
+    // A config directory a non-administrator made (and so owns) is not
+    // trusted: LocalService stands in for such a user.
+    set_owner(&state_dir(), "*S-1-5-19");
+    let code = start_expecting_failure();
+    set_owner(&state_dir(), "*S-1-5-32-544");
+    assert_eq!(code, ServiceExitCode::ServiceSpecific(8));
+    pass("config directory owned by someone else: Stopped, exit code 8");
+    assert_past_the_owner_check();
+
+    // Nor one that others may write to.
+    icacls(&state_dir(), &["/grant", "*S-1-5-32-545:(M)"]);
+    let code = start_expecting_failure();
+    icacls(&state_dir(), &["/remove:g", "*S-1-5-32-545"]);
+    assert_eq!(code, ServiceExitCode::ServiceSpecific(8));
+    pass("config directory writable by Users: Stopped, exit code 8");
+    assert_past_the_owner_check();
+
     uninstall(&msi, "failed-uninstall");
+}
+
+fn icacls(path: &Path, args: &[&str]) {
+    let status = Command::new("icacls.exe")
+        .arg(path)
+        .args(args)
+        .status()
+        .expect("run icacls");
+    assert!(status.success(), "icacls {} {args:?}", path.display());
+}
+
+fn set_owner(path: &Path, owner: &str) {
+    icacls(path, &["/setowner", owner]);
+}
+
+/// Back to the not-initialised failure: the owner check passes again.
+fn assert_past_the_owner_check() {
+    assert_eq!(
+        start_expecting_failure(),
+        ServiceExitCode::ServiceSpecific(3)
+    );
+    pass("owner restored: the service gets past the check again");
 }
 
 /// Certificates without a database: `--generate-tls` on a config whose
@@ -633,4 +672,73 @@ fn roodb_init_tls_only() {
         String::from_utf8_lossy(&output.stderr)
     );
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A `%ProgramData%\RooDB` made before the first install by someone else
+/// (a folder they own, or a junction to a folder of their choosing) makes
+/// the installation fail, before the installer changes anything there.
+#[test]
+#[ignore = "installs the MSI: run only on a disposable Windows machine"]
+fn squatted_state_refused() {
+    let msi = msi();
+    let dir = state_dir();
+    assert!(!dir.exists(), "{} exists before the test", dir.display());
+
+    // A folder owned by someone else (LocalService stands in for a user
+    // without administrator rights), with a config of theirs in it.
+    std::fs::create_dir(&dir).expect("make the folder");
+    std::fs::write(dir.join("roodb.toml"), "bind = \"0.0.0.0\"\n").expect("plant a config");
+    set_owner(&dir, "*S-1-5-19");
+    let code = msiexec("/i", &msi, "squatted-folder-install");
+    assert_ne!(code, 0, "installed over a folder someone else owns");
+    assert!(installed_products().is_empty(), "listed as installed");
+    assert!(!service_exists(), "the service was registered");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("roodb.toml")).expect("planted config"),
+        "bind = \"0.0.0.0\"\n"
+    );
+    pass(&format!(
+        "folder owned by someone else: installation refused (msiexec {code})"
+    ));
+    set_owner(&dir, "*S-1-5-32-544");
+    std::fs::remove_dir_all(&dir).expect("remove the folder");
+
+    // A junction to elsewhere: the installer must not set its permissions
+    // on the target.
+    let target = std::env::temp_dir().join("roodb-junction-target");
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::create_dir(&target).expect("make the target");
+    let before = acl_text(&target);
+    let status = Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&dir)
+        .arg(&target)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "mklink /J");
+    let code = msiexec("/i", &msi, "squatted-junction-install");
+    assert_ne!(code, 0, "installed through a junction");
+    assert!(installed_products().is_empty(), "listed as installed");
+    assert_eq!(
+        acl_text(&target),
+        before,
+        "the target's permissions changed"
+    );
+    assert!(
+        std::fs::read_dir(&target)
+            .expect("read target")
+            .next()
+            .is_none(),
+        "the installer wrote into the junction's target"
+    );
+    pass(&format!(
+        "junction: installation refused (msiexec {code}), target untouched"
+    ));
+    std::fs::remove_dir(&dir).expect("remove the junction");
+    std::fs::remove_dir_all(&target).expect("remove the target");
+
+    // With the folder gone, the installation goes ahead.
+    install(&msi, "squatted-clean-install");
+    pass("without the planted folder, the installation succeeds");
+    uninstall(&msi, "squatted-clean-uninstall");
 }

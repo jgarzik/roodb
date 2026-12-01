@@ -34,7 +34,8 @@ the real service, so never run them on a machine you care about):
 | `fresh_install` | installed files, `PATH`, product entry, ACLs and service SID; service registered stopped and on demand; `roodb_init --generate-tls`; start, verified-TLS login, write; loopback-only listeners; stop, start, read; uninstall keeps data, certificates, config and logs; reinstall reads the same rows |
 | `upgrade` | lower version installed, initialised, set to start automatically, running, config edited; newer MSI over it: one product entry, start type and config kept, service running again, same rows |
 | `downgrade_refused` | the lower MSI does not replace the newer one |
-| `failed_starts` | start before initialisation (exit code 3, reason in the log) and with an unknown config key (exit code 2): the service ends Stopped |
+| `failed_starts` | start before initialisation (exit code 3, reason in the log), with an unknown config key (exit code 2), with the config folder owned by another account or writable by Users (exit code 8): the service ends Stopped |
+| `squatted_state_refused` | a `%ProgramData%\RooDB` made beforehand by another account, or as a junction, makes the installation fail without touching it or the junction's target |
 
 Each check prints a `PASS:` line to the job log. Every run uploads
 `roodb-msi` (the MSI and its `.sha256`), `installer-scenarios` (the lower

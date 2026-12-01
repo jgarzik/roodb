@@ -87,6 +87,7 @@ io-uring = "0.7"
 # Windows-only dependencies: running under the service control manager
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 # Unix-only dependencies
 [target.'cfg(unix)'.dependencies]
