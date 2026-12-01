@@ -731,6 +731,10 @@ impl ExecutorEngine {
             PhysicalPlan::PointGet {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering: _,
+                key_col_index,
                 key_value: _,
                 key_type,
                 remaining_filter,
@@ -740,23 +744,41 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(PointGet::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    key_expr,
-                    Arc::clone(params),
-                    Some(key_type.clone()),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    rem_filter,
-                    required_cols.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        vec![crate::planner::key_span::KeyColumnSpec::plain(
+                            *key_col_index,
+                            key_type.clone(),
+                        )],
+                        true,
+                    )
+                });
+                Ok(Box::new(
+                    PointGet::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        key_expr,
+                        Arc::clone(params),
+                        Some(key_type.clone()),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        rem_filter,
+                        required_cols.clone(),
+                    )
+                    .with_secondary_schema(sec_schema),
+                ))
             }
 
             PhysicalPlan::MultiGet {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering: _,
+                key_col_indices,
                 keys,
                 key_types,
                 remaining_filter,
@@ -773,23 +795,45 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(MultiGet::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    compiled_keys,
-                    key_types.clone(),
-                    rem_filter,
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    required_cols.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    let parts = key_col_indices
+                        .iter()
+                        .zip(key_types.iter())
+                        .map(|(&ci, dt)| {
+                            crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
+                        })
+                        .collect();
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        parts,
+                        true,
+                    )
+                });
+                Ok(Box::new(
+                    MultiGet::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        compiled_keys,
+                        key_types.clone(),
+                        rem_filter,
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        required_cols.clone(),
+                    )
+                    .with_secondary_schema(sec_schema),
+                ))
             }
 
             PhysicalPlan::RangeScan {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering: _,
+                key_col_index,
                 start_key,
                 end_key,
                 inclusive_start,
@@ -803,28 +847,44 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(RangeScan::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    CompiledRangeScanBounds {
-                        start_expr,
-                        end_expr,
-                        inclusive_start: *inclusive_start,
-                        inclusive_end: *inclusive_end,
-                        remaining_filter: rem_filter,
-                        key_type: Some(key_type.clone()),
-                        required_cols: required_cols.clone(),
-                    },
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        vec![crate::planner::key_span::KeyColumnSpec::plain(
+                            *key_col_index,
+                            key_type.clone(),
+                        )],
+                        false,
+                    )
+                });
+                Ok(Box::new(
+                    RangeScan::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        CompiledRangeScanBounds {
+                            start_expr,
+                            end_expr,
+                            inclusive_start: *inclusive_start,
+                            inclusive_end: *inclusive_end,
+                            remaining_filter: rem_filter,
+                            key_type: Some(key_type.clone()),
+                            required_cols: required_cols.clone(),
+                        },
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                    )
+                    .with_secondary_schema(sec_schema),
+                ))
             }
 
             PhysicalPlan::MultiRange {
                 table,
                 columns: _,
+                index: _,
+                covering: _,
                 range_source,
                 key_schema,
                 remaining_filter,

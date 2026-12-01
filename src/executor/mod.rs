@@ -22,6 +22,7 @@ pub mod filter;
 pub mod geometry;
 pub mod hash_join;
 pub mod index_maint;
+pub mod index_scan;
 pub mod insert;
 pub mod insert_select;
 pub mod join;

@@ -44,6 +44,7 @@ impl ExplainOutput {
             PhysicalPlan::PointGet {
                 table,
                 columns,
+                index_name,
                 key_value,
                 remaining_filter,
                 ..
@@ -51,9 +52,10 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
                     out,
-                    "{}PointGet: {} [{}] key={:?}",
+                    "{}PointGet: {} ({}) [{}] key={:?}",
                     prefix,
                     table,
+                    index_name,
                     col_names.join(", "),
                     key_value,
                 )
@@ -66,6 +68,7 @@ impl ExplainOutput {
             PhysicalPlan::MultiGet {
                 table,
                 columns,
+                index_name,
                 keys,
                 remaining_filter,
                 ..
@@ -73,9 +76,10 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
                     out,
-                    "{}MultiGet: {} [{}] ({} keys)",
+                    "{}MultiGet: {} ({}) [{}] ({} keys)",
                     prefix,
                     table,
+                    index_name,
                     col_names.join(", "),
                     keys.len(),
                 )
@@ -88,6 +92,7 @@ impl ExplainOutput {
             PhysicalPlan::RangeScan {
                 table,
                 columns,
+                index_name,
                 start_key,
                 end_key,
                 inclusive_start,
@@ -100,9 +105,10 @@ impl ExplainOutput {
                 let end_bound = if *inclusive_end { "]" } else { ")" };
                 writeln!(
                     out,
-                    "{}RangeScan: {} [{}] {}{:?}, {:?}{}",
+                    "{}RangeScan: {} ({}) [{}] {}{:?}, {:?}{}",
                     prefix,
                     table,
+                    index_name,
                     col_names.join(", "),
                     start_bound,
                     start_key,
@@ -118,6 +124,7 @@ impl ExplainOutput {
             PhysicalPlan::MultiRange {
                 table,
                 columns,
+                key_schema,
                 range_source,
                 remaining_filter,
                 ..
@@ -125,9 +132,10 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
                     out,
-                    "{}MultiRange: {} [{}] ({} spans)",
+                    "{}MultiRange: {} ({}) [{}] ({} spans)",
                     prefix,
                     table,
+                    key_schema.index_name,
                     col_names.join(", "),
                     range_source.span_count_hint(),
                 )

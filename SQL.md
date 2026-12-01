@@ -1111,9 +1111,9 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Declared type sizes are not enforced (integer ranges, `VARCHAR` length,
   `DECIMAL` scale); `ENUM` and `SET` are plain text; `sql_mode` strictness
   does not change this.
-- Secondary indexes are maintained on writes, verified by `CHECK TABLE`, and
-  enforce `UNIQUE` constraints; query planning through secondary indexes arrives
-  in a subsequent phase.
+- Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
+  enforce `UNIQUE` constraints, and accelerate `SELECT` point, `IN`, range,
+  composite, `DESC`, prefix, `LIKE 'prefix%'`, and `IS NULL` queries.
 - `ALTER TABLE` cannot yet change the primary key, or a column's type to one its values do not already fit (see [ALTER TABLE](#alter-table)).
 - `REPLACE` does not replace existing rows.
 - A row whose encoded primary key is larger than 65,535 bytes is refused

@@ -6,9 +6,11 @@
 use crate::catalog::TableName;
 use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, SchemaView, TableDef};
 use crate::executor::datum::Datum;
+use crate::executor::encoding::IndexId;
 use crate::planner::error::PlannerResult;
 use crate::planner::key_span::{
-    datum_to_key_expr, extract_access_path, BoundVal, KeyColumnSpec, KeySchema, RangeSource,
+    datum_to_key_expr, extract_access_path, AccessExtraction, BoundVal, KeyColumnSpec, KeySchema,
+    PartInterval, RangeSource,
 };
 use crate::planner::logical::expr::{AggregateFunc, OutputColumn};
 use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
@@ -28,28 +30,44 @@ pub enum PhysicalPlan {
         required_cols: Option<Vec<usize>>,
     },
 
-    /// Point lookup by primary key (O(log n) instead of O(n) scan)
+    /// Point lookup by primary key or unique secondary index
     PointGet {
         table: TableName,
         columns: Vec<OutputColumn>,
-        /// Primary key value to look up
+        /// Index ID (`ROWS` = 0 for PRIMARY, `>= 1` for unique secondary index)
+        index: IndexId,
+        /// SQL index name (`"PRIMARY"` or secondary index name)
+        index_name: String,
+        /// True if all required columns can be served from the index key alone
+        covering: bool,
+        /// Positional index of the single key column in the table row
+        key_col_index: usize,
+        /// Key value to look up
         key_value: ResolvedExpr,
         /// The key column's type: the value is put in it before it is
         /// looked up.
         key_type: DataType,
-        /// Residual filter predicates not proven by the PK lookup itself
+        /// Residual filter predicates not proven by the lookup itself
         remaining_filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
     },
 
-    /// Batched multi-key primary key lookup (single-column or composite PKs)
+    /// Batched multi-key lookup (primary key or unique secondary index)
     MultiGet {
         table: TableName,
         columns: Vec<OutputColumn>,
+        /// Index ID (`ROWS` = 0 for PRIMARY, `>= 1` for unique secondary index)
+        index: IndexId,
+        /// SQL index name (`"PRIMARY"` or secondary index name)
+        index_name: String,
+        /// True if all required columns can be served from the index key alone
+        covering: bool,
+        /// Positional indices of key columns in the table row
+        key_col_indices: Vec<usize>,
         /// Key tuples to look up (each inner vec has length `key_types.len()`)
         keys: Vec<Vec<ResolvedExpr>>,
-        /// Declared column types for each PK part
+        /// Declared column types for each key part
         key_types: Vec<DataType>,
         /// Residual filter predicates not proven by the key lookups
         remaining_filter: Option<ResolvedExpr>,
@@ -57,13 +75,21 @@ pub enum PhysicalPlan {
         required_cols: Option<Vec<usize>>,
     },
 
-    /// Range scan by primary key bounds (scans only matching PK range instead of full table)
+    /// Range scan by key bounds (primary or single-column ascending secondary index)
     RangeScan {
         table: TableName,
         columns: Vec<OutputColumn>,
-        /// Start PK bound (None = unbounded start)
+        /// Index ID (`ROWS` = 0 for PRIMARY, `>= 1` for secondary index)
+        index: IndexId,
+        /// SQL index name (`"PRIMARY"` or secondary index name)
+        index_name: String,
+        /// True if all required columns can be served from the index key alone
+        covering: bool,
+        /// Positional index of the single key column in the table row
+        key_col_index: usize,
+        /// Start bound (None = unbounded start)
         start_key: Option<ResolvedExpr>,
-        /// End PK bound (None = unbounded end)
+        /// End bound (None = unbounded end)
         end_key: Option<ResolvedExpr>,
         /// Whether start bound is inclusive
         inclusive_start: bool,
@@ -81,6 +107,10 @@ pub enum PhysicalPlan {
     MultiRange {
         table: TableName,
         columns: Vec<OutputColumn>,
+        /// Index ID (`ROWS` = 0 for PRIMARY, `>= 1` for secondary index; mirrors `key_schema.index_id`)
+        index: IndexId,
+        /// True if all required columns can be served from the index key alone
+        covering: bool,
         /// Static `RangeSet` or placeholder-evaluated `DynamicRangeExpr`
         range_source: RangeSource,
         /// Key schema used to encode spans into storage byte ranges
@@ -761,6 +791,10 @@ fn collect_equi_keys(
     }
 }
 
+/// Rule-based ranking key for candidate index access paths (lower is better).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateRank(u8, usize, u8, usize, IndexId);
+
 /// Physical planner - converts logical plans to physical plans
 pub struct PhysicalPlanner;
 
@@ -842,61 +876,275 @@ impl PhysicalPlanner {
             })
     }
 
+    /// Build [`KeySchema`]s for `PRIMARY` (if any) and every `Public` visible
+    /// secondary index on `table_name`.
+    fn candidate_key_schemas(table_name: &TableName, catalog: SchemaView<'_>) -> Vec<KeySchema> {
+        let Some(table_def) = catalog.get_table(table_name) else {
+            return Vec::new();
+        };
+        let mut schemas = Vec::new();
+        if let Some(pk) = Self::pk_key_schema(table_name, catalog) {
+            schemas.push(pk);
+        }
+        for idx in &table_def.indexes {
+            if idx.is_primary() || !idx.is_public() || !idx.visible {
+                continue;
+            }
+            let mut parts = Vec::with_capacity(idx.parts.len());
+            let mut valid = true;
+            for part in &idx.parts {
+                let Some(col_idx) = table_def.get_column_index_by_id(part.column_id) else {
+                    valid = false;
+                    break;
+                };
+                let col = &table_def.columns[col_idx];
+                parts.push(
+                    KeyColumnSpec::plain(col_idx, col.data_type.clone())
+                        .with_nullable(col.nullable)
+                        .with_descending(part.descending)
+                        .with_prefix(part.prefix_len.map(|n| n as usize)),
+                );
+            }
+            if valid && !parts.is_empty() {
+                schemas.push(KeySchema::for_index(
+                    idx.id,
+                    idx.name.clone(),
+                    parts,
+                    idx.unique,
+                ));
+            }
+        }
+        schemas
+    }
+
+    /// True if `ext` only constrains a nullable leading column to `IS NOT NULL`
+    /// (`(NULL, +inf)`). On a non-covering secondary index, scanning all non-NULL
+    /// rows plus random PK lookups is typically slower than a sequential table scan.
+    fn is_not_null_only(ext: &AccessExtraction) -> bool {
+        let Some(rs) = ext.as_static() else {
+            return false;
+        };
+        rs.spans.len() == 1
+            && rs.spans[0].prefix_eq.is_empty()
+            && rs.spans[0].tail
+                == Some(PartInterval {
+                    low: BoundVal::Excluded(Datum::Null),
+                    high: BoundVal::Unbounded,
+                })
+    }
+
+    /// Rule-based ranking key for candidate index access paths (lower is better;
+    /// replaced by statistics-driven cost estimation in Sub-phase I).
+    ///
+    /// Tiers:
+    /// - 0: Single-point lookup on `PRIMARY`
+    /// - 1: Single-point lookup on a `UNIQUE` secondary index
+    /// - 2: Multi-point lookup on `PRIMARY`
+    /// - 3: Multi-point lookup on a `UNIQUE` secondary index
+    /// - 4: Non-unique equality prefix (`ref`, including `IS NULL`), more bound cols first
+    /// - 5: Range scan, more prefix-eq cols first, bounded both ends over half-open
+    fn rank_candidate(schema: &KeySchema, ext: &AccessExtraction) -> CandidateRank {
+        let primary_bias: u8 = u8::from(!schema.is_primary());
+        let residual_len = ext.residual.len();
+
+        match &ext.source {
+            RangeSource::Static(rs) => {
+                if let Some(points) = rs.all_full_points(schema) {
+                    let has_null = points.iter().flatten().any(Datum::is_null);
+                    if schema.unique && !has_null {
+                        if points.len() == 1 {
+                            return CandidateRank(
+                                primary_bias,
+                                1,
+                                0,
+                                residual_len,
+                                schema.index_id,
+                            );
+                        }
+                        return CandidateRank(
+                            2 + primary_bias,
+                            points.len(),
+                            0,
+                            residual_len,
+                            schema.index_id,
+                        );
+                    }
+                }
+                let all_eq_prefix = rs
+                    .spans
+                    .iter()
+                    .all(|s| !s.prefix_eq.is_empty() && s.tail.is_none());
+                if all_eq_prefix {
+                    let min_prefix = rs
+                        .spans
+                        .iter()
+                        .map(|s| s.prefix_eq.len())
+                        .min()
+                        .unwrap_or(0);
+                    return CandidateRank(
+                        4,
+                        usize::MAX - min_prefix,
+                        primary_bias,
+                        residual_len,
+                        schema.index_id,
+                    );
+                }
+                let min_prefix = rs
+                    .spans
+                    .iter()
+                    .map(|s| s.prefix_eq.len())
+                    .min()
+                    .unwrap_or(0);
+                let both_bounded = rs.spans.iter().all(|s| {
+                    s.tail.as_ref().is_some_and(|t| {
+                        !matches!(t.low, BoundVal::Unbounded | BoundVal::Excluded(Datum::Null))
+                            && !matches!(t.high, BoundVal::Unbounded)
+                    })
+                });
+                let bound_rank: u8 = if both_bounded { 0 } else { 1 };
+                CandidateRank(
+                    5,
+                    usize::MAX - min_prefix,
+                    bound_rank * 2 + primary_bias,
+                    residual_len,
+                    schema.index_id,
+                )
+            }
+            RangeSource::Dynamic(dyn_expr) => {
+                if dyn_expr.as_single_point(schema).is_some() {
+                    return CandidateRank(primary_bias, 1, 0, residual_len, schema.index_id);
+                }
+                if let Some(pts) = dyn_expr.as_multi_points(schema) {
+                    if schema.unique {
+                        return CandidateRank(
+                            2 + primary_bias,
+                            pts.len(),
+                            0,
+                            residual_len,
+                            schema.index_id,
+                        );
+                    }
+                    return CandidateRank(
+                        4,
+                        usize::MAX - schema.len(),
+                        primary_bias,
+                        residual_len,
+                        schema.index_id,
+                    );
+                }
+                CandidateRank(5, usize::MAX, primary_bias, residual_len, schema.index_id)
+            }
+        }
+    }
+
+    /// Select the best index access path across `PRIMARY` and all `Public`
+    /// visible secondary indexes using rule-based ranking.
+    /// Returns `Ok(None)` if no index narrows the scan, `Ok(Some(Empty))` on a
+    /// proven contradiction on any index, or `Ok(Some(plan))` for the winning index.
+    fn select_best_access(
+        table: &TableName,
+        filter: &ResolvedExpr,
+        catalog: SchemaView<'_>,
+    ) -> Option<(KeySchema, AccessExtraction)> {
+        let candidates = Self::candidate_key_schemas(table, catalog);
+        let mut best: Option<(CandidateRank, KeySchema, AccessExtraction)> = None;
+
+        for schema in candidates {
+            let ext = extract_access_path(filter, &schema);
+            if !ext.narrowed {
+                continue;
+            }
+            // Any proven contradiction proves the entire WHERE clause is false.
+            if ext.as_static().is_some_and(|rs| rs.is_empty()) {
+                return Some((schema, ext));
+            }
+            // Avoid full non-NULL scan over a non-covering secondary index.
+            if !schema.is_primary() && Self::is_not_null_only(&ext) {
+                continue;
+            }
+            let rank = Self::rank_candidate(&schema, &ext);
+            if best
+                .as_ref()
+                .is_none_or(|(best_rank, _, _)| rank < *best_rank)
+            {
+                best = Some((rank, schema, ext));
+            }
+        }
+
+        best.map(|(_, schema, ext)| (schema, ext))
+    }
+
     /// Lower a narrowed [`AccessExtraction`] over `schema` into a physical scan
     /// operator (`Empty`, `PointGet`, `MultiGet`, `RangeScan`, or `MultiRange`).
     fn lower_access_path(
         table: TableName,
         columns: Vec<OutputColumn>,
         schema: KeySchema,
-        ext: crate::planner::key_span::AccessExtraction,
+        ext: AccessExtraction,
         required_cols: Option<Vec<usize>>,
     ) -> PhysicalPlan {
         let remaining_filter = Self::combine_and(ext.residual);
+        let index = schema.index_id;
+        let index_name = schema.index_name.clone();
+        let covering = false;
+        let plain_parts = schema
+            .parts
+            .iter()
+            .all(|p| !p.descending && !p.is_prefix_truncated());
+
         match ext.source {
             RangeSource::Static(range_set) => {
                 if range_set.is_empty() {
                     return PhysicalPlan::Empty { columns };
                 }
-                if let Some(points) = range_set.all_full_points(&schema) {
-                    let has_null = points.iter().flatten().any(Datum::is_null);
-                    if !has_null {
-                        if points.len() == 1 && schema.len() == 1 && schema.unique {
-                            if let Some(kv) = datum_to_key_expr(&points[0][0]) {
-                                return PhysicalPlan::PointGet {
+                if schema.unique && plain_parts {
+                    if let Some(points) = range_set.all_full_points(&schema) {
+                        let has_null = points.iter().flatten().any(Datum::is_null);
+                        if !has_null {
+                            if points.len() == 1 && schema.len() == 1 {
+                                if let Some(kv) = datum_to_key_expr(&points[0][0]) {
+                                    return PhysicalPlan::PointGet {
+                                        table,
+                                        columns,
+                                        index,
+                                        index_name,
+                                        covering,
+                                        key_col_index: schema.parts[0].col_index,
+                                        key_value: kv,
+                                        key_type: schema.parts[0].data_type.clone(),
+                                        remaining_filter,
+                                        required_cols,
+                                    };
+                                }
+                            }
+                            let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                                .iter()
+                                .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
+                                .collect();
+                            if let Some(keys) = maybe_keys {
+                                let key_col_indices =
+                                    schema.parts.iter().map(|p| p.col_index).collect();
+                                let key_types =
+                                    schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                                return PhysicalPlan::MultiGet {
                                     table,
                                     columns,
-                                    key_value: kv,
-                                    key_type: schema.parts[0].data_type.clone(),
+                                    index,
+                                    index_name,
+                                    covering,
+                                    key_col_indices,
+                                    keys,
+                                    key_types,
                                     remaining_filter,
                                     required_cols,
                                 };
                             }
                         }
-                        let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
-                            .iter()
-                            .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
-                            .collect();
-                        if let Some(keys) = maybe_keys {
-                            let key_types =
-                                schema.parts.iter().map(|p| p.data_type.clone()).collect();
-                            return PhysicalPlan::MultiGet {
-                                table,
-                                columns,
-                                keys,
-                                key_types,
-                                remaining_filter,
-                                required_cols,
-                            };
-                        }
                     }
                 }
 
                 // Single contiguous non-NULL range on an ascending 1-col non-prefixed key -> RangeScan.
-                if range_set.spans.len() == 1
-                    && schema.len() == 1
-                    && !schema.parts[0].descending
-                    && !schema.parts[0].is_prefix_truncated()
-                {
+                if range_set.spans.len() == 1 && schema.len() == 1 && plain_parts {
                     if let Some(ref tail) = range_set.spans[0].tail {
                         let has_null_bound = matches!(
                             (&tail.low, &tail.high),
@@ -921,9 +1169,13 @@ impl PhysicalPlanner {
                             };
                             if start_key.is_some() || end_key.is_some() {
                                 return PhysicalPlan::RangeScan {
-                                    key_type: schema.parts[0].data_type.clone(),
                                     table,
                                     columns,
+                                    index,
+                                    index_name,
+                                    covering,
+                                    key_col_index: schema.parts[0].col_index,
+                                    key_type: schema.parts[0].data_type.clone(),
                                     start_key,
                                     end_key,
                                     inclusive_start,
@@ -939,6 +1191,8 @@ impl PhysicalPlanner {
                 PhysicalPlan::MultiRange {
                     table,
                     columns,
+                    index,
+                    covering,
                     range_source: RangeSource::Static(range_set),
                     key_schema: schema,
                     remaining_filter,
@@ -946,45 +1200,64 @@ impl PhysicalPlanner {
                 }
             }
             RangeSource::Dynamic(dyn_expr) => {
-                if let Some(kv) = dyn_expr.as_single_point(&schema) {
-                    return PhysicalPlan::PointGet {
-                        table,
-                        columns,
-                        key_value: kv,
-                        key_type: schema.parts[0].data_type.clone(),
-                        remaining_filter,
-                        required_cols,
-                    };
+                if schema.unique && plain_parts {
+                    if let Some(kv) = dyn_expr.as_single_point(&schema) {
+                        return PhysicalPlan::PointGet {
+                            table,
+                            columns,
+                            index,
+                            index_name,
+                            covering,
+                            key_col_index: schema.parts[0].col_index,
+                            key_value: kv,
+                            key_type: schema.parts[0].data_type.clone(),
+                            remaining_filter,
+                            required_cols,
+                        };
+                    }
+                    if let Some(keys) = dyn_expr.as_multi_points(&schema) {
+                        let key_col_indices = schema.parts.iter().map(|p| p.col_index).collect();
+                        let key_types = schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                        return PhysicalPlan::MultiGet {
+                            table,
+                            columns,
+                            index,
+                            index_name,
+                            covering,
+                            key_col_indices,
+                            keys,
+                            key_types,
+                            remaining_filter,
+                            required_cols,
+                        };
+                    }
                 }
-                if let Some(keys) = dyn_expr.as_multi_points(&schema) {
-                    let key_types = schema.parts.iter().map(|p| p.data_type.clone()).collect();
-                    return PhysicalPlan::MultiGet {
-                        table,
-                        columns,
-                        keys,
-                        key_types,
-                        remaining_filter,
-                        required_cols,
-                    };
-                }
-                if let Some((start_key, inclusive_start, end_key, inclusive_end)) =
-                    dyn_expr.as_single_range(&schema)
-                {
-                    return PhysicalPlan::RangeScan {
-                        key_type: schema.parts[0].data_type.clone(),
-                        table,
-                        columns,
-                        start_key,
-                        end_key,
-                        inclusive_start,
-                        inclusive_end,
-                        remaining_filter,
-                        required_cols,
-                    };
+                if plain_parts {
+                    if let Some((start_key, inclusive_start, end_key, inclusive_end)) =
+                        dyn_expr.as_single_range(&schema)
+                    {
+                        return PhysicalPlan::RangeScan {
+                            table,
+                            columns,
+                            index,
+                            index_name,
+                            covering,
+                            key_col_index: schema.parts[0].col_index,
+                            key_type: schema.parts[0].data_type.clone(),
+                            start_key,
+                            end_key,
+                            inclusive_start,
+                            inclusive_end,
+                            remaining_filter,
+                            required_cols,
+                        };
+                    }
                 }
                 PhysicalPlan::MultiRange {
                     table,
                     columns,
+                    index,
+                    covering,
                     range_source: RangeSource::Dynamic(dyn_expr),
                     key_schema: schema,
                     remaining_filter,
@@ -1118,21 +1391,16 @@ impl PhysicalPlanner {
                         return Ok(PhysicalPlan::Empty { columns });
                     }
 
-                    // Unified KeySpan extraction (handles 1-col & composite keys,
-                    // static constants and `?` placeholders, IN lists, LIKE 'prefix%',
-                    // IS [NOT] NULL, folded OR chains, disjoint/overlapping ranges,
-                    // discrete integer coalescing, and proof-based residual elimination).
-                    if let Some(pk_schema) = Self::pk_key_schema(&table, catalog) {
-                        let ext = extract_access_path(f, &pk_schema);
-                        if ext.narrowed {
-                            return Ok(Self::lower_access_path(
-                                table,
-                                columns,
-                                pk_schema,
-                                ext,
-                                required_cols,
-                            ));
-                        }
+                    // Unified KeySpan extraction across PRIMARY and every public
+                    // visible secondary index (rule-based selection until I3).
+                    if let Some((schema, ext)) = Self::select_best_access(&table, f, catalog) {
+                        return Ok(Self::lower_access_path(
+                            table,
+                            columns,
+                            schema,
+                            ext,
+                            required_cols,
+                        ));
                     }
                 }
                 Ok(PhysicalPlan::TableScan {

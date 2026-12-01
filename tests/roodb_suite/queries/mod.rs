@@ -10,6 +10,7 @@ mod joins;
 mod key_order;
 mod ordering;
 mod procedures;
+mod secondary_index;
 mod select_basic;
 mod subqueries;
 mod user_variables;

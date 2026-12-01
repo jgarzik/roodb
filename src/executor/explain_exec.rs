@@ -137,10 +137,15 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::PointGet {
             table,
+            index_name,
+            covering,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -155,8 +160,8 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 &table.table,
                 "NULL",
                 "const",
-                "PRIMARY",
-                "PRIMARY",
+                index_name,
+                index_name,
                 "NULL",
                 "const",
                 "1",
@@ -167,11 +172,16 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::MultiGet {
             table,
+            index_name,
+            covering,
             keys,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -187,8 +197,8 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 &table.table,
                 "NULL",
                 "range",
-                "PRIMARY",
-                "PRIMARY",
+                index_name,
+                index_name,
                 "NULL",
                 "NULL",
                 &rows_est,
@@ -199,10 +209,15 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::RangeScan {
             table,
+            index_name,
+            covering,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -222,8 +237,8 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 &table.table,
                 "NULL",
                 "range",
-                "PRIMARY",
-                "PRIMARY",
+                index_name,
+                index_name,
                 "NULL",
                 "NULL",
                 "100",
@@ -234,11 +249,16 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::MultiRange {
             table,
+            key_schema,
+            covering,
             range_source,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -247,6 +267,12 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             } else {
                 e.join("; ")
             };
+            let is_ref = range_source.as_static().is_some_and(|rs| {
+                rs.spans.len() == 1
+                    && !rs.spans[0].prefix_eq.is_empty()
+                    && rs.spans[0].tail.is_none()
+            });
+            let access_type = if is_ref { "ref" } else { "range" };
             let rows_est = (range_source.span_count_hint().max(1) * 10).to_string();
             let filtered = if remaining_filter.is_some() {
                 "10.00"
@@ -258,11 +284,11 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
                 "SIMPLE",
                 &table.table,
                 "NULL",
-                "range",
-                "PRIMARY",
-                "PRIMARY",
+                access_type,
+                &key_schema.index_name,
+                &key_schema.index_name,
                 "NULL",
-                "NULL",
+                if is_ref { "const" } else { "NULL" },
                 &rows_est,
                 filtered,
                 &es,
