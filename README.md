@@ -42,17 +42,28 @@ cargo build --release
 ### Initialize and Run
 
 ```bash
-# Generate TLS certificate
-mkdir -p certs
-openssl req -x509 -newkey rsa:4096 -keyout certs/server.key -out certs/server.crt \
-    -days 365 -nodes -subj "/CN=localhost"
-
-# Initialize database (first time only, idempotent)
-ROODB_ROOT_PASSWORD=secret ./target/release/roodb_init --data-dir ./data
+# Initialize the database and generate TLS certificates in ./certs
+# (first time only, idempotent)
+ROODB_ROOT_PASSWORD=secret ./target/release/roodb_init --data-dir ./data --generate-tls
 
 # Start server
-./target/release/roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key
+./target/release/roodb --port 3307 --data-dir ./data
 ```
+
+### Windows
+
+Install `roodb-<version>-x64.msi` (it registers a `RooDB` service, stopped
+and set to start manually, listening on this machine only), then from an
+elevated PowerShell:
+
+```powershell
+$env:ROODB_ROOT_PASSWORD = 'secret'
+roodb_init --config "$env:ProgramData\RooDB\roodb.toml" --generate-tls
+Start-Service RooDB
+```
+
+Configuration, logs, remote access, upgrade and uninstall (which keeps your
+data): [admin.md](admin.md#windows).
 
 ### Connect with Client
 
@@ -108,8 +119,10 @@ input. Other tests kill and restart the server to check durability, and run
 three-node Raft clusters inside the test process. CI runs the tests on Linux,
 macOS and Windows, and on Linux with both I/O backends (io_uring and posix).
 A Linux CI job also connects to the TDS port with `sqlcmd` over Microsoft
-ODBC Driver 18, and a Windows workflow builds an MSI installer and checks the
-installed server.
+ODBC Driver 18, and a Windows workflow builds the MSI installer and, on clean
+runners, proves the installed service: fresh install to uninstall and
+reinstall, upgrade, refused downgrade, failed starts and a squatted data
+folder.
 See [CONTRIBUTING.md](CONTRIBUTING.md#tests).
 
 ## Dependencies

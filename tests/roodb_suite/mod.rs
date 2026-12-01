@@ -12,12 +12,14 @@ mod harness;
 pub mod auth;
 pub mod cluster;
 pub mod cluster_binary;
+pub mod config_file;
 pub mod crash;
 pub mod ddl;
 pub mod dml;
 pub mod edge_cases;
 pub mod errors;
 pub mod kill;
+pub mod lifecycle;
 pub mod locking;
 pub mod metadata_locks;
 pub mod prepared;
@@ -27,5 +29,7 @@ pub mod raft_cluster;
 pub mod restart;
 pub mod tds;
 pub mod types;
+#[cfg(windows)]
+pub mod windows_installer;
 
 pub use harness::TestServer;

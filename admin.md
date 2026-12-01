@@ -3,18 +3,14 @@
 ## Quick Start (Single Node)
 
 ```bash
-# 1. Generate self-signed TLS certificate
-mkdir -p certs
-openssl req -x509 -newkey rsa:4096 -keyout certs/server.key -out certs/server.crt \
-    -days 365 -nodes -subj "/CN=localhost"
+# 1. Initialize the database and generate TLS certificates in ./certs
+#    (first time only)
+ROODB_ROOT_PASSWORD=changeme ./roodb_init --data-dir ./data --generate-tls
 
-# 2. Initialize database (first time only)
-ROODB_ROOT_PASSWORD=changeme ./roodb_init --data-dir ./data
-
-# 3. Start server
+# 2. Start server (it reads ./certs/server.crt, server.key and ca.crt)
 ./roodb
 
-# 4. Connect via MySQL client, and create a database to work in
+# 3. Connect via MySQL client, and create a database to work in
 mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED -e "CREATE DATABASE app"
 mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 ```
@@ -44,20 +40,55 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--connection-threads` | `ROODB_CONNECTION_THREADS` | 0 | Threads that serve client connections; 0 means one per core. Each connection is served on one of them, the least busy when it connects |
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
+| `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
+| `--service` | | off | Windows only: run under the service control manager, as the installed `RooDB` service does. Needs `--config`; not for a console |
+| `--log-file` | `ROODB_LOG_FILE` | (standard output) | Log to this file, rotated daily (see Logging) |
+| `--log-keep-days` | `ROODB_LOG_KEEP_DAYS` | 14 | How many daily log files to keep |
+| `--log-level` | `RUST_LOG` | error | What to log: `error`, `warn`, `info`, `debug`, `trace`, or per-module directives such as `roodb=debug,info` |
+
+### Config File
+
+Every setting above can also be given in a TOML file named by `--config` (or `ROODB_CONFIG`). The key is the flag's name with `_` for `-`: `--data-dir` is `data_dir`. A flag beats its environment variable, which beats the file, which beats the default. Both `roodb` and `roodb_init` read the same file; `roodb_init` uses the keys it needs and accepts the rest.
+
+```toml
+# /etc/roodb/roodb.toml
+bind = "127.0.0.1"
+port = 3307
+data_dir = "data"                 # relative to this file: /etc/roodb/data
+cert_path = "certs/server.crt"
+key_path = "certs/server.key"
+raft_ca_cert_path = "certs/ca.crt"
+durability = "fsync"
+# join = ["node1.example:4307"]   # a list, not a comma-separated string
+```
+
+- Relative paths in the file are relative to the file's directory, so a server started from any working directory finds them. Relative paths in flags and environment variables are relative to the working directory, as always.
+- An unknown key, or a value of the wrong type, is an error: the program exits with its configuration-error code (`roodb` 2, `roodb_init` 4) and names the key.
+- Without `--config` nothing changes: flags, environment and defaults decide.
+
+### Logging
+
+By default the server logs errors to standard output. `--log-level` (or `RUST_LOG`, or `log_level` in the config file) chooses what is logged; `info` reports start-up, each lifecycle state and shutdown.
+
+With `--log-file` the log goes to that file instead, rotated at midnight UTC: `--log-file /var/log/roodb/roodb.log` writes `/var/log/roodb/roodb.2026-11-30.log`, then the next day's file, and deletes the oldest beyond `--log-keep-days`. The directory is created if missing. A panic is logged to the file as well as to standard error. A log file that cannot be opened, or a level that cannot be parsed, stops the server with the configuration-error exit code (2).
 
 ### TLS Requirements
 
 RooDB requires TLS for all connections. There is no plaintext mode. The server performs a STARTTLS handshake: initial connection is plaintext only long enough to negotiate TLS upgrade.
 
-**Self-signed certificate generation:**
-```bash
-openssl req -x509 -newkey rsa:4096 \
-    -keyout server.key -out server.crt \
-    -days 365 -nodes \
-    -subj "/CN=roodb.local"
-```
+The server reads three PEM files: its certificate (`--cert-path`), its private key (`--key-path`) and the CA certificate the nodes of a cluster trust (`--raft-ca-cert-path`). All three must exist, even for a single node.
 
-For production, use certificates from a trusted CA or your organization's PKI.
+**Generated certificates:** `roodb_init --generate-tls` writes the three at the configured paths (by default `./certs/ca.crt`, `server.crt`, `server.key`):
+
+- a CA certificate ("RooDB generated CA"), and a server certificate signed by it for `localhost`, `127.0.0.1` and `::1`, plus every `--tls-san` name or address (repeat the flag, or separate with commas): give the names clients use to reach the server remotely;
+- ECDSA P-256 keys; both certificates are valid for 10 years;
+- the CA's private key is not kept, so nothing on disk can issue further certificates. A cluster, whose nodes need certificates from one CA, uses its own CA (see Raft mTLS below);
+- the key file is readable by its owner only (mode 600 on Unix; on Windows it takes its directory's permissions);
+- existing files are never replaced: if all three exist nothing is done; if only some exist, nothing is written and `roodb_init` exits with code 5.
+
+Clients that verify the server (`--ssl-mode=VERIFY_CA` or `VERIFY_IDENTITY` with `--ssl-ca=certs/ca.crt`) trust the CA certificate.
+
+**Your own certificates:** any PEM certificate and key work. For production, use certificates from a trusted CA or your organization's PKI.
 
 ### Raft mTLS (Inter-Node Authentication)
 
@@ -118,6 +149,7 @@ A node with a certificate signed by a different CA will be rejected by the clust
 | `ROODB_TDS_PORT` | Enable the TDS listener on this port (same as `--tds-port`) |
 | `ROODB_IO_BACKEND` | File I/O backend: `auto` (default), `uring` or `posix` (same as `--io-backend`) |
 | `ROODB_DURABILITY` | When a commit is acknowledged: `os` (default) or `fsync` (same as `--durability`) |
+| `ROODB_CONFIG` | Config file (same as `--config`) |
 
 Priority: `ROODB_ROOT_PASSWORD` takes precedence over `ROODB_ROOT_PASSWORD_FILE`.
 
@@ -145,6 +177,24 @@ Every commit is appended to the Raft log before it is acknowledged. `--durabilit
 | `fsync` | its log write has been flushed to stable storage | that, and power loss or a kernel crash |
 
 With `os`, a power failure can lose the last commits that were still in the drive's volatile cache. With `fsync`, commits that arrive together share one flush, so the cost per commit falls as load rises. Raft votes are flushed in both modes.
+
+### Stopping and Exit Codes
+
+SIGTERM or SIGINT (Ctrl-C) stops the server in order: it stops accepting connections, closes the open sessions (their uncommitted transactions are rolled back), shuts Raft down, writes memory out to table files and closes storage. On Windows, Ctrl-C, Ctrl-Break, closing the console window and the system shutting down do the same. A second request while it is stopping exits at once; nothing acknowledged is lost, since every commit is in the log, but the next start replays it.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Stopped in order |
+| `1` | Stopped by a second stop request, or failed in some other way |
+| `2` | Configuration error (conflicting ports, `--join` on a directory that already holds a database, ...) |
+| `3` | The data directory holds no database: run `roodb_init` first |
+| `4` | A certificate or key could not be loaded |
+| `5` | The data directory or log could not be opened, read or closed |
+| `6` | A port could not be bound (in use, or not permitted) |
+| `7` | The node could not form, join or rejoin its cluster |
+| `8` | Windows service only: the config file or its folder could have been written by someone other than an administrator (see Windows) |
+
+The reason is logged and printed to standard error. Run as the Windows service, the same code is the service-specific exit code (`sc query RooDB` shows it), and a configuration error also covers a config file or log file the service cannot use.
 
 ## SQL Server Protocol (TDS)
 
@@ -361,6 +411,111 @@ the node with `--join` again (it gets a new node ID). Remove a failed node
 that is not coming back, so that it no longer counts towards the majority
 the cluster needs.
 
+## Windows
+
+RooDB for Windows is an x64 MSI installer, `roodb-<version>-x64.msi` (Windows 10 / Server 2016 or later, 64-bit). It installs the programs and a Windows service, and prepares a place for the database; it never creates a database, a password or a certificate. You do that, once, after installing.
+
+### What the installer does
+
+| Item | Where | On upgrade | On uninstall |
+|------|-------|------------|--------------|
+| `roodb.exe`, `roodb_init.exe`, `LICENSE.txt` | `%ProgramFiles%\RooDB`, added to the system `PATH` | replaced | removed |
+| Service `RooDB` | runs `roodb.exe --service --config "%ProgramData%\RooDB\roodb.toml"` as `NT SERVICE\RooDB` | stopped, replaced; the start type you set is kept, and an automatically started service is started again | stopped and removed |
+| Configuration `roodb.toml` | `%ProgramData%\RooDB` | kept as you left it | **kept** |
+| Database, certificates, logs | `%ProgramData%\RooDB\data`, `certs`, `logs` | kept | **kept** |
+
+The service is installed **stopped**, set to start **manually**: nothing runs until you have initialised the database and started it. It runs as a virtual account with no rights beyond its own directories; it is restarted automatically if it crashes, but not after a start that fails (that needs you to fix something first). `%ProgramData%\RooDB` and everything created in it is accessible to SYSTEM, Administrators and the service only (the service can only read `certs`).
+
+Because any user may create folders in `%ProgramData%`, someone without administrator rights could make `%ProgramData%\RooDB` before RooDB is first installed, as a folder holding a configuration, certificates or a database of their own, or as a junction to a folder of their choosing. So:
+
+- the installer refuses to install (the msiexec log says why) if `%ProgramData%\RooDB` already exists and is a link or junction, is not owned by SYSTEM, Administrators or TrustedInstaller, or lets anyone else write to it. A folder an earlier installation made passes, so upgrades and reinstalls are not affected;
+- the service refuses to start (exit code 8) unless the folder holding its configuration is a real folder owned by SYSTEM, Administrators or TrustedInstaller that nobody but those and the service may write to, and the configuration file is a real file nobody else may write.
+
+If you made the folder yourself, check what is in it, then make Administrators its owner (`icacls "%ProgramData%\RooDB" /setowner *S-1-5-32-544`) and remove any write access for other users.
+
+The installer adds **no firewall rule**, and the configuration it writes listens on `127.0.0.1` only. The package contains no password, key or certificate.
+
+### Install
+
+Double-click the MSI, or unattended, from an elevated prompt:
+
+```powershell
+msiexec /i roodb-0.8.0-x64.msi /qn /l*v install.log
+```
+
+Before installing, check the file against the published checksum:
+
+```powershell
+(Get-FileHash .\roodb-0.8.0-x64.msi -Algorithm SHA256).Hash   # compare with roodb-0.8.0-x64.msi.sha256
+```
+
+Releases are currently **not code-signed**; Windows SmartScreen may warn about an unknown publisher. Verify the checksum instead.
+
+### Initialise (once)
+
+From an elevated PowerShell (Administrator), so that the files are made inside the protected directory:
+
+```powershell
+$env:ROODB_ROOT_PASSWORD = 'choose-a-strong-password'
+roodb_init --config "$env:ProgramData\RooDB\roodb.toml" --generate-tls
+Remove-Item Env:\ROODB_ROOT_PASSWORD
+```
+
+This creates the database in `data` and a CA certificate, server certificate and key in `certs` (see TLS Requirements). To use your own certificates instead, put them at the paths named in `roodb.toml` (`certs\server.crt`, `server.key`, `ca.crt`) and leave out `--generate-tls`. Running `roodb_init` again does nothing to an initialised database or to existing certificates.
+
+### Start, stop, status
+
+```powershell
+Start-Service RooDB          # or: sc.exe start RooDB
+Stop-Service RooDB           # stops in order: no committed data is lost
+Get-Service RooDB
+sc.exe queryex RooDB         # state, and the exit code after a failure
+Set-Service RooDB -StartupType Automatic    # start with Windows
+```
+
+The service reports *Running* only once it accepts clients, and *Stopped* only once the database is closed. At system shutdown it is stopped the same way.
+
+Connect from this machine:
+
+```powershell
+mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=VERIFY_CA --ssl-ca="$env:ProgramData\RooDB\certs\ca.crt"
+```
+
+### Configure
+
+Edit `%ProgramData%\RooDB\roodb.toml` as an Administrator (the keys are in Config File), then restart the service. Relative paths in it are relative to `%ProgramData%\RooDB`.
+
+**Remote clients.** By default only this machine can connect. To accept others:
+
+1. set `bind = "0.0.0.0"` (or one of the machine's addresses) in `roodb.toml`;
+2. make the certificate valid for the name clients use: with generated certificates, delete the three files in `certs` and run `roodb_init --config ... --generate-tls --tls-san db.example.com` again (clients then need the new `ca.crt`);
+3. allow the port through the firewall yourself, for example `New-NetFirewallRule -DisplayName RooDB -Direction Inbound -Protocol TCP -LocalPort 3307 -Action Allow`;
+4. restart the service.
+
+### Logs and failures
+
+The service logs to `%ProgramData%\RooDB\logs\roodb.<date>.log`, one file per day (UTC), keeping 14 (`log_keep_days`); `log_level` sets the detail.
+
+If the service does not start, `sc.exe queryex RooDB` shows `SERVICE_EXIT_CODE` (see Stopping and Exit Codes: 3 means not initialised, 4 a certificate problem, 6 a port in use, 2 a configuration problem, and 8, for the service only, that `roodb.toml` or its folder could have been written by someone other than an administrator: see above), and the System event log has an entry from the Service Control Manager. The reason is in the log file, except when `roodb.toml` itself cannot be read or parsed: then run the server in a console to see the message,
+
+```powershell
+roodb --config "$env:ProgramData\RooDB\roodb.toml"
+```
+
+and stop it with Ctrl-C.
+
+### Upgrade
+
+Install the newer MSI as above. The service is stopped, the programs replaced, and the service started again if it starts automatically; the configuration, database, certificates and logs are not touched. Installing an older version over a newer one is refused: uninstall first (your data stays). Back up `%ProgramData%\RooDB\data` before upgrading (see Backup and Recovery).
+
+### Uninstall
+
+From Settings → Apps, or `msiexec /x roodb-0.8.0-x64.msi /qn`. This stops and removes the service, the programs and the `PATH` entry. **Your configuration, database, certificates and logs in `%ProgramData%\RooDB` are kept**, so that installing again picks them up as they were. To remove them too, after uninstalling, from an elevated prompt:
+
+```powershell
+Remove-Item -Recurse -Force "$env:ProgramData\RooDB"   # deletes the database
+```
+
 ## First-Time Initialization
 
 Database initialization is handled by the separate `roodb_init` binary. The server (`roodb`) requires an initialized database and will exit with an error if the database has not been initialized.
@@ -368,17 +523,23 @@ Database initialization is handled by the separate `roodb_init` binary. The serv
 ### roodb_init Usage
 
 ```
-roodb_init --data-dir PATH
+roodb_init [--config FILE] [--data-dir PATH] [--generate-tls [--tls-san NAME]...]
 ```
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| data_dir | ./data | Data directory path |
+| Argument | Environment | Default | Description |
+|----------|-------------|---------|-------------|
+| `--data-dir` | `ROODB_DATA_DIR` | ./data | Data directory path |
+| `--io-backend` | `ROODB_IO_BACKEND` | auto | File I/O backend |
+| `--config` | `ROODB_CONFIG` | (none) | Config file shared with `roodb` (see Config File) |
+| `--generate-tls` | | off | Also write the TLS files at the configured `--cert-path`, `--key-path` and `--raft-ca-cert-path`, unless they exist (see TLS Requirements) |
+| `--tls-san` | | (none) | A further host name or address for the generated server certificate |
 
 **Exit codes:**
 - `0` - Success (initialized or already initialized - idempotent)
 - `2` - No password configured
 - `3` - Storage error
+- `4` - Configuration error (the config file cannot be read, or has an unknown key or a bad value)
+- `5` - TLS files could not be generated (some exist and some do not, a bad `--tls-san`, or a file cannot be written)
 
 ### Password Configuration
 
@@ -395,8 +556,8 @@ Priority: `ROODB_ROOT_PASSWORD` takes precedence over `ROODB_ROOT_PASSWORD_FILE`
 
 **Bare metal:**
 ```bash
-ROODB_ROOT_PASSWORD=mysecretpassword ./roodb_init --data-dir ./data
-./roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key
+ROODB_ROOT_PASSWORD=mysecretpassword ./roodb_init --data-dir ./data --generate-tls
+./roodb --port 3307 --data-dir ./data --cert-path ./certs/server.crt --key-path ./certs/server.key --raft-ca-cert-path ./certs/ca.crt
 ```
 
 **Container deployment:**
@@ -618,7 +779,7 @@ Query system tables for metadata (read-only, managed by SQL commands):
 RooDB uses filesystem-level backups. The data directory contains all state:
 
 ```bash
-# Stop the server: SIGTERM shuts it down in order (stop accepting, flush, close)
+# Stop the server: SIGTERM shuts it down in order (see Stopping and Exit Codes)
 pkill -TERM roodb
 
 # Copy entire data directory

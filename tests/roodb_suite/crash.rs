@@ -271,7 +271,6 @@ async fn a_kill_mid_stream_loses_nothing_acknowledged() {
 
 /// Asked to stop, the server exits by itself with everything in memory
 /// written out to table files, and comes back with it all.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_stop_request_shuts_down_cleanly() {
     let mut server = ServerProcess::init(&[]);

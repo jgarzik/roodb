@@ -10,6 +10,7 @@ pub mod listener;
 pub mod locks;
 pub mod query;
 pub mod session;
+pub mod startup;
 pub mod temp_store;
 
 pub use context::ServerContext;

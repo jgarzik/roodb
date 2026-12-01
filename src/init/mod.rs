@@ -8,6 +8,8 @@
 //! - `ROODB_ROOT_PASSWORD` - Set root password directly
 //! - `ROODB_ROOT_PASSWORD_FILE` - Read password from file (Docker secrets)
 
+pub mod tls_files;
+
 use std::env;
 use std::fs;
 use std::sync::Arc;

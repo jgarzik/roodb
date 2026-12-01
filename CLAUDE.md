@@ -10,7 +10,7 @@ All four must pass with ZERO warnings:
 
 ```bash
 cargo build --release
-cargo clippy
+cargo clippy --all-targets
 cargo fmt --check
 cargo test --release
 ```
@@ -30,6 +30,12 @@ cargo test --release
 
 - Server-level integration tests all build into one test binary, `suite` (`tests/suite.rs`, `tests/roodb_suite/`). Most share one server process: use unique table names.
 - Use `--release` for Raft cluster tests (timing sensitive).
+- `tests/roodb_suite/windows_installer.rs` installs and removes the real MSI and service: `#[ignore]`d, run only by `.github/workflows/windows-installer.yml` on disposable runners. Never run it locally.
+
+## Windows
+
+- `src/service.rs` (`cfg(windows)`) runs `server::startup::run` under the service control manager; the installer is `packaging/windows/roodb.wxs`. Keep Windows code thin: behaviour belongs in the platform-neutral code.
+- Windows exists only on CI runners. Before pushing, type-check every `cfg(windows)` path: `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`.
 
 ## Debugging
 

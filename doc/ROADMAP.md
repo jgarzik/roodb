@@ -10,16 +10,60 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
+| WIN | Windows installer and service |
 | IDX | Indexes, table identity, ALTER TABLE, databases |
 | TXN | Transaction semantics |
 | COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
 | ACL | Accounts and authorization |
 | MIG | Data directory format versions and migration |
-| WIN | Windows installer and service |
 | MTS | MySQL test suite |
 
 ---
+
+## WIN — Windows installer and service
+
+Issue #19 states the problem and the acceptance criteria; read it with
+`gh issue view 19`. What follows is the subset taken, and why the rest is
+not.
+
+How the work is done: development is Claude Code on Ubuntu; Windows exists
+only on GitHub-hosted runners. Each Windows check needs a pushed ref:
+`updates` is pushed and the installer workflow started on it
+(`gh workflow run windows-installer.yml --ref updates`), and results are
+read with `gh run view --log-failed` and `gh run download`. Every run must
+report everything needed to diagnose it.
+
+**Not taken, and why**
+
+- A Windows Event Log source. The service control manager already writes
+  System-log events 7000/7024 with RooDB's service-specific exit code when
+  a start fails or the service dies; everything else is in the log file.
+  A source of our own needs a message-resource DLL to read properly.
+- Draining running statements with a grace period at stop. Stopping
+  already closes the listeners, drops the sessions, shuts Raft down and
+  flushes storage; everything acknowledged is in the log. mysqld also
+  kills its sessions at shutdown.
+- ACL code in Rust for key files. The installer gives `%ProgramData%\RooDB`
+  a protected, inherited ACL, and every file made under it inherits it.
+  On Unix key files are written with mode 600.
+- Progress reports from log replay to the service control manager. While
+  starting, the service raises its checkpoint on a timer.
+- Documentation installed beside the programs; `roodb.toml` points to
+  admin.md.
+
+All steps are done; what remains waits on something else.
+
+**Waiting on something else**
+
+- The first `v*` tag, which drafts the first release with the MSI: MIG
+  first, so that no upgrade ever needs a dump and reload.
+- Authenticode signing (Azure Artifact Signing), on tags: both programs,
+  then the MSI, verified with `signtool verify /pa`. Needs the owner to
+  set up the Azure side and the repository secrets.
+- Upgrade from the latest released MSI, once a release has one.
+- A data directory in a newer format refused and left untouched by the
+  installed service: MIG.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
@@ -243,167 +287,6 @@ upgrade ever needs a dump and reload.
 - admin.md (Data Directory Layout, a new Upgrading section,
   Troubleshooting), design.md (storage format), CONTRIBUTING.md.
 
-## WIN — Windows installer and service
-
-See issue #19 for the problem statement, the acceptance criteria and the
-two end-to-end proofs; they are not repeated here. Read it with
-`gh issue view 19 --comments` before starting.
-
-How the work is done: development is Claude Code on Ubuntu; Windows exists
-only on GitHub-hosted runners. The owner pushes; Claude Code never does,
-but may start and re-run runs of the installer workflow (`gh workflow run`,
-`gh run rerun`) and reads results with `gh run view --log-failed` and
-`gh run download`. Every push is a round trip, so every run must report
-everything needed to diagnose it.
-
-Done: `packaging/windows/roodb.wxs` builds an MSI that installs the two
-programs and LICENSE into `%ProgramFiles%\RooDB` and puts that directory
-on the system `PATH` (WiX 7.0.1, x64, per-machine, version from
-`Cargo.toml`, fixed UpgradeCode, `MajorUpgrade`, downgrade refused).
-`.github/workflows/windows-installer.yml` builds it and, on a fresh runner,
-installs it, initialises, writes and reads through the installed server
-across a (hard) restart, and uninstalls, uploading the MSI and logs. That
-smoke test is PowerShell in the workflow; it gives way to the Rust
-scenarios below.
-
-**Platform-neutral work, built and tested on Linux first**
-
-- Server start-up as a library function: move the body of `src/main.rs`
-  into `src/server/` as a function that takes the settings, a stop request
-  and a status sink. The sink is told: starting (with progress during log
-  replay), ready (both listeners bound, Raft bootstrapped), stopping,
-  stopped (storage closed). The foreground sink logs these. A test asserts
-  their order through the real server.
-- Config file: `--config` / `ROODB_CONFIG`, TOML, for `roodb` and
-  `roodb_init`; one settings struct in `src/config.rs` shared by both.
-  Precedence: flag, environment, file, default. Unknown keys are errors.
-  Relative paths in the file are relative to the file. Defaults on Linux
-  and macOS do not change.
-- Log file: `--log-file` (config key too), rotated daily, a bounded number
-  kept; without it, the console as today.
-- TLS files from `roodb_init`: `--generate-tls` writes a CA, a server
-  certificate and a key (names from the config) when none exist, never
-  over existing files; key files readable by the owner only (mode 600; on
-  Windows an ACL without inherited entries). Operator-supplied PEM files
-  work as before.
-- Stop, on every platform, one path for SIGTERM, Ctrl-C and service stop:
-  stop accepting; close idle sessions; let running statements finish
-  within a grace period (config key); roll back and close the rest; shut
-  Raft down; flush and close storage. A second stop request exits at once,
-  as today. `RooDbServer` keeps track of its connection tasks to do this.
-- Tests for each of the above in the `suite` binary, on both I/O backends
-  where a server is involved.
-- admin.md (Server Configuration, First-Time Initialization, Backup and
-  Recovery, Troubleshooting), README.md quick start, design.md, CLAUDE.md
-  key types.
-
-**Windows-only code, kept thin**
-
-- `src/service/` (`cfg(windows)`), using the `windows-service` crate:
-  `roodb --service` runs under the service control manager; without the
-  flag the binary runs in the foreground as today. The status sink maps to
-  StartPending with checkpoints and wait hints, Running, StopPending,
-  Stopped. Stop and pre-shutdown are accepted; the handler only forwards
-  the stop request. A failed start reports Stopped with a service-specific
-  exit code.
-- Event Log: start, stop and start failure (with the reason) written to
-  the Application log under the source `RooDB`. Everything else goes to
-  the log file.
-- Foreground mode on Windows: Ctrl-Break, console close and shutdown
-  request a stop, as Ctrl-C does.
-- Tests: `ServerProcess::stop()` and `a_stop_request_shuts_down_cleanly`
-  run on Windows too (Ctrl-Break to the server's process group).
-- The service does not depend on its working directory: every path comes
-  from the config file, whose path is in the service command line.
-
-**Installer**
-
-- The Windows chapter of the documentation installed beside the programs.
-- Creates `%ProgramData%\RooDB` with `data`, `certs`, `logs` and
-  `roodb.toml` (absolute paths, `bind = "127.0.0.1"`, the log file). All of
-  it permanent and never overwritten: uninstall and upgrade leave it alone.
-  ACL: Administrators and SYSTEM full control, the service account modify,
-  nobody else.
-- Service `RooDB`: account `NT SERVICE\RooDB`, start on demand, command
-  line `roodb.exe --service --config <path>`, stopped before files are
-  replaced and on uninstall, removed on uninstall. Restart after a crash;
-  no restart after a start that failed on configuration. If `ServiceInstall`
-  does not take the virtual account, the first CI run shows it; then
-  `NT AUTHORITY\LocalService` with a service SID for the ACL.
-- Registers the Event Log source. No firewall rule. No secret in the MSI.
-- An upgrade keeps the service's start type as the operator set it.
-
-**CI: `.github/workflows/windows-installer.yml`**
-
-- Triggers: pull requests to main, pushes to main, `workflow_dispatch`
-  (input `sign`), tags `v*`. No path filter.
-- Jobs: build the release binaries on `windows-latest`; build the MSI, and
-  a second MSI from the same revision with a lower version; then one job
-  per scenario on a fresh runner, `fail-fast: false`.
-- Scenarios, written in Rust in the `suite` binary
-  (`tests/roodb_suite/windows_installer.rs`, `cfg(windows)`, `#[ignore]`,
-  run by name from the workflow; they drive `msiexec`, `sc` and
-  `mysql_async`):
-  - fresh install, unattended: the service is registered, stopped, set to
-    manual; nothing listens; `roodb_init --generate-tls`; start; log in
-    and write; stop; start; read; listening sockets are loopback only;
-    uninstall; the service and program files are gone; data, certificates
-    and config remain; install again and read the same rows;
-  - upgrade from the lower-version MSI with the service running: one
-    product entry, one service, same rows, same config, edits to
-    `roodb.toml` kept;
-  - upgrade from the latest released MSI, once a release has one;
-  - downgrade refused;
-  - start before initialization, and start with a broken config: the
-    service ends Stopped with its exit code, and the reason is in the
-    Event Log and the log file;
-  - a data directory in a newer format is refused and left untouched.
-- Every scenario, pass or fail (`if: always()`), uploads: the MSIs;
-  `msiexec /l*v` logs of each run; WiX output; `sc qc`, `sc queryex`,
-  `sc qfailure`; Application and System event log entries from the run;
-  the RooDB log directory; `icacls` of both directories; directory
-  listings; the uninstall registry entry; `netstat -ano`; `roodb.toml`.
-  Never key files or passwords. A one-line verdict per check goes to the
-  job log.
-- Signing: Azure Artifact Signing, on tags and on dispatch with `sign`
-  set: both executables before packaging, then the MSI; signatures
-  verified with `signtool verify /pa` in the same job. Set up by the
-  owner, since it cannot be done from here: an Azure subscription, identity
-  validation, a signing account and certificate profile, an app
-  registration with a federated credential for this repository, and the
-  tenant, client, subscription, endpoint, account and profile names as
-  repository secrets or variables.
-- Release, on a `v*` tag pushed by the owner: all scenarios pass, then the
-  signed `roodb-<version>-x64.msi` and its `.sha256` are uploaded to a
-  draft release, which the owner reviews and publishes. The first such
-  release waits for MIG.
-- `ci.yml`: unchanged apart from what the new tests need; its Windows jobs
-  keep passing.
-
-**Local checks on Ubuntu, with packages from apt only**
-
-- Before every hand-over, beside the usual gates: `cargo check` and
-  `cargo clippy` with `--target x86_64-pc-windows-gnu --all-targets`
-  (`gcc-mingw-w64-x86-64`, `nasm`). CI builds the MSVC target; link-level
-  differences are left to CI.
-- On artifacts downloaded from a run: `msiinfo` and `msiextract`
-  (`msitools`) to read the MSI's tables and files; `osslsigncode verify`
-  for signatures; `xmllint` for the well-formedness of the `.wxs`.
-- Not used: Wine, building the MSI on Linux (`wixl`, WiX under `dotnet`),
-  the MSVC target cross-compiled from Linux, remote sessions on runners.
-- CONTRIBUTING.md: these checks, the installer workflow and how to read
-  its artifacts.
-
-**Documentation**
-
-- admin.md, a Windows chapter for operators: install (interactive and
-  `msiexec /qn`), initialize, configure, enable remote access (bind address
-  and the firewall rule the operator adds), start, stop, logs and Event
-  Log, upgrade, uninstall, what uninstall keeps and how to remove it,
-  verifying the signature and checksum.
-- README.md: Windows install in the quick start; CLAUDE.md: the service
-  module, the installer workflow, the test category.
-
 ## MTS — MySQL test suite
 
 Run the MySQL test suite shipped with Debian and Ubuntu and fix what it
@@ -477,11 +360,6 @@ Not yet assigned to a phase.
   key into a memtable at once can both subtract the old entry's size, and
   the size counter wraps below zero, which would look like a full
   memtable. Write the test; fix if it fails.
-- `cargo clippy --all-targets` fails in test code (`tests/roodb_suite/`
-  and unit tests: an approximate constant, a clone to make a slice, and
-  others). The gate runs `cargo clippy` without `--all-targets`, so test
-  code is not held to "zero warnings". Fix them and make the gate and CI
-  lint every target.
 
 **Performance** (what the performance pass left; every measurement needs
 runs alternated on the same machine, which is shared)

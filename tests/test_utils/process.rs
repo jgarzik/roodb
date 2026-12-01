@@ -42,7 +42,7 @@ static TAKEN_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new(
 /// if a server's port came from that range too, such a test could be given
 /// the port while the server is down between a kill and a restart, and the
 /// restarted server's test would then be talking to a stranger.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     const FIRST: u16 = 20_000;
     const COUNT: u16 = 8_000;
     let start = (std::process::id() % u32::from(COUNT)) as u16;
@@ -171,6 +171,14 @@ impl ServerProcess {
         for (key, value) in &self.env {
             command.env(key, value);
         }
+        // Its own process group, so that `stop` can send it Ctrl-Break
+        // without the test process receiving it too.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
         command.spawn().expect("spawn roodb")
     }
 
@@ -273,14 +281,12 @@ impl ServerProcess {
         child.wait().expect("reap server");
     }
 
-    /// Ask the server to stop (SIGTERM) and wait for it to exit by itself.
-    /// Returns its exit status.
-    #[cfg(unix)]
+    /// Ask the server to stop (SIGTERM on Unix, Ctrl-Break to its process
+    /// group on Windows) and wait for it to exit by itself. Returns its
+    /// exit status.
     pub fn stop(&mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().expect("server not running");
-        // SAFETY: sends a signal to a process we started and still own.
-        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(rc, 0, "kill(SIGTERM) failed");
+        request_stop(&child);
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait().expect("poll server") {
@@ -289,14 +295,13 @@ impl ServerProcess {
             if start.elapsed() > STARTUP_TIMEOUT {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("server ignored SIGTERM:\n{}", self.log_tail());
+                panic!("server ignored the stop request:\n{}", self.log_tail());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     /// Names of the table files in the data directory.
-    #[cfg(unix)]
     pub fn table_files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.data_dir.path())
             .expect("read data dir")
@@ -324,6 +329,30 @@ impl ServerProcess {
             .wait_timeout(Some(28800))
             .into()
     }
+}
+
+/// Ask a server process to stop, as an operator would.
+#[cfg(unix)]
+fn request_stop(child: &Child) {
+    // SAFETY: sends a signal to a process we started and still own.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+}
+
+/// Ask a server process to stop, as an operator would: Ctrl-Break to the
+/// process group it was started in.
+#[cfg(windows)]
+fn request_stop(child: &Child) {
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    // SAFETY: plain Win32 call; the group ID is the ID of a process we
+    // started in a group of its own.
+    let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+    assert_ne!(
+        ok,
+        0,
+        "GenerateConsoleCtrlEvent failed: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 impl Drop for ServerProcess {

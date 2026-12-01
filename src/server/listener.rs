@@ -97,9 +97,30 @@ impl RooDbServer {
         self,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> Result<(), ServerError> {
+        self.bind().await?.serve_until(shutdown).await
+    }
+
+    /// Bind the listeners and start the connection threads, without
+    /// accepting anyone yet. Once this returns, everything that can fail
+    /// in starting to serve has been done: the server is ready.
+    pub async fn bind(self) -> Result<BoundServer, ServerError> {
         let listener = TcpListener::bind(self.addr).await?;
-        self.follow_leadership();
-        self.accept_loop(listener, shutdown).await
+        self.bind_with_listener(listener).await
+    }
+
+    /// As `bind`, with the client listener already bound.
+    async fn bind_with_listener(self, listener: TcpListener) -> Result<BoundServer, ServerError> {
+        let tds_listener = match self.tds_addr {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
+        let threads = ConnectionThreads::start(self.connection_threads)?;
+        Ok(BoundServer {
+            server: self,
+            listener,
+            tds_listener,
+            threads,
+        })
     }
 
     /// Keep the transaction manager told whether this node is the primary
@@ -130,34 +151,45 @@ impl RooDbServer {
         listener: TcpListener,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> Result<(), ServerError> {
-        self.follow_leadership();
-        self.accept_loop(listener, async {
-            // A dropped sender also means shutdown.
-            let _ = shutdown_rx.await;
-        })
-        .await
+        self.bind_with_listener(listener)
+            .await?
+            .serve_until(async {
+                // A dropped sender also means shutdown.
+                let _ = shutdown_rx.await;
+            })
+            .await
     }
+}
 
-    /// Accept connections until `shutdown` resolves.
-    async fn accept_loop(
+/// A server whose listeners are bound and whose connection threads run,
+/// not yet accepting connections (see `RooDbServer::bind`).
+pub struct BoundServer {
+    server: RooDbServer,
+    listener: TcpListener,
+    tds_listener: Option<TcpListener>,
+    /// Dropped when serving ends, which stops the threads and with them
+    /// the connections still open.
+    threads: ConnectionThreads,
+}
+
+impl BoundServer {
+    /// Accept connections until `shutdown` resolves, then stop accepting,
+    /// close the connections still open, and return.
+    pub async fn serve_until(
         self,
-        listener: TcpListener,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> Result<(), ServerError> {
-        tracing::info!(addr = %self.addr, "RooDB server listening (STARTTLS enabled)");
-
-        let tds_listener = match self.tds_addr {
-            Some(addr) => {
-                let listener = TcpListener::bind(addr).await?;
-                tracing::info!(%addr, "TDS listener enabled (TLS required)");
-                Some(listener)
-            }
-            None => None,
-        };
-
-        // Dropped when this returns, which stops the threads and with them
-        // the connections still open.
-        let threads = ConnectionThreads::start(self.connection_threads)?;
+        let BoundServer {
+            server,
+            listener,
+            tds_listener,
+            threads,
+        } = self;
+        server.follow_leadership();
+        tracing::info!(addr = %server.addr, "RooDB server listening (STARTTLS enabled)");
+        if let Some(addr) = server.tds_addr {
+            tracing::info!(%addr, "TDS listener enabled (TLS required)");
+        }
         tracing::info!(threads = threads.count(), "Connection threads started");
 
         tokio::pin!(shutdown);
@@ -168,8 +200,8 @@ impl RooDbServer {
                         continue;
                     };
                     // Handle connection with STARTTLS (TLS upgrade happens in handler)
-                    let acceptor = self.tls_acceptor.clone();
-                    let ctx = self.ctx.clone();
+                    let acceptor = server.tls_acceptor.clone();
+                    let ctx = server.ctx.clone();
                     let served = threads.serve(stream, move |stream| {
                         handle_connection(stream, peer_addr, acceptor, ctx)
                     });
@@ -181,8 +213,8 @@ impl RooDbServer {
                     let Some((stream, peer_addr)) = accepted(result).await else {
                         continue;
                     };
-                    let acceptors = self.tds_acceptors.clone();
-                    let ctx = self.ctx.clone();
+                    let acceptors = server.tds_acceptors.clone();
+                    let ctx = server.ctx.clone();
                     let served = threads.serve(stream, move |stream| {
                         tds::connection::serve(stream, peer_addr, acceptors, ctx)
                     });

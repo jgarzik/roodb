@@ -268,6 +268,7 @@ Initialization module (`roodb_init` binary). Run before first server startup.
 - Writes schema version marker to storage
 - Direct storage writes (bypasses Raft — pre-cluster bootstrap)
 - Password via env: `ROODB_ROOT_PASSWORD` (direct) or `ROODB_ROOT_PASSWORD_FILE` (Docker secrets)
+- `tls_files.rs` (`--generate-tls`): rcgen makes a CA (its key kept only in memory) and a server certificate it signs (ECDSA P-256, 10 years, serverAuth and clientAuth, so the same certificate serves Raft mTLS), written with `create_new`, the key first and mode 600 on Unix; a partial set already on disk is refused, and a failed write removes what that run wrote
 
 ### `planner/`
 
@@ -427,25 +428,10 @@ pub struct RowChange {
 
 TCP server and connection management.
 
-**RooDbServer** (`listener.rs`):
-```rust
-pub struct RooDbServer {
-    addr: SocketAddr,
-    tls_acceptor: TlsAcceptor,
-    storage: Arc<dyn StorageEngine>,
-    catalog: Arc<RwLock<Catalog>>,
-    txn_manager: Arc<TransactionManager>,
-    raft_node: Arc<RaftNode>,
-    next_conn_id: AtomicU32,
-}
-```
+**RooDbServer** (`listener.rs`): the client address, the TLS acceptors for both protocols, the optional TDS address, the number of connection threads, and the `ServerContext` every connection shares.
 
-**`run()` Loop**:
-1. Bind `TcpListener`
-2. Accept connection
-3. Assign connection ID (atomic increment)
-4. Clone shared state
-5. Hand the connection to a connection thread (`ConnectionThreads::serve`), which runs `handle_connection(...)`
+- `bind()` binds the client listener (and the TDS listener, if enabled) and starts the connection threads, returning a `BoundServer`; once it returns, nothing that can fail in starting to serve is left.
+- `BoundServer::serve_until(shutdown)` follows leadership (rolling transactions back when the node stops leading), then accepts on both listeners and hands each connection to a connection thread (`ConnectionThreads::serve`), which runs `handle_connection(...)` or `tds::connection::serve(...)`. When `shutdown` completes it returns; dropping the threads closes the connections still open.
 
 **`handle_connection()`** (`handler.rs`):
 1. STARTTLS handshake (plaintext → TLS)
@@ -455,13 +441,17 @@ pub struct RooDbServer {
 
 **Session storage** (`temp_store.rs`): `SessionStorage` wraps the shared storage engine for one session. Keys of the session's temporary tables are served from an in-memory map (at most 256 MiB per session); every other key goes to the shared engine. The map is dropped when the session ends.
 
-**Shutdown** (`main.rs`): on SIGTERM or SIGINT the server stops accepting connections, shuts Raft down (closing the log), flushes and closes storage, and exits. A second signal exits at once.
+**Start-up and shutdown** (`startup.rs`): `run(settings, stop, status)` runs a whole server: it loads the certificates, opens storage, works out the node's identity, opens the log, starts Raft, binds the listeners (`RooDbServer::bind`), serves until `stop` completes or the node is removed from its cluster, then stops accepting, closes the sessions, shuts Raft down (closing the log), and flushes and closes storage. It reports `Lifecycle::Starting`, `Ready` (every listener bound, the node in its cluster), `Stopping` and `Stopped` (storage closed) to `status`, in that order. A start that fails part way shuts down what it started and returns a `RunError` whose kind (configuration, not initialised, TLS, storage, network, cluster) gives the exit code. `main.rs` passes SIGTERM and SIGINT (on Windows: Ctrl-C, Ctrl-Break, console close, system shutdown) as `stop` and logs the states; a second signal while stopping exits at once.
 
 **Session** (`session.rs`):
 - `current_txn`: Active transaction ID (None = autocommit)
 - `autocommit`: Default true
 - `isolation_level`: Default RepeatableRead
 - Transaction control: BEGIN, COMMIT, ROLLBACK, SET AUTOCOMMIT
+
+### `service.rs` (Windows only)
+
+`roodb --service --config FILE`, as the installed service runs it. `service::run` hands the command line's settings to `service_main` (through a `OnceLock`) and starts the service control dispatcher. `service_main` registers a control handler that forwards Stop and Pre-shutdown to the server's stop request (a `Notify`), resolves the settings and starts the log, builds a Tokio runtime and runs `startup::run` on it. The lifecycle sink becomes service states: StartPending, Running (which alone accepts Stop and Pre-shutdown), StopPending and, after `run` returns and storage is closed, Stopped. A thread raises the checkpoint every 2 s while a start or stop is pending (wait hint 10 s), so a long log replay is not taken for a hang. A failed start ends Stopped with the `RunErrorKind` exit code as a service-specific exit code (2 also for a bad config file or log); the service control manager records it in the System event log (event 7024). Before reading the config, the service checks that only administrators could have written it (`check_config_trust`), and otherwise ends Stopped with exit code 8: any user may create folders in `%ProgramData%`, so a `RooDB` folder made there before the first install, or a junction made there, could hold anyone's config, certificates or database, which the installer keeps. The directory holding the config, opened without following a reparse point (`FILE_FLAG_OPEN_REPARSE_POINT`), must not be one, must be owned by SYSTEM, Administrators or TrustedInstaller, and its DACL (`GetSecurityInfo` on that handle; inheritable entries count, since they give rights over what is made inside later; unknown allowing ACE types count against) must grant write, add, delete, `WRITE_DAC` or `WRITE_OWNER` to nobody else but the service; the config file must be no reparse point and writable by nobody else (its owner may be any administrator who saved it). Then only administrators can have put anything in the directory, its subdirectories included. The installer does the same before it creates or re-permissions anything (`packaging/windows/check-state-dir.ps1`, run as SYSTEM, base64-encoded into the MSI so Windows Installer's formatted strings leave it alone): to leave no window between a check and the creation, the script itself creates the folder if absent, with its protected ACL from the first moment, then checks whatever is there, so a folder or junction someone slipped in first is refused. A panic is not caught: the process ends without a Stopped state, which counts as a crash.
 
 ### `sql/`
 

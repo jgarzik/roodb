@@ -8,26 +8,56 @@ see [admin.md](admin.md); for the supported SQL see [SQL.md](SQL.md).
 
 ```bash
 cargo build --release
-cargo clippy
+cargo clippy --all-targets
 cargo fmt --check
 cargo test --release
 ```
 
 A change is ready when all four pass with no warnings. CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check` and
-`cargo clippy -- -D warnings` on Linux, then builds and runs
+`cargo clippy --all-targets -- -D warnings` (test code included) on Linux, then builds and runs
 `cargo test --release` on Linux, macOS and Windows. Linux uses io_uring by
 default, so CI runs the tests once more there with `ROODB_IO_BACKEND=posix`.
 A further Linux job starts the server with a TDS port and connects to it with
 `sqlcmd` over Microsoft ODBC Driver 18, on both TDS transports.
 
 `.github/workflows/windows-installer.yml` builds the Windows MSI from
-`packaging/windows/roodb.wxs` with WiX (pinned version), then on a clean
-Windows runner installs it, initialises a data directory, writes and reads
-rows through the installed server with the runner's `mysql.exe` (over TLS),
-restarts it and reads them again, and uninstalls. Every run uploads the MSI
-(`roodb-msi`) and the msiexec and server logs (`smoke-logs`); read them with
-`gh run download`. Locally, check the `.wxs` is well-formed XML; the MSI is
+`packaging/windows/roodb.wxs` with WiX (pinned version, with its Util
+extension), a second MSI of a lower version from the same binaries, and the
+`suite` test binary. Then, on a fresh runner each, it runs the installer
+scenarios of `tests/roodb_suite/windows_installer.rs` (`cfg(windows)`,
+`#[ignore]`d, run by name; they install and remove the real MSI and drive
+the real service, so never run them on a machine you care about):
+
+| Scenario | Proves |
+|----------|--------|
+| `fresh_install` | installed files, `PATH`, product entry, ACLs and service SID; service registered stopped and on demand; `roodb_init --generate-tls`; start, verified-TLS login, write; loopback-only listeners; stop, start, read; uninstall keeps data, certificates, config and logs; reinstall reads the same rows |
+| `upgrade` | lower version installed, initialised, set to start automatically, running, config edited; newer MSI over it: one product entry, start type and config kept, service running again, same rows |
+| `downgrade_refused` | the lower MSI does not replace the newer one |
+| `failed_starts` | start before initialisation (exit code 3, reason in the log), with an unknown config key (exit code 2), with the config folder owned by another account or writable by Users (exit code 8): the service ends Stopped |
+| `squatted_state_refused` | a `%ProgramData%\RooDB` made beforehand by another account, or as a junction, makes the installation fail without touching it or the junction's target |
+
+Each check prints a `PASS:` line to the job log. Every run uploads
+`roodb-msi` (the MSI and its `.sha256`), `installer-scenarios` (the lower
+MSI and `suite.exe`) and, per scenario, `diagnostics-<scenario>`: msiexec
+verbose logs, `sc` output (`qc`, `queryex`, `qfailure`, `showsid`), System
+and Application events since the start, `icacls`, directory listings, the
+uninstall registry entries, `netstat`, `roodb.toml` and the server's log
+files (never keys or passwords). Read them with `gh run view --log-failed`
+and `gh run download <run-id> -n diagnostics-<scenario>`.
+
+On a `v*` tag (pushed by the owner), the same workflow runs, and once every
+scenario has passed, a last job checks the tag is `v` plus the `Cargo.toml`
+version and uploads `roodb-<version>-x64.msi` and its `.sha256` to a
+**draft** GitHub release marked as an unsigned prerelease, for the owner to
+review and publish. The first such tag waits for the MIG phase (see
+`doc/ROADMAP.md`).
+
+On Linux, before pushing Windows changes, run
+`cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
+(needs the `x86_64-pc-windows-gnu` Rust target and `gcc-mingw-w64-x86-64`):
+it type-checks `src/service.rs`, the scenarios and every `cfg(windows)` path.
+CI builds the MSVC target. Check the `.wxs` is well-formed XML; the MSI is
 only built on the runner.
 
 Every commit also updates the documentation it affects, so that no document
@@ -37,15 +67,18 @@ goes stale.
 
 ```
 src/
-├── main.rs        # roodb server binary: flags, startup
+├── main.rs        # roodb server binary: flags, signals; runs server::startup
 ├── bin/roodb_init.rs  # roodb_init: first-time initialisation of a data directory
 ├── catalog/       # Schema catalog (tables, columns, system tables)
+├── config.rs      # Settings from flags, environment and the TOML config file
 ├── executor/      # Volcano-style query executor
 ├── init/          # Initialisation logic used by roodb_init
 ├── io/            # Direct file I/O: io_uring and posix backends, AlignedBuffer
+├── logging.rs     # The log: standard output, or a file rotated daily
 ├── planner/       # Logical plan, optimizer, physical plan, EXPLAIN
 ├── protocol/      # Wire protocols: roodb/ (MySQL-compatible) and tds/ (SQL Server)
 ├── raft/          # Raft consensus (OpenRaft), on-disk log, apply to storage
+├── service.rs     # Windows only: roodb --service under the service control manager
 ├── server/        # Listeners, authentication, session, query engine (server/query/)
 ├── sql/           # Parsing, name resolution, type checking, privileges
 ├── storage/       # LSM storage engine (storage/lsm/)
@@ -59,7 +92,8 @@ src/
 
 | Item | File | Role |
 |------|------|------|
-| `RooDbServer` | `src/server/listener.rs` | Server entry point; accept loop for both listeners |
+| `startup::run()` | `src/server/startup.rs` | A whole server from start to clean stop, with its lifecycle states |
+| `RooDbServer` | `src/server/listener.rs` | Bind the listeners, accept loop for both |
 | `ServerContext` | `src/server/context.rs` | Shared state handed to every connection |
 | `handle_connection()` | `src/server/handler.rs` | A RooDB (MySQL-compatible) protocol connection |
 | `tds::connection::serve()` | `src/protocol/tds/connection.rs` | A TDS connection |
@@ -174,8 +208,8 @@ ROODB_IO_BACKEND=posix cargo test --release
 
 ## Debugging
 
-- Logging uses `tracing`; the server reads the filter from `RUST_LOG`, for
-  example `RUST_LOG=roodb=debug`.
+- Logging uses `tracing`; the server reads the filter from `--log-level` or
+  `RUST_LOG`, for example `RUST_LOG=roodb=debug` (`src/logging.rs`).
 - `scripts/perf-profile.sh` runs the integration tests under `samply` and
   writes a profile to `profiles/`; `scripts/analyze-profile.sh` extracts the
   hot spots from one (`scripts/analyze-profile.sh [profile.json.gz]`).
