@@ -410,6 +410,104 @@ the node with `--join` again (it gets a new node ID). Remove a failed node
 that is not coming back, so that it no longer counts towards the majority
 the cluster needs.
 
+## Windows
+
+RooDB for Windows is an x64 MSI installer, `roodb-<version>-x64.msi` (Windows 10 / Server 2016 or later, 64-bit). It installs the programs and a Windows service, and prepares a place for the database; it never creates a database, a password or a certificate. You do that, once, after installing.
+
+### What the installer does
+
+| Item | Where | On upgrade | On uninstall |
+|------|-------|------------|--------------|
+| `roodb.exe`, `roodb_init.exe`, `LICENSE.txt` | `%ProgramFiles%\RooDB`, added to the system `PATH` | replaced | removed |
+| Service `RooDB` | runs `roodb.exe --service --config "%ProgramData%\RooDB\roodb.toml"` as `NT SERVICE\RooDB` | stopped, replaced; the start type you set is kept, and an automatically started service is started again | stopped and removed |
+| Configuration `roodb.toml` | `%ProgramData%\RooDB` | kept as you left it | **kept** |
+| Database, certificates, logs | `%ProgramData%\RooDB\data`, `certs`, `logs` | kept | **kept** |
+
+The service is installed **stopped**, set to start **manually**: nothing runs until you have initialised the database and started it. It runs as a virtual account with no rights beyond its own directories; it is restarted automatically if it crashes, but not after a start that fails (that needs you to fix something first). `%ProgramData%\RooDB` and everything created in it is accessible to SYSTEM, Administrators and the service only (the service can only read `certs`).
+
+The installer adds **no firewall rule**, and the configuration it writes listens on `127.0.0.1` only. The package contains no password, key or certificate.
+
+### Install
+
+Double-click the MSI, or unattended, from an elevated prompt:
+
+```powershell
+msiexec /i roodb-0.8.0-x64.msi /qn /l*v install.log
+```
+
+Before installing, check the file against the published checksum:
+
+```powershell
+(Get-FileHash .\roodb-0.8.0-x64.msi -Algorithm SHA256).Hash   # compare with roodb-0.8.0-x64.msi.sha256
+```
+
+Releases are currently **not code-signed**; Windows SmartScreen may warn about an unknown publisher. Verify the checksum instead.
+
+### Initialise (once)
+
+From an elevated PowerShell (Administrator), so that the files are made inside the protected directory:
+
+```powershell
+$env:ROODB_ROOT_PASSWORD = 'choose-a-strong-password'
+roodb_init --config "$env:ProgramData\RooDB\roodb.toml" --generate-tls
+Remove-Item Env:\ROODB_ROOT_PASSWORD
+```
+
+This creates the database in `data` and a CA certificate, server certificate and key in `certs` (see TLS Requirements). To use your own certificates instead, put them at the paths named in `roodb.toml` (`certs\server.crt`, `server.key`, `ca.crt`) and leave out `--generate-tls`. Running `roodb_init` again does nothing to an initialised database or to existing certificates.
+
+### Start, stop, status
+
+```powershell
+Start-Service RooDB          # or: sc.exe start RooDB
+Stop-Service RooDB           # stops in order: no committed data is lost
+Get-Service RooDB
+sc.exe queryex RooDB         # state, and the exit code after a failure
+Set-Service RooDB -StartupType Automatic    # start with Windows
+```
+
+The service reports *Running* only once it accepts clients, and *Stopped* only once the database is closed. At system shutdown it is stopped the same way.
+
+Connect from this machine:
+
+```powershell
+mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=VERIFY_CA --ssl-ca="$env:ProgramData\RooDB\certs\ca.crt"
+```
+
+### Configure
+
+Edit `%ProgramData%\RooDB\roodb.toml` as an Administrator (the keys are in Config File), then restart the service. Relative paths in it are relative to `%ProgramData%\RooDB`.
+
+**Remote clients.** By default only this machine can connect. To accept others:
+
+1. set `bind = "0.0.0.0"` (or one of the machine's addresses) in `roodb.toml`;
+2. make the certificate valid for the name clients use: with generated certificates, delete the three files in `certs` and run `roodb_init --config ... --generate-tls --tls-san db.example.com` again (clients then need the new `ca.crt`);
+3. allow the port through the firewall yourself, for example `New-NetFirewallRule -DisplayName RooDB -Direction Inbound -Protocol TCP -LocalPort 3307 -Action Allow`;
+4. restart the service.
+
+### Logs and failures
+
+The service logs to `%ProgramData%\RooDB\logs\roodb.<date>.log`, one file per day (UTC), keeping 14 (`log_keep_days`); `log_level` sets the detail.
+
+If the service does not start, `sc.exe queryex RooDB` shows `SERVICE_EXIT_CODE` (see Stopping and Exit Codes: 3 means not initialised, 4 a certificate problem, 6 a port in use, 2 a configuration problem), and the System event log has an entry from the Service Control Manager. The reason is in the log file, except when `roodb.toml` itself cannot be read or parsed: then run the server in a console to see the message,
+
+```powershell
+roodb --config "$env:ProgramData\RooDB\roodb.toml"
+```
+
+and stop it with Ctrl-C.
+
+### Upgrade
+
+Install the newer MSI as above. The service is stopped, the programs replaced, and the service started again if it starts automatically; the configuration, database, certificates and logs are not touched. Installing an older version over a newer one is refused: uninstall first (your data stays). Back up `%ProgramData%\RooDB\data` before upgrading (see Backup and Recovery).
+
+### Uninstall
+
+From Settings → Apps, or `msiexec /x roodb-0.8.0-x64.msi /qn`. This stops and removes the service, the programs and the `PATH` entry. **Your configuration, database, certificates and logs in `%ProgramData%\RooDB` are kept**, so that installing again picks them up as they were. To remove them too, after uninstalling, from an elevated prompt:
+
+```powershell
+Remove-Item -Recurse -Force "$env:ProgramData\RooDB"   # deletes the database
+```
+
 ## First-Time Initialization
 
 Database initialization is handled by the separate `roodb_init` binary. The server (`roodb`) requires an initialized database and will exit with an error if the database has not been initialized.

@@ -60,14 +60,6 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-6. Installer: `%ProgramData%\RooDB` with `data`, `certs`, `logs` and
-   `roodb.toml` (absolute paths, `bind = "127.0.0.1"`, the log file),
-   permanent and never overwritten; ACL: SYSTEM and Administrators full
-   control, the service SID modify, nobody else. Service `RooDB` as
-   `NT SERVICE\RooDB`, start on demand, restarted after a crash but not
-   after a failed start, stopped before files are replaced, removed on
-   uninstall; an upgrade keeps the start type the operator set. No
-   firewall rule; no secret in the MSI.
 7. Installer scenarios in Rust (`tests/roodb_suite/windows_installer.rs`,
    `cfg(windows)`, `#[ignore]`, run by name from the workflow), one job
    each on a fresh runner: fresh install through uninstall and reinstall;
@@ -78,7 +70,7 @@ builds it and runs a PowerShell smoke test with a hard kill.
 8. Release: on a `v*` tag, once every scenario passes, a draft release
    with `roodb-<version>-x64.msi` and its `.sha256`, marked unsigned. The
    first tag waits for MIG.
-9. admin.md Windows chapter for operators; README.md quick start;
+9. README.md quick start for Windows;
    CLAUDE.md and CONTRIBUTING.md (the cross-target check
    `cargo clippy --target x86_64-pc-windows-gnu --all-targets`, the
    workflow and its artifacts).

@@ -1,17 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   RooDB Windows installer (WiX v4+ schema; built with WiX 7, see
-  .github/workflows/windows-installer.yml).
+  .github/workflows/windows-installer.yml). Needs Windows Installer 5
+  (Windows 7 / Server 2008 R2 and later) for PermissionEx and the
+  service recovery settings.
 
-  Installs roodb.exe and roodb_init.exe into %ProgramFiles%\RooDB and adds
-  that directory to the system PATH. It creates no database, configuration,
-  certificate or service: those belong to the operator, and nothing the
-  installer does touches them, so uninstalling leaves them in place.
+  Built with the WixToolset.Util extension (quiet exec of sc.exe).
+
+  Installs:
+  - roodb.exe, roodb_init.exe and LICENSE.txt into %ProgramFiles%\RooDB,
+    on the system PATH;
+  - the service RooDB: roodb.exe - -service - -config <ProgramData>\RooDB\roodb.toml,
+    run as the virtual account NT SERVICE\RooDB, started on demand (an
+    uninitialised database is never started by the installer), restarted
+    after a crash but not after a start that failed;
+  - %ProgramData%\RooDB with data, certs and logs and a default
+    roodb.toml (loopback only). Readable and writable by SYSTEM,
+    Administrators and the service only (certs: read-only for the
+    service). These are the operator's: installed once, never replaced,
+    and left behind by uninstall and upgrade.
+
+  No secret is in the package, and no firewall rule is made.
 
   Build variables (wix build -d Name=value):
-    Version  the product version, from Cargo.toml (major.minor.patch)
+    Version  the product version (major.minor.patch)
     BinDir   the directory holding the release binaries
-    RepoDir  the repository root (for LICENSE)
+    RepoDir  the repository root (for LICENSE and packaging files)
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -20,6 +34,7 @@
       Version="$(var.Version)"
       UpgradeCode="20708637-E322-467B-85BA-646D5D5209FD"
       Scope="perMachine"
+      InstallerVersion="500"
       Compressed="yes">
 
     <!-- Every version replaces the one installed; an older one is refused. -->
@@ -28,12 +43,66 @@
 
     <MediaTemplate EmbedCab="yes" />
 
+    <!--
+      The service's start type as the operator left it, read before an
+      upgrade removes the old version (and with it the service). The new
+      service is installed "demand"; the custom actions below put back
+      "auto", "delayed-auto" or "disabled", and start an automatically
+      started service again (the upgrade stopped it). They run sc.exe
+      through WiX's quiet-exec action, without a console window.
+    -->
+    <Property Id="ROODB_START_TYPE">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\RooDB"
+          Name="Start" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="ROODB_DELAYED_AUTOSTART">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\RooDB"
+          Name="DelayedAutostart" Type="raw" Bitness="always64" />
+    </Property>
+
+    <SetProperty Id="RestoreStartAuto" Before="RestoreStartAuto" Sequence="execute"
+        Value="&quot;[System64Folder]sc.exe&quot; config RooDB start= auto" />
+    <SetProperty Id="RestoreStartDelayed" Before="RestoreStartDelayed" Sequence="execute"
+        Value="&quot;[System64Folder]sc.exe&quot; config RooDB start= delayed-auto" />
+    <SetProperty Id="RestoreStartDisabled" Before="RestoreStartDisabled" Sequence="execute"
+        Value="&quot;[System64Folder]sc.exe&quot; config RooDB start= disabled" />
+    <SetProperty Id="StartAfterUpgrade" Before="StartAfterUpgrade" Sequence="execute"
+        Value="&quot;[System64Folder]sc.exe&quot; start RooDB" />
+    <CustomAction Id="RestoreStartAuto" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
+        Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreStartDelayed" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
+        Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreStartDisabled" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
+        Execute="deferred" Impersonate="no" Return="check" />
+    <!-- A service that fails to start is reported by its own state, not by
+         rolling back the upgrade. -->
+    <CustomAction Id="StartAfterUpgrade" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec64"
+        Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RestoreStartAuto" After="StartServices"
+          Condition="NOT REMOVE AND ROODB_START_TYPE = &quot;#2&quot; AND NOT ROODB_DELAYED_AUTOSTART = &quot;#1&quot;" />
+      <Custom Action="RestoreStartDelayed" After="RestoreStartAuto"
+          Condition="NOT REMOVE AND ROODB_START_TYPE = &quot;#2&quot; AND ROODB_DELAYED_AUTOSTART = &quot;#1&quot;" />
+      <Custom Action="RestoreStartDisabled" After="RestoreStartDelayed"
+          Condition="NOT REMOVE AND ROODB_START_TYPE = &quot;#4&quot;" />
+      <Custom Action="StartAfterUpgrade" After="RestoreStartDisabled"
+          Condition="NOT REMOVE AND ROODB_START_TYPE = &quot;#2&quot;" />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RooDB" />
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="RooDB">
+        <Directory Id="DATADIR" Name="data" />
+        <Directory Id="CERTSDIR" Name="certs" />
+        <Directory Id="LOGSDIR" Name="logs" />
+      </Directory>
     </StandardDirectory>
 
     <Feature Id="Server" Title="RooDB server">
       <ComponentGroupRef Id="ServerFiles" />
+      <ComponentGroupRef Id="OperatorState" />
     </Feature>
   </Package>
 
@@ -50,12 +119,71 @@
             Part="last"
             Action="set"
             System="yes" />
+        <ServiceInstall
+            Name="RooDB"
+            DisplayName="RooDB"
+            Description="RooDB SQL database server"
+            Type="ownProcess"
+            Start="demand"
+            ErrorControl="normal"
+            Account="NT SERVICE\RooDB"
+            Arguments="--service --config &quot;[DATAFOLDER]roodb.toml&quot;"
+            Vital="yes">
+          <!--
+            Restart after a crash (the process ending without reporting
+            Stopped). A start that fails reports Stopped with its exit
+            code, which is not a crash, so it is not retried.
+          -->
+          <ServiceConfigFailureActions OnInstall="yes" OnReinstall="yes" ResetPeriod="86400">
+            <Failure Action="restartService" Delay="10000" />
+            <Failure Action="restartService" Delay="60000" />
+            <Failure Action="none" Delay="0" />
+          </ServiceConfigFailureActions>
+        </ServiceInstall>
+        <ServiceControl Id="RooDB" Name="RooDB" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
       <Component>
         <File Id="roodb_init.exe" Source="$(var.BinDir)\roodb_init.exe" KeyPath="yes" />
       </Component>
       <Component>
         <File Id="LICENSE.txt" Source="$(var.RepoDir)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <!--
+    The operator's state. Permanent (never removed) and NeverOverwrite
+    (an existing roodb.toml is kept as it is). The ACL is protected (not
+    inherited from ProgramData, which lets Users read and create) and
+    inherited by everything created inside, roodb_init's files included:
+      SY, BA            full control
+      the service SID   modify (certs: read)
+    S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154 is
+    NT SERVICE\RooDB (SHA-1 of the upper-cased service name in UTF-16LE;
+    CI checks it against sc showsid RooDB).
+  -->
+  <Fragment>
+    <ComponentGroup Id="OperatorState">
+      <Component Directory="DATAFOLDER" Permanent="yes" NeverOverwrite="yes">
+        <File Id="roodb.toml" Source="$(var.RepoDir)\packaging\windows\roodb.toml" KeyPath="yes" />
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
+        </CreateFolder>
+      </Component>
+      <Component Directory="DATADIR" Permanent="yes" Guid="7C1F3D2A-5B8E-4F60-9A1D-2E4B6C8D0F11">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
+        </CreateFolder>
+      </Component>
+      <Component Directory="CERTSDIR" Permanent="yes" Guid="4E9A0B6C-1D2F-4A83-B5C7-8F0E2D4A6B13">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
+        </CreateFolder>
+      </Component>
+      <Component Directory="LOGSDIR" Permanent="yes" Guid="B2D84F1E-6A3C-4E95-8C0B-1F7A9E3D5C27">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154)" />
+        </CreateFolder>
       </Component>
     </ComponentGroup>
   </Fragment>

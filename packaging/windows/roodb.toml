@@ -1,0 +1,25 @@
+# RooDB service configuration.
+#
+# The RooDB service runs: roodb.exe --service --config <this file>
+# Relative paths below are relative to this file's directory.
+# Every key is described in admin.md (Config File), online at
+# https://github.com/jgarzik/roodb/blob/main/admin.md
+#
+# The installer writes this file once and never replaces it: upgrades and
+# uninstall leave your edits (and data, certs, logs) alone.
+
+# Listen on this machine only. To accept remote clients, set the address to
+# listen on (0.0.0.0 for all), make sure the certificate names the host
+# clients use (roodb_init --generate-tls --tls-san <name>), and add a
+# Windows Firewall rule for the port yourself: the installer adds none.
+bind = "127.0.0.1"
+port = 3307
+
+data_dir = "data"
+cert_path = "certs/server.crt"
+key_path = "certs/server.key"
+raft_ca_cert_path = "certs/ca.crt"
+
+log_file = "logs/roodb.log"
+log_level = "info"
+log_keep_days = 14

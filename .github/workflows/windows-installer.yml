@@ -49,13 +49,16 @@ jobs:
         run: |
           dotnet tool install --global wix --version $env:WIX_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          wix extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix --version
+          wix extension list -g
 
       - name: Build the MSI
         run: |
           $version = '${{ steps.version.outputs.version }}'
           $msi = "roodb-$version-x64.msi"
-          wix build -acceptEula wix7 -arch x64 `
+          wix build -acceptEula wix7 -arch x64 -ext WixToolset.Util.wixext `
             -d "Version=$version" `
             -d "BinDir=$PWD\target\release" `
             -d "RepoDir=$PWD" `
