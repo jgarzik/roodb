@@ -30,6 +30,9 @@ pub struct ServerContext {
     next_conn_id: Arc<AtomicU32>,
     /// The open connections, for `KILL`
     pub connections: Arc<Connections>,
+    /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290,
+    /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
+    pub secure_file_priv: Option<String>,
 }
 
 impl ServerContext {
@@ -47,6 +50,7 @@ impl ServerContext {
             raft_node,
             next_conn_id: Arc::new(AtomicU32::new(1)),
             connections: Arc::new(Connections::default()),
+            secure_file_priv: None,
         }
     }
 

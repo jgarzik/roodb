@@ -75,10 +75,6 @@ secondary index/DML locking are shipped).
 
 **Steps, in order** (each is deleted when done)
 
-- **G — `REPLACE`, `ON DUPLICATE KEY UPDATE`, `LOAD DATA INFILE`**
-  - Planned `REPLACE` and locked-current-read `ODKU` across PK and every
-    `UNIQUE` index; full `LOAD DATA INFILE` parser and chunked executor under
-    `--secure-file-priv` (default `NULL` → 1290), deleting regex handlers.
 - **H — Replicated schema-change job runner (online DDL and rebuilds)**
   - `mysql.schema_jobs`, primary-driven runner, `ChangeSet.expect`,
     `Forget::Index`, cancel and failover resume.
@@ -249,8 +245,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Statements**
 - `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
   `auto_increment_increment` and `auto_increment_offset` are not honoured;
-  unsigned columns above `BIGINT`'s positive range. Check `LOAD DATA` draws
-  from the table's counter.
+  unsigned columns above `BIGINT`'s positive range.
 - `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
   insert; `INSERT ... SELECT` fires nothing.
 - `CREATE TEMPORARY TABLE ... AS SELECT` copies no rows.
@@ -258,7 +253,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   table that cannot be used.
 - A table can be created under the name of a view.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
-- `LOAD DATA` works for one-column tables only.
 
 **Stored routines**
 - Local variables are substituted as text, inside string literals too.

@@ -49,6 +49,9 @@ pub struct ServerSettings {
     pub log_segment_mb: u64,
     /// Threads that serve client connections; 0 means one per core.
     pub connection_threads: usize,
+    /// Directory `LOAD DATA INFILE` is restricted to (`None` = disabled,
+    /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
+    pub secure_file_priv: Option<String>,
 }
 
 /// Where a running server has got to. Reported in this order, each once;
@@ -487,6 +490,7 @@ async fn serve(
     }
     let server = server
         .connection_threads(settings.connection_threads)
+        .secure_file_priv(settings.secure_file_priv.clone())
         .bind()
         .await
         .map_err(fail(RunErrorKind::Network, "cannot listen for clients"))?;
@@ -567,6 +571,7 @@ mod tests {
             log_budget_mb: 16,
             log_segment_mb: 1,
             connection_threads: 1,
+            secure_file_priv: None,
         };
 
         let err = run(settings, std::future::pending(), |_| {})

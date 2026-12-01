@@ -81,6 +81,12 @@ impl RooDbServer {
         self
     }
 
+    /// Configure `--secure-file-priv` for `LOAD DATA INFILE`.
+    pub fn secure_file_priv(mut self, dir: Option<String>) -> Self {
+        self.ctx.secure_file_priv = dir;
+        self
+    }
+
     /// Get the listen address
     pub fn addr(&self) -> SocketAddr {
         self.addr

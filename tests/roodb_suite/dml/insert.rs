@@ -896,3 +896,260 @@ async fn test_odku_unique_indexes_values_alias_and_affected_rows() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_load_data_default_secure_file_priv_null_and_local_refused() {
+    let server = TestServer::start("load_data_denied").await;
+    let mut conn = server.connect().await;
+
+    // Default @@secure_file_priv is NULL
+    let priv_val: Option<Option<String>> =
+        conn.query_first("SELECT @@secure_file_priv").await.unwrap();
+    assert_eq!(priv_val, Some(None));
+
+    conn.query_drop("CREATE TABLE ld_denied (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+
+    // Server-side LOAD DATA INFILE is refused with 1290 when --secure-file-priv is unset
+    let err = conn
+        .query_drop("LOAD DATA INFILE '/etc/hosts' INTO TABLE ld_denied")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1290, "expected 1290, got {se:?}"),
+        other => panic!("expected server error 1290, got {other:?}"),
+    }
+
+    // LOAD DATA LOCAL INFILE is refused with 1235 (deferred to MTS)
+    let err = conn
+        .query_drop("LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE ld_denied")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "expected 1235, got {se:?}"),
+        other => panic!("expected server error 1235, got {other:?}"),
+    }
+
+    conn.query_drop("DROP TABLE ld_denied").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    use crate::test_utils::certs::write_raft_cluster_certs;
+    use crate::test_utils::process::free_port;
+
+    let dir = TempDir::new().unwrap();
+    let allowed = dir.path().join("imports");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.csv"), "99,secret,0\n").unwrap();
+
+    let certs = write_raft_cluster_certs();
+    let port = free_port();
+    let data_dir = dir.path().join("data");
+    let status = Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("ROODB_ROOT_PASSWORD", "")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let log_path = dir.path().join("server.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roodb"))
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--cert-path")
+        .arg(&certs.node1_cert_path)
+        .arg("--key-path")
+        .arg(&certs.node1_key_path)
+        .arg("--raft-ca-cert-path")
+        .arg(&certs.ca_cert_path)
+        .arg("--secure-file-priv")
+        .arg(&allowed)
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!(
+                "roodb exited early ({st}):\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let opts: mysql_async::Opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some("root"))
+        .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true))
+        .into();
+
+    let test_res: Result<(), Box<dyn std::error::Error>> = async {
+        let mut conn = mysql_async::Conn::new(opts).await?;
+        conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+            .await?;
+        conn.query_drop("USE test").await?;
+
+        // @@secure_file_priv reports the configured directory
+        let priv_val: Option<Option<String>> =
+            conn.query_first("SELECT @@secure_file_priv").await?;
+        assert_eq!(
+            priv_val.flatten().as_deref(),
+            Some(allowed.to_str().unwrap())
+        );
+
+        conn.query_drop(
+            "CREATE TABLE ld_t (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(32) UNIQUE,
+                name VARCHAR(64),
+                score INT DEFAULT 10,
+                INDEX idx_name (name)
+            )",
+        )
+        .await?;
+
+        // 1. Traversal outside --secure-file-priv fails with 1290
+        let err = conn
+            .query_drop("LOAD DATA INFILE '../outside/secret.csv' INTO TABLE ld_t")
+            .await
+            .unwrap_err();
+        match err {
+            mysql_async::Error::Server(se) => assert_eq!(se.code, 1290),
+            other => panic!("expected 1290, got {other:?}"),
+        }
+
+        // 2. Full CSV with header (IGNORE 1 LINES), quotes, embedded newline, \N, @var + SET, AUTO_INCREMENT
+        let csv_path = allowed.join("items.csv");
+        std::fs::write(
+            &csv_path,
+            "code,raw_name,score\n\
+             \"c1\",\"alice\",100\n\
+             \"c2\",\"bob \"\"B\"\"\",200\n\
+             \"c3\",\"line1\nline2\",\\N\n",
+        )?;
+        conn.query_drop(
+            "LOAD DATA INFILE 'items.csv' INTO TABLE ld_t
+             FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' ESCAPED BY '\\\\'
+             LINES TERMINATED BY '\\n'
+             IGNORE 1 LINES
+             (code, @raw, score)
+             SET name = UPPER(@raw)",
+        )
+        .await?;
+        assert_eq!(conn.affected_rows(), 3);
+        assert_eq!(
+            conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+                .await?,
+            Some(1)
+        );
+        let rows: Vec<(i32, String, String, Option<i32>)> = conn
+            .query("SELECT id, code, name, score FROM ld_t ORDER BY id")
+            .await?;
+        assert_eq!(
+            rows,
+            vec![
+                (1, "c1".to_string(), "ALICE".to_string(), Some(100)),
+                (2, "c2".to_string(), "BOB \"B\"".to_string(), Some(200)),
+                (3, "c3".to_string(), "LINE1\nLINE2".to_string(), None),
+            ]
+        );
+
+        // 3. REPLACE conflicting on secondary UNIQUE (`code = 'c2'`)
+        let rep_path = allowed.join("replace.csv");
+        std::fs::write(&rep_path, "c2\tBobby\t250\nc4\tDave\t400\n")?;
+        conn.query_drop(
+            "LOAD DATA INFILE 'replace.csv' REPLACE INTO TABLE ld_t (code, name, score)",
+        )
+        .await?;
+        // c2 deletes old row id=2 (+1) and inserts id=4 (+1), c4 inserts id=5 (+1) => affected = 3
+        assert_eq!(conn.affected_rows(), 3);
+        let c2_row: Option<(i32, String, i32)> = conn
+            .query_first("SELECT id, name, score FROM ld_t WHERE code = 'c2'")
+            .await?;
+        assert_eq!(c2_row, Some((4, "Bobby".to_string(), 250)));
+
+        // 4. IGNORE skips duplicate row and handles fewer/more columns with warnings
+        let ign_path = allowed.join("ignore.csv");
+        std::fs::write(&ign_path, "c1\tDup\t1\nc5\tEve\nc6\tFrank\t600\textra\n")?;
+        conn.query_drop("LOAD DATA INFILE 'ignore.csv' IGNORE INTO TABLE ld_t (code, name, score)")
+            .await?;
+        assert_eq!(conn.affected_rows(), 2); // c1 skipped, c5 & c6 inserted
+        assert!(
+            conn.get_warnings() >= 3,
+            "expected 1062 + 1261 + 1262 warnings"
+        );
+        let ok_info = conn.info();
+        assert!(
+            ok_info.contains("Records: 3") && ok_info.contains("Skipped: 1"),
+            "unexpected OK info: {ok_info}"
+        );
+
+        // 5. Multi-chunk load (> 512 rows) + transactional ROLLBACK
+        let big_path = allowed.join("big.csv");
+        let mut big = String::new();
+        for i in 1..=650 {
+            big.push_str(&format!("b{i}\tname{i}\t{i}\n"));
+        }
+        std::fs::write(&big_path, &big)?;
+
+        conn.query_drop("BEGIN").await?;
+        conn.query_drop("LOAD DATA INFILE 'big.csv' INTO TABLE ld_t (code, name, score)")
+            .await?;
+        conn.query_drop("ROLLBACK").await?;
+        let count_after_rb: i64 = conn
+            .query_first("SELECT COUNT(*) FROM ld_t WHERE code LIKE 'b%'")
+            .await?
+            .unwrap();
+        assert_eq!(count_after_rb, 0);
+
+        // Now commit the 650-row multi-chunk load
+        conn.query_drop("LOAD DATA INFILE 'big.csv' INTO TABLE ld_t (code, name, score)")
+            .await?;
+        let count_after_load: i64 = conn
+            .query_first("SELECT COUNT(*) FROM ld_t WHERE code LIKE 'b%'")
+            .await?
+            .unwrap();
+        assert_eq!(count_after_load, 650);
+
+        // CHECK TABLE confirms all secondary indexes match clustered rows
+        let check: Vec<(String, String, String, String)> = conn.query("CHECK TABLE ld_t").await?;
+        assert!(
+            check
+                .iter()
+                .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+            "CHECK TABLE failed: {check:?}"
+        );
+
+        conn.query_drop("DROP TABLE ld_t").await?;
+        conn.disconnect().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    test_res.unwrap();
+}

@@ -35,6 +35,7 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         log_budget_mb: 256,
         log_segment_mb: 64,
         connection_threads: 2,
+        secure_file_priv: None,
     }
 }
 

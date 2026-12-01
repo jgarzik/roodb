@@ -546,13 +546,34 @@ primary key and any `VISIBLE` secondary index (honouring
 ### LOAD DATA
 
 ```
-LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table
+LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
+    [REPLACE | IGNORE]
+    INTO TABLE [db.]table
+    [CHARACTER SET charset_name]
+    [{FIELDS | COLUMNS}
+        [TERMINATED BY 'string']
+        [[OPTIONALLY] ENCLOSED BY 'char']
+        [ESCAPED BY 'char']]
+    [LINES
+        [STARTING BY 'string']
+        [TERMINATED BY 'string']]
+    [IGNORE n {LINES | ROWS}]
+    [(col_name_or_@var, ...)]
+    [SET col_name = {expr | DEFAULT}, ...]
 ```
 
-Minimal. The file is read **on the server** (also with `LOCAL`), and each
-line is inserted as one row with a single value: the target must be a
-one-column table. `FIELDS`, `LINES`, `IGNORE` and column-list clauses are
-not interpreted; lines that cannot be inserted are skipped.
+- Server-side `LOAD DATA INFILE` is governed by `--secure-file-priv`
+  (`ROODB_SECURE_FILE_PRIV` / `secure_file_priv` in `roodb.toml`; inspectable
+  via `SELECT @@secure_file_priv`). By default it is `NULL`, which refuses
+  `LOAD DATA INFILE` with error 1290. Setting it to a directory confines loads
+  to canonical paths inside that directory; setting it to `""` allows any path.
+- Streams records in bounded chunks, maintains all secondary indexes and
+  `UNIQUE` constraints (`ERROR` / `REPLACE` / `IGNORE`), draws `AUTO_INCREMENT`
+  from the table counter, emits MySQL warnings (`1261`, `1262`, `1263`, `1264`,
+  `1366`) and OK info (`Records: N  Deleted: M  Skipped: S  Warnings: W`), and
+  requires `INSERT` (plus `DELETE` for `REPLACE`) privileges.
+- `LOAD DATA LOCAL INFILE` (`0xFB` client file transfer) is not yet supported
+  (refused with error 1235).
 
 ### Other statements
 
@@ -1202,4 +1223,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
   `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`);
   `INFORMATION_SCHEMA` is a small fixed emulation.
-- `LOAD DATA` reads server-side files into single-column tables only.
+- `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
+  requires `--secure-file-priv` to be configured (default `NULL` refuses loads
+  with error 1290).

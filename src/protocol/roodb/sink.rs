@@ -15,7 +15,7 @@ use super::handshake::status_flags;
 use super::packet::MAX_PACKET_SIZE;
 use super::resultset::{
     encode_column_count, encode_eof_ok_packet, encode_eof_packet, encode_err_packet,
-    encode_ok_packet, encode_text_row, ColumnDefinition41,
+    encode_ok_packet_with_info, encode_text_row, ColumnDefinition41,
 };
 
 /// Row encoding for result sets.
@@ -147,7 +147,13 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
             }
             Some(Terminator::Ok(info, status)) => {
                 let bits = Self::status_bits(status, more);
-                let packet = encode_ok_packet(info.affected_rows, info.last_insert_id, bits, 0);
+                let packet = encode_ok_packet_with_info(
+                    info.affected_rows,
+                    info.last_insert_id,
+                    bits,
+                    info.warnings,
+                    info.info.as_deref(),
+                );
                 self.packet(&packet);
             }
             None => {}

@@ -1353,6 +1353,49 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Resolve a single `LOAD DATA ... SET col = expr` expression against `table_def`.
+    pub fn resolve_load_data_set_expr(
+        &self,
+        table: &TableName,
+        table_def: &crate::catalog::TableDef,
+        target_col_idx: usize,
+        raw_expr: &str,
+    ) -> SqlResult<ResolvedExpr> {
+        if raw_expr.trim().eq_ignore_ascii_case("DEFAULT") {
+            let col_def = &table_def.columns[target_col_idx];
+            return Ok(match col_def.default {
+                Some(ref d) => ResolvedExpr::Literal(parse_default_value(d)),
+                None => ResolvedExpr::Literal(Literal::Null),
+            });
+        }
+        let select_sql = format!("SELECT {raw_expr}");
+        let parsed = crate::sql::Parser::parse_one(&select_sql)?;
+        let expr = match parsed {
+            sp::Statement::Query(q) => match *q.body {
+                sp::SetExpr::Select(sel) if sel.projection.len() == 1 => match &sel.projection[0] {
+                    sp::SelectItem::UnnamedExpr(e) => e.clone(),
+                    _ => {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(SqlError::InvalidOperation(format!(
+                        "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                    )));
+                }
+            },
+            _ => {
+                return Err(SqlError::InvalidOperation(format!(
+                    "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                )));
+            }
+        };
+        let scope = Scope::single_table(&table.table, table_def);
+        self.resolve_expr(&expr, &scope)
+    }
+
     /// Resolve UPDATE statement
     fn resolve_update(
         &self,

@@ -360,6 +360,7 @@ mod tests {
                 affected_rows: 3,
                 last_insert_id: 0,
                 command: OkCommand::Insert,
+                ..Default::default()
             },
             Status::AUTOCOMMIT,
         );
@@ -436,6 +437,7 @@ mod tests {
                 affected_rows: 2,
                 last_insert_id: 0,
                 command: OkCommand::Insert,
+                ..Default::default()
             },
             Status::AUTOCOMMIT,
         );

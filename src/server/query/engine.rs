@@ -110,6 +110,8 @@ pub struct QueryEngine {
     connections: Arc<Connections>,
     /// This connection's place among them
     registration: Registration,
+    /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290)
+    secure_file_priv: Option<String>,
 }
 
 /// What a plan was made from: the stored tables and the views it uses,
@@ -354,6 +356,7 @@ impl QueryEngine {
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
+            secure_file_priv: ctx.secure_file_priv.clone(),
         }
     }
 
@@ -1867,6 +1870,7 @@ impl QueryEngine {
                     affected_rows: affected,
                     last_insert_id,
                     command,
+                    ..Default::default()
                 },
                 status,
             );
@@ -4548,60 +4552,65 @@ impl QueryEngine {
         );
 
         // Build response with default values for common variables
-        let mut values: Vec<String> = Vec::new();
+        let mut datums: Vec<Datum> = Vec::new();
         let mut col_names: Vec<String> = Vec::new();
 
         for var in &vars {
             let var_lower = var.to_lowercase();
-            let value = match var_lower.as_str() {
-                "max_allowed_packet" => "16777216",
-                "wait_timeout" => "28800",
-                "interactive_timeout" => "28800",
-                "net_write_timeout" => "60",
-                "net_read_timeout" => "30",
-                "socket" => "/tmp/roodb.sock",
-                "character_set_client" => "utf8mb4",
-                "character_set_connection" => "utf8mb4",
-                "character_set_results" => "utf8mb4",
-                "collation_connection" => "utf8mb4_general_ci",
-                "sql_mode" => {
-                    // Dynamic: return session sql_mode
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.sql_mode_string());
-                    continue;
+            let datum = match var_lower.as_str() {
+                "max_allowed_packet" => Datum::String("16777216".to_string()),
+                "wait_timeout" => Datum::String("28800".to_string()),
+                "interactive_timeout" => Datum::String("28800".to_string()),
+                "net_write_timeout" => Datum::String("60".to_string()),
+                "net_read_timeout" => Datum::String("30".to_string()),
+                "socket" => Datum::String("/tmp/roodb.sock".to_string()),
+                "character_set_client" => Datum::String("utf8mb4".to_string()),
+                "character_set_connection" => Datum::String("utf8mb4".to_string()),
+                "character_set_results" => Datum::String("utf8mb4".to_string()),
+                "collation_connection" => Datum::String("utf8mb4_general_ci".to_string()),
+                "sql_mode" => Datum::String(self.session.sql_mode_string()),
+                "time_zone" => Datum::String("SYSTEM".to_string()),
+                "system_time_zone" => Datum::String("UTC".to_string()),
+                "transaction_isolation" | "tx_isolation" => {
+                    Datum::String("REPEATABLE-READ".to_string())
                 }
-                "time_zone" => "SYSTEM",
-                "system_time_zone" => "UTC",
-                "transaction_isolation" | "tx_isolation" => "REPEATABLE-READ",
                 "autocommit" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(if self.session.autocommit { "1" } else { "0" }.to_string());
-                    continue;
+                    Datum::String(if self.session.autocommit { "1" } else { "0" }.to_string())
                 }
                 "innodb_lock_wait_timeout" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.lock_wait_timeout.as_secs().to_string());
-                    continue;
+                    Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
                 }
                 "lock_wait_timeout" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.metadata_lock_wait.as_secs().to_string());
-                    continue;
+                    Datum::String(self.session.metadata_lock_wait.as_secs().to_string())
                 }
-                "version" => "8.0.0-RooDB",
-                "version_comment" => "RooDB",
-                "default_storage_engine" | "storage_engine" => "RooDB",
-                "lower_case_table_names" => "0",
-                "have_openssl" | "have_ssl" => "YES",
-                _ => "", // Unknown variable, return empty string
+                "secure_file_priv" => match &self.secure_file_priv {
+                    Some(dir) => Datum::String(dir.clone()),
+                    None => Datum::Null,
+                },
+                "version" => Datum::String("8.0.0-RooDB".to_string()),
+                "version_comment" => Datum::String("RooDB".to_string()),
+                "default_storage_engine" | "storage_engine" => Datum::String("RooDB".to_string()),
+                "lower_case_table_names" => Datum::String("0".to_string()),
+                "have_openssl" | "have_ssl" => Datum::String("YES".to_string()),
+                _ => Datum::String(String::new()), // Unknown variable, return empty string
             };
             col_names.push(format!("@@{}", var_lower));
-            values.push(value.to_string());
+            datums.push(datum);
         }
 
         // Send result set with one row
-        let names: Vec<&str> = col_names.iter().map(String::as_str).collect();
-        self.send_custom_result_set(&names, &[values]).await?;
+        let columns: Vec<crate::planner::logical::OutputColumn> = col_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| crate::planner::logical::OutputColumn {
+                id: i,
+                name: name.clone(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            })
+            .collect();
+        self.send_collected_result_set(&columns, vec![crate::executor::row::Row::new(datums)])
+            .await?;
 
         debug!(
             connection_id = self.connection_id,
@@ -5270,179 +5279,257 @@ impl QueryEngine {
         }
     }
 
-    /// Handle LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table_name [CHARACTER SET cs]
+    /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
+    /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
+    /// `--secure-file-priv` (default `NULL` → error 1290).
     async fn handle_load_data(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse: LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table_name
-        let re = regex::Regex::new(
-            r#"(?i)LOAD\s+DATA\s+(?:LOCAL\s+)?INFILE\s+['"]([^'"]+)['"]\s+INTO\s+TABLE\s+(\w+)"#,
-        )
-        .unwrap();
-
-        let caps = match re.captures(sql) {
-            Some(c) => c,
-            None => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        "Failed to parse LOAD DATA statement",
-                    )
-                    .await;
-            }
+        use crate::executor::exec_expr::ExecExpr;
+        use crate::executor::index_maint::TableIndexes;
+        use crate::executor::load_data::execute_load_data;
+        use crate::executor::rowcodec::TableLayout;
+        use crate::sql::load_data::{
+            parse_load_data, resolve_secure_file_path, LoadDataDuplicate, SecureFileError,
         };
 
-        let file_path = caps.get(1).unwrap().as_str();
-        let table_name = caps.get(2).unwrap().as_str();
-
-        // Resolve file path: try multiple base directories
-        let resolved = Self::resolve_load_data_path(file_path);
-        let resolved_path = match resolved {
-            Some(p) => p,
-            None => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!(
-                            "Can't find file '{}' (resolved from data directory)",
-                            file_path
-                        ),
-                    )
-                    .await;
-            }
+        let stmt = match parse_load_data(sql) {
+            Ok(s) => s,
+            Err(e) => return self.send_error(e.code, e.sqlstate, &e.message).await,
         };
 
-        // Read the file
-        let data = match std::fs::read(&resolved_path) {
-            Ok(d) => d,
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!("Can't read file '{}': {}", resolved_path.display(), e),
-                    )
-                    .await;
-            }
-        };
-
-        // Convert to UTF-8 string (best effort)
-        let text = String::from_utf8_lossy(&data);
-
-        // Split by lines, handling backslash-newline continuation
-        let mut rows_inserted = 0u64;
-        let raw_lines: Vec<&str> = text.split('\n').collect();
-        let mut lines: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < raw_lines.len() {
-            let mut line = raw_lines[i].to_string();
-            // Handle backslash continuation: line ending with \ joins with next
-            while line.ends_with('\\') && i + 1 < raw_lines.len() {
-                line.pop(); // remove trailing backslash
-                i += 1;
-                line.push_str(raw_lines[i]);
-            }
-            i += 1;
-            if !line.is_empty() {
-                lines.push(line);
-            }
+        if stmt.local {
+            return self
+                .send_error(
+                    1235,
+                    states::SYNTAX_ERROR,
+                    "This version of RooDB doesn't yet support 'LOAD DATA LOCAL INFILE'",
+                )
+                .await;
         }
 
-        for line in &lines {
-            // Process MySQL backslash escaping: remove lone backslashes
-            let processed = Self::process_load_data_escapes(line);
-            // Escape single quotes for INSERT
-            let escaped = processed.replace('\'', "''");
-            let insert_sql = format!("INSERT INTO {} VALUES ('{}')", table_name, escaped);
-            match self.execute_sql_silent(&insert_sql).await {
-                Ok(n) => rows_inserted += n,
-                Err(e) => {
-                    // Add warning but continue (MySQL LOAD DATA behavior)
-                    self.session.add_warning("Warning", 1265, e);
+        if self.read_only() {
+            return self
+                .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
+                .await;
+        }
+
+        let resolved_path = match resolve_secure_file_path(
+            self.secure_file_priv.as_deref(),
+            &stmt.file_path,
+        ) {
+            Ok(p) => p,
+            Err(SecureFileError::PreventedByOption) => {
+                return self
+                        .send_error(
+                            1290,
+                            states::GENERAL_ERROR,
+                            "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                        )
+                        .await;
+            }
+            Err(SecureFileError::Io(e)) => {
+                return self
+                    .send_error(
+                        29,
+                        states::GENERAL_ERROR,
+                        &format!("File '{}' not found ({})", stmt.file_path, e),
+                    )
+                    .await;
+            }
+        };
+
+        let db = match &stmt.table_db {
+            Some(db) => db.clone(),
+            None => match &self.session.database {
+                Some(db) => db.clone(),
+                None => {
+                    return self.send_error(1046, "3D000", "No database selected").await;
                 }
+            },
+        };
+        let table = TableName::new(&db, &stmt.table_name);
+        let is_temp = self.temp.is_temp_table(&table);
+
+        // Enforce INSERT (and DELETE for REPLACE) privileges on permanent tables.
+        if !is_temp {
+            let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+            if stmt.duplicate == LoadDataDuplicate::Replace {
+                privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+            }
+            if let Err(e) = self.check_authorization(&privs).await {
+                return self
+                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
+                    .await;
             }
         }
 
-        self.send_row_count(OkCommand::Insert, rows_inserted, 0)
-            .await
-    }
+        self.ensure_transaction()?;
 
-    /// Resolve a LOAD DATA INFILE path, trying multiple base directories.
-    fn resolve_load_data_path(path: &str) -> Option<std::path::PathBuf> {
-        let p = std::path::Path::new(path);
+        // Set up transaction context (explicit or implicit autocommit).
+        let (mut txn_context, implicit_txn_id) = if let Some(txn_id) = self.session.current_txn {
+            let read_view = self.txn_manager.create_read_view(txn_id)?;
+            let pending = self.session.get_pending_changes();
+            (
+                TransactionContext::with_pending_changes(txn_id, read_view, pending)
+                    .with_locks(self.lock_handle()),
+                None,
+            )
+        } else {
+            let txn = self
+                .txn_manager
+                .begin(self.session.isolation_level, self.read_only())?;
+            self.implicit_txns.push(txn.txn_id);
+            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
+            (
+                TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()),
+                Some(txn.txn_id),
+            )
+        };
 
-        // 1. Absolute path
-        if p.is_absolute() && p.exists() {
-            return Some(p.to_path_buf());
-        }
-
-        // 2. Relative to CWD
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-
-        // 3. Try resolving from /usr/lib/mysql-test/ (MTR basedir)
-        // The test path ../../std_data/file.dat from mysql-test/var/data/
-        // resolves to mysql-test/std_data/file.dat
-        let mtr_base = std::path::Path::new("/usr/lib/mysql-test");
-        // Extract the std_data/... portion from relative paths like ../../std_data/file.dat
-        if let Some(std_data_idx) = path.find("std_data") {
-            let relative = &path[std_data_idx..];
-            let mtr_path = mtr_base.join(relative);
-            if mtr_path.exists() {
-                return Some(mtr_path);
+        // Acquire shared metadata lock on permanent tables before reading schema.
+        let mdl_owner = if txn_context.txn_id != 0 {
+            txn_context.txn_id
+        } else {
+            self.lock_owner()
+        };
+        if !is_temp {
+            let wait = self.session.metadata_lock_wait;
+            if let Err(e) = self.mdl.lock_shared(mdl_owner, &table, wait).await {
+                self.abandon_implicit_txn().await;
+                return self
+                    .send_error_from_protocol_error(&metadata_lock_error(e))
+                    .await;
             }
         }
 
-        // 4. Try as relative from MTR basedir directly
-        let mtr_path = mtr_base.join(path);
-        if mtr_path.exists() {
-            return Some(mtr_path);
-        }
-
-        None
-    }
-
-    /// Process MySQL LOAD DATA escape sequences in a field value.
-    /// MySQL's default ESCAPED BY is backslash (\).
-    fn process_load_data_escapes(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                // Escape sequence
-                match chars.peek() {
-                    Some('n') => {
-                        result.push('\n');
-                        chars.next();
-                    }
-                    Some('t') => {
-                        result.push('\t');
-                        chars.next();
-                    }
-                    Some('0') => {
-                        result.push('\0');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        result.push('\\');
-                        chars.next();
-                    }
-                    Some(_) => {
-                        // Backslash before any other char: skip the backslash
-                        if let Some(next) = chars.next() {
-                            result.push(next);
-                        }
-                    }
-                    None => {
-                        // Trailing backslash: skip it
-                    }
-                }
+        // Snapshot table definition, layout, secondary indexes, and compiled SET exprs.
+        let prep_result: Result<_, ProtocolError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog_guard = self.catalog.read();
+            let table_def = if is_temp {
+                self.temp.get_table(&table)
             } else {
-                result.push(c);
+                catalog_guard.get_table(&table).cloned()
+            }
+            .ok_or_else(|| {
+                ProtocolError::Sql(crate::sql::SqlError::TableNotFound(table.to_string()))
+            })?;
+
+            let shape = table_def.row_shape().map_err(|e| {
+                ProtocolError::Executor(crate::executor::ExecutorError::Internal(e.to_string()))
+            })?;
+            let layout = TableLayout::new(table_def.id, shape);
+            let indexes = TableIndexes::from_table_def(&table_def);
+
+            let resolver = Resolver::new(&catalog_guard)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
+            for (col_name, raw_expr) in &stmt.set_clauses {
+                let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
+                    ProtocolError::Sql(crate::sql::SqlError::ColumnNotFound(col_name.clone()))
+                })?;
+                let resolved = resolver
+                    .resolve_load_data_set_expr(&table, &table_def, col_idx, raw_expr)
+                    .map_err(ProtocolError::Sql)?;
+                compiled_sets.push((col_idx, ExecExpr::compile_arc(&resolved)));
+            }
+            Ok((table_def, layout, indexes, compiled_sets))
+        })();
+
+        let (table_def, layout, indexes, compiled_sets) = match prep_result {
+            Ok(v) => v,
+            Err(e) => {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                return self.send_error_from_protocol_error(&e).await;
+            }
+        };
+
+        let mvcc = self.mvcc.clone();
+        let user_vars = self.session.user_variables();
+        let exec_res = execute_load_data(
+            &stmt,
+            &resolved_path,
+            &table,
+            &table_def,
+            &layout,
+            &indexes,
+            &compiled_sets,
+            &user_vars,
+            &mvcc,
+            &mut txn_context,
+        )
+        .await;
+
+        let report = match exec_res {
+            Ok(r) => r,
+            Err(e) => {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                let pe = ProtocolError::Executor(e);
+                if matches!(
+                    &pe,
+                    ProtocolError::Executor(crate::executor::ExecutorError::LockDeadlock)
+                ) {
+                    self.roll_back_open_transaction().await;
+                }
+                return self.send_error_from_protocol_error(&pe).await;
+            }
+        };
+
+        let changes = txn_context.take_changes();
+        let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
+        if !changes.is_empty() {
+            if self.session.in_transaction() {
+                self.session.add_pending_changes(changes);
+            } else if let Err(e) = self
+                .commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
+                .await
+            {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                return self
+                    .send_error_from_protocol_error(&ProtocolError::Raft(e))
+                    .await;
             }
         }
-        result
+
+        if let Some(txn_id) = implicit_txn_id {
+            self.txn_manager.commit(txn_id).await?;
+            self.implicit_txns.retain(|id| *id != txn_id);
+            self.mdl.release(mdl_owner);
+        }
+
+        self.session.clear_warnings();
+        for (code, msg) in &report.warnings {
+            self.session.add_warning("Warning", *code, msg.clone());
+        }
+        if report.last_insert_id != 0 {
+            self.session.set_user_variable(
+                "__sys_last_insert_id",
+                Datum::Int(report.last_insert_id as i64),
+            );
+        }
+        self.session
+            .set_user_variable("__sys_row_count", Datum::Int(report.affected_rows as i64));
+
+        let status = self.status();
+        self.out.ok(
+            OkInfo {
+                affected_rows: report.affected_rows,
+                last_insert_id: report.last_insert_id,
+                command: OkCommand::Insert,
+                warnings: report.warnings.len().min(u16::MAX as usize) as u16,
+                info: Some(report.info_string()),
+            },
+            status,
+        );
+        Ok(())
     }
 
     async fn handle_create_function_text(&mut self, sql: &str) -> ProtocolResult<()> {
@@ -6798,6 +6885,7 @@ impl QueryEngine {
                 affected_rows,
                 last_insert_id,
                 command,
+                ..Default::default()
             },
             status,
         );
