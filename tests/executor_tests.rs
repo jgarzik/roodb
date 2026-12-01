@@ -519,6 +519,8 @@ async fn test_delete_with_filter() {
         }),
         key_value: None,
         key_type: None,
+        multi_keys: vec![],
+        multi_key_types: vec![],
         order_by: vec![],
         limit: None,
     };

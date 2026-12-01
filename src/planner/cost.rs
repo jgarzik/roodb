@@ -191,7 +191,16 @@ impl CostEstimator {
                 io: 1.0, // Single key lookup
             },
 
-            PhysicalPlan::RangeScan { .. } => {
+            PhysicalPlan::MultiGet { keys, .. } => {
+                let n = keys.len().max(1) as f64;
+                Cost {
+                    rows: n,
+                    cpu: n,
+                    io: (n / 16.0).max(1.0),
+                }
+            }
+
+            PhysicalPlan::RangeScan { .. } | PhysicalPlan::MultiRange { .. } => {
                 // Range scan reads ~1% of table (tight PK bounds)
                 let rows = Self::DEFAULT_TABLE_ROWS * Self::DEFAULT_SELECTIVITY;
                 Cost {
@@ -200,6 +209,12 @@ impl CostEstimator {
                     io: rows / 100.0,
                 }
             }
+
+            PhysicalPlan::Empty { .. } => Cost {
+                rows: 0.0,
+                cpu: 0.0,
+                io: 0.0,
+            },
 
             PhysicalPlan::Window { input, .. } => {
                 let input_cost = Self::estimate_node(input);

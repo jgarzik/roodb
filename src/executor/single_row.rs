@@ -40,3 +40,33 @@ impl Executor for SingleRow {
         Ok(())
     }
 }
+
+/// Executor that yields zero rows without touching storage (proven-empty plans).
+pub struct Empty;
+
+impl Empty {
+    pub fn new() -> Self {
+        Empty
+    }
+}
+
+impl Default for Empty {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl Executor for Empty {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, _out: &mut Vec<Row>) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+}

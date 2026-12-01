@@ -28,6 +28,8 @@ pub mod json;
 pub mod key;
 pub mod limit;
 pub mod multi_exec;
+pub mod multi_get;
+pub mod multi_range;
 pub mod point_get;
 pub mod procedure;
 pub mod project;

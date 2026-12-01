@@ -45,6 +45,7 @@ impl ExplainOutput {
                 table,
                 columns,
                 key_value,
+                remaining_filter,
                 ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
@@ -57,6 +58,31 @@ impl ExplainOutput {
                     key_value,
                 )
                 .unwrap();
+                if let Some(f) = remaining_filter {
+                    writeln!(out, "{}  remaining_filter: {:?}", prefix, f).unwrap();
+                }
+            }
+
+            PhysicalPlan::MultiGet {
+                table,
+                columns,
+                keys,
+                remaining_filter,
+                ..
+            } => {
+                let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+                writeln!(
+                    out,
+                    "{}MultiGet: {} [{}] ({} keys)",
+                    prefix,
+                    table,
+                    col_names.join(", "),
+                    keys.len(),
+                )
+                .unwrap();
+                if let Some(f) = remaining_filter {
+                    writeln!(out, "{}  remaining_filter: {:?}", prefix, f).unwrap();
+                }
             }
 
             PhysicalPlan::RangeScan {
@@ -87,6 +113,32 @@ impl ExplainOutput {
                 if let Some(f) = remaining_filter {
                     writeln!(out, "{}  remaining_filter: {:?}", prefix, f).unwrap();
                 }
+            }
+
+            PhysicalPlan::MultiRange {
+                table,
+                columns,
+                range_set,
+                remaining_filter,
+                ..
+            } => {
+                let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+                writeln!(
+                    out,
+                    "{}MultiRange: {} [{}] ({} spans)",
+                    prefix,
+                    table,
+                    col_names.join(", "),
+                    range_set.spans.len(),
+                )
+                .unwrap();
+                if let Some(f) = remaining_filter {
+                    writeln!(out, "{}  remaining_filter: {:?}", prefix, f).unwrap();
+                }
+            }
+
+            PhysicalPlan::Empty { .. } => {
+                writeln!(out, "{}Empty (Impossible WHERE)", prefix).unwrap();
             }
 
             PhysicalPlan::Filter { input, predicate } => {

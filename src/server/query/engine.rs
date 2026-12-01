@@ -1527,7 +1527,10 @@ impl QueryEngine {
             plan,
             PhysicalPlan::TableScan { .. }
                 | PhysicalPlan::PointGet { .. }
+                | PhysicalPlan::MultiGet { .. }
                 | PhysicalPlan::RangeScan { .. }
+                | PhysicalPlan::MultiRange { .. }
+                | PhysicalPlan::Empty { .. }
                 | PhysicalPlan::Filter { .. }
                 | PhysicalPlan::Project { .. }
                 | PhysicalPlan::Sort { .. }

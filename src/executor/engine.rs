@@ -36,11 +36,13 @@ use super::insert::Insert;
 use super::insert_select::InsertSelect;
 use super::join::NestedLoopJoin;
 use super::limit::Limit;
+use super::multi_get::MultiGet;
+use super::multi_range::MultiRange;
 use super::point_get::PointGet;
 use super::project::Project;
 use super::range_scan::{CompiledRangeScanBounds, RangeScan};
 use super::scan::TableScan;
-use super::single_row::SingleRow;
+use super::single_row::{Empty, SingleRow};
 use super::sort::Sort;
 use super::union::Union;
 use super::update::{CompiledUpdateParams, Update};
@@ -656,6 +658,8 @@ impl ExecutorEngine {
         match plan {
             PhysicalPlan::SingleRow => Ok(Box::new(SingleRow::new())),
 
+            PhysicalPlan::Empty { .. } => Ok(Box::new(Empty::new())),
+
             PhysicalPlan::TableScan {
                 table,
                 columns,
@@ -682,15 +686,53 @@ impl ExecutorEngine {
                 columns: _,
                 key_value: _,
                 key_type,
+                remaining_filter,
                 required_cols,
             } => {
                 let key_expr = Self::take_expr(exprs, cursor);
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
                 Ok(Box::new(PointGet::from_compiled(
                     table.clone(),
                     self.table_layout(table)?,
                     key_expr,
                     Arc::clone(params),
                     Some(key_type.clone()),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    rem_filter,
+                    required_cols.clone(),
+                )))
+            }
+
+            PhysicalPlan::MultiGet {
+                table,
+                columns: _,
+                keys,
+                key_types,
+                remaining_filter,
+                required_cols,
+            } => {
+                let mut compiled_keys = Vec::with_capacity(keys.len());
+                for tuple in keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_keys.push(ct);
+                }
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(MultiGet::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    compiled_keys,
+                    key_types.clone(),
+                    rem_filter,
+                    Arc::clone(params),
                     self.mvcc.clone(),
                     self.txn_context.clone(),
                     self.user_variables.clone(),
@@ -730,6 +772,31 @@ impl ExecutorEngine {
                     self.mvcc.clone(),
                     self.txn_context.clone(),
                     self.user_variables.clone(),
+                )))
+            }
+
+            PhysicalPlan::MultiRange {
+                table,
+                columns: _,
+                range_set,
+                key_schema,
+                remaining_filter,
+                required_cols,
+            } => {
+                let rem_filter = remaining_filter
+                    .as_ref()
+                    .map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(MultiRange::from_compiled(
+                    table.clone(),
+                    self.table_layout(table)?,
+                    range_set.clone(),
+                    key_schema.clone(),
+                    rem_filter,
+                    Arc::clone(params),
+                    self.mvcc.clone(),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    required_cols.clone(),
                 )))
             }
 
@@ -980,6 +1047,8 @@ impl ExecutorEngine {
                 filter,
                 key_value,
                 key_type,
+                multi_keys,
+                multi_key_types,
                 order_by,
                 limit,
                 pk_column_indices,
@@ -990,6 +1059,14 @@ impl ExecutorEngine {
                 }
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let mut compiled_multi = Vec::with_capacity(multi_keys.len());
+                for tuple in multi_keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_multi.push(ct);
+                }
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
@@ -1001,6 +1078,8 @@ impl ExecutorEngine {
                     filter: compiled_filter,
                     key_value: compiled_kv,
                     key_type: key_type.clone(),
+                    multi_keys: compiled_multi,
+                    multi_key_types: multi_key_types.clone(),
                     order_by: compiled_order,
                     limit: *limit,
                     pk_column_indices: pk_column_indices.clone(),
@@ -1016,11 +1095,21 @@ impl ExecutorEngine {
                 filter,
                 key_value,
                 key_type,
+                multi_keys,
+                multi_key_types,
                 order_by,
                 limit,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                let mut compiled_multi = Vec::with_capacity(multi_keys.len());
+                for tuple in multi_keys {
+                    let mut ct = Vec::with_capacity(tuple.len());
+                    for _ in tuple {
+                        ct.push(Self::take_expr(exprs, cursor));
+                    }
+                    compiled_multi.push(ct);
+                }
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
@@ -1031,6 +1120,8 @@ impl ExecutorEngine {
                     filter: compiled_filter,
                     key_value: compiled_kv,
                     key_type: key_type.clone(),
+                    multi_keys: compiled_multi,
+                    multi_key_types: multi_key_types.clone(),
                     order_by: compiled_order,
                     limit: *limit,
                     params: Arc::clone(params),

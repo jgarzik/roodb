@@ -45,6 +45,8 @@ pub struct CompiledDeleteParams {
     pub filter: Option<Arc<ExecExpr>>,
     pub key_value: Option<Arc<ExecExpr>>,
     pub key_type: Option<crate::catalog::DataType>,
+    pub multi_keys: Vec<Vec<Arc<ExecExpr>>>,
+    pub multi_key_types: Vec<crate::catalog::DataType>,
     pub order_by: Vec<(Arc<ExecExpr>, bool)>,
     pub limit: Option<usize>,
     pub params: Arc<[Datum]>,
@@ -61,6 +63,9 @@ pub struct Delete {
     /// PK value for PointGet fast path (O(1) instead of full scan)
     key_value: Option<Arc<ExecExpr>>,
     key_type: Option<crate::catalog::DataType>,
+    /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
+    multi_keys: Vec<Vec<Arc<ExecExpr>>>,
+    multi_key_types: Vec<crate::catalog::DataType>,
     /// ORDER BY expressions for DELETE ... ORDER BY ... LIMIT
     order_by: Vec<(Arc<ExecExpr>, bool)>,
     /// Optional LIMIT
@@ -88,6 +93,8 @@ impl Delete {
             filter: p.filter.as_ref().map(ExecExpr::compile_arc),
             key_value: p.key_value.as_ref().map(ExecExpr::compile_arc),
             key_type: p.key_type,
+            multi_keys: Vec::new(),
+            multi_key_types: Vec::new(),
             order_by: p
                 .order_by
                 .iter()
@@ -108,6 +115,8 @@ impl Delete {
             filter: p.filter,
             key_value: p.key_value,
             key_type: p.key_type,
+            multi_keys: p.multi_keys,
+            multi_key_types: p.multi_key_types,
             order_by: p.order_by,
             limit: p.limit,
             params: p.params,
@@ -194,6 +203,71 @@ impl Delete {
             self.rows_deleted += 1;
         }
 
+        Ok(())
+    }
+
+    /// Batched MultiGet fast path: deadlock-safe sorted locking + multi_get
+    async fn next_multi_get(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let empty_row = Row::empty();
+        let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+
+        let mut storage_keys = Vec::with_capacity(self.multi_keys.len());
+        let mut tuple_vals = Vec::with_capacity(self.multi_key_types.len());
+        for tuple_exprs in &self.multi_keys {
+            tuple_vals.clear();
+            let mut valid = true;
+            for (expr, kt) in tuple_exprs.iter().zip(self.multi_key_types.iter()) {
+                let d = evaluate(expr, &key_ctx)?;
+                match super::key::for_point(d, Some(kt)) {
+                    Some(v) => tuple_vals.push(v),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                storage_keys.push(encode_pk_key(self.layout.id, &tuple_vals));
+            }
+        }
+        if storage_keys.is_empty() {
+            return Ok(());
+        }
+
+        let ctx = self.txn_context.as_ref().ok_or_else(|| {
+            super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
+        })?;
+        let prefix = table_key_prefix(self.layout.id);
+        let end = table_key_end(self.layout.id);
+        let fetched = ctx
+            .locked_multi_get_dml(&self.mvcc, &storage_keys, &prefix, &end)
+            .await?;
+
+        let mut to_delete = Vec::with_capacity(fetched.len());
+        for (storage_key, data, row_version, new_lock) in fetched {
+            if let Some(filter) = &self.filter {
+                let row = self.layout.decode(&data)?;
+                let eval_ctx =
+                    EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                if !evaluate(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
+                    if let Some(ctx) = &self.txn_context {
+                        if new_lock && !ctx.locks_gaps() {
+                            ctx.unlock_record(&storage_key);
+                        }
+                    }
+                    continue;
+                }
+            }
+            to_delete.push((storage_key, row_version));
+        }
+
+        let ctx = self.txn_context.as_mut().unwrap();
+        for (key, row_version) in to_delete {
+            ctx.add_change(RowChange::delete_with_version(key.clone(), row_version));
+            ctx.buffer_delete(key);
+            self.rows_deleted += 1;
+        }
         Ok(())
     }
 
@@ -501,8 +575,15 @@ impl Executor for Delete {
         // RAII guard: strict DML context cleared on drop (even on early return/error)
         let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
 
-        if self.key_value.is_some() {
+        if matches!(
+            self.filter.as_deref(),
+            Some(ExecExpr::Literal(Datum::Bool(false)))
+        ) {
+            // Proven impossible WHERE: 0 rows deleted, zero storage I/O.
+        } else if self.key_value.is_some() {
             self.next_point_get().await?;
+        } else if !self.multi_keys.is_empty() {
+            self.next_multi_get().await?;
         } else {
             self.next_full_scan().await?;
         }

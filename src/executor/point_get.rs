@@ -43,6 +43,8 @@ pub struct PointGet {
     returned: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Optional residual filter expression (e.g., `WHERE id = 5 AND age > 18`)
+    remaining_filter: Option<Arc<ExecExpr>>,
     /// Subset of column positions required by ancestors (`None` = all)
     required_cols: Option<Vec<usize>>,
 }
@@ -67,6 +69,7 @@ impl PointGet {
             txn_context,
             user_variables,
             None,
+            None,
         )
     }
 
@@ -80,6 +83,7 @@ impl PointGet {
         mvcc: Arc<MvccStorage>,
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
+        remaining_filter: Option<Arc<ExecExpr>>,
         required_cols: Option<Vec<usize>>,
     ) -> Self {
         PointGet {
@@ -93,17 +97,64 @@ impl PointGet {
             result: None,
             returned: false,
             user_variables,
+            remaining_filter,
             required_cols,
         }
     }
 
-    fn decode_row(&self, data: &[u8]) -> ExecutorResult<Row> {
-        if let Some(ref req) = self.required_cols {
+    fn decode_and_filter(&self, data: &[u8]) -> ExecutorResult<Option<Row>> {
+        if let Some(ref filter) = self.remaining_filter {
+            let mut filter_cols = std::collections::BTreeSet::new();
+            filter.collect_columns(&mut filter_cols);
+            let fvec: Vec<usize> = filter_cols.into_iter().collect();
+            let decoder = SelectiveDecoder::new(
+                &self.layout,
+                self.layout.shape.len(),
+                self.required_cols.as_deref(),
+                Some(&fvec),
+            )?;
+            let strict = StrictFlags::from_vars(&self.user_variables);
+            match decoder.mode() {
+                super::rowcodec::DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
+                    let mut scratch = decoder.make_scratch(&[]);
+                    super::rowcodec::decode_into(
+                        &self.layout.shape,
+                        data,
+                        filter_proj,
+                        scratch.values_mut(),
+                    )?;
+                    let ctx =
+                        EvalCtx::with_strict(&scratch, &self.params, &self.user_variables, strict);
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    Ok(Some(decoder.materialize_match(
+                        &self.layout.shape,
+                        data,
+                        &scratch,
+                        &[],
+                    )?))
+                }
+                _ => {
+                    let row = decoder.decode_direct(&self.layout.shape, data, &[])?;
+                    let ctx =
+                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    Ok(Some(row))
+                }
+            }
+        } else if let Some(ref req) = self.required_cols {
             let decoder =
                 SelectiveDecoder::new(&self.layout, self.layout.shape.len(), Some(req), None)?;
-            decoder.decode_direct(&self.layout.shape, data, &[])
+            Ok(Some(decoder.decode_direct(
+                &self.layout.shape,
+                data,
+                &[],
+            )?))
         } else {
-            self.layout.decode(data)
+            Ok(Some(self.layout.decode(data)?))
         }
     }
 }
@@ -148,7 +199,7 @@ impl Executor for PointGet {
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
                     LockedRow::Row(data) => {
-                        self.result = Some(self.decode_row(&data)?);
+                        self.result = self.decode_and_filter(&data)?;
                     }
                     LockedRow::Skipped => {}
                     LockedRow::Missing { new_lock } => {
@@ -175,7 +226,7 @@ impl Executor for PointGet {
             // Check uncommitted transaction write buffer before hitting storage
             if let Some(buffered) = ctx.get_buffered(&storage_key) {
                 if let Some(buf_data) = buffered {
-                    self.result = Some(self.decode_row(buf_data)?);
+                    self.result = self.decode_and_filter(buf_data)?;
                 }
                 return Ok(());
             }
@@ -185,7 +236,7 @@ impl Executor for PointGet {
         };
 
         if let Some(data) = value {
-            self.result = Some(self.decode_row(&data)?);
+            self.result = self.decode_and_filter(&data)?;
         }
 
         Ok(())

@@ -100,22 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-7. Canonical predicate normalization, multi-part `KeySpan` algebra and
-   proof-based residual elimination:
-   - Iterative (non-recursive, stack-safe) normalization pass in
-     `planner/optimizer.rs` with bounded expansion budgets: flatten
-     `AND`/`OR`, fold `x = c1 OR x = c2 ...` into `InList`, deduplicate,
-     tighten bounds and detect contradictions while preserving 3VL,
-     `@var :=` side effects, nondeterministic functions and observable
-     errors.
-   - Generalized `KeySpan` / `RangeSet` algebra over `executor/key.rs`
-     supporting single and multi-part (composite) keys, unions,
-     intersections, overlapping-interval merging and empty-set detection;
-     unit-tested thoroughly on composite keys so IDX step 11 plugs
-     secondary indexes in directly.
-   - Explicit `(AccessPath, residual_filter)` proof tracking so exact PK,
-     secondary-index and covering reads drop proven conjuncts while
-     retaining residual filters for prefix indexes or lossy coercions.
 8. Unified comparative benchmark suite:
    - Turn `bench/run.sh` into a master runner invoking modular
      `bench/oltp.sh` (existing sysbench OLTP workloads) and

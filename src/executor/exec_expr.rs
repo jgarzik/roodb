@@ -1569,8 +1569,29 @@ fn compile_plan_exprs(
                 push_compiled(f, out, has_subqueries, has_param_in);
             }
         }
-        PhysicalPlan::PointGet { key_value, .. } => {
+        PhysicalPlan::PointGet {
+            key_value,
+            remaining_filter,
+            ..
+        } => {
             push_compiled(key_value, out, has_subqueries, has_param_in);
+            if let Some(rf) = remaining_filter {
+                push_compiled(rf, out, has_subqueries, has_param_in);
+            }
+        }
+        PhysicalPlan::MultiGet {
+            keys,
+            remaining_filter,
+            ..
+        } => {
+            for tuple in keys {
+                for expr in tuple {
+                    push_compiled(expr, out, has_subqueries, has_param_in);
+                }
+            }
+            if let Some(rf) = remaining_filter {
+                push_compiled(rf, out, has_subqueries, has_param_in);
+            }
         }
         PhysicalPlan::RangeScan {
             start_key,
@@ -1584,6 +1605,13 @@ fn compile_plan_exprs(
             if let Some(ek) = end_key {
                 push_compiled(ek, out, has_subqueries, has_param_in);
             }
+            if let Some(rf) = remaining_filter {
+                push_compiled(rf, out, has_subqueries, has_param_in);
+            }
+        }
+        PhysicalPlan::MultiRange {
+            remaining_filter, ..
+        } => {
             if let Some(rf) = remaining_filter {
                 push_compiled(rf, out, has_subqueries, has_param_in);
             }
@@ -1684,6 +1712,7 @@ fn compile_plan_exprs(
             assignments,
             filter,
             key_value,
+            multi_keys,
             order_by,
             ..
         } => {
@@ -1696,6 +1725,11 @@ fn compile_plan_exprs(
             if let Some(kv) = key_value {
                 push_compiled(kv, out, has_subqueries, has_param_in);
             }
+            for tuple in multi_keys {
+                for expr in tuple {
+                    push_compiled(expr, out, has_subqueries, has_param_in);
+                }
+            }
             for (o, _) in order_by {
                 push_compiled(o, out, has_subqueries, has_param_in);
             }
@@ -1703,6 +1737,7 @@ fn compile_plan_exprs(
         PhysicalPlan::Delete {
             filter,
             key_value,
+            multi_keys,
             order_by,
             ..
         } => {
@@ -1712,11 +1747,17 @@ fn compile_plan_exprs(
             if let Some(kv) = key_value {
                 push_compiled(kv, out, has_subqueries, has_param_in);
             }
+            for tuple in multi_keys {
+                for expr in tuple {
+                    push_compiled(expr, out, has_subqueries, has_param_in);
+                }
+            }
             for (o, _) in order_by {
                 push_compiled(o, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::SingleRow
+        | PhysicalPlan::Empty { .. }
         | PhysicalPlan::Explain { .. }
         | PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::DropTable { .. }
