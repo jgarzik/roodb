@@ -14,6 +14,7 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::evaluate;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -299,7 +300,7 @@ impl Accumulator {
 struct DistinctAccumulator {
     inner: Accumulator,
     /// Set of seen values (only used when distinct=true)
-    seen: Option<HashSet<Datum>>,
+    seen: Option<HashSet<CanonicalKey>>,
 }
 
 impl DistinctAccumulator {
@@ -322,7 +323,7 @@ impl DistinctAccumulator {
             if value.is_null() {
                 return;
             }
-            if !seen.insert(value.clone()) {
+            if !seen.insert(CanonicalKey::from_datum(value, &Binary)) {
                 // Already seen this value, skip
                 return;
             }
@@ -343,8 +344,8 @@ pub struct HashAggregate {
     group_by: Vec<ResolvedExpr>,
     /// Aggregate functions with output aliases
     aggregates: Vec<(AggregateFunc, String)>,
-    /// Grouped results: group_key -> (group_values, accumulators)
-    groups: HashMap<Vec<u8>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
+    /// Grouped results: canonical group key -> (group_values, accumulators)
+    groups: HashMap<Vec<CanonicalKey>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
     /// Iterator over groups for output
     output: Vec<Row>,
     /// Current position in output
@@ -372,14 +373,9 @@ impl HashAggregate {
         }
     }
 
-    /// Create a hash key from group values
-    fn make_group_key(values: &[Datum]) -> Vec<u8> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for v in values {
-            v.hash(&mut hasher);
-        }
-        hasher.finish().to_le_bytes().to_vec()
+    /// Create a canonical collation-aware key from group values
+    fn make_group_key(values: &[Datum]) -> Vec<CanonicalKey> {
+        CanonicalKey::from_row(values, &Binary)
     }
 
     /// Check if this is a COUNT(*) aggregate
@@ -786,5 +782,48 @@ mod tests {
         assert_eq!(*result.get(2).unwrap(), Datum::UnsignedInt(0));
 
         agg.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_group_by_distinct_large_integers_no_hash_collision() {
+        // 2^53 and 2^53 + 1 previously hashed identically via `i as f64`
+        // AND HashAggregate keyed groups by only the 8-byte hash with no equality check.
+        let a = 1i64 << 53;
+        let b = a + 1;
+        let rows = vec![Row::new(vec![Datum::Int(a)]), Row::new(vec![Datum::Int(b)])];
+        let input = Box::new(MockExecutor { rows, position: 0 });
+        let col = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "k".to_string(),
+            index: 0,
+            data_type: DataType::BigInt,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let aggregates = vec![(
+            AggregateFunc {
+                name: "COUNT".to_string(),
+                args: vec![ResolvedExpr::Literal(Literal::Null)],
+                distinct: false,
+                result_type: DataType::BigInt,
+                separator: None,
+            },
+            "cnt".to_string(),
+        )];
+
+        let mut agg = HashAggregate::new(input, vec![col], aggregates, empty_vars());
+        agg.open().await.unwrap();
+        let mut results = Vec::new();
+        while let Some(row) = agg.next().await.unwrap() {
+            results.push(row);
+        }
+        agg.close().await.unwrap();
+
+        assert_eq!(
+            results.len(),
+            2,
+            "2^53 and 2^53+1 must form two distinct groups"
+        );
     }
 }

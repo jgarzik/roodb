@@ -14,6 +14,7 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::evaluate;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -38,8 +39,8 @@ pub struct HashJoin {
     right_width: usize,
 
     // Build side
-    /// Hash table: equi-key → indices into right_rows
-    hash_table: HashMap<Vec<Datum>, Vec<usize>>,
+    /// Hash table: canonical equi-key → indices into right_rows
+    hash_table: HashMap<Vec<CanonicalKey>, Vec<usize>>,
     /// All right-side rows
     right_rows: Vec<Row>,
     /// Tracks which right rows have been matched (for right/full outer join)
@@ -95,18 +96,21 @@ impl HashJoin {
         }
     }
 
-    /// Extract equi-join key from a row using the given column indices
-    fn extract_key(row: &Row, key_indices: &[usize]) -> Vec<Datum> {
+    /// Extract canonical equi-join key from a row using the given column indices
+    fn extract_key(row: &Row, key_indices: &[usize]) -> Vec<CanonicalKey> {
         key_indices
             .iter()
-            .map(|&idx| row.get(idx).cloned().unwrap_or(Datum::Null))
+            .map(|&idx| {
+                let d = row.get(idx).unwrap_or(&Datum::Null);
+                CanonicalKey::from_datum(d, &Binary)
+            })
             .collect()
     }
 
-    /// Returns true if any datum in the key is NULL.
+    /// Returns true if any key part is NULL.
     /// Per SQL semantics, NULL keys must never match in joins.
-    fn key_has_null(key: &[Datum]) -> bool {
-        key.iter().any(|d| matches!(d, Datum::Null))
+    fn key_has_null(key: &[CanonicalKey]) -> bool {
+        key.iter().any(CanonicalKey::is_null)
     }
 
     fn null_row(width: usize) -> Row {

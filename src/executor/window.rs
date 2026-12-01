@@ -7,6 +7,7 @@ use async_trait::async_trait;
 
 use super::error::ExecutorResult;
 use super::eval::evaluate;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use crate::executor::datum::Datum;
 use crate::planner::logical::WindowFuncDesc;
@@ -85,17 +86,14 @@ impl Executor for Window {
                 partition_keys.push(key);
             }
 
-            // Group row indices by partition key
+            // Group row indices by canonical partition key
             let mut partitions: Vec<Vec<usize>> = Vec::new();
-            let mut partition_map: std::collections::HashMap<Vec<u8>, usize> =
+            let mut partition_map: std::collections::HashMap<Vec<CanonicalKey>, usize> =
                 std::collections::HashMap::new();
             for (i, key) in partition_keys.iter().enumerate() {
-                let key_bytes: Vec<u8> = key
-                    .iter()
-                    .flat_map(|d| d.to_display_string().into_bytes())
-                    .collect();
+                let canonical = CanonicalKey::from_row(key, &Binary);
                 let partition_idx = partition_map.len();
-                let idx = *partition_map.entry(key_bytes).or_insert(partition_idx);
+                let idx = *partition_map.entry(canonical).or_insert(partition_idx);
                 if idx == partitions.len() {
                     partitions.push(Vec::new());
                 }
@@ -337,5 +335,87 @@ impl Executor for Window {
 
     fn is_ignore_duplicates(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::DataType;
+    use crate::planner::logical::{ResolvedColumn, ResolvedExpr};
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct MockExec {
+        rows: Vec<Row>,
+        pos: usize,
+    }
+
+    #[async_trait]
+    impl Executor for MockExec {
+        async fn open(&mut self) -> ExecutorResult<()> {
+            self.pos = 0;
+            Ok(())
+        }
+        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+            if self.pos >= self.rows.len() {
+                return Ok(None);
+            }
+            let r = self.rows[self.pos].clone();
+            self.pos += 1;
+            Ok(Some(r))
+        }
+        async fn close(&mut self) -> ExecutorResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_window_partition_key_no_concat_collision() {
+        // ("a", "bc") and ("ab", "c") previously concatenated to identical "abc"
+        let rows = vec![
+            Row::new(vec![Datum::String("a".into()), Datum::String("bc".into())]),
+            Row::new(vec![Datum::String("ab".into()), Datum::String("c".into())]),
+        ];
+        let col0 = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".into(),
+            name: "c0".into(),
+            index: 0,
+            data_type: DataType::Varchar(16),
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let col1 = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".into(),
+            name: "c1".into(),
+            index: 1,
+            data_type: DataType::Varchar(16),
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let wf = (
+            0usize,
+            "ROW_NUMBER".to_string(),
+            vec![],
+            vec![col0, col1],
+            vec![],
+            DataType::BigInt,
+        );
+        let vars = Arc::new(RwLock::new(HashMap::new()));
+        let mut win = Window::new(Box::new(MockExec { rows, pos: 0 }), vec![wf], vars);
+        win.open().await.unwrap();
+        let r0 = win.next().await.unwrap().unwrap();
+        let r1 = win.next().await.unwrap().unwrap();
+        win.close().await.unwrap();
+
+        assert_eq!(*r0.get(2).unwrap(), Datum::Int(1));
+        assert_eq!(
+            *r1.get(2).unwrap(),
+            Datum::Int(1),
+            "different partition keys (a,bc) vs (ab,c) must not collide"
+        );
     }
 }

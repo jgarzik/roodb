@@ -73,16 +73,16 @@ impl Datum {
         match self {
             Datum::Null => 0,
             Datum::Bool(_) => 1,
-            Datum::Int(_) => 2,
-            Datum::UnsignedInt(_) => 2,
-            Datum::Float(_) => 3,
+            Datum::Int(_)
+            | Datum::UnsignedInt(_)
+            | Datum::Float(_)
+            | Datum::Decimal { .. }
+            | Datum::Bit { .. } => 2,
             Datum::String(_) => 4,
             Datum::Bytes(_) => 5,
-            Datum::Geometry(_) => 5,
-            Datum::Json(_) => 8,
             Datum::Timestamp(_) => 6,
-            Datum::Bit { .. } => 7,
-            Datum::Decimal { .. } => 3, // same as Float for cross-type ordering
+            Datum::Json(_) => 8,
+            Datum::Geometry(_) => 9,
         }
     }
 
@@ -415,83 +415,486 @@ fn like_match_impl(s: &[char], p: &[char]) -> bool {
     }
 }
 
-impl PartialEq for Datum {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Datum::Null, Datum::Null) => true,
-            (Datum::Bool(a), Datum::Bool(b)) => a == b,
-            (Datum::Int(a), Datum::Int(b)) => a == b,
-            (Datum::UnsignedInt(a), Datum::UnsignedInt(b)) => a == b,
-            // Cross-type: Int/UnsignedInt
-            (Datum::Int(i), Datum::UnsignedInt(u)) | (Datum::UnsignedInt(u), Datum::Int(i)) => {
-                if *i < 0 {
-                    false
-                } else {
-                    *i as u64 == *u
+/// Exact canonical numeric value shared by `Datum` and `CanonicalKey` so that
+/// `PartialEq`, `Eq`, `Ord`, and `Hash` agree unconditionally across `Int`,
+/// `UnsignedInt`, `Bit`, `Decimal`, and `Float`.
+///
+/// Any finite number representable as `value / 10^scale` (`i128`, `u8`) is
+/// stored in reduced form (`Exact` with `scale == 0 || value % 10 != 0`, and
+/// zero normalized to `(0, 0)`). Finite `f64` values that cannot fit in
+/// `(i128, u8)` (e.g., `0.1f64` or `1e100`) are stored as `FiniteFloat(bits)`.
+/// All `NaN` bit patterns normalize to `NaN` (< `-Inf`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExactNum {
+    NaN,
+    NegInf,
+    Exact { value: i128, scale: u8 },
+    FiniteFloat(u64),
+    PosInf,
+}
+
+impl ExactNum {
+    pub(crate) fn from_datum(datum: &Datum) -> Option<Self> {
+        match datum {
+            Datum::Int(i) => Some(ExactNum::Exact {
+                value: i128::from(*i),
+                scale: 0,
+            }),
+            Datum::UnsignedInt(u) | Datum::Bit { value: u, .. } => Some(ExactNum::Exact {
+                value: i128::from(*u),
+                scale: 0,
+            }),
+            Datum::Decimal { value, scale } => {
+                let (cv, cs) = canonical_decimal(*value, *scale);
+                Some(ExactNum::Exact {
+                    value: cv,
+                    scale: cs,
+                })
+            }
+            Datum::Float(f) => Some(Self::from_f64(*f)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_f64(f: f64) -> Self {
+        if f.is_nan() {
+            return ExactNum::NaN;
+        }
+        if f.is_infinite() {
+            return if f.is_sign_positive() {
+                ExactNum::PosInf
+            } else {
+                ExactNum::NegInf
+            };
+        }
+        if f == 0.0 {
+            return ExactNum::Exact { value: 0, scale: 0 };
+        }
+        if let Some((value, scale)) = f64_to_exact_decimal(f) {
+            ExactNum::Exact { value, scale }
+        } else {
+            ExactNum::FiniteFloat(f.to_bits())
+        }
+    }
+}
+
+/// Convert a finite non-zero `f64` to its exact canonical `(value, scale)` if
+/// representable in `(i128, u8)`.
+fn f64_to_exact_decimal(f: f64) -> Option<(i128, u8)> {
+    debug_assert!(f.is_finite() && f != 0.0);
+    let bits = f.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mut sig, mut exp2) = if exp_bits == 0 {
+        (frac_bits, -1074i32)
+    } else {
+        ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
+    };
+    let tz = sig.trailing_zeros();
+    sig >>= tz;
+    exp2 += tz as i32;
+
+    if exp2 >= 0 {
+        let shift = exp2 as u32;
+        if shift >= 128 {
+            return None;
+        }
+        let mag = u128::from(sig);
+        if mag.leading_zeros() < shift {
+            return None;
+        }
+        let val = mag << shift;
+        let signed = u128_to_signed(val, neg)?;
+        // Value is exact integer (may have trailing decimal zeros; scale is 0).
+        Some((signed, 0))
+    } else {
+        let k = (-exp2) as u32;
+        // sig is odd, so sig * 5^k is odd (never divisible by 10); minimal
+        // scale is exactly k. 5^55 > i128::MAX, so k > 54 never fits.
+        if k > 54 {
+            return None;
+        }
+        let pow5 = 5u128.checked_pow(k)?;
+        let val = u128::from(sig).checked_mul(pow5)?;
+        let signed = u128_to_signed(val, neg)?;
+        Some((signed, k as u8))
+    }
+}
+
+fn u128_to_signed(val: u128, neg: bool) -> Option<i128> {
+    if neg {
+        if val == (1u128 << 127) {
+            Some(i128::MIN)
+        } else if val <= i128::MAX as u128 {
+            Some(-(val as i128))
+        } else {
+            None
+        }
+    } else if val <= i128::MAX as u128 {
+        Some(val as i128)
+    } else {
+        None
+    }
+}
+
+/// Overflow-free comparison of two canonical `(value, scale)` decimals.
+fn cmp_exact_decimal(a: i128, sa: u8, b: i128, sb: u8) -> Ordering {
+    let sign_ord = a.signum().cmp(&b.signum());
+    if sign_ord != Ordering::Equal || a == 0 {
+        return sign_ord;
+    }
+    let abs_a = a.unsigned_abs();
+    let abs_b = b.unsigned_abs();
+    let mag_ord = if sa == sb {
+        abs_a.cmp(&abs_b)
+    } else {
+        let diff = u32::from(sa.abs_diff(sb));
+        if diff > 38 {
+            // u128::MAX < 10^39 and both magnitudes are >= 1, so scaling by
+            // 10^diff always exceeds u128::MAX.
+            if sa < sb {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        } else {
+            let factor = 10u128.pow(diff);
+            if sa < sb {
+                match abs_a.checked_mul(factor) {
+                    Some(scaled) => scaled.cmp(&abs_b),
+                    None => Ordering::Greater,
+                }
+            } else {
+                match abs_b.checked_mul(factor) {
+                    Some(scaled) => abs_a.cmp(&scaled),
+                    None => Ordering::Less,
                 }
             }
-            (Datum::Float(a), Datum::Float(b)) => a.to_bits() == b.to_bits(),
-            (Datum::String(a), Datum::String(b)) => a == b,
-            (Datum::Bytes(a), Datum::Bytes(b)) => a == b,
-            (Datum::Timestamp(a), Datum::Timestamp(b)) => a == b,
-            (Datum::Bit { value: a, .. }, Datum::Bit { value: b, .. }) => a == b,
-            // Cross-type: Bit/Int — BIT is unsigned, compare as u64
-            (Datum::Bit { value, .. }, Datum::Int(i))
-            | (Datum::Int(i), Datum::Bit { value, .. }) => *value == *i as u64,
-            // Cross-type: Bit/UnsignedInt
-            (Datum::Bit { value, .. }, Datum::UnsignedInt(u))
-            | (Datum::UnsignedInt(u), Datum::Bit { value, .. }) => *value == *u,
-            // Cross-type numeric comparisons
-            (Datum::Int(a), Datum::Float(b)) | (Datum::Float(b), Datum::Int(a)) => {
-                (*a as f64).to_bits() == b.to_bits()
-            }
-            // Decimal comparisons
+        }
+    };
+    if a < 0 {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    }
+}
+
+/// Exact comparison of a canonical `Decimal(v, s)` against a finite `f64` that
+/// is guaranteed NOT representable as `(i128, u8)` (hence never equal).
+fn cmp_decimal_vs_non_dec_float(v: i128, s: u8, f: f64) -> Ordering {
+    debug_assert!(f.is_finite() && f != 0.0);
+    let f_neg = f.is_sign_negative();
+    if v == 0 {
+        return if f_neg {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    let v_neg = v < 0;
+    if v_neg != f_neg {
+        return if v_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let bits = f.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mut sig, mut exp2) = if exp_bits == 0 {
+        (frac_bits, -1074i32)
+    } else {
+        ((1u64 << 52) | frac_bits, exp_bits - 1023 - 52)
+    };
+    let tz = sig.trailing_zeros();
+    sig >>= tz;
+    exp2 += tz as i32;
+
+    let mag_ord = if exp2 >= 0 {
+        // Because f64_to_exact_decimal returned None with exp2 >= 0, |f| > i128::MAX
+        // (and |f| != 2^127 when negative), while |v| / 10^s <= 2^127 (strictly less
+        // unless v == i128::MIN && s == 0, in which case |f| > 2^127 as well).
+        Ordering::Less
+    } else {
+        // Compare |v| / 10^s vs sig / 2^k  <=>  |v| * 2^k vs sig * 10^s,
+        // where k = -exp2 <= 1074 and s <= 255.
+        // Max bit length: 128 + 1074 = 1202 bits <= 19 u64 limbs (use 24 for headroom).
+        let k = (-exp2) as usize;
+        let abs_v = v.unsigned_abs();
+        let mut lhs = [0u64; 24];
+        lhs[0] = abs_v as u64;
+        lhs[1] = (abs_v >> 64) as u64;
+        bigint_shl(&mut lhs, k);
+
+        let mut rhs = [0u64; 24];
+        rhs[0] = sig;
+        let mut rem_s = u32::from(s);
+        while rem_s > 0 {
+            let step = rem_s.min(18);
+            bigint_mul_u64(&mut rhs, 10u64.pow(step));
+            rem_s -= step;
+        }
+        bigint_cmp(&lhs, &rhs)
+    };
+    if v_neg {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    }
+}
+
+fn bigint_shl(limbs: &mut [u64; 24], shift: usize) {
+    let word_shift = shift / 64;
+    let bit_shift = shift % 64;
+    if word_shift >= limbs.len() {
+        limbs.fill(0);
+        return;
+    }
+    for i in (word_shift..limbs.len()).rev() {
+        let mut val = limbs[i - word_shift] << bit_shift;
+        if bit_shift > 0 && i > word_shift {
+            val |= limbs[i - word_shift - 1] >> (64 - bit_shift);
+        }
+        limbs[i] = val;
+    }
+    for limb in &mut limbs[..word_shift] {
+        *limb = 0;
+    }
+}
+
+fn bigint_mul_u64(limbs: &mut [u64; 24], factor: u64) {
+    let mut carry = 0u128;
+    let f = u128::from(factor);
+    for limb in limbs.iter_mut() {
+        let prod = u128::from(*limb) * f + carry;
+        *limb = prod as u64;
+        carry = prod >> 64;
+    }
+}
+
+fn bigint_cmp(a: &[u64; 24], b: &[u64; 24]) -> Ordering {
+    for i in (0..24).rev() {
+        let ord = a[i].cmp(&b[i]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+impl PartialEq for ExactNum {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ExactNum::NaN, ExactNum::NaN)
+            | (ExactNum::NegInf, ExactNum::NegInf)
+            | (ExactNum::PosInf, ExactNum::PosInf) => true,
             (
-                Datum::Decimal {
+                ExactNum::Exact {
                     value: a,
                     scale: sa,
                 },
-                Datum::Decimal {
+                ExactNum::Exact {
                     value: b,
                     scale: sb,
                 },
-            ) => {
-                if sa == sb {
-                    a == b
-                } else if sa < sb {
-                    let factor = 10i128.pow((*sb - *sa) as u32);
-                    a.checked_mul(factor) == Some(*b)
-                } else {
-                    let factor = 10i128.pow((*sa - *sb) as u32);
-                    b.checked_mul(factor) == Some(*a)
+            ) => a == b && sa == sb,
+            (ExactNum::FiniteFloat(a), ExactNum::FiniteFloat(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ExactNum {}
+
+impl PartialOrd for ExactNum {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactNum {
+    fn cmp(&self, other: &Self) -> Ordering {
+        use ExactNum::*;
+        match (self, other) {
+            (NaN, NaN) | (NegInf, NegInf) | (PosInf, PosInf) => Ordering::Equal,
+            (NaN, _) => Ordering::Less,
+            (_, NaN) => Ordering::Greater,
+            (NegInf, _) => Ordering::Less,
+            (_, NegInf) => Ordering::Greater,
+            (PosInf, _) => Ordering::Greater,
+            (_, PosInf) => Ordering::Less,
+            (
+                Exact {
+                    value: a,
+                    scale: sa,
+                },
+                Exact {
+                    value: b,
+                    scale: sb,
+                },
+            ) => cmp_exact_decimal(*a, *sa, *b, *sb),
+            (FiniteFloat(a), FiniteFloat(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            (Exact { value, scale }, FiniteFloat(b)) => {
+                cmp_decimal_vs_non_dec_float(*value, *scale, f64::from_bits(*b))
+            }
+            (FiniteFloat(a), Exact { value, scale }) => {
+                cmp_decimal_vs_non_dec_float(*value, *scale, f64::from_bits(*a)).reverse()
+            }
+        }
+    }
+}
+
+impl Hash for ExactNum {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            ExactNum::NaN => 0u8.hash(state),
+            ExactNum::NegInf => 1u8.hash(state),
+            ExactNum::Exact { value, scale } => {
+                2u8.hash(state);
+                value.hash(state);
+                scale.hash(state);
+            }
+            ExactNum::FiniteFloat(bits) => {
+                3u8.hash(state);
+                bits.hash(state);
+            }
+            ExactNum::PosInf => 4u8.hash(state),
+        }
+    }
+}
+
+fn json_type_rank(v: &serde_json::Value) -> u8 {
+    match v {
+        serde_json::Value::Null => 0,
+        serde_json::Value::Bool(_) => 1,
+        serde_json::Value::Number(_) => 2,
+        serde_json::Value::String(_) => 3,
+        serde_json::Value::Array(_) => 4,
+        serde_json::Value::Object(_) => 5,
+    }
+}
+
+fn json_number_exact(n: &serde_json::Number) -> ExactNum {
+    if let Some(i) = n.as_i64() {
+        ExactNum::Exact {
+            value: i128::from(i),
+            scale: 0,
+        }
+    } else if let Some(u) = n.as_u64() {
+        ExactNum::Exact {
+            value: i128::from(u),
+            scale: 0,
+        }
+    } else {
+        ExactNum::from_f64(n.as_f64().unwrap_or(0.0))
+    }
+}
+
+pub(crate) fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Ordering {
+    let rank_ord = json_type_rank(a).cmp(&json_type_rank(b));
+    if rank_ord != Ordering::Equal {
+        return rank_ord;
+    }
+    match (a, b) {
+        (serde_json::Value::Null, serde_json::Value::Null) => Ordering::Equal,
+        (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => x.cmp(y),
+        (serde_json::Value::Number(x), serde_json::Value::Number(y)) => {
+            json_number_exact(x).cmp(&json_number_exact(y))
+        }
+        (serde_json::Value::String(x), serde_json::Value::String(y)) => x.cmp(y),
+        (serde_json::Value::Array(x), serde_json::Value::Array(y)) => {
+            for (ex, ey) in x.iter().zip(y.iter()) {
+                let ord = cmp_json(ex, ey);
+                if ord != Ordering::Equal {
+                    return ord;
                 }
             }
-            // Decimal vs Int/UnsignedInt: canonicalize decimal, then compare exactly
-            (Datum::Decimal { value, scale }, Datum::Int(i))
-            | (Datum::Int(i), Datum::Decimal { value, scale }) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    cv == *i as i128
-                } else {
-                    false // non-zero fractional part can't equal an integer
+            x.len().cmp(&y.len())
+        }
+        (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
+            for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                let ord = kx.cmp(ky).then_with(|| cmp_json(vx, vy));
+                if ord != Ordering::Equal {
+                    return ord;
                 }
             }
-            (Datum::Decimal { value, scale }, Datum::UnsignedInt(u))
-            | (Datum::UnsignedInt(u), Datum::Decimal { value, scale }) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    cv == *u as i128
-                } else {
-                    false
-                }
+            x.len().cmp(&y.len())
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn hash_json<H: Hasher>(v: &serde_json::Value, state: &mut H) {
+    json_type_rank(v).hash(state);
+    match v {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(b) => b.hash(state),
+        serde_json::Value::Number(n) => json_number_exact(n).hash(state),
+        serde_json::Value::String(s) => s.hash(state),
+        serde_json::Value::Array(arr) => {
+            arr.len().hash(state);
+            for item in arr {
+                hash_json(item, state);
             }
-            // Decimal vs Float: compare via f64 (same as Int vs Float)
-            (Datum::Decimal { .. }, Datum::Float(_)) | (Datum::Float(_), Datum::Decimal { .. }) => {
-                match (self.as_float(), other.as_float()) {
-                    (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
-                    _ => false,
-                }
+        }
+        serde_json::Value::Object(map) => {
+            map.len().hash(state);
+            for (k, val) in map {
+                k.hash(state);
+                hash_json(val, state);
             }
+        }
+    }
+}
+
+impl Datum {
+    /// SQL-semantic ordering used by comparison operators (`=`, `<`, `<=`, `>`,
+    /// `>=`, `BETWEEN`). Matches MySQL's `DOUBLE` comparison rule when either
+    /// numeric operand is a `Float` (e.g., `DECIMAL 0.1 = DOUBLE 0.1` is true),
+    /// while using exact comparison otherwise.
+    pub fn sql_cmp(&self, other: &Self) -> Ordering {
+        if matches!(self, Datum::Float(_)) || matches!(other, Datum::Float(_)) {
+            if let (Some(a), Some(b)) = (self.numeric_as_f64(), other.numeric_as_f64()) {
+                let a = if a == 0.0 { 0.0 } else { a };
+                let b = if b == 0.0 { 0.0 } else { b };
+                return a.total_cmp(&b);
+            }
+        }
+        self.cmp(other)
+    }
+
+    /// SQL-semantic equality matching `sql_cmp(other) == Ordering::Equal`.
+    pub fn sql_eq(&self, other: &Self) -> bool {
+        self.sql_cmp(other) == Ordering::Equal
+    }
+
+    /// Convert strictly numeric datums (Int, UnsignedInt, Bit, Float, Decimal) to `f64`.
+    pub(crate) fn numeric_as_f64(&self) -> Option<f64> {
+        match self {
+            Datum::Int(i) => Some(*i as f64),
+            Datum::UnsignedInt(u) | Datum::Bit { value: u, .. } => Some(*u as f64),
+            Datum::Float(f) => Some(*f),
+            Datum::Decimal { value, scale } => Some(*value as f64 / 10f64.powi(i32::from(*scale))),
+            _ => None,
+        }
+    }
+}
+
+impl PartialEq for Datum {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (ExactNum::from_datum(self), ExactNum::from_datum(other)) {
+            return a == b;
+        }
+        match (self, other) {
+            (Datum::Null, Datum::Null) => true,
+            (Datum::Bool(a), Datum::Bool(b)) => a == b,
+            (Datum::String(a), Datum::String(b)) => a == b,
+            (Datum::Bytes(a), Datum::Bytes(b)) => a == b,
+            (Datum::Geometry(a), Datum::Geometry(b)) => a == b,
+            (Datum::Timestamp(a), Datum::Timestamp(b)) => a == b,
+            (Datum::Json(a), Datum::Json(b)) => cmp_json(a, b) == Ordering::Equal,
             _ => false,
         }
     }
@@ -507,133 +910,19 @@ impl PartialOrd for Datum {
 
 impl Ord for Datum {
     fn cmp(&self, other: &Self) -> Ordering {
+        if let (Some(a), Some(b)) = (ExactNum::from_datum(self), ExactNum::from_datum(other)) {
+            return a.cmp(&b);
+        }
         match (self, other) {
-            // NULLs sort first (smallest)
             (Datum::Null, Datum::Null) => Ordering::Equal,
             (Datum::Null, _) => Ordering::Less,
             (_, Datum::Null) => Ordering::Greater,
-
             (Datum::Bool(a), Datum::Bool(b)) => a.cmp(b),
-            (Datum::Int(a), Datum::Int(b)) => a.cmp(b),
-            (Datum::UnsignedInt(a), Datum::UnsignedInt(b)) => a.cmp(b),
-            // Cross-type: Int/UnsignedInt
-            (Datum::Int(i), Datum::UnsignedInt(u)) => {
-                if *i < 0 {
-                    Ordering::Less
-                } else {
-                    (*i as u64).cmp(u)
-                }
-            }
-            (Datum::UnsignedInt(u), Datum::Int(i)) => {
-                if *i < 0 {
-                    Ordering::Greater
-                } else {
-                    u.cmp(&(*i as u64))
-                }
-            }
-            (Datum::Float(a), Datum::Float(b)) => a.total_cmp(b),
             (Datum::String(a), Datum::String(b)) => a.cmp(b),
             (Datum::Bytes(a), Datum::Bytes(b)) => a.cmp(b),
+            (Datum::Geometry(a), Datum::Geometry(b)) => a.cmp(b),
             (Datum::Timestamp(a), Datum::Timestamp(b)) => a.cmp(b),
-            (Datum::Bit { value: a, .. }, Datum::Bit { value: b, .. }) => a.cmp(b),
-
-            // Cross-type: Bit/Int — BIT is unsigned, compare as u64
-            (Datum::Bit { value, .. }, Datum::Int(i)) => value.cmp(&(*i as u64)),
-            (Datum::Int(i), Datum::Bit { value, .. }) => (*i as u64).cmp(value),
-            // Cross-type: Bit/UnsignedInt
-            (Datum::Bit { value, .. }, Datum::UnsignedInt(u)) => value.cmp(u),
-            (Datum::UnsignedInt(u), Datum::Bit { value, .. }) => u.cmp(value),
-            // Cross-type numeric comparisons
-            (Datum::Int(a), Datum::Float(b)) => (*a as f64).total_cmp(b),
-            (Datum::Float(a), Datum::Int(b)) => a.total_cmp(&(*b as f64)),
-
-            // Decimal ordering
-            (
-                Datum::Decimal {
-                    value: a,
-                    scale: sa,
-                },
-                Datum::Decimal {
-                    value: b,
-                    scale: sb,
-                },
-            ) => {
-                if sa == sb {
-                    a.cmp(b)
-                } else if sa < sb {
-                    let factor = 10i128.pow((*sb - *sa) as u32);
-                    match a.checked_mul(factor) {
-                        Some(a_scaled) => a_scaled.cmp(b),
-                        None => {
-                            // Overflow means |a| is huge; use sign to determine order
-                            if *a >= 0 {
-                                Ordering::Greater
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                    }
-                } else {
-                    let factor = 10i128.pow((*sa - *sb) as u32);
-                    match b.checked_mul(factor) {
-                        Some(b_scaled) => a.cmp(&b_scaled),
-                        None => {
-                            if *b >= 0 {
-                                Ordering::Less
-                            } else {
-                                Ordering::Greater
-                            }
-                        }
-                    }
-                }
-            }
-            // Decimal vs Int: canonicalize, compare via i128
-            (Datum::Decimal { value, scale }, Datum::Int(i)) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    cv.cmp(&(*i as i128))
-                } else {
-                    // Has fractional part: compare with exact scaling
-                    let i_scaled = (*i as i128).wrapping_mul(10i128.pow(cs as u32));
-                    cv.cmp(&i_scaled)
-                }
-            }
-            (Datum::Int(i), Datum::Decimal { value, scale }) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    (*i as i128).cmp(&cv)
-                } else {
-                    let i_scaled = (*i as i128).wrapping_mul(10i128.pow(cs as u32));
-                    i_scaled.cmp(&cv)
-                }
-            }
-            (Datum::Decimal { value, scale }, Datum::UnsignedInt(u)) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    cv.cmp(&(*u as i128))
-                } else {
-                    let u_scaled = (*u as i128).wrapping_mul(10i128.pow(cs as u32));
-                    cv.cmp(&u_scaled)
-                }
-            }
-            (Datum::UnsignedInt(u), Datum::Decimal { value, scale }) => {
-                let (cv, cs) = canonical_decimal(*value, *scale);
-                if cs == 0 {
-                    (*u as i128).cmp(&cv)
-                } else {
-                    let u_scaled = (*u as i128).wrapping_mul(10i128.pow(cs as u32));
-                    u_scaled.cmp(&cv)
-                }
-            }
-            // Decimal vs Float: compare via f64
-            (Datum::Decimal { .. }, Datum::Float(_)) | (Datum::Float(_), Datum::Decimal { .. }) => {
-                match (self.as_float(), other.as_float()) {
-                    (Some(a), Some(b)) => a.total_cmp(&b),
-                    _ => self.type_tag().cmp(&other.type_tag()),
-                }
-            }
-
-            // Different types: use type tag for stable ordering
+            (Datum::Json(a), Datum::Json(b)) => cmp_json(a, b),
             _ => self.type_tag().cmp(&other.type_tag()),
         }
     }
@@ -641,77 +930,24 @@ impl Ord for Datum {
 
 impl Hash for Datum {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(num) = ExactNum::from_datum(self) {
+            2u8.hash(state);
+            num.hash(state);
+            return;
+        }
+        self.type_tag().hash(state);
         match self {
-            // Int and Float share a discriminant tag so that cross-type
-            // equal values (e.g. Int(1) == Float(1.0)) hash identically.
-            Datum::Int(i) => {
-                0u8.hash(state);
-                (*i as f64).to_bits().hash(state);
-            }
-            Datum::Float(f) => {
-                0u8.hash(state);
-                f.to_bits().hash(state);
-            }
-            Datum::UnsignedInt(u) => {
-                // Values <= i64::MAX are equal to Int(v), so must hash identically.
-                // Values > i64::MAX cannot equal any Int, so use a distinct discriminant.
-                if *u <= i64::MAX as u64 {
-                    0u8.hash(state);
-                    (*u as i64 as f64).to_bits().hash(state);
-                } else {
-                    10u8.hash(state);
-                    u.hash(state);
-                }
-            }
-            Datum::Bit { value, .. } => {
-                // Use same discriminant tag as Int/Float so Bit(N) == Int(N) hashes match.
-                // Cross-type PartialEq compares as u64 (*value == *i as u64), which is
-                // equivalent to comparing as i64 for values that fit. Hash via the same
-                // i64→f64 path as Datum::Int to stay consistent.
-                0u8.hash(state);
-                (*value as i64 as f64).to_bits().hash(state);
-            }
-            Datum::Decimal { value, scale } => {
-                // Reduce to canonical form: strip trailing fractional zeros so that
-                // Decimal(12300, 2) and Decimal(123, 0) hash identically (both equal 123).
-                // This matches PartialEq which uses exact integer normalization.
-                let mut v = *value;
-                let mut s = *scale;
-                while s > 0 && v % 10 == 0 {
-                    v /= 10;
-                    s -= 1;
-                }
-                if s == 0 {
-                    // Integer-valued decimal: hash same as Int/Float for cross-type consistency
-                    // (Int uses 0u8 + (i as f64).to_bits(), and PartialEq for Decimal==Int
-                    // compares canonicalized value exactly)
-                    0u8.hash(state);
-                    (v as f64).to_bits().hash(state);
-                } else {
-                    // Fractional decimal: can't equal Int/UnsignedInt, use distinct tag
-                    11u8.hash(state);
-                    v.hash(state);
-                    s.hash(state);
-                }
-            }
-            other => {
-                std::mem::discriminant(other).hash(state);
-                match other {
-                    Datum::Null => {}
-                    Datum::Bool(b) => b.hash(state),
-                    Datum::String(s) => s.hash(state),
-                    Datum::Bytes(b) | Datum::Geometry(b) => b.hash(state),
-                    Datum::Json(v) => serde_json::to_string(v).unwrap_or_default().hash(state),
-                    Datum::Timestamp(t) => t.hash(state),
-                    Datum::Int(_)
-                    | Datum::UnsignedInt(_)
-                    | Datum::Float(_)
-                    | Datum::Bit { .. }
-                    | Datum::Decimal { .. } => {
-                        unreachable!()
-                    }
-                }
-            }
+            Datum::Null => {}
+            Datum::Bool(b) => b.hash(state),
+            Datum::String(s) => s.hash(state),
+            Datum::Bytes(b) | Datum::Geometry(b) => b.hash(state),
+            Datum::Json(v) => hash_json(v, state),
+            Datum::Timestamp(t) => t.hash(state),
+            Datum::Int(_)
+            | Datum::UnsignedInt(_)
+            | Datum::Float(_)
+            | Datum::Bit { .. }
+            | Datum::Decimal { .. } => unreachable!(),
         }
     }
 }
@@ -836,8 +1072,8 @@ mod tests {
             h.finish()
         }
 
-        // Int(N) == Float(N.0) must imply identical hashes
-        for n in [0, 1, -1, 42, i64::MIN, i64::MAX] {
+        // Exact f64-representable Int(N) == Float(N.0) must imply identical hashes
+        for n in [0, 1, -1, 42, i64::MIN, 1i64 << 53] {
             let int_val = Datum::Int(n);
             let float_val = Datum::Float(n as f64);
             assert_eq!(int_val, float_val, "PartialEq failed for {n}");
@@ -848,6 +1084,11 @@ mod tests {
                 n
             );
         }
+        // i64::MAX rounds to 2^63 in f64: exact PartialEq keeps them distinct
+        // (preserving transitivity), while SQL Float-coerced sql_eq treats them equal.
+        assert_ne!(Datum::Int(i64::MAX), Datum::Float(i64::MAX as f64));
+        assert!(Datum::Int(i64::MAX).sql_eq(&Datum::Float(i64::MAX as f64)));
+        assert!(Datum::Decimal { value: 1, scale: 1 }.sql_eq(&Datum::Float(0.1)));
 
         // Different values must not be equal
         assert_ne!(Datum::Int(1), Datum::Float(2.0));
@@ -1125,6 +1366,173 @@ mod tests {
                 scale: 1
             }]),
             Some(&"found")
+        );
+    }
+
+    #[test]
+    fn test_datum_eq_ord_hash_contract_invariants() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of(d: &Datum) -> u64 {
+            let mut h = DefaultHasher::new();
+            d.hash(&mut h);
+            h.finish()
+        }
+
+        let samples: Vec<Datum> = vec![
+            Datum::Null,
+            Datum::Bool(false),
+            Datum::Bool(true),
+            Datum::Int(i64::MIN),
+            Datum::Int(-1),
+            Datum::Int(0),
+            Datum::Int(1),
+            Datum::Int(1i64 << 53),
+            Datum::Int((1i64 << 53) + 1),
+            Datum::Int(i64::MAX),
+            Datum::UnsignedInt(0),
+            Datum::UnsignedInt(1),
+            Datum::UnsignedInt(1u64 << 53),
+            Datum::UnsignedInt(i64::MAX as u64 + 1),
+            Datum::UnsignedInt(u64::MAX),
+            Datum::Bit { value: 0, width: 8 },
+            Datum::Bit { value: 1, width: 8 },
+            Datum::Bit {
+                value: u64::MAX,
+                width: 64,
+            },
+            Datum::Float(-0.0),
+            Datum::Float(0.0),
+            Datum::Float(1.0),
+            Datum::Float(1.5),
+            Datum::Float(0.1),
+            Datum::Float((1i64 << 53) as f64),
+            Datum::Float(i64::MIN as f64),
+            Datum::Float((1u64 << 63) as f64),
+            Datum::Float(f64::INFINITY),
+            Datum::Float(f64::NEG_INFINITY),
+            Datum::Float(f64::NAN),
+            Datum::Decimal { value: 0, scale: 2 },
+            Datum::Decimal {
+                value: 10,
+                scale: 1,
+            },
+            Datum::Decimal {
+                value: 15,
+                scale: 1,
+            },
+            Datum::Decimal {
+                value: 150,
+                scale: 2,
+            },
+            Datum::Decimal { value: 1, scale: 1 },
+            Datum::Decimal {
+                value: u64::MAX as i128,
+                scale: 0,
+            },
+            Datum::Decimal {
+                value: 1,
+                scale: 40,
+            },
+            Datum::String("a".into()),
+            Datum::Bytes(vec![1, 2]),
+            Datum::Geometry(vec![1, 2]),
+            Datum::Json(serde_json::json!({"a": 1})),
+            Datum::Json(serde_json::json!({"b": 2})),
+        ];
+
+        // Reflexivity & Eq/Ord/Hash contracts on all pairs/triples
+        for a in &samples {
+            assert_eq!(a, a, "reflexivity failed for {a:?}");
+            assert_eq!(
+                a.cmp(a),
+                Ordering::Equal,
+                "Ord reflexivity failed for {a:?}"
+            );
+            for b in &samples {
+                assert_eq!(a == b, b == a, "symmetry failed for {a:?} vs {b:?}");
+                assert_eq!(
+                    a == b,
+                    a.cmp(b) == Ordering::Equal,
+                    "Eq/Ord mismatch for {a:?} vs {b:?} (eq={}, cmp={:?})",
+                    a == b,
+                    a.cmp(b)
+                );
+                assert_eq!(
+                    a.cmp(b),
+                    b.cmp(a).reverse(),
+                    "Ord antisymmetry failed for {a:?} vs {b:?}"
+                );
+                if a == b {
+                    assert_eq!(
+                        hash_of(a),
+                        hash_of(b),
+                        "Hash/Eq contract violated: {a:?} == {b:?} but hashes differ"
+                    );
+                }
+            }
+        }
+
+        // Targeted regression assertions
+        assert_eq!(
+            Datum::Decimal {
+                value: 15,
+                scale: 1
+            },
+            Datum::Float(1.5),
+            "exact fractional Decimal 1.5 must equal Float 1.5"
+        );
+        assert_eq!(
+            hash_of(&Datum::Decimal {
+                value: 15,
+                scale: 1
+            }),
+            hash_of(&Datum::Float(1.5))
+        );
+        assert_ne!(
+            Datum::Bit {
+                value: u64::MAX,
+                width: 64
+            },
+            Datum::Int(-1),
+            "unsigned Bit(u64::MAX) must not equal negative Int(-1)"
+        );
+        assert!(Datum::Int(-1) < Datum::Bit { value: 0, width: 8 });
+        assert_eq!(Datum::UnsignedInt(1), Datum::Float(1.0));
+        assert_eq!(Datum::Bit { value: 1, width: 8 }, Datum::Float(1.0));
+        assert_eq!(
+            Datum::Bit { value: 1, width: 8 },
+            Datum::Decimal {
+                value: 10,
+                scale: 1
+            }
+        );
+        assert_eq!(
+            Datum::UnsignedInt(u64::MAX),
+            Datum::Decimal {
+                value: u64::MAX as i128,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            hash_of(&Datum::UnsignedInt(u64::MAX)),
+            hash_of(&Datum::Decimal {
+                value: u64::MAX as i128,
+                scale: 0
+            })
+        );
+        assert_eq!(
+            hash_of(&Datum::UnsignedInt(u64::MAX)),
+            hash_of(&Datum::Bit {
+                value: u64::MAX,
+                width: 64
+            })
+        );
+        assert_ne!(
+            Datum::Int((1i64 << 53) + 1),
+            Datum::Float((1i64 << 53) as f64),
+            "transitivity requires exact comparison against Float"
         );
     }
 }

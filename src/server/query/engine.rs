@@ -2739,10 +2739,13 @@ impl QueryEngine {
         // Check if DISTINCT (UNION without ALL)
         let is_all = upper.contains("UNION ALL");
         if !is_all {
-            // UNION DISTINCT: remove duplicate rows
+            // UNION DISTINCT: remove duplicate rows using canonical keys
             let mut seen = std::collections::HashSet::new();
             all_rows.retain(|row| {
-                let key: Vec<_> = row.values().to_vec();
+                let key = crate::executor::key::CanonicalKey::from_row(
+                    row.values(),
+                    &crate::executor::key::Binary,
+                );
                 seen.insert(key)
             });
         }

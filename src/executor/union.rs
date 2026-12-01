@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -17,7 +18,7 @@ pub struct Union {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_exhausted: bool,
-    seen: Option<HashSet<Vec<super::datum::Datum>>>,
+    seen: Option<HashSet<Vec<CanonicalKey>>>,
 }
 
 impl Union {
@@ -58,7 +59,7 @@ impl Executor for Union {
                 Some(row) => {
                     if let Some(ref mut seen) = self.seen {
                         // UNION DISTINCT: skip duplicate rows
-                        let key = row.values().to_vec();
+                        let key = CanonicalKey::from_row(row.values(), &Binary);
                         if !seen.insert(key) {
                             continue;
                         }

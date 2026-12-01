@@ -275,7 +275,7 @@ pub fn evaluate(expr: &ResolvedExpr, row: &Row, vars: &UserVariables) -> Executo
                     has_null = true;
                     continue;
                 }
-                if val == item_val {
+                if val.sql_eq(&item_val) {
                     found = true;
                     break;
                 }
@@ -301,7 +301,7 @@ pub fn evaluate(expr: &ResolvedExpr, row: &Row, vars: &UserVariables) -> Executo
                 return Ok(Datum::Null);
             }
 
-            let in_range = val >= low_val && val <= high_val;
+            let in_range = val.sql_cmp(&low_val).is_ge() && val.sql_cmp(&high_val).is_le();
             Ok(Datum::Bool(if *negated { !in_range } else { in_range }))
         }
 
@@ -375,12 +375,27 @@ pub fn evaluate(expr: &ResolvedExpr, row: &Row, vars: &UserVariables) -> Executo
             negated,
         } => {
             let left = evaluate(expr, row, vars)?;
+            if left.is_null() {
+                return Ok(Datum::Null);
+            }
             let mut bound = (**query).clone();
             substitute_outer_refs_in_select(&mut bound, row);
             let values = run_correlated_subquery_values(bound)?;
-            let found = values.iter().any(|v| v == &left);
-            let result = if *negated { !found } else { found };
-            Ok(Datum::Bool(result))
+            let mut found = false;
+            let mut has_null = false;
+            for v in &values {
+                if v.is_null() {
+                    has_null = true;
+                } else if left.sql_eq(v) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found && has_null {
+                Ok(Datum::Null)
+            } else {
+                Ok(Datum::Bool(if *negated { !found } else { found }))
+            }
         }
         ResolvedExpr::ExistsSubquery { query, negated } => {
             let mut bound = (**query).clone();
@@ -540,12 +555,12 @@ fn eval_binary_op_ex(
         BinaryOp::Mod => eval_mod(left, right),
 
         // Comparison
-        BinaryOp::Eq => Ok(Datum::Bool(left == right)),
-        BinaryOp::NotEq => Ok(Datum::Bool(left != right)),
-        BinaryOp::Lt => Ok(Datum::Bool(left < right)),
-        BinaryOp::LtEq => Ok(Datum::Bool(left <= right)),
-        BinaryOp::Gt => Ok(Datum::Bool(left > right)),
-        BinaryOp::GtEq => Ok(Datum::Bool(left >= right)),
+        BinaryOp::Eq => Ok(Datum::Bool(left.sql_eq(right))),
+        BinaryOp::NotEq => Ok(Datum::Bool(!left.sql_eq(right))),
+        BinaryOp::Lt => Ok(Datum::Bool(left.sql_cmp(right).is_lt())),
+        BinaryOp::LtEq => Ok(Datum::Bool(left.sql_cmp(right).is_le())),
+        BinaryOp::Gt => Ok(Datum::Bool(left.sql_cmp(right).is_gt())),
+        BinaryOp::GtEq => Ok(Datum::Bool(left.sql_cmp(right).is_ge())),
 
         // Logical - special NULL handling for AND/OR
         BinaryOp::And => eval_and(left, right),

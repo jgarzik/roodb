@@ -101,12 +101,6 @@ type-boundary coercion and the `Collation` hook).
 **Steps, in order** (each is deleted when done)
 
 1. Correctness prerequisites (live defects verified on `HEAD`):
-   - Fix `Datum` `PartialEq`/`Hash` contract violations in
-     `executor/datum.rs` (fractional `Decimal` compares equal to `Float`
-     while hashing differently; `Bit` vs negative `Int`; `UnsignedInt` vs
-     `Float`). Introduce a canonical typed, collation-aware comparison and
-     hash key type behind `key::Collation`, instead of hashing `Datum`
-     directly.
    - Fix `PhysicalPlanner::extract_range_scan` in `planner/physical.rs`:
      repeated bounds (`id > 100 AND id > 10`) silently overwrite the
      tighter bound and drop it from `remaining_filter`, multi-clause

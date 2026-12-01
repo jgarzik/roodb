@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
+use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
 
@@ -15,7 +16,7 @@ pub struct HashDistinct {
     /// Input executor
     input: Box<dyn Executor>,
     /// Seen rows (for deduplication)
-    seen: HashSet<Row>,
+    seen: HashSet<Vec<CanonicalKey>>,
 }
 
 impl HashDistinct {
@@ -39,7 +40,8 @@ impl Executor for HashDistinct {
         loop {
             match self.input.next().await? {
                 Some(row) => {
-                    if self.seen.insert(row.clone()) {
+                    let key = CanonicalKey::from_row(row.values(), &Binary);
+                    if self.seen.insert(key) {
                         // Row was new, return it
                         return Ok(Some(row));
                     }
