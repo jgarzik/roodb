@@ -256,7 +256,7 @@ OLTP_JSON="$TMPDIR_ROODB/oltp.json"
 PRED_JSON="$TMPDIR_ROODB/predicates.json"
 
 if [ "$SUITE" = "all" ] || [ "$SUITE" = "oltp" ]; then
-    "$SCRIPT_DIR/oltp.sh" \
+    python3 "$SCRIPT_DIR/oltp.py" \
         --workload="$WORKLOAD" \
         --table-size="$TABLE_SIZE" \
         --tables="$TABLES" \
@@ -284,7 +284,7 @@ if [ "$SUITE" = "all" ] || [ "$SUITE" = "predicates" ]; then
     if [ -n "$ROODB_PID" ]; then
         PRED_ARGS+=("--roodb-pid=$ROODB_PID")
     fi
-    "$SCRIPT_DIR/predicates.sh" "${PRED_ARGS[@]}" "${TARGET_FLAGS[@]}"
+    python3 "$SCRIPT_DIR/predicates.py" "${PRED_ARGS[@]}" "${TARGET_FLAGS[@]}"
 fi
 
 # ─── Write unified JSON output ────────────────────────────────────────────────

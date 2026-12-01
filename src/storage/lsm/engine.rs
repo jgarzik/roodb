@@ -1556,7 +1556,7 @@ impl Inner {
             }
         }
         Ok(Box::new(LsmScan {
-            engine: Some(Arc::clone(self)),
+            engine: Some(Arc::downgrade(self)),
             start,
             end,
             cursor: None,
@@ -1724,7 +1724,7 @@ impl Inner {
         if merged.len() == 1 {
             let r = merged.into_iter().next().unwrap();
             return Ok(Box::new(LsmScan {
-                engine: Some(Arc::clone(self)),
+                engine: Some(Arc::downgrade(self)),
                 start: r.start,
                 end: r.end,
                 cursor: None,
@@ -1732,7 +1732,7 @@ impl Inner {
             }));
         }
         Ok(Box::new(LsmMultiRangeScan {
-            engine: Arc::clone(self),
+            engine: Arc::downgrade(self),
             ranges: merged.into(),
             current: None,
         }))
@@ -1740,10 +1740,11 @@ impl Inner {
 }
 
 /// Bounded streaming scan over multiple sorted, disjoint key ranges.
-/// Re-captures `ReadSources` per chunk so slow clients never pin flushed
-/// memtables or retired SSTable handles.
+/// Re-captures `ReadSources` per chunk and holds a `Weak<Inner>` so slow or
+/// paused clients never pin flushed memtables, retired SSTable handles, or a
+/// dropped engine.
 struct LsmMultiRangeScan {
-    engine: Arc<Inner>,
+    engine: Weak<Inner>,
     ranges: std::collections::VecDeque<StorageKeyRange>,
     current: Option<LsmScan>,
 }
@@ -1763,7 +1764,7 @@ impl StorageScan for LsmMultiRangeScan {
                 return Ok(Vec::new());
             };
             self.current = Some(LsmScan {
-                engine: Some(Arc::clone(&self.engine)),
+                engine: Some(Weak::clone(&self.engine)),
                 start: next_range.start,
                 end: next_range.end,
                 cursor: None,
@@ -1775,11 +1776,12 @@ impl StorageScan for LsmMultiRangeScan {
 
 /// Bounded streaming range scan over an LSM engine.
 ///
-/// Captures `ReadSources` transiently per `next_chunk` call and drops it
-/// before returning, so slow or idle readers never pin flushed memtables
-/// beyond the memory budget or hold retired SSTable files open.
+/// Captures `ReadSources` transiently per `next_chunk` call and holds a
+/// `Weak<Inner>`, so slow or idle readers never pin flushed memtables beyond
+/// the memory budget, hold retired SSTable files open, or keep a dropped
+/// engine alive.
 struct LsmScan {
-    engine: Option<Arc<Inner>>,
+    engine: Option<Weak<Inner>>,
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
@@ -1804,9 +1806,9 @@ impl StorageScan for LsmScan {
         if self.done {
             return Ok(Vec::new());
         }
-        let Some(ref engine) = self.engine else {
+        let Some(engine) = self.engine.as_ref().and_then(Weak::upgrade) else {
             self.done = true;
-            return Ok(Vec::new());
+            return Err(StorageError::Closed);
         };
         engine.check_open()?;
         let sources = engine.read_sources()?;
@@ -2537,5 +2539,60 @@ mod tests {
         assert_eq!(all.len(), 40);
 
         engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_streaming_scan_does_not_keep_dropped_engine_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(
+            io,
+            LsmConfig {
+                dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        for i in 0..40u32 {
+            engine
+                .put(
+                    format!("row:{i:04}").as_bytes(),
+                    format!("val:{i:04}-{}", "x".repeat(64)).as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let weak_inner = Arc::downgrade(&engine.inner);
+
+        let mut single_scan = engine.open_scan(None, None).await.unwrap();
+        assert!(!single_scan.next_chunk(256).await.unwrap().is_empty());
+
+        let mut multi_scan = engine
+            .open_multi_range(vec![
+                StorageKeyRange::bounded(b"row:0000".to_vec(), b"row:0010".to_vec()),
+                StorageKeyRange::bounded(b"row:0020".to_vec(), b"row:0030".to_vec()),
+            ])
+            .await
+            .unwrap();
+        assert!(!multi_scan.next_chunk(256).await.unwrap().is_empty());
+
+        // Drop the engine without calling close(); idle scans must not keep Inner alive.
+        drop(engine);
+        assert!(
+            weak_inner.upgrade().is_none(),
+            "paused streaming scans must not hold strong Arc<Inner> past LsmEngine drop"
+        );
+
+        assert!(matches!(
+            single_scan.next_chunk(256).await,
+            Err(StorageError::Closed)
+        ));
+        assert!(matches!(
+            multi_scan.next_chunk(256).await,
+            Err(StorageError::Closed)
+        ));
     }
 }

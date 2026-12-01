@@ -35,9 +35,13 @@ pub struct HashJoin {
     left_keys: Vec<usize>,
     /// Column indices in right input that form the equi-join key
     right_keys: Vec<usize>,
-    /// Per-key-part flag: true when either join key column is Float/Double so
-    /// both build and probe keys use `KeyDomain::Float` (matching `Datum::sql_eq`).
+    /// Per-key-part flag: true when either join key column is Float/Double (or
+    /// yields a runtime `Datum::Float`) so both build and probe keys use
+    /// `KeyDomain::Float` (matching `Datum::sql_eq`).
     float_keys: Vec<bool>,
+    /// True if any entry in `float_keys` is true (fast-path guard for
+    /// `Datum::sql_eq` verification on float-domain candidates).
+    has_float_keys: bool,
     /// Remaining non-equi condition (evaluated on combined row)
     condition: Option<Arc<ExecExpr>>,
     /// Bound prepared-statement parameters
@@ -118,6 +122,7 @@ impl HashJoin {
             left_keys,
             right_keys,
             float_keys: vec![false; key_len],
+            has_float_keys: false,
             condition,
             params,
             left_width,
@@ -140,8 +145,43 @@ impl HashJoin {
     /// Configure which join-key positions promote to `KeyDomain::Float`
     /// (true whenever either the left or right join key column is Float/Double).
     pub fn with_float_keys(mut self, float_keys: Vec<bool>) -> Self {
+        self.has_float_keys = float_keys.iter().any(|&f| f);
         self.float_keys = float_keys;
         self
+    }
+
+    /// Populate (or rebuild) `self.hash_table` from `self.right_rows` using
+    /// the current `self.float_keys` domain configuration.
+    fn rebuild_hash_table(&mut self) {
+        self.hash_table.clear();
+        for (idx, row) in self.right_rows.iter().enumerate() {
+            let key = Self::extract_key(row, &self.right_keys, &self.float_keys);
+            // SQL: NULL keys never match, so skip indexing them
+            if !Self::key_has_null(&key) {
+                self.hash_table.entry(key).or_default().push(idx);
+            }
+        }
+    }
+
+    /// Verify float-domain join key pairs with `Datum::sql_eq` so that
+    /// promoting a key column to `KeyDomain::Float` never causes false
+    /// positives between exact non-float datums that round to the same `f64`
+    /// (e.g., two distinct large `BIGINT`s above 2^53).
+    fn verify_float_keys(&self, left_row: &Row, right_row: &Row) -> bool {
+        for (pos, (&lk, &rk)) in self
+            .left_keys
+            .iter()
+            .zip(self.right_keys.iter())
+            .enumerate()
+        {
+            if self.float_keys.get(pos).copied().unwrap_or(false) {
+                match (left_row.get(lk), right_row.get(rk)) {
+                    (Ok(l), Ok(r)) if !l.is_null() && !r.is_null() && l.sql_eq(r) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// Extract canonical equi-join key from a row using the given column indices
@@ -192,6 +232,19 @@ impl HashJoin {
         }
         self.current_left = self.left_batch.pop_front();
         if let Some(ref lr) = self.current_left {
+            let mut promoted = false;
+            for (pos, &lk) in self.left_keys.iter().enumerate() {
+                if !self.float_keys[pos] && matches!(lr.get(lk), Ok(Datum::Float(_))) {
+                    self.float_keys[pos] = true;
+                    promoted = true;
+                }
+            }
+            if promoted {
+                self.has_float_keys = true;
+                self.rebuild_hash_table();
+            }
+        }
+        if let Some(ref lr) = self.current_left {
             let key = Self::extract_key(lr, &self.left_keys, &self.float_keys);
             self.current_matches = if Self::key_has_null(&key) {
                 Vec::new()
@@ -217,8 +270,9 @@ impl Executor for HashJoin {
         // Float keys on the build side before hashing into the hash table.
         self.right_rows.clear();
         self.hash_table.clear();
-        if self.float_keys.len() < self.right_keys.len() {
-            self.float_keys.resize(self.right_keys.len(), false);
+        let key_len = self.left_keys.len().max(self.right_keys.len());
+        if self.float_keys.len() < key_len {
+            self.float_keys.resize(key_len, false);
         }
 
         let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
@@ -243,13 +297,8 @@ impl Executor for HashJoin {
             batches += 1;
         }
 
-        for (idx, row) in self.right_rows.iter().enumerate() {
-            let key = Self::extract_key(row, &self.right_keys, &self.float_keys);
-            // SQL: NULL keys never match, so skip indexing them
-            if !Self::key_has_null(&key) {
-                self.hash_table.entry(key).or_default().push(idx);
-            }
-        }
+        self.has_float_keys = self.float_keys.iter().any(|&f| f);
+        self.rebuild_hash_table();
 
         self.right_matched = vec![false; self.right_rows.len()];
         self.left_batch.clear();
@@ -285,6 +334,9 @@ impl Executor for HashJoin {
                     self.match_pos += 1;
 
                     let right_row = &self.right_rows[right_idx];
+                    if self.has_float_keys && !self.verify_float_keys(&left_row, right_row) {
+                        continue;
+                    }
                     let combined = Row::concat_ref(&left_row, right_row);
 
                     if self.check_condition(&combined)? {
@@ -912,6 +964,78 @@ mod tests {
             rev_ks,
             vec![1, 2, 3],
             "DOUBLE(0.1/0.5/1.0) JOIN DECIMAL(0.10/0.50/1.00) must match all 3 rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hash_join_probe_runtime_float_against_decimal_without_float_keys() {
+        // Probe (left) produces Datum::Float at runtime while float_keys is NOT
+        // pre-set from schema (e.g. expression/derived column whose planned type
+        // was not Float/Double). Build (right) has DECIMAL values 0.10, 0.50, 1.00.
+        let left_rows = vec![
+            Row::new(vec![Datum::Int(1), Datum::Float(0.1)]),
+            Row::new(vec![Datum::Int(2), Datum::Float(0.5)]),
+            Row::new(vec![Datum::Int(3), Datum::Float(1.0)]),
+            // Also include an exact large Int that shares an f64 rounding bucket
+            // with 9007199254740993 so we verify float promotion does not cause
+            // false-positive Int-vs-Int matches.
+            Row::new(vec![Datum::Int(4), Datum::Int(9_007_199_254_740_992)]),
+        ];
+        let right_rows = vec![
+            Row::new(vec![
+                Datum::Int(10),
+                Datum::Decimal {
+                    value: 10,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![
+                Datum::Int(20),
+                Datum::Decimal {
+                    value: 50,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![
+                Datum::Int(30),
+                Datum::Decimal {
+                    value: 100,
+                    scale: 2,
+                },
+            ]),
+            Row::new(vec![Datum::Int(40), Datum::Int(9_007_199_254_740_993)]),
+        ];
+
+        // Deliberately omit `.with_float_keys(...)` so float_keys starts as [false].
+        let mut join = HashJoin::new(
+            mock(left_rows),
+            mock(right_rows),
+            JoinType::Inner,
+            vec![1],
+            vec![1],
+            None,
+            2,
+            2,
+            empty_vars(),
+        );
+        join.open().await.unwrap();
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
+        join.close().await.unwrap();
+
+        let mut pairs: Vec<(i64, i64)> = results
+            .iter()
+            .map(|r| {
+                (
+                    r.get(0).unwrap().as_int().unwrap(),
+                    r.get(2).unwrap().as_int().unwrap(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![(1, 10), (2, 20), (3, 30)],
+            "probe-side runtime Float must match build-side Decimal without false Int-vs-Int matches"
         );
     }
 }

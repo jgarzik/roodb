@@ -399,14 +399,6 @@ impl TransactionContext {
         self.write_buffer.get(key).map(|v| v.as_ref())
     }
 
-    /// A stored row as this transaction should see it when changing it
-    /// again: with the transaction's own earlier change to it, if it made
-    /// one. `None` if the row does not exist or the transaction has deleted
-    /// it. The version stays that of the stored row, which is what the
-    /// change will be checked against when it is applied.
-    ///
-    /// (A row the transaction itself inserted is not in storage yet and is
-    /// not found this way.)
     /// Overlay this transaction's buffered write onto a stored `(data, version)`
     /// pair.
     ///

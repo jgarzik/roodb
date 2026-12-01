@@ -148,12 +148,17 @@ impl Delete {
             super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
         })?;
 
-        // Always read from MVCC storage (not write buffer) to get the correct
-        // OCC version. The full-scan path also reads from MVCC, not the buffer.
-        // The write buffer is for SELECT read-your-writes, not DML OCC checks.
+        // Read from MVCC storage first to get the stored OCC version (if the
+        // row already exists in storage), then overlay this transaction's write
+        // buffer via `with_own_change`:
+        // - stored row + own update -> buffered bytes with `Some(stored_version)`
+        // - own uncommitted insert (not yet in storage) -> buffered bytes with
+        //   `None` version (no OCC version check at Raft apply)
+        // - own delete -> `None`
         //
         // With row locking the row is locked first and then read as it
-        // stands now.
+        // stands now. If the key is only in this transaction's write buffer,
+        // keep the record lock rather than downgrading to a gap lock.
         let result = if ctx.locks_rows() {
             let new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
             let current = self.mvcc.get_current(&storage_key).await?;

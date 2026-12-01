@@ -707,29 +707,11 @@ impl QueryEngine {
             self.abandon_implicit_txn().await;
             self.out.error(&interrupted());
         } else if let Some(e) = row_error {
-            let msg = e.to_string();
-            let (code, state) = match &e {
-                crate::executor::ExecutorError::LockDeadlock => {
-                    self.abandon_implicit_txn().await;
-                    self.roll_back_open_transaction().await;
-                    (codes::ER_LOCK_DEADLOCK, "40001")
-                }
-                crate::executor::ExecutorError::LockNoWait => {
-                    self.abandon_implicit_txn().await;
-                    (3572, states::GENERAL_ERROR)
-                }
-                crate::executor::ExecutorError::LockWaitTimeout => {
-                    self.abandon_implicit_txn().await;
-                    (codes::ER_LOCK_WAIT_TIMEOUT, states::GENERAL_ERROR)
-                }
-                _ if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") => {
-                    (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
-                }
-                _ if msg.contains("Truncated incorrect") => {
-                    (codes::ER_TRUNCATED_WRONG_VALUE, "22007")
-                }
-                _ => (codes::ER_DATA_OUT_OF_RANGE, "22003"),
-            };
+            self.abandon_implicit_txn().await;
+            if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
+                self.roll_back_open_transaction().await;
+            }
+            let (code, state, msg) = executor_error_code_and_state(&e);
             self.out.error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
@@ -7126,80 +7108,7 @@ impl QueryEngine {
             ProtocolError::Planner(plan_err) => {
                 return self.send_planner_error(plan_err).await;
             }
-            ProtocolError::Executor(exec_err) => {
-                // Map specific executor errors to MySQL error codes
-                if let crate::executor::ExecutorError::TableNotFound(_) = exec_err {
-                    (
-                        codes::ER_BAD_TABLE_ERROR,
-                        states::NO_SUCH_TABLE,
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::LockDeadlock = exec_err {
-                    (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DatabaseExists(_) = exec_err {
-                    (1007, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DatabaseNotFound(_) = exec_err {
-                    (1008, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DuplicateKeyName(_) = exec_err {
-                    (1061, "42000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::CantDropKey(_) = exec_err {
-                    (1091, "42000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::LockNoWait = exec_err {
-                    (3572, states::GENERAL_ERROR, exec_err.to_string())
-                } else if let crate::executor::ExecutorError::QueryInterrupted = exec_err {
-                    (1317, "70100", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::LockWaitTimeout = exec_err {
-                    (
-                        codes::ER_LOCK_WAIT_TIMEOUT,
-                        states::GENERAL_ERROR,
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::NullValue(_) = exec_err {
-                    (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::DataOutOfRange(ref msg) = exec_err {
-                    let code = if msg.starts_with("Out of range value for column") {
-                        codes::ER_WARN_DATA_OUT_OF_RANGE
-                    } else {
-                        codes::ER_DATA_OUT_OF_RANGE
-                    };
-                    (code, "22003", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::InvalidArgumentForLogarithm(_) =
-                    exec_err
-                {
-                    (
-                        codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
-                        "2201E",
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::TruncatedWrongValue(_) = exec_err {
-                    (
-                        codes::ER_TRUNCATED_WRONG_VALUE,
-                        "22007",
-                        exec_err.to_string(),
-                    )
-                } else if let crate::executor::ExecutorError::DuplicateKey(_) = exec_err {
-                    (codes::ER_DUP_ENTRY, "23000", exec_err.to_string())
-                } else if let crate::executor::ExecutorError::InvalidOperation(ref msg) = exec_err {
-                    let code =
-                        if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
-                            codes::ER_WRONG_ARGUMENTS
-                        } else if msg.contains("cannot be NULL") {
-                            codes::ER_BAD_NULL_ERROR
-                        } else {
-                            codes::ER_UNKNOWN_ERROR
-                        };
-                    (code, states::GENERAL_ERROR, exec_err.to_string())
-                } else {
-                    let msg = exec_err.to_string();
-                    if msg.contains("already exists") {
-                        (1050, "42S01", msg)
-                    } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
-                        (codes::ER_DUP_ENTRY, "23000", msg)
-                    } else {
-                        (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                    }
-                }
-            }
+            ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
             _ => {
                 let msg = e.to_string();
                 if msg.contains("Duplicate key") {
@@ -7227,6 +7136,75 @@ impl QueryEngine {
         };
 
         self.send_error(code, state, &msg).await
+    }
+}
+
+/// Map an [`crate::executor::ExecutorError`] to a MySQL `(code, sqlstate, message)`
+/// triple. Shared between upfront statement failures (`send_error_from_protocol_error`)
+/// and mid-stream failures (`stream_rows`).
+fn executor_error_code_and_state(
+    exec_err: &crate::executor::ExecutorError,
+) -> (u16, &'static str, String) {
+    use crate::executor::ExecutorError;
+
+    match exec_err {
+        ExecutorError::TableNotFound(_) => (
+            codes::ER_BAD_TABLE_ERROR,
+            states::NO_SUCH_TABLE,
+            exec_err.to_string(),
+        ),
+        ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
+        ExecutorError::CantDropKey(_) => (1091, "42000", exec_err.to_string()),
+        ExecutorError::LockNoWait => (3572, states::GENERAL_ERROR, exec_err.to_string()),
+        ExecutorError::QueryInterrupted => (1317, "70100", exec_err.to_string()),
+        ExecutorError::LockWaitTimeout => (
+            codes::ER_LOCK_WAIT_TIMEOUT,
+            states::GENERAL_ERROR,
+            exec_err.to_string(),
+        ),
+        ExecutorError::NullValue(_) => (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string()),
+        ExecutorError::DataOutOfRange(msg) => {
+            let code = if msg.starts_with("Out of range value for column") {
+                codes::ER_WARN_DATA_OUT_OF_RANGE
+            } else {
+                codes::ER_DATA_OUT_OF_RANGE
+            };
+            (code, "22003", exec_err.to_string())
+        }
+        ExecutorError::InvalidArgumentForLogarithm(_) => (
+            codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
+            "2201E",
+            exec_err.to_string(),
+        ),
+        ExecutorError::TruncatedWrongValue(_) => (
+            codes::ER_TRUNCATED_WRONG_VALUE,
+            "22007",
+            exec_err.to_string(),
+        ),
+        ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),
+        ExecutorError::InvalidOperation(msg) => {
+            let code = if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
+                codes::ER_WRONG_ARGUMENTS
+            } else if msg.contains("cannot be NULL") {
+                codes::ER_BAD_NULL_ERROR
+            } else {
+                codes::ER_UNKNOWN_ERROR
+            };
+            (code, states::GENERAL_ERROR, exec_err.to_string())
+        }
+        _ => {
+            let msg = exec_err.to_string();
+            if msg.contains("already exists") {
+                (1050, "42S01", msg)
+            } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
+                (codes::ER_DUP_ENTRY, "23000", msg)
+            } else {
+                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -7509,4 +7487,215 @@ fn name_parts(written: &str) -> Vec<String> {
     }
     parts.push(part.trim().to_string());
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::DataType;
+    use crate::executor::error::{ExecutorError, ExecutorResult};
+    use crate::executor::row::Row;
+    use crate::planner::logical::OutputColumn;
+    use crate::storage::StorageError;
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use std::any::Any;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct RecordingSink {
+        errors: Arc<Mutex<Vec<QueryError>>>,
+        rows: usize,
+    }
+
+    impl RecordingSink {
+        fn new(errors: Arc<Mutex<Vec<QueryError>>>) -> Self {
+            Self { errors, rows: 0 }
+        }
+    }
+
+    #[async_trait]
+    impl ResponseSink for RecordingSink {
+        fn accepts_multiple_results(&self) -> bool {
+            false
+        }
+        fn begin_result_set(&mut self, _columns: &[OutputColumn], _schema: &str) {}
+        fn row(&mut self, _row: &Row) {
+            self.rows += 1;
+        }
+        fn end_result_set(&mut self, _status: Status) {}
+        fn ok(&mut self, _info: OkInfo, _status: Status) {}
+        fn error(&mut self, error: &QueryError) {
+            self.errors.lock().push(error.clone());
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct FailMidStreamExecutor {
+        emitted_first: bool,
+        err: Option<ExecutorError>,
+    }
+
+    #[async_trait]
+    impl Executor for FailMidStreamExecutor {
+        async fn open(&mut self) -> ExecutorResult<()> {
+            Ok(())
+        }
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if !self.emitted_first {
+                self.emitted_first = true;
+                out.push(Row::new(vec![Datum::Int(1)]));
+                return Ok(());
+            }
+            Err(self
+                .err
+                .take()
+                .expect("FailMidStreamExecutor polled after error"))
+        }
+        async fn close(&mut self) -> ExecutorResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn make_test_query_engine(
+        errors: Arc<Mutex<Vec<QueryError>>>,
+    ) -> (QueryEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lsm_dir = dir.path().join("lsm");
+        let io = crate::io::IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let storage: Arc<dyn StorageEngine> = Arc::new(
+            crate::storage::LsmEngine::open(
+                io.clone(),
+                crate::storage::LsmConfig {
+                    dir: lsm_dir,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let log_store = crate::raft::LogStore::open(
+            io,
+            crate::raft::LogStoreConfig::for_data_dir(dir.path(), crate::raft::Durability::Os),
+        )
+        .await
+        .unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::with_system_tables()));
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let raft_tls = crate::tls::RaftTlsConfig::from_pem_with_ca(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            cert_pem.as_bytes(),
+        )
+        .unwrap();
+        let raft_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let raft_node = Arc::new(
+            RaftNode::new(
+                1,
+                raft_addr,
+                raft_tls,
+                storage.clone(),
+                catalog.clone(),
+                log_store,
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_manager = Arc::new(TransactionManager::new());
+        let ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
+        let engine = QueryEngine::new(
+            1,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &ctx,
+            Box::new(RecordingSink::new(errors)),
+        );
+        (engine, dir)
+    }
+
+    #[tokio::test]
+    async fn stream_rows_maps_mid_stream_executor_errors_accurately() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let (mut engine, _dir) = make_test_query_engine(errors.clone()).await;
+        let cols = vec![OutputColumn {
+            id: 0,
+            name: "c".to_string(),
+            data_type: DataType::Int,
+            nullable: false,
+        }];
+
+        let cases: Vec<(ExecutorError, u16, &str)> = vec![
+            (
+                ExecutorError::Storage(StorageError::CorruptedBlock {
+                    offset: 4096,
+                    expected: 0xdeadbeef,
+                    actual: 0xbadc0ffe,
+                }),
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::Internal("boom".to_string()),
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::TableNotFound("t".to_string()),
+                codes::ER_BAD_TABLE_ERROR,
+                states::NO_SUCH_TABLE,
+            ),
+            (
+                ExecutorError::NullValue("c".to_string()),
+                codes::ER_BAD_NULL_ERROR,
+                "23000",
+            ),
+            (
+                ExecutorError::InvalidArgumentForLogarithm("bad log".to_string()),
+                codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
+                "2201E",
+            ),
+            (
+                ExecutorError::DataOutOfRange("BIGINT value is out of range".to_string()),
+                codes::ER_DATA_OUT_OF_RANGE,
+                "22003",
+            ),
+            (
+                ExecutorError::TruncatedWrongValue(
+                    "Truncated incorrect DOUBLE value: 'x'".to_string(),
+                ),
+                codes::ER_TRUNCATED_WRONG_VALUE,
+                "22007",
+            ),
+        ];
+
+        for (err, expected_code, expected_state) in cases {
+            errors.lock().clear();
+            let mut exec = FailMidStreamExecutor {
+                emitted_first: false,
+                err: Some(err),
+            };
+            engine.stream_rows(&cols, &mut exec).await.unwrap();
+            let recorded = errors.lock();
+            assert_eq!(recorded.len(), 1, "expected exactly one error");
+            assert_eq!(
+                recorded[0].code, expected_code,
+                "wrong MySQL error code for message: {}",
+                recorded[0].message
+            );
+            assert_eq!(
+                recorded[0].sqlstate, expected_state,
+                "wrong SQLSTATE for message: {}",
+                recorded[0].message
+            );
+        }
+    }
 }

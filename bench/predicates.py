@@ -35,7 +35,14 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import MySQLdb
+try:
+    import MySQLdb
+except ImportError:
+    print(
+        "ERROR: python3-mysqldb (MySQLdb) not found. Please install python3-mysqldb.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
 
 # ─── Pure-Python MySQL Binary Protocol Client (COM_STMT_PREPARE/EXECUTE) ────

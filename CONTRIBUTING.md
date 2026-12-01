@@ -221,9 +221,9 @@ ROODB_IO_BACKEND=posix cargo test --release
 
 `bench/run.sh` is the unified benchmark runner against RooDB and MySQL 8.0
 in Docker, writing one JSON result file under `bench/results/`. It invokes
-modular `bench/oltp.sh` (sysbench OLTP workloads: `oltp_point_select`,
+modular `bench/oltp.py` (sysbench OLTP workloads: `oltp_point_select`,
 `oltp_read_only`, `oltp_read_write`, `oltp_write_only`) and
-`bench/predicates.sh` (`bench/predicates.py`: equivalent `OR` vs `IN`,
+`bench/predicates.py` (equivalent `OR` vs `IN`,
 constant `IN` lists of 1–100,000 values, sparse vs dense PK membership,
 overlapping ranges, wide-row selective filters, binary prepared statements,
 NULL/coercion edge cases, and concurrent pathological queries with p99
