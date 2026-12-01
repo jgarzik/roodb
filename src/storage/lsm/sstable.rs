@@ -673,23 +673,97 @@ impl SstableReader {
         after: Option<&[u8]>,
         max_bytes: usize,
     ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+        self.scan_chunk(after, false, None, max_bytes).await
+    }
+
+    /// Bounded chunked scan over `[start, end)` (or `(start, end)` when
+    /// `!inclusive_start`), coalescing consecutive block reads up to roughly
+    /// `max_bytes` via [`Self::fetch_blocks`]. Returns `(entries, ended)`.
+    pub async fn scan_chunk(
+        &self,
+        start: Option<&[u8]>,
+        inclusive_start: bool,
+        end: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+        if self.index.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        if let Some(s) = start {
+            let max_key = self.metadata.max_key.as_slice();
+            if s > max_key || (s == max_key && !inclusive_start) {
+                return Ok((Vec::new(), true));
+            }
+        }
+        if let Some(e) = end {
+            if self.metadata.min_key.as_slice() >= e {
+                return Ok((Vec::new(), true));
+            }
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Ok((Vec::new(), true));
+            }
+        }
+
+        let budget = max_bytes.max(1);
+        let mut block_idx = start.map_or(0, |key| self.find_block(key));
         let mut entries = Vec::new();
-        let mut bytes = 0;
-        let mut block_idx = after.map_or(0, |key| self.find_block(key));
+        let mut bytes = 0usize;
+
         while block_idx < self.index.len() {
-            if bytes >= max_bytes && !entries.is_empty() {
+            if let Some(e) = end {
+                if self.index[block_idx].first_key.as_slice() >= e {
+                    return Ok((entries, true));
+                }
+            }
+            if bytes >= budget && !entries.is_empty() {
                 return Ok((entries, false));
             }
-            let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
-            for entry in BlockReader::parse_verified(&block)?.into_entries() {
-                if after.is_some_and(|after| entry.key.as_slice() <= after) {
-                    continue;
+
+            // Pick a coalesced batch of blocks up to the remaining byte budget
+            // (capped at MAX_READ_RUN), always taking at least 1 block.
+            let mut wanted = Vec::new();
+            let mut planned_bytes = 0usize;
+            let remaining = budget.saturating_sub(bytes).min(MAX_READ_RUN);
+            while block_idx < self.index.len() {
+                if let Some(e) = end {
+                    if self.index[block_idx].first_key.as_slice() >= e {
+                        break;
+                    }
                 }
-                bytes += entry.key.len() + entry.value.as_ref().map_or(0, Vec::len);
-                entries.push((entry.key, entry.value));
+                let blen = self.index[block_idx].block_len as usize;
+                if !wanted.is_empty() && planned_bytes + blen > remaining {
+                    break;
+                }
+                wanted.push(block_idx);
+                planned_bytes += blen;
+                block_idx += 1;
             }
-            block_idx += 1;
+            if wanted.is_empty() {
+                return Ok((entries, true));
+            }
+
+            let blocks = self.fetch_blocks(&wanted).await?;
+            for block in &blocks {
+                for entry in BlockReader::parse_verified(block)?.into_entries() {
+                    if let Some(s) = start {
+                        let cmp = entry.key.as_slice().cmp(s);
+                        if cmp.is_lt() || (cmp.is_eq() && !inclusive_start) {
+                            continue;
+                        }
+                    }
+                    if let Some(e) = end {
+                        if entry.key.as_slice() >= e {
+                            return Ok((entries, true));
+                        }
+                    }
+                    bytes += entry.key.len() + entry.value.as_ref().map_or(0, Vec::len);
+                    entries.push((entry.key, entry.value));
+                }
+            }
         }
+
         Ok((entries, true))
     }
 
@@ -717,6 +791,17 @@ impl SstableReader {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> StorageResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        if self.index.is_empty()
+            || start.is_some_and(|s| self.metadata.max_key.as_slice() < s)
+            || end.is_some_and(|e| self.metadata.min_key.as_slice() >= e)
+        {
+            return Ok(Vec::new());
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Ok(Vec::new());
+            }
+        }
         let start_idx = start.map_or(0, |key| self.find_block(key));
         let wanted: Vec<usize> = (start_idx..self.index.len())
             .take_while(|&i| end.is_none_or(|e| self.index[i].first_key.as_slice() < e))

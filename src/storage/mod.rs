@@ -10,4 +10,4 @@ pub mod traits;
 
 pub use error::{StorageError, StorageResult};
 pub use lsm::{LsmConfig, LsmEngine};
-pub use traits::StorageEngine;
+pub use traits::{StorageEngine, StorageScan, DEFAULT_SCAN_CHUNK_BYTES};

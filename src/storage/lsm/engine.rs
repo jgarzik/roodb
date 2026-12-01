@@ -57,7 +57,7 @@ use crate::storage::lsm::manifest::{
 use crate::storage::lsm::memtable::{KeyRange, Memtable};
 use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
-use crate::storage::traits::{Ingest, KeyValue, SnapshotView, StorageEngine, WriteOp};
+use crate::storage::traits::{Ingest, KeyValue, SnapshotView, StorageEngine, StorageScan, WriteOp};
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
 pub const DEFAULT_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -1535,6 +1535,230 @@ impl Inner {
 
         Ok(result)
     }
+
+    fn open_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.check_open()?;
+        if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
+            if s >= e {
+                return Ok(Box::new(LsmScan::empty()));
+            }
+        }
+        let mut sources = self.read_sources()?;
+        // Pre-prune SSTables that cannot overlap [start, end).
+        sources.tables.retain(|src| {
+            let meta = src.table.metadata();
+            start
+                .as_deref()
+                .is_none_or(|s| meta.max_key.as_slice() >= s)
+                && end.as_deref().is_none_or(|e| meta.min_key.as_slice() < e)
+        });
+        Ok(Box::new(LsmScan {
+            sources: Some(sources),
+            start,
+            end,
+            cursor: None,
+            done: false,
+        }))
+    }
+}
+
+/// Bounded streaming range scan over an LSM snapshot (`ReadSources`).
+struct LsmScan {
+    sources: Option<ReadSources>,
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    cursor: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl LsmScan {
+    fn empty() -> Self {
+        Self {
+            sources: None,
+            start: None,
+            end: None,
+            cursor: None,
+            done: true,
+        }
+    }
+}
+
+#[async_trait]
+impl StorageScan for LsmScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let Some(ref sources) = self.sources else {
+            self.done = true;
+            return Ok(Vec::new());
+        };
+        let budget = max_bytes.max(1);
+
+        loop {
+            let (lb, inclusive) = match self.cursor.as_deref() {
+                Some(c) => (Some(c), false),
+                None => (self.start.as_deref(), true),
+            };
+            let end = self.end.as_deref();
+
+            // Read bounded memtable chunks once for this cursor position.
+            let (active_entries, active_ended, active_forgotten) =
+                sources.active.scan_chunk(lb, inclusive, end, budget);
+            let above = sources.forgotten_above(active_forgotten, lb, end);
+            let mut mem_bound: Option<Vec<u8>> = if !active_ended {
+                active_entries.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
+            let mut frozen_chunks: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> =
+                Vec::with_capacity(sources.frozen.len());
+            for (idx, mem) in sources.frozen.iter().rev().enumerate() {
+                let (mut entries, ended, _) = mem.scan_chunk(lb, inclusive, end, budget);
+                if !ended {
+                    if let Some((last, _)) = entries.last() {
+                        if mem_bound.as_ref().is_none_or(|b| last < b) {
+                            mem_bound = Some(last.clone());
+                        }
+                    }
+                }
+                let hidden = Forgotten::of_memtable(&above[idx]);
+                if !hidden.above.is_empty() {
+                    entries.retain(|(key, _)| {
+                        let gone = hidden.range_of(key).is_some();
+                        if gone {
+                            mem_left_out.push(key.clone());
+                        }
+                        !gone
+                    });
+                }
+                frozen_chunks.push(entries);
+            }
+
+            let table_forgotten_above = &above[sources.frozen.len()];
+            let remaining_tables: Vec<(usize, &TableSource)> = sources
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, src)| {
+                    let meta = src.table.metadata();
+                    let above_lb = lb.is_none_or(|s| {
+                        let max = meta.max_key.as_slice();
+                        if inclusive {
+                            max >= s
+                        } else {
+                            max > s
+                        }
+                    });
+                    above_lb && end.is_none_or(|e| meta.min_key.as_slice() < e)
+                })
+                .collect();
+
+            let mut reach: Option<Vec<u8>> = None;
+            loop {
+                let started = |src: &TableSource| {
+                    let min_key = src.table.metadata().min_key.as_slice();
+                    lb.is_some_and(|s| min_key <= s)
+                        || reach.as_deref().is_some_and(|r| min_key <= r)
+                };
+                let next_start: Option<Vec<u8>> = remaining_tables
+                    .iter()
+                    .filter(|(_, src)| !started(src))
+                    .map(|(_, src)| src.table.metadata().min_key.clone())
+                    .min();
+                let chosen: Vec<(usize, &TableSource)> = remaining_tables
+                    .iter()
+                    .filter(|(_, src)| started(src))
+                    .copied()
+                    .collect();
+
+                let mut bound = mem_bound.clone();
+                let mut left_out = mem_left_out.clone();
+                let mut merger = MergeIterator::new();
+                merger.add(active_entries.clone(), 0);
+                let mut priority = 1usize;
+                for entries in &frozen_chunks {
+                    merger.add(entries.clone(), priority);
+                    priority += 1;
+                }
+
+                if !chosen.is_empty() {
+                    let futs = chosen
+                        .iter()
+                        .map(|(_, src)| src.table.scan_chunk(lb, inclusive, end, budget));
+                    let fetched = futures_util::future::try_join_all(futs).await?;
+                    for ((tbl_idx, src), (mut entries, ended)) in chosen.into_iter().zip(fetched) {
+                        if !ended {
+                            if let Some((last, _)) = entries.last() {
+                                if bound.as_ref().is_none_or(|b| last < b) {
+                                    bound = Some(last.clone());
+                                }
+                            }
+                        }
+                        let hidden =
+                            Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
+                        if !hidden.above.is_empty() || !hidden.listed.is_empty() {
+                            entries.retain(|(key, _)| {
+                                let gone = hidden.range_of(key).is_some();
+                                if gone {
+                                    left_out.push(key.clone());
+                                }
+                                !gone
+                            });
+                        }
+                        merger.add(entries, priority + tbl_idx);
+                    }
+                }
+
+                let mut merged = merger.merge();
+                let covered = |key: &Vec<u8>| {
+                    bound.as_ref().is_none_or(|b| key <= b)
+                        && next_start.as_ref().is_none_or(|ns| key < ns)
+                };
+                merged.retain(|(key, _)| covered(key));
+                let reached = merged
+                    .last()
+                    .map(|(k, _)| k)
+                    .into_iter()
+                    .chain(left_out.iter().filter(|k| covered(k)))
+                    .max()
+                    .cloned();
+
+                if let Some(reached_key) = reached {
+                    let chunk_done = bound.is_none() && next_start.is_none();
+                    if chunk_done {
+                        self.done = true;
+                    } else {
+                        self.cursor = Some(reached_key);
+                    }
+                    let live: Vec<KeyValue> = merged
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .collect();
+                    if !live.is_empty() || self.done {
+                        return Ok(live);
+                    }
+                    // All entries in this stretch were tombstones or forgotten:
+                    // continue outer loop from updated cursor.
+                    break;
+                }
+
+                // Nothing before the nearest unread table: widen `reach`.
+                match next_start {
+                    Some(ns) => reach = Some(ns),
+                    None => {
+                        self.done = true;
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1565,6 +1789,14 @@ impl StorageEngine for LsmEngine {
 
     async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<Vec<KeyValue>> {
         self.inner.scan(start, end).await
+    }
+
+    async fn open_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_scan(start, end)
     }
 
     async fn snapshot_view(&self) -> StorageResult<Arc<dyn SnapshotView>> {
@@ -1885,6 +2117,71 @@ mod tests {
         assert!(listed(&engine).is_empty());
         assert_eq!(engine.get(b"b:010").await.unwrap(), None);
         assert_eq!(engine.scan(None, None).await.unwrap().len(), 1);
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_open_scan_matches_full_scan_with_small_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(io, config).await.unwrap();
+
+        // Write 300 keys and flush to SSTable 1
+        for i in 0..300u32 {
+            let k = format!("k:{i:04}");
+            let v = format!("v1:{i:04}:{}", "x".repeat(40));
+            engine.put(k.as_bytes(), v.as_bytes()).await.unwrap();
+        }
+        engine.flush().await.unwrap();
+
+        // Delete a long contiguous stretch (all-tombstone stretch), overwrite some,
+        // forget a range, and add new keys in active memtable.
+        let mut batch = Vec::new();
+        for i in 50..150u32 {
+            batch.push(WriteOp::Delete(format!("k:{i:04}").into_bytes()));
+        }
+        for i in 160..180u32 {
+            batch.push(WriteOp::Put(
+                format!("k:{i:04}").into_bytes(),
+                format!("v2:{i:04}").into_bytes(),
+            ));
+        }
+        batch.push(WriteOp::forget(b"k:0200", b"k:0250"));
+        batch.push(WriteOp::Put(b"k:0225".to_vec(), b"reborn".to_vec()));
+        batch.push(WriteOp::Put(b"k:0350".to_vec(), b"tail".to_vec()));
+        engine.write_batch(batch).await.unwrap();
+
+        // Compare full range and sub-ranges against full scan() with tiny 128-byte chunks.
+        for (start, end) in [
+            (None, None),
+            (Some(b"k:0040".to_vec()), Some(b"k:0260".to_vec())),
+            (Some(b"k:0050".to_vec()), Some(b"k:0150".to_vec())),
+            (Some(b"k:0200".to_vec()), Some(b"k:0200".to_vec())),
+            (Some(b"k:0300".to_vec()), Some(b"k:0100".to_vec())),
+            (Some(b"z:".to_vec()), None),
+        ] {
+            let expected = engine.scan(start.as_deref(), end.as_deref()).await.unwrap();
+            let mut scan = engine.open_scan(start, end).await.unwrap();
+            let mut streamed = Vec::new();
+            let mut chunks = 0usize;
+            loop {
+                let chunk = scan.next_chunk(128).await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks += 1;
+                streamed.extend(chunk);
+            }
+            assert_eq!(streamed, expected);
+            if expected.len() > 20 {
+                assert!(chunks > 1, "expected multiple bounded chunks");
+            }
+        }
+
         engine.close().await.unwrap();
     }
 }

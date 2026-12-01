@@ -7,6 +7,55 @@ use crate::storage::error::StorageResult;
 /// A key-value pair
 pub type KeyValue = (Vec<u8>, Vec<u8>);
 
+/// Default byte budget for one chunk returned by [`StorageScan::next_chunk`].
+pub const DEFAULT_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+
+/// A bounded streaming range scan over a [`StorageEngine`].
+///
+/// Each call to [`Self::next_chunk`] yields live key-value pairs in ascending
+/// key order, bounded to roughly `max_bytes` of keys and values. Returning an
+/// empty `Vec` signals end of range.
+#[async_trait]
+pub trait StorageScan: Send {
+    /// Fetch the next chunk of live entries (up to roughly `max_bytes`).
+    /// An empty `Vec` indicates the scan has reached its end.
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>>;
+}
+
+/// Fallback [`StorageScan`] backed by a pre-materialized `Vec<KeyValue>` for
+/// engines (such as test mocks) that do not implement native chunked scans.
+pub(crate) struct VecScan {
+    entries: std::collections::VecDeque<KeyValue>,
+}
+
+impl VecScan {
+    pub(crate) fn new(entries: Vec<KeyValue>) -> Self {
+        Self {
+            entries: entries.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl StorageScan for VecScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        if self.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let budget = max_bytes.max(1);
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while let Some((k, v)) = self.entries.pop_front() {
+            bytes += k.len() + v.len();
+            out.push((k, v));
+            if bytes >= budget {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// One write in a batch. The writes of a batch take effect in the order
 /// they are listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +235,21 @@ pub trait StorageEngine: Send + Sync {
     /// If `start` is `None`, scan from the beginning.
     /// If `end` is `None`, scan to the end.
     async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<Vec<KeyValue>>;
+
+    /// Open a bounded streaming scan over `[start, end)`.
+    ///
+    /// Entries are yielded in ascending key order in bounded chunks via
+    /// [`StorageScan::next_chunk`]. The default wraps [`Self::scan`] for test
+    /// mocks; production engines override this to stream without buffering
+    /// the entire range in memory.
+    async fn open_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        let entries = self.scan(start.as_deref(), end.as_deref()).await?;
+        Ok(Box::new(VecScan::new(entries)))
+    }
 
     /// The smallest key greater than `key` and less than `high`, if any.
     ///

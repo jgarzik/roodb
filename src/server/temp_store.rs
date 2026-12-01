@@ -20,7 +20,7 @@ use crate::catalog::TableName;
 use crate::executor::encoding::{table_range, TableId};
 use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
-use crate::storage::traits::{KeyValue, WriteOp};
+use crate::storage::traits::{KeyValue, StorageScan, WriteOp};
 use crate::storage::StorageEngine;
 
 /// Most memory one session's temporary tables may hold. They live in the
@@ -372,6 +372,20 @@ impl StorageEngine for SessionStorage {
             }
         }
         self.shared.scan(start, end).await
+    }
+
+    async fn open_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        if let Some(ref start_key) = start {
+            if self.owns(start_key) {
+                let entries = self.scan(start.as_deref(), end.as_deref()).await?;
+                return Ok(Box::new(crate::storage::traits::VecScan::new(entries)));
+            }
+        }
+        self.shared.open_scan(start, end).await
     }
 
     async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {

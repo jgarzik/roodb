@@ -192,6 +192,56 @@ impl Memtable {
         (self.scan(start, end), ranges_within(&forgotten, start, end))
     }
 
+    /// Bounded chunked scan of this memtable starting at `start` (`inclusive_start`)
+    /// up to exclusive `end`, collecting roughly `max_bytes` of keys and values
+    /// while holding `forgotten.read()` so entries and forgotten ranges reflect
+    /// one consistent instant.
+    ///
+    /// Returns `(entries, ended, forgotten_ranges)`.
+    pub fn scan_chunk(
+        &self,
+        start: Option<&[u8]>,
+        inclusive_start: bool,
+        end: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> (Vec<Entry>, bool, Vec<KeyRange>) {
+        let forgotten = self.forgotten.read();
+        let budget = max_bytes.max(1);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut ended = true;
+
+        let mut next = match start {
+            Some(s) if inclusive_start => self.data.lower_bound(Bound::Included(s)),
+            Some(s) => self.data.lower_bound(Bound::Excluded(s)),
+            None => self.data.front(),
+        };
+
+        while let Some(entry) = next {
+            if let Some(e) = end {
+                if entry.key().as_slice() >= e {
+                    break;
+                }
+            }
+            if bytes >= budget && !entries.is_empty() {
+                ended = false;
+                break;
+            }
+            let k = entry.key().clone();
+            let v = entry.value().clone();
+            bytes += k.len() + v.as_ref().map_or(0, Vec::len);
+            entries.push((k, v));
+            next = entry.next();
+        }
+
+        let forgotten_ranges = if self.has_forgotten.load(Ordering::SeqCst) {
+            ranges_within(&forgotten, start, end)
+        } else {
+            Vec::new()
+        };
+        (entries, ended, forgotten_ranges)
+    }
+
     /// Remove every entry, tombstones included, with a key in
     /// `[start, end)`. Unlike a delete this leaves nothing behind.
     fn remove_range(&self, start: &[u8], end: &[u8]) {
