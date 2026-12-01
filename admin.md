@@ -428,7 +428,7 @@ The service is installed **stopped**, set to start **manually**: nothing runs un
 
 Because any user may create folders in `%ProgramData%`, someone without administrator rights could make `%ProgramData%\RooDB` before RooDB is first installed, as a folder holding a configuration, certificates or a database of their own, or as a junction to a folder of their choosing. So:
 
-- the installer refuses to install (the msiexec log says why) if `%ProgramData%\RooDB` already exists and is a link or junction, or is not owned by SYSTEM, Administrators or TrustedInstaller. A folder an earlier installation made passes, so upgrades and reinstalls are not affected;
+- the installer refuses to install (the msiexec log says why) if `%ProgramData%\RooDB` already exists and is a link or junction, is not owned by SYSTEM, Administrators or TrustedInstaller, or lets anyone else write to it. A folder an earlier installation made passes, so upgrades and reinstalls are not affected;
 - the service refuses to start (exit code 8) unless the folder holding its configuration is a real folder owned by SYSTEM, Administrators or TrustedInstaller that nobody but those and the service may write to, and the configuration file is a real file nobody else may write.
 
 If you made the folder yourself, check what is in it, then make Administrators its owner (`icacls "%ProgramData%\RooDB" /setowner *S-1-5-32-544`) and remove any write access for other users.

@@ -57,15 +57,18 @@ define_windows_service!(ffi_service_main, service_main);
 /// other than an administrator (see `check_config_trust`).
 pub const UNTRUSTED_CONFIG_EXIT_CODE: u8 = 8;
 
-/// SIDs that may own the config directory and write to it and the config:
-/// SYSTEM, Administrators, TrustedInstaller, and OWNER RIGHTS (whose
-/// rights are the owner's, already one of these).
-const TRUSTED: [&str; 4] = [
+/// SIDs that may own the config directory: SYSTEM, Administrators,
+/// TrustedInstaller.
+const TRUSTED_OWNERS: [&str; 3] = [
     "S-1-5-18",
     "S-1-5-32-544",
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-    "S-1-3-4",
 ];
+
+/// SIDs that may also hold write rights: OWNER RIGHTS (the owner's, one
+/// of the trusted owners) and CREATOR OWNER (rights over a child for
+/// whoever made it, who could only be a writer already).
+const TRUSTED_WRITERS: [&str; 2] = ["S-1-3-4", "S-1-3-0"];
 
 /// NT SERVICE\RooDB: may write (it writes the data and logs), may not own.
 const SERVICE_SID: &str = "S-1-5-80-2636615705-3595156221-2115813780-528353856-1170832154";
@@ -123,7 +126,7 @@ fn security(path: &std::path::Path) -> std::io::Result<Security> {
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -202,9 +205,8 @@ fn security(path: &std::path::Path) -> std::io::Result<Security> {
                 }
                 // SAFETY: every ACE starts with an ACE_HEADER.
                 let header = unsafe { &*(ace as *const ACE_HEADER) };
-                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-                    continue; // applies to children only
-                }
+                // Inherit-only entries count too: they give their rights
+                // over whatever is made inside later, the config included.
                 match header.AceType {
                     // ACCESS_ALLOWED_ACE_TYPE
                     0 => {
@@ -258,7 +260,7 @@ fn distrust(path: &std::path::Path, owner_matters: bool) -> Option<String> {
             path.display()
         ));
     }
-    if owner_matters && !TRUSTED.contains(&security.owner.as_str()) {
+    if owner_matters && !TRUSTED_OWNERS.contains(&security.owner.as_str()) {
         return Some(format!(
             "{} is owned by {}, not by SYSTEM, Administrators or TrustedInstaller",
             path.display(),
@@ -269,7 +271,11 @@ fn distrust(path: &std::path::Path, owner_matters: bool) -> Option<String> {
         None => vec!["everyone (no DACL)".to_string()],
         Some(writers) => writers
             .into_iter()
-            .filter(|sid| !TRUSTED.contains(&sid.as_str()) && sid != SERVICE_SID)
+            .filter(|sid| {
+                !TRUSTED_OWNERS.contains(&sid.as_str())
+                    && !TRUSTED_WRITERS.contains(&sid.as_str())
+                    && sid != SERVICE_SID
+            })
             .collect(),
     };
     if !untrusted.is_empty() {
@@ -294,10 +300,13 @@ fn distrust(path: &std::path::Path, owner_matters: bool) -> Option<String> {
 ///
 /// The directory holding the config must be a real directory, owned by
 /// SYSTEM, Administrators or TrustedInstaller, which nobody else but the
-/// service may write to; the config itself must be a real file nobody else
-/// may write. Then only administrators can have put anything in the
-/// directory: its subdirectories (data, certs, logs) were made under that
-/// protection, by the installer or an administrator.
+/// service may write to, nor to what is made in it later (inheritable
+/// entries count); the config itself must be a real file nobody else may
+/// write. Then only administrators can have put anything in the
+/// directory: its subdirectories (data, certs, logs) and their files were
+/// made under that protection, by the installer or an administrator, and
+/// stay so unless an administrator loosens them on purpose. The config's
+/// owner is not checked: an administrator who saves it anew owns it.
 pub fn check_config_trust(config: &std::path::Path) -> Result<(), String> {
     let config = std::path::absolute(config)
         .map_err(|e| format!("cannot resolve {}: {e}", config.display()))?;
