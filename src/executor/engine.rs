@@ -865,24 +865,48 @@ impl ExecutorEngine {
                 right_keys,
                 condition,
             } => {
-                let left_width = left.output_columns().len();
-                let right_width = right.output_columns().len();
+                let left_cols = left.output_columns();
+                let right_cols = right.output_columns();
+                let left_width = left_cols.len();
+                let right_width = right_cols.len();
+                let float_keys: Vec<bool> = left_keys
+                    .iter()
+                    .zip(right_keys.iter())
+                    .map(|(&lk, &rk)| {
+                        let l_float = left_cols.get(lk).is_some_and(|c| {
+                            matches!(
+                                c.data_type,
+                                crate::catalog::DataType::Float | crate::catalog::DataType::Double
+                            )
+                        });
+                        let r_float = right_cols.get(rk).is_some_and(|c| {
+                            matches!(
+                                c.data_type,
+                                crate::catalog::DataType::Float | crate::catalog::DataType::Double
+                            )
+                        });
+                        l_float || r_float
+                    })
+                    .collect();
 
                 let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
                 let cond = condition.as_ref().map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(HashJoin::from_compiled(
-                    left_exec,
-                    right_exec,
-                    *join_type,
-                    left_keys.clone(),
-                    right_keys.clone(),
-                    cond,
-                    Arc::clone(params),
-                    left_width,
-                    right_width,
-                    self.user_variables.clone(),
-                )))
+                Ok(Box::new(
+                    HashJoin::from_compiled(
+                        left_exec,
+                        right_exec,
+                        *join_type,
+                        left_keys.clone(),
+                        right_keys.clone(),
+                        cond,
+                        Arc::clone(params),
+                        left_width,
+                        right_width,
+                        self.user_variables.clone(),
+                    )
+                    .with_float_keys(float_keys),
+                ))
             }
 
             PhysicalPlan::HashAggregate {

@@ -16,7 +16,7 @@ use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
-use super::key::{Binary, CanonicalKey};
+use super::key::{Binary, CanonicalKey, KeyDomain};
 use super::row::Row;
 use super::Executor;
 
@@ -35,6 +35,9 @@ pub struct HashJoin {
     left_keys: Vec<usize>,
     /// Column indices in right input that form the equi-join key
     right_keys: Vec<usize>,
+    /// Per-key-part flag: true when either join key column is Float/Double so
+    /// both build and probe keys use `KeyDomain::Float` (matching `Datum::sql_eq`).
+    float_keys: Vec<bool>,
     /// Remaining non-equi condition (evaluated on combined row)
     condition: Option<Arc<ExecExpr>>,
     /// Bound prepared-statement parameters
@@ -107,12 +110,14 @@ impl HashJoin {
         right_width: usize,
         user_variables: UserVariables,
     ) -> Self {
+        let key_len = left_keys.len();
         HashJoin {
             left,
             right,
             join_type,
             left_keys,
             right_keys,
+            float_keys: vec![false; key_len],
             condition,
             params,
             left_width,
@@ -132,13 +137,26 @@ impl HashJoin {
         }
     }
 
+    /// Configure which join-key positions promote to `KeyDomain::Float`
+    /// (true whenever either the left or right join key column is Float/Double).
+    pub fn with_float_keys(mut self, float_keys: Vec<bool>) -> Self {
+        self.float_keys = float_keys;
+        self
+    }
+
     /// Extract canonical equi-join key from a row using the given column indices
-    fn extract_key(row: &Row, key_indices: &[usize]) -> Vec<CanonicalKey> {
+    fn extract_key(row: &Row, key_indices: &[usize], float_keys: &[bool]) -> Vec<CanonicalKey> {
         key_indices
             .iter()
-            .map(|&idx| {
+            .enumerate()
+            .map(|(pos, &idx)| {
                 let d = row.get(idx).unwrap_or(&Datum::Null);
-                CanonicalKey::from_datum(d, &Binary)
+                if float_keys.get(pos).copied().unwrap_or(false) {
+                    CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
+                        .unwrap_or_else(|| CanonicalKey::from_datum(d, &Binary))
+                } else {
+                    CanonicalKey::from_datum(d, &Binary)
+                }
             })
             .collect()
     }
@@ -174,7 +192,7 @@ impl HashJoin {
         }
         self.current_left = self.left_batch.pop_front();
         if let Some(ref lr) = self.current_left {
-            let key = Self::extract_key(lr, &self.left_keys);
+            let key = Self::extract_key(lr, &self.left_keys, &self.float_keys);
             self.current_matches = if Self::key_has_null(&key) {
                 Vec::new()
             } else {
@@ -195,9 +213,13 @@ impl Executor for HashJoin {
         self.left.open().await?;
         self.right.open().await?;
 
-        // Build phase: materialize right side into hash table in batches
+        // Build phase: materialize right side in batches, detecting any runtime
+        // Float keys on the build side before hashing into the hash table.
         self.right_rows.clear();
         self.hash_table.clear();
+        if self.float_keys.len() < self.right_keys.len() {
+            self.float_keys.resize(self.right_keys.len(), false);
+        }
 
         let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
@@ -211,15 +233,22 @@ impl Executor for HashJoin {
                 break;
             }
             for row in buf.drain(..) {
-                let key = Self::extract_key(&row, &self.right_keys);
-                let idx = self.right_rows.len();
-                self.right_rows.push(row);
-                // SQL: NULL keys never match, so skip indexing them
-                if !Self::key_has_null(&key) {
-                    self.hash_table.entry(key).or_default().push(idx);
+                for (pos, &rk) in self.right_keys.iter().enumerate() {
+                    if !self.float_keys[pos] && matches!(row.get(rk), Ok(Datum::Float(_))) {
+                        self.float_keys[pos] = true;
+                    }
                 }
+                self.right_rows.push(row);
             }
             batches += 1;
+        }
+
+        for (idx, row) in self.right_rows.iter().enumerate() {
+            let key = Self::extract_key(row, &self.right_keys, &self.float_keys);
+            // SQL: NULL keys never match, so skip indexing them
+            if !Self::key_has_null(&key) {
+                self.hash_table.entry(key).or_default().push(idx);
+            }
         }
 
         self.right_matched = vec![false; self.right_rows.len()];
@@ -798,5 +827,91 @@ mod tests {
         assert!(saw_left_null, "missing unmatched left NULL-key row");
         assert!(saw_right_null, "missing unmatched right NULL-key row");
         join.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hash_join_decimal_and_double_keys_match() {
+        // Table d(k, x DECIMAL(10,2), f DOUBLE) with (1, 0.10, 0.1), (2, 0.50, 0.5), (3, 1.00, 1.0)
+        // SELECT a.k FROM d a JOIN d b ON a.x = b.f -> must match all 3 rows (1, 2, 3)
+        let rows = vec![
+            Row::new(vec![
+                Datum::Int(1),
+                Datum::Decimal {
+                    value: 10,
+                    scale: 2,
+                },
+                Datum::Float(0.1),
+            ]),
+            Row::new(vec![
+                Datum::Int(2),
+                Datum::Decimal {
+                    value: 50,
+                    scale: 2,
+                },
+                Datum::Float(0.5),
+            ]),
+            Row::new(vec![
+                Datum::Int(3),
+                Datum::Decimal {
+                    value: 100,
+                    scale: 2,
+                },
+                Datum::Float(1.0),
+            ]),
+        ];
+        let left = mock(rows.clone());
+        let right = mock(rows.clone());
+        let mut join = HashJoin::new(
+            left,
+            right,
+            JoinType::Inner,
+            vec![1], // a.x (DECIMAL)
+            vec![2], // b.f (DOUBLE)
+            None,
+            3,
+            3,
+            empty_vars(),
+        );
+        join.open().await.unwrap();
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
+        join.close().await.unwrap();
+        let mut matched_ks: Vec<i64> = results
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        matched_ks.sort();
+        assert_eq!(
+            matched_ks,
+            vec![1, 2, 3],
+            "DECIMAL(0.10/0.50/1.00) JOIN DOUBLE(0.1/0.5/1.0) must match all 3 rows"
+        );
+
+        // Also test the reversed direction: DOUBLE on left (probe), DECIMAL on right (build)
+        // with schema-driven float_keys.
+        let mut join_rev = HashJoin::new(
+            mock(rows.clone()),
+            mock(rows),
+            JoinType::Inner,
+            vec![2], // a.f (DOUBLE)
+            vec![1], // b.x (DECIMAL)
+            None,
+            3,
+            3,
+            empty_vars(),
+        )
+        .with_float_keys(vec![true]);
+        join_rev.open().await.unwrap();
+        let rev_results = crate::executor::collect_rows(&mut join_rev).await.unwrap();
+        join_rev.close().await.unwrap();
+        let mut rev_ks: Vec<i64> = rev_results
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        rev_ks.sort();
+        assert_eq!(
+            rev_ks,
+            vec![1, 2, 3],
+            "DOUBLE(0.1/0.5/1.0) JOIN DECIMAL(0.10/0.50/1.00) must match all 3 rows"
+        );
     }
 }
