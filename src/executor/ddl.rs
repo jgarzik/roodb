@@ -2660,10 +2660,12 @@ impl Executor for CreateTableAs {
             return Ok(());
         };
 
-        // Phase 2: Stream rows from source SELECT into the new table in batches
+        // Phase 2: Stream rows from source SELECT into the new table in batches.
+        // Only allocate generated row IDs when the new table has no primary key.
+        let needs_row_ids = pk_indices.is_empty();
         let batch_size = 1000u64;
-        let mut next_local = allocate_row_id_batch(batch_size);
-        let mut batch_remaining = batch_size;
+        let mut next_local = 0u64;
+        let mut batch_remaining = 0u64;
 
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
@@ -2678,23 +2680,21 @@ impl Executor for CreateTableAs {
             }
             batches += 1;
             for row in src_batch.drain(..) {
-                if batch_remaining == 0 {
-                    next_local = allocate_row_id_batch(batch_size);
-                    batch_remaining = batch_size;
-                }
-
-                let row_id = next_local;
-                next_local += 1;
-                batch_remaining -= 1;
-
                 // Encode storage key (PK-based or row-ID-based)
-                let key = if !pk_indices.is_empty() {
+                let key = if !needs_row_ids {
                     let pk_values: Vec<_> = pk_indices
                         .iter()
                         .filter_map(|&idx| row.get(idx).ok().cloned())
                         .collect();
                     encode_pk_key(layout.id, &pk_values)
                 } else {
+                    if batch_remaining == 0 {
+                        next_local = allocate_row_id_batch(batch_size);
+                        batch_remaining = batch_size;
+                    }
+                    let row_id = next_local;
+                    next_local += 1;
+                    batch_remaining -= 1;
                     encode_row_key(layout.id, row_id)
                 };
                 let value = layout.encode(&row)?;

@@ -77,14 +77,6 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-- **D — Index maintenance, gap-lock index, `UNIQUE`**
-  - Central `executor/index_maint.rs` helper wired into all DML writers;
-    refuse `CREATE INDEX`/`ADD UNIQUE` on non-empty tables (1235) until H.
-  - `CHECK TABLE` verifying secondary indexes against rows in both directions.
-  - Per-index augmented interval tree for gap locks (`O(log N + k)` lookup).
-  - `UNIQUE` enforced via prefix next-key locks at statement time and again
-    deterministically at Raft apply, with MySQL 1062 text.
-  - Inserts into PK tables take no generated row ID.
 - **E — Reading through indexes and index hints**
   - `KeySchema` for every public visible index (`PointGet`, `MultiGet`,
     `RangeScan`, `MultiRange`, `LIKE 'prefix%'`, `IS [NOT] NULL`),
@@ -269,13 +261,10 @@ finds. Known already, from an audit of SQL.md against a running server:
   with an index out of bounds.
 
 **Statements**
-- `AUTO_INCREMENT`: the `AUTO_INCREMENT=n` table option (CREATE and ALTER)
-  is ignored and `SHOW CREATE TABLE` does not show the counter; no error 1467 when the
-  column's type runs out; `auto_increment_increment` and
-  `auto_increment_offset` are not honoured; unsigned columns above
-  `BIGINT`'s positive range. Check `REPLACE` and `LOAD DATA` draw from the
-  table's counter. An insert into a table with a primary key still takes
-  (and wastes) a generated row ID per row.
+- `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
+  `auto_increment_increment` and `auto_increment_offset` are not honoured;
+  unsigned columns above `BIGINT`'s positive range. Check `REPLACE` and
+  `LOAD DATA` draw from the table's counter.
 - `REPLACE` never replaces, and is parsed with a regular expression.
 - `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
   insert; `INSERT ... SELECT` fires nothing.

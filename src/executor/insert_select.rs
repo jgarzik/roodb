@@ -178,9 +178,15 @@ impl Executor for InsertSelect {
                     }
                 }
 
-                // Allocate row ID per-row
-                let local_id = allocate_row_id_batch(1);
-                let row_id = local_id;
+                // Allocate a generated row ID only when rows need one (no PK, or
+                // storage-less unit tests exercising AUTO_INCREMENT).
+                let needs_row_id = self.pk_column_indices.is_empty()
+                    || (self.mvcc.is_none() && !self.auto_increment_indices.is_empty());
+                let row_id = if needs_row_id {
+                    allocate_row_id_batch(1)
+                } else {
+                    0
+                };
 
                 // AUTO_INCREMENT, as for INSERT ... VALUES: NULL and 0 ask for
                 // the table's next value; a value given moves the counter.

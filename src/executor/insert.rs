@@ -160,6 +160,13 @@ impl Insert {
     pub fn last_insert_id(&self) -> u64 {
         self.last_insert_id
     }
+    /// Whether this statement needs generated row IDs (tables without a primary
+    /// key, or storage-less unit tests exercising AUTO_INCREMENT).
+    #[inline]
+    fn needs_row_ids(&self) -> bool {
+        self.pk_column_indices.is_empty()
+            || (self.mvcc.is_none() && !self.auto_increment_indices.is_empty())
+    }
 }
 
 #[async_trait]
@@ -167,13 +174,18 @@ impl Executor for Insert {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
         self.done = false;
+        self.row_id_batch = None;
+        self.next_local_id = 0;
 
-        // Pre-allocate row IDs for all rows (1 atomic instead of N)
-        let row_count = self.values.len() as u64;
-        if row_count > 0 {
-            let start_local = allocate_row_id_batch(row_count);
-            self.row_id_batch = Some(start_local);
-            self.next_local_id = start_local;
+        // Pre-allocate row IDs only when rows actually need generated IDs
+        // (1 atomic instead of N). Primary-key inserts take no row ID.
+        if self.needs_row_ids() {
+            let row_count = self.values.len() as u64;
+            if row_count > 0 {
+                let start_local = allocate_row_id_batch(row_count);
+                self.row_id_batch = Some(start_local);
+                self.next_local_id = start_local;
+            }
         }
 
         Ok(())
@@ -184,8 +196,8 @@ impl Executor for Insert {
             return Ok(());
         }
 
-        // Row IDs are allocated in open()
-        if self.row_id_batch.is_none() {
+        let needs_row_ids = self.needs_row_ids();
+        if needs_row_ids && !self.values.is_empty() && self.row_id_batch.is_none() {
             return Err(super::error::ExecutorError::Internal(
                 "Row ID batch not initialized".to_string(),
             ));
@@ -237,13 +249,20 @@ impl Executor for Insert {
                 datums.push(datum);
             }
             if skip_row {
-                self.next_local_id += 1;
+                if needs_row_ids {
+                    self.next_local_id += 1;
+                }
                 continue 'row_loop;
             }
 
-            // Get next row ID from pre-allocated batch
-            let row_id = self.next_local_id;
-            self.next_local_id += 1;
+            // Get next row ID from pre-allocated batch only when needed
+            let row_id = if needs_row_ids {
+                let id = self.next_local_id;
+                self.next_local_id += 1;
+                id
+            } else {
+                0
+            };
 
             // AUTO_INCREMENT: NULL and 0 ask for the table's next value; a
             // value given explicitly moves the table's counter past it.
@@ -580,6 +599,8 @@ mod tests {
             None,
         );
         insert.open().await.unwrap();
+        // Primary-key insert must not allocate generated row IDs.
+        assert!(insert.row_id_batch.is_none());
 
         let result = crate::executor::collect_rows(&mut insert)
             .await
@@ -592,5 +613,48 @@ mod tests {
         // Verify changes were collected (data written via Raft apply, not directly)
         let changes = insert.take_changes();
         assert_eq!(changes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_insert_without_pk_allocates_row_ids() {
+        use crate::executor::context::TransactionContext;
+        use crate::txn::ReadView;
+
+        let columns = vec![ResolvedColumn {
+            table: "logs".to_string(),
+            name: "msg".to_string(),
+            index: 0,
+            data_type: DataType::Varchar(100),
+            nullable: true,
+            default_value: None,
+            is_outer_ref: false,
+        }];
+        let values = vec![vec![ResolvedExpr::Literal(Literal::String(
+            "hello".to_string(),
+        ))]];
+
+        let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut insert = Insert::new(
+            "logs".into(),
+            crate::executor::rowcodec::TableLayout::numbered(tid("logs"), 1),
+            columns,
+            values,
+            Some(txn_context),
+            vec![],
+            vec![], // no primary key
+            empty_vars(),
+            false,
+            vec![],
+            None,
+        );
+        insert.open().await.unwrap();
+        assert!(insert.row_id_batch.is_some());
+
+        let result = crate::executor::collect_rows(&mut insert)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(result.get(0).unwrap().as_int(), Some(1));
+        insert.close().await.unwrap();
     }
 }
