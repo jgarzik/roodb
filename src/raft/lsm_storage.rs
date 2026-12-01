@@ -778,11 +778,26 @@ impl LsmRaftStorage {
         }
         let mut counters: std::collections::BTreeMap<TableId, u64> =
             std::collections::BTreeMap::new();
+        let mut explicit_counters: std::collections::BTreeMap<TableId, u64> =
+            std::collections::BTreeMap::new();
         for change in &changeset.changes {
-            if let (Some(next), Some(table)) = (change.auto_inc, table_of_row_key(&change.key)) {
+            let Some(next) = change.auto_inc else {
+                continue;
+            };
+            if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
+                if let Some(record) = change.value.as_deref().and_then(decode_table) {
+                    explicit_counters.insert(record.def.id, next.max(1));
+                }
+            } else if let Some(table) = table_of_row_key(&change.key) {
                 let counter = counters.entry(table).or_insert(0);
                 *counter = (*counter).max(next);
             }
+        }
+        for (table, next) in explicit_counters {
+            let key = crate::txn::auto_inc::storage_key(table);
+            plan.writes
+                .push(WriteOp::Put(key, next.to_le_bytes().to_vec()));
+            self.auto_increment.set(table, next);
         }
         for (table, next) in counters {
             let key = crate::txn::auto_inc::storage_key(table);

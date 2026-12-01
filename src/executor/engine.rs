@@ -22,8 +22,8 @@ use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
 use super::ddl::{
-    CreateDatabase, CreateIndex, CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase,
-    DropIndex, DropTable, Materialize, TruncateTable,
+    AlterTable, AlterTableParams, CreateDatabase, CreateIndex, CreateTable, CreateTableAs,
+    CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -1190,6 +1190,7 @@ impl ExecutorEngine {
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
@@ -1202,7 +1203,8 @@ impl ExecutorEngine {
                             self.catalog.clone(),
                             raft_node.clone(),
                         )
-                        .with_indexes(indexes.clone()),
+                        .with_indexes(indexes.clone())
+                        .with_auto_increment(*auto_increment),
                     ))
                 } else {
                     Ok(Box::new(
@@ -1213,16 +1215,33 @@ impl ExecutorEngine {
                             *if_not_exists,
                             self.catalog.clone(),
                         )
-                        .with_indexes(indexes.clone()),
+                        .with_indexes(indexes.clone())
+                        .with_auto_increment(*auto_increment),
                     ))
                 }
             }
+
+            PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => Ok(Box::new(AlterTable::new(AlterTableParams {
+                table: table.clone(),
+                ops: ops.clone(),
+                algorithm: *algorithm,
+                lock: *lock,
+                catalog: self.catalog.clone(),
+                mvcc: self.mvcc.clone(),
+                raft_node: self.raft_node.clone(),
+            }))),
 
             PhysicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => {
@@ -1232,6 +1251,7 @@ impl ExecutorEngine {
                     columns: columns.clone(),
                     constraints: constraints.clone(),
                     indexes: indexes.clone(),
+                    auto_increment: *auto_increment,
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
@@ -1330,40 +1350,54 @@ impl ExecutorEngine {
             }
 
             PhysicalPlan::CreateIndex {
-                name,
                 table,
-                columns,
-                unique,
+                spec,
+                algorithm,
+                lock,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateIndex::with_raft(
-                        name.clone(),
                         table.clone(),
-                        columns.clone(),
-                        *unique,
+                        spec.clone(),
+                        *algorithm,
+                        *lock,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
                     Ok(Box::new(CreateIndex::new(
-                        name.clone(),
                         table.clone(),
-                        columns.clone(),
-                        *unique,
+                        spec.clone(),
+                        *algorithm,
+                        *lock,
                         self.catalog.clone(),
                     )))
                 }
             }
 
-            PhysicalPlan::DropIndex { name } => {
+            PhysicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropIndex::with_raft(
                         name.clone(),
+                        table.clone(),
+                        *algorithm,
+                        *lock,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
-                    Ok(Box::new(DropIndex::new(name.clone(), self.catalog.clone())))
+                    Ok(Box::new(DropIndex::new(
+                        name.clone(),
+                        table.clone(),
+                        *algorithm,
+                        *lock,
+                        self.catalog.clone(),
+                    )))
                 }
             }
 

@@ -185,6 +185,7 @@ impl<'a> Resolver<'a> {
     pub fn resolve(&self, stmt: sp::Statement) -> SqlResult<ResolvedStatement> {
         match stmt {
             sp::Statement::CreateTable(create) => self.resolve_create_table(&create),
+            sp::Statement::AlterTable(alter) => self.resolve_alter_table(&alter),
             sp::Statement::Drop {
                 object_type,
                 names,
@@ -387,6 +388,8 @@ impl<'a> Resolver<'a> {
             ));
         }
 
+        let auto_increment = extract_create_table_auto_increment(&create.table_options)?;
+
         // Handle CREATE TABLE ... SELECT (CTAS)
         if let Some(ref query) = create.query {
             let resolved = self.resolve_query(query)?;
@@ -420,6 +423,7 @@ impl<'a> Resolver<'a> {
                 columns: merged,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
                 source: Box::new(resolved),
             });
@@ -432,7 +436,252 @@ impl<'a> Resolver<'a> {
             columns,
             constraints,
             indexes,
+            auto_increment,
             if_not_exists,
+        })
+    }
+
+    /// Resolve ALTER TABLE into a typed list of operations, ALGORITHM, and LOCK.
+    fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
+        use crate::sql::parser::{ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX};
+
+        let table = self.canonical(&alter.name)?;
+        let mut ops = Vec::new();
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+
+        for op in &alter.operations {
+            match op {
+                sp::AlterTableOperation::AddColumn {
+                    column_def,
+                    column_position,
+                    ..
+                } => {
+                    let mut col = convert_column_def(column_def)?;
+                    let inline_primary_key = column_def
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sp::ColumnOption::PrimaryKey(_)));
+                    let inline_unique = column_def
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sp::ColumnOption::Unique(_)));
+                    col.missing = encode_missing_default(&col)?;
+                    ops.push(AlterTableOp::AddColumn {
+                        column: col,
+                        place: convert_column_place(column_position.as_ref()),
+                        inline_primary_key,
+                        inline_unique,
+                    });
+                }
+                sp::AlterTableOperation::DropColumn { column_names, .. } => {
+                    for ident in column_names {
+                        ops.push(AlterTableOp::DropColumn {
+                            name: ident.value.clone(),
+                        });
+                    }
+                }
+                sp::AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
+                    sp::TableConstraint::PrimaryKey(pk) => {
+                        let spec =
+                            parse_raw_index_spec(&pk.columns, true, None, true, &pk.index_options)?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::Unique(uc) => {
+                        let idx_name = uc
+                            .index_name
+                            .as_ref()
+                            .or(uc.name.as_ref())
+                            .map(|id| id.value.clone());
+                        let spec = parse_raw_index_spec(
+                            &uc.columns,
+                            false,
+                            idx_name,
+                            true,
+                            &uc.index_options,
+                        )?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::Index(ic) => {
+                        let spec = parse_raw_index_spec(
+                            &ic.columns,
+                            false,
+                            ic.name.as_ref().map(|id| id.value.clone()),
+                            false,
+                            &ic.index_options,
+                        )?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::FulltextOrSpatial(_) => {
+                        return Err(SqlError::NotSupportedYet(
+                            "FULLTEXT and SPATIAL indexes".to_string(),
+                        ));
+                    }
+                    other => {
+                        if let Some(c) = self.table_constraint(other)? {
+                            ops.push(AlterTableOp::AddConstraint(c));
+                        }
+                    }
+                },
+                sp::AlterTableOperation::ModifyColumn {
+                    col_name,
+                    data_type,
+                    options,
+                    column_position,
+                } => {
+                    let new_type = convert_data_type(data_type)?;
+                    let opts = extract_alter_column_options(options);
+                    ops.push(AlterTableOp::ModifyColumn {
+                        name: col_name.value.clone(),
+                        data_type: new_type,
+                        nullable: opts.nullable,
+                        default: opts.default,
+                        auto_increment: opts.auto_increment,
+                        inline_primary_key: opts.inline_primary_key,
+                        inline_unique: opts.inline_unique,
+                        place: column_position
+                            .as_ref()
+                            .map(|p| convert_column_place(Some(p))),
+                    });
+                }
+                sp::AlterTableOperation::ChangeColumn {
+                    old_name,
+                    new_name,
+                    data_type,
+                    options,
+                    column_position,
+                } => {
+                    let new_type = convert_data_type(data_type)?;
+                    let opts = extract_alter_column_options(options);
+                    ops.push(AlterTableOp::ChangeColumn {
+                        old_name: old_name.value.clone(),
+                        new_name: new_name.value.clone(),
+                        data_type: new_type,
+                        nullable: opts.nullable,
+                        default: opts.default,
+                        auto_increment: opts.auto_increment,
+                        inline_primary_key: opts.inline_primary_key,
+                        inline_unique: opts.inline_unique,
+                        place: column_position
+                            .as_ref()
+                            .map(|p| convert_column_place(Some(p))),
+                    });
+                }
+                sp::AlterTableOperation::RenameColumn {
+                    old_column_name,
+                    new_column_name,
+                } => {
+                    if let Some(old_idx) = old_column_name
+                        .value
+                        .strip_prefix(ALTER_RENAME_INDEX_PREFIX)
+                    {
+                        ops.push(AlterTableOp::RenameIndex {
+                            old_name: old_idx.to_string(),
+                            new_name: new_column_name.value.clone(),
+                        });
+                    } else {
+                        ops.push(AlterTableOp::RenameColumn {
+                            old_name: old_column_name.value.clone(),
+                            new_name: new_column_name.value.clone(),
+                        });
+                    }
+                }
+                sp::AlterTableOperation::AlterColumn { column_name, op } => {
+                    if let Some(idx_name) = column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX) {
+                        let visible = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                !value.to_string().to_uppercase().contains("INVISIBLE")
+                            }
+                            _ => true,
+                        };
+                        ops.push(AlterTableOp::AlterIndexVisibility {
+                            name: idx_name.to_string(),
+                            visible,
+                        });
+                    } else {
+                        match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                ops.push(AlterTableOp::AlterColumnSetDefault {
+                                    name: column_name.value.clone(),
+                                    default: value.to_string(),
+                                });
+                            }
+                            sp::AlterColumnOperation::DropDefault => {
+                                ops.push(AlterTableOp::AlterColumnDropDefault {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::SetNotNull => {
+                                ops.push(AlterTableOp::AlterColumnSetNotNull {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::DropNotNull => {
+                                ops.push(AlterTableOp::AlterColumnDropNotNull {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::SetDataType { data_type, .. } => {
+                                ops.push(AlterTableOp::AlterColumnSetDataType {
+                                    name: column_name.value.clone(),
+                                    data_type: convert_data_type(data_type)?,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                sp::AlterTableOperation::DropIndex { name } => {
+                    ops.push(AlterTableOp::DropIndex {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::DropPrimaryKey { .. } => {
+                    ops.push(AlterTableOp::DropPrimaryKey);
+                }
+                sp::AlterTableOperation::DropForeignKey { name, .. } => {
+                    ops.push(AlterTableOp::DropForeignKey {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::DropConstraint { name, .. } => {
+                    ops.push(AlterTableOp::DropConstraint {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::RenameTable { table_name } => {
+                    let target = match table_name {
+                        sp::RenameTableNameKind::As(n) | sp::RenameTableNameKind::To(n) => {
+                            self.canonical(n)?
+                        }
+                    };
+                    ops.push(AlterTableOp::RenameTable { new_name: target });
+                }
+                sp::AlterTableOperation::Algorithm { algorithm: alg, .. } => {
+                    algorithm = convert_alter_algorithm(*alg);
+                }
+                sp::AlterTableOperation::Lock { lock: l, .. } => {
+                    lock = convert_alter_lock(*l);
+                }
+                sp::AlterTableOperation::AutoIncrement { value, .. } => {
+                    let n = parse_auto_increment_value(&value.value)?;
+                    ops.push(AlterTableOp::AutoIncrement(n));
+                }
+                _ => {
+                    return Err(SqlError::Unsupported(format!(
+                        "ALTER TABLE operation: {:?}",
+                        op
+                    )));
+                }
+            }
+        }
+
+        Ok(ResolvedStatement::AlterTable {
+            table,
+            ops,
+            algorithm,
+            lock,
         })
     }
 
@@ -443,6 +692,9 @@ impl<'a> Resolver<'a> {
         names: &[sp::ObjectName],
         if_exists: bool,
     ) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock};
+        use crate::sql::parser::{DROP_INDEX_ALG_PREFIX, DROP_INDEX_LOCK_PREFIX};
+
         if names.is_empty() {
             return Err(SqlError::Parse("DROP requires a name".to_string()));
         }
@@ -471,10 +723,34 @@ impl<'a> Resolver<'a> {
                     })
                 }
             }
-            // An index is named within its table; a database by itself.
-            sp::ObjectType::Index => Ok(ResolvedStatement::DropIndex {
-                name: names[0].to_string(),
-            }),
+            // `DROP INDEX name` (legacy) or `DROP INDEX name ON table [ALGORITHM=...] [LOCK=...]`
+            sp::ObjectType::Index => {
+                let name = names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .map(|id| id.value.clone())
+                    .unwrap_or_else(|| names[0].to_string());
+                let mut table = None;
+                let mut algorithm = AlterAlgorithm::Default;
+                let mut lock = AlterLock::Default;
+                for extra in &names[1..] {
+                    let s = extra.to_string();
+                    if let Some(alg_str) = s.strip_prefix(DROP_INDEX_ALG_PREFIX) {
+                        algorithm = parse_algorithm_str(alg_str)?;
+                    } else if let Some(lock_str) = s.strip_prefix(DROP_INDEX_LOCK_PREFIX) {
+                        lock = parse_lock_str(lock_str)?;
+                    } else if table.is_none() {
+                        table = Some(self.canonical(extra)?);
+                    }
+                }
+                Ok(ResolvedStatement::DropIndex {
+                    name,
+                    table,
+                    algorithm,
+                    lock,
+                })
+            }
             sp::ObjectType::Schema | sp::ObjectType::Database => {
                 Ok(ResolvedStatement::DropDatabase {
                     name: database_name(&names[0]),
@@ -487,34 +763,50 @@ impl<'a> Resolver<'a> {
 
     /// Resolve CREATE INDEX
     fn resolve_create_index(&self, create: &sp::CreateIndex) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock};
+
         let name = create
             .name
             .as_ref()
-            .map(|n| n.to_string())
+            .map(|n| {
+                n.0.first()
+                    .and_then(|p| p.as_ident())
+                    .map(|id| id.value.clone())
+                    .unwrap_or_else(|| n.to_string())
+            })
             .ok_or_else(|| SqlError::Parse("CREATE INDEX requires a name".to_string()))?;
 
         let table = self.canonical(&create.table_name)?;
-        let unique = create.unique;
-
-        // Resolve column indices
         let table_def = self
             .table(&table)
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
 
-        let mut resolved_cols = Vec::new();
-        for col_expr in &create.columns {
-            let col_name = col_expr.column.expr.to_string();
-            let idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            resolved_cols.push((col_name, idx));
+        let spec = resolve_index_spec(
+            &table_def.columns,
+            &create.columns,
+            false,
+            Some(name),
+            create.unique,
+            &create.index_options,
+        )?;
+
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+        for opt in &create.alter_options {
+            match opt {
+                sp::AlterTableOperation::Algorithm { algorithm: alg, .. } => {
+                    algorithm = convert_alter_algorithm(*alg)
+                }
+                sp::AlterTableOperation::Lock { lock: l, .. } => lock = convert_alter_lock(*l),
+                _ => {}
+            }
         }
 
         Ok(ResolvedStatement::CreateIndex {
-            name,
             table,
-            columns: resolved_cols,
-            unique,
+            spec,
+            algorithm,
+            lock,
         })
     }
 
@@ -3616,6 +3908,360 @@ fn wrong_sub_key_error() -> SqlError {
         "HY000",
         "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
     )
+}
+
+/// Parse an index definition into an [`IndexSpec`] before binding against
+/// column definitions (used by `ALTER TABLE ADD INDEX/UNIQUE/PRIMARY KEY`,
+/// where columns may be added in an earlier op of the same statement).
+fn parse_raw_index_spec(
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+) -> SqlResult<crate::catalog::IndexSpec> {
+    use crate::catalog::{IndexPartSpec, IndexSpec};
+    use crate::sql::parser::{INDEX_INVISIBLE_SENTINEL, INDEX_VISIBLE_SENTINEL};
+
+    if !is_primary {
+        if let Some(ref n) = name {
+            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::mysql(
+                    1280,
+                    "42000",
+                    format!("Incorrect index name '{n}'"),
+                ));
+            }
+        }
+    }
+    if index_cols.is_empty() {
+        return Err(SqlError::Parse(
+            "Index must specify at least one column".to_string(),
+        ));
+    }
+    if index_cols.len() > MAX_KEY_PARTS {
+        return Err(SqlError::mysql(
+            1070,
+            "42000",
+            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
+        ));
+    }
+
+    let mut visible = true;
+    let mut comment = String::new();
+    for opt in index_options {
+        match opt {
+            sp::IndexOption::Comment(s) => {
+                if s == INDEX_INVISIBLE_SENTINEL {
+                    visible = false;
+                } else if s == INDEX_VISIBLE_SENTINEL {
+                    visible = true;
+                } else {
+                    comment = s.clone();
+                }
+            }
+            sp::IndexOption::Using(_) => {}
+        }
+    }
+    if is_primary && !visible {
+        return Err(SqlError::mysql(
+            3522,
+            "HY000",
+            "A primary key index cannot be invisible",
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(index_cols.len());
+    for idx_col in index_cols {
+        let descending = idx_col.column.options.asc == Some(false);
+        let (col_name, prefix_len) = extract_index_column_part(&idx_col.column.expr)?;
+        parts.push(IndexPartSpec {
+            column: col_name,
+            descending,
+            prefix_len,
+        });
+    }
+
+    Ok(IndexSpec {
+        is_primary,
+        name: if is_primary {
+            Some("PRIMARY".to_string())
+        } else {
+            name
+        },
+        parts,
+        unique: is_primary || unique,
+        visible,
+        comment,
+    })
+}
+
+/// Validate an [`IndexSpec`] against a table's current `columns`, enforcing
+/// MySQL limits and error codes (1060, 1070, 1071, 1072, 1089, 1170, 1280, 3522, 1235).
+pub fn validate_index_spec_against_columns(
+    columns: &[ColumnDef],
+    spec: &crate::catalog::IndexSpec,
+) -> SqlResult<()> {
+    if !spec.is_primary {
+        if let Some(ref n) = spec.name {
+            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::mysql(
+                    1280,
+                    "42000",
+                    format!("Incorrect index name '{n}'"),
+                ));
+            }
+        }
+    }
+    if spec.is_primary && !spec.visible {
+        return Err(SqlError::mysql(
+            3522,
+            "HY000",
+            "A primary key index cannot be invisible",
+        ));
+    }
+    if spec.parts.is_empty() {
+        return Err(SqlError::Parse(
+            "Index must specify at least one column".to_string(),
+        ));
+    }
+    if spec.parts.len() > MAX_KEY_PARTS {
+        return Err(SqlError::mysql(
+            1070,
+            "42000",
+            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
+        ));
+    }
+
+    let mut seen_part_cols = std::collections::HashSet::new();
+    let mut total_bytes: u32 = 0;
+
+    for part in &spec.parts {
+        let col_def = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+            .ok_or_else(|| {
+                SqlError::mysql(
+                    1072,
+                    "42000",
+                    format!("Key column '{}' doesn't exist in table", part.column),
+                )
+            })?;
+
+        let lower = col_def.name.to_ascii_lowercase();
+        if !seen_part_cols.insert(lower) {
+            return Err(SqlError::mysql(
+                1060,
+                "42S21",
+                format!("Duplicate column name '{}'", col_def.name),
+            ));
+        }
+
+        match &col_def.data_type {
+            DataType::Text | DataType::Blob => {
+                let Some(p) = part.prefix_len else {
+                    return Err(SqlError::mysql(
+                        1170,
+                        "42000",
+                        format!(
+                            "BLOB/TEXT column '{}' used in key specification without a key length",
+                            col_def.name
+                        ),
+                    ));
+                };
+                if p == 0 {
+                    return Err(wrong_sub_key_error());
+                }
+            }
+            DataType::Varchar(max_len) => {
+                if let Some(p) = part.prefix_len {
+                    if p == 0 || p > *max_len {
+                        return Err(wrong_sub_key_error());
+                    }
+                }
+            }
+            DataType::Json | DataType::Geometry => {
+                return Err(SqlError::NotSupportedYet(
+                    "indexing JSON or GEOMETRY columns".to_string(),
+                ));
+            }
+            _ => {
+                if part.prefix_len.is_some() {
+                    return Err(wrong_sub_key_error());
+                }
+            }
+        }
+
+        total_bytes =
+            total_bytes.saturating_add(key_part_max_bytes(&col_def.data_type, part.prefix_len));
+        if total_bytes > MAX_KEY_LENGTH_BYTES {
+            return Err(SqlError::mysql(
+                1071,
+                "42000",
+                format!(
+                    "Specified key was too long; max key length is {MAX_KEY_LENGTH_BYTES} bytes"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+struct AlterColOptions {
+    nullable: bool,
+    default: Option<String>,
+    auto_increment: bool,
+    inline_primary_key: bool,
+    inline_unique: bool,
+}
+
+fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
+    let mut out = AlterColOptions {
+        nullable: true,
+        default: None,
+        auto_increment: false,
+        inline_primary_key: false,
+        inline_unique: false,
+    };
+    for option in options {
+        match option {
+            sp::ColumnOption::Null => out.nullable = true,
+            sp::ColumnOption::NotNull => out.nullable = false,
+            sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
+            sp::ColumnOption::PrimaryKey(_) => {
+                out.nullable = false;
+                out.inline_primary_key = true;
+            }
+            sp::ColumnOption::Unique(_) => {
+                out.inline_unique = true;
+            }
+            sp::ColumnOption::DialectSpecific(tokens) => {
+                let token_str: String = tokens
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<String>()
+                    .to_uppercase();
+                if token_str.contains("AUTO_INCREMENT") || token_str.contains("AUTOINCREMENT") {
+                    out.auto_increment = true;
+                    out.nullable = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn convert_column_place(position: Option<&sp::MySQLColumnPosition>) -> crate::catalog::ColumnPlace {
+    use crate::catalog::ColumnPlace;
+    match position {
+        None => ColumnPlace::Last,
+        Some(sp::MySQLColumnPosition::First) => ColumnPlace::First,
+        Some(sp::MySQLColumnPosition::After(col)) => ColumnPlace::After(col.value.clone()),
+    }
+}
+
+fn encode_missing_default(col: &ColumnDef) -> SqlResult<Option<Vec<u8>>> {
+    use crate::executor::Datum;
+    let datum = match &col.default {
+        Some(default) => {
+            let literal = parse_default_value(default);
+            crate::executor::eval::coerce_to_column_type(
+                Datum::from_literal(&literal),
+                &col.data_type,
+            )
+            .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
+        }
+        None if col.nullable => Datum::Null,
+        None => Datum::default_for_type(&col.data_type),
+    };
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let mut encoded = Vec::new();
+    crate::executor::encoding::encode_value(&mut encoded, &datum);
+    Ok(Some(encoded))
+}
+
+fn convert_alter_algorithm(
+    alg: sp::AlterTableAlgorithm,
+) -> crate::planner::logical::AlterAlgorithm {
+    use crate::planner::logical::AlterAlgorithm;
+    match alg {
+        sp::AlterTableAlgorithm::Default => AlterAlgorithm::Default,
+        sp::AlterTableAlgorithm::Instant => AlterAlgorithm::Instant,
+        sp::AlterTableAlgorithm::Inplace => AlterAlgorithm::Inplace,
+        sp::AlterTableAlgorithm::Copy => AlterAlgorithm::Copy,
+    }
+}
+
+fn convert_alter_lock(lock: sp::AlterTableLock) -> crate::planner::logical::AlterLock {
+    use crate::planner::logical::AlterLock;
+    match lock {
+        sp::AlterTableLock::Default => AlterLock::Default,
+        sp::AlterTableLock::None => AlterLock::None,
+        sp::AlterTableLock::Shared => AlterLock::Shared,
+        sp::AlterTableLock::Exclusive => AlterLock::Exclusive,
+    }
+}
+
+fn parse_algorithm_str(s: &str) -> SqlResult<crate::planner::logical::AlterAlgorithm> {
+    use crate::planner::logical::AlterAlgorithm;
+    match s.to_ascii_uppercase().as_str() {
+        "DEFAULT" => Ok(AlterAlgorithm::Default),
+        "INSTANT" => Ok(AlterAlgorithm::Instant),
+        "INPLACE" => Ok(AlterAlgorithm::Inplace),
+        "COPY" => Ok(AlterAlgorithm::Copy),
+        other => Err(SqlError::Parse(format!("Unknown ALGORITHM '{other}'"))),
+    }
+}
+
+fn parse_lock_str(s: &str) -> SqlResult<crate::planner::logical::AlterLock> {
+    use crate::planner::logical::AlterLock;
+    match s.to_ascii_uppercase().as_str() {
+        "DEFAULT" => Ok(AlterLock::Default),
+        "NONE" => Ok(AlterLock::None),
+        "SHARED" => Ok(AlterLock::Shared),
+        "EXCLUSIVE" => Ok(AlterLock::Exclusive),
+        other => Err(SqlError::Parse(format!("Unknown LOCK '{other}'"))),
+    }
+}
+
+fn parse_auto_increment_value(val: &sp::Value) -> SqlResult<u64> {
+    match val {
+        sp::Value::Number(s, _) => s
+            .parse::<u64>()
+            .map_err(|_| SqlError::Parse(format!("Invalid AUTO_INCREMENT value '{s}'"))),
+        other => Err(SqlError::Parse(format!(
+            "Invalid AUTO_INCREMENT value '{other}'"
+        ))),
+    }
+}
+
+fn extract_create_table_auto_increment(opts: &sp::CreateTableOptions) -> SqlResult<Option<u64>> {
+    let list = match opts {
+        sp::CreateTableOptions::Plain(v)
+        | sp::CreateTableOptions::With(v)
+        | sp::CreateTableOptions::Options(v)
+        | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+        sp::CreateTableOptions::None => return Ok(None),
+    };
+    let mut found = None;
+    for opt in list {
+        if let sp::SqlOption::KeyValue { key, value } = opt {
+            if key.value.eq_ignore_ascii_case("AUTO_INCREMENT") {
+                if let sp::Expr::Value(val_with_span) = value {
+                    found = Some(parse_auto_increment_value(&val_with_span.value)?);
+                } else {
+                    return Err(SqlError::Parse(format!(
+                        "Invalid AUTO_INCREMENT value '{value}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Resolve and validate a single index definition against `columns`, enforcing

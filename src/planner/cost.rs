@@ -227,6 +227,7 @@ impl CostEstimator {
 
             PhysicalPlan::CreateTable { .. }
             | PhysicalPlan::CreateTableAs { .. }
+            | PhysicalPlan::AlterTable { .. }
             | PhysicalPlan::Materialize { .. }
             | PhysicalPlan::CreateView { .. }
             | PhysicalPlan::DropView { .. }

@@ -103,12 +103,14 @@ impl LogicalPlanBuilder {
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
             }),
             ResolvedStatement::CreateTableAs {
@@ -116,6 +118,7 @@ impl LogicalPlanBuilder {
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => {
@@ -125,10 +128,22 @@ impl LogicalPlanBuilder {
                     columns,
                     constraints,
                     indexes,
+                    auto_increment,
                     if_not_exists,
                     source: Box::new(source_plan),
                 })
             }
+            ResolvedStatement::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => Ok(LogicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            }),
             ResolvedStatement::DropTable { name, if_exists } => {
                 Ok(LogicalPlan::DropTable { name, if_exists })
             }
@@ -151,17 +166,27 @@ impl LogicalPlanBuilder {
                 Ok(LogicalPlan::DropMultipleTables { names, if_exists })
             }
             ResolvedStatement::CreateIndex {
-                name,
                 table,
-                columns,
-                unique,
+                spec,
+                algorithm,
+                lock,
             } => Ok(LogicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            }),
+            ResolvedStatement::DropIndex {
                 name,
                 table,
-                columns,
-                unique,
+                algorithm,
+                lock,
+            } => Ok(LogicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
             }),
-            ResolvedStatement::DropIndex { name } => Ok(LogicalPlan::DropIndex { name }),
 
             // Auth statements - passthrough to logical plan
             ResolvedStatement::CreateUser {

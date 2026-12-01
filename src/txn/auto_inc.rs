@@ -95,6 +95,29 @@ impl AutoIncrement {
         }
     }
 
+    /// Explicitly set the table's next AUTO_INCREMENT value (for `CREATE TABLE
+    /// ... AUTO_INCREMENT=n` and `ALTER TABLE ... AUTO_INCREMENT=n`, where the
+    /// caller has already clamped `next` to `max(n, max_existing + 1)`).
+    pub fn set(&self, table: TableId, next: u64) {
+        self.next.lock().insert(table, next.max(1));
+    }
+
+    /// Read the table's current next AUTO_INCREMENT value without advancing it
+    /// (returns `None` if no counter has been persisted or loaded yet).
+    pub async fn peek(
+        &self,
+        storage: &dyn StorageEngine,
+        table: TableId,
+    ) -> StorageResult<Option<u64>> {
+        if let Some(&counter) = self.next.lock().get(&table) {
+            return Ok(Some(counter));
+        }
+        Ok(storage
+            .get(&storage_key(table))
+            .await?
+            .and_then(|stored| decode(&stored)))
+    }
+
     /// Forget the table's counter: the table is gone, and one created under
     /// its name starts from what is stored for it (nothing: 1).
     pub fn forget(&self, table: TableId) {

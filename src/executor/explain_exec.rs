@@ -427,6 +427,7 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         // DDL, Auth, Analyze — no EXPLAIN rows
         PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateTableAs { .. }
+        | PhysicalPlan::AlterTable { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }
         | PhysicalPlan::DropTable { .. }

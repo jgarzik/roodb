@@ -859,11 +859,6 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Handle ALTER TABLE
-        if let Some(()) = self.try_handle_alter_table(sql).await? {
-            return Ok(());
-        }
-
         // Handle UNION queries by executing each side and concatenating results
         if let Some(()) = self.try_handle_union(sql).await? {
             return Ok(());
@@ -1278,6 +1273,38 @@ impl QueryEngine {
             | ResolvedStatement::CreateView { name, .. } => {
                 vec![RequiredPrivilege::create_table(&name.database)]
             }
+            ResolvedStatement::AlterTable { table, ops, .. } => {
+                if self.temp.is_temp_table(table) {
+                    vec![]
+                } else {
+                    let mut privs = vec![RequiredPrivilege::new(
+                        Privilege::Alter,
+                        PrivilegeObject::Table {
+                            database: table.database.clone(),
+                            table: table.table.clone(),
+                        },
+                    )];
+                    for op in ops {
+                        if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op
+                        {
+                            privs
+                                .push(RequiredPrivilege::drop_table(&table.database, &table.table));
+                            privs.push(RequiredPrivilege::new(
+                                Privilege::Create,
+                                PrivilegeObject::Table {
+                                    database: new_name.database.clone(),
+                                    table: new_name.table.clone(),
+                                },
+                            ));
+                            privs.push(RequiredPrivilege::insert(
+                                &new_name.database,
+                                &new_name.table,
+                            ));
+                        }
+                    }
+                    privs
+                }
+            }
             ResolvedStatement::DropView { .. } => {
                 vec![] // Views don't need special privileges
             }
@@ -1301,7 +1328,16 @@ impl QueryEngine {
                     )]
                 }
             }
-            ResolvedStatement::DropIndex { name } => {
+            ResolvedStatement::DropIndex { name, table, .. } => {
+                if let Some(table) = table {
+                    if self.temp.is_temp_table(table) {
+                        return vec![];
+                    }
+                    return vec![RequiredPrivilege::create_index(
+                        &table.database,
+                        &table.table,
+                    )];
+                }
                 if self.temp.find_index_by_name(name).is_some() {
                     return vec![];
                 }
@@ -1511,11 +1547,12 @@ impl QueryEngine {
             compiled.physical,
             PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::AlterTable { .. }
                 | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::DropIndex { .. }
                 | PhysicalPlan::TruncateTable { .. }
         ) {
-            match self.drop_temp_tables(compiled.physical.clone()) {
+            match self.drop_temp_tables(compiled.physical.clone()).await {
                 TempDrop::Plan(plan) => {
                     owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
                     &owned_replacement
@@ -2022,7 +2059,7 @@ impl QueryEngine {
     /// Temporary tables live only in `self.temp`: altering, indexing,
     /// truncating, or dropping them touches neither the shared catalog, the
     /// metadata lock table, nor the Raft log.
-    fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
+    async fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
         match plan {
             PhysicalPlan::DropTable { name, if_exists } => {
                 if self.drop_own_temp_table(&name) {
@@ -2059,15 +2096,99 @@ impl QueryEngine {
                     }))
                 }
             }
-            PhysicalPlan::CreateIndex {
-                name,
+            PhysicalPlan::AlterTable {
                 table,
-                columns,
-                unique,
+                ops,
+                algorithm,
+                lock,
             } => {
                 if let Some(mut def) = self.temp.get_table(&table) {
-                    let col_names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-                    if let Err(e) = def.add_index_by_names(Some(name), &col_names, unique) {
+                    let old_name = table.clone();
+                    let requested_auto_inc = match crate::executor::ddl::apply_alter_table_ops(
+                        &mut def, &ops, algorithm, lock,
+                    ) {
+                        Ok(req) => req,
+                        Err(e) => return TempDrop::Error(e),
+                    };
+                    if def.name != old_name {
+                        return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                            1235,
+                            "42000",
+                            "This version of RooDB doesn't yet support 'renaming a temporary table'",
+                        ));
+                    }
+                    def.is_temporary = true;
+                    if let Err(e) = self.catalog.read().validate_table(&def) {
+                        return TempDrop::Error(crate::executor::ExecutorError::Internal(
+                            e.to_string(),
+                        ));
+                    }
+                    if let Some(req) = requested_auto_inc {
+                        match crate::executor::ddl::compute_effective_auto_increment(
+                            &def,
+                            req,
+                            self.temp.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(Some(effective)) => {
+                                self.txn_manager.auto_increment().set(def.id, effective);
+                            }
+                            Ok(None) => {}
+                            Err(e) => return TempDrop::Error(e),
+                        }
+                    }
+                    if let Err(e) = self.temp.replace_table(&old_name, def) {
+                        return TempDrop::Error(e);
+                    }
+                    TempDrop::Done
+                } else {
+                    TempDrop::Plan(Box::new(PhysicalPlan::AlterTable {
+                        table,
+                        ops,
+                        algorithm,
+                        lock,
+                    }))
+                }
+            }
+            PhysicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } => {
+                if let Some(mut def) = self.temp.get_table(&table) {
+                    if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
+                        algorithm, lock, false, true, true,
+                    ) {
+                        return TempDrop::Error(e);
+                    }
+                    if def.indexes.len() >= 64 {
+                        return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            "Too many keys specified; max 64 keys allowed",
+                        ));
+                    }
+                    if let Err(e) = crate::sql::resolver::validate_index_spec_against_columns(
+                        &def.columns,
+                        &spec,
+                    ) {
+                        let err = match e {
+                            crate::sql::SqlError::Mysql {
+                                code,
+                                state,
+                                message,
+                            } => crate::executor::ExecutorError::Mysql {
+                                code,
+                                state,
+                                message,
+                            },
+                            other => crate::executor::ExecutorError::Internal(other.to_string()),
+                        };
+                        return TempDrop::Error(err);
+                    }
+                    if let Err(e) = def.apply_index_spec(&spec) {
                         let err = match e {
                             crate::catalog::CatalogError::IndexExists(n) => {
                                 crate::executor::ExecutorError::DuplicateKeyName(n)
@@ -2088,28 +2209,48 @@ impl QueryEngine {
                     TempDrop::Done
                 } else {
                     TempDrop::Plan(Box::new(PhysicalPlan::CreateIndex {
-                        name,
                         table,
-                        columns,
-                        unique,
+                        spec,
+                        algorithm,
+                        lock,
                     }))
                 }
             }
-            PhysicalPlan::DropIndex { name } => {
-                if let Some((table, _)) = self.temp.find_index_by_name(&name) {
-                    if let Some(mut def) = self.temp.get_table(&table) {
+            PhysicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => {
+                let target_temp = match &table {
+                    Some(t) if self.temp.is_temp_table(t) => Some(t.clone()),
+                    Some(_) => None,
+                    None => self.temp.find_index_by_name(&name).map(|(t, _)| t),
+                };
+                if let Some(target) = target_temp {
+                    if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
+                        algorithm, lock, false, true, true,
+                    ) {
+                        return TempDrop::Error(e);
+                    }
+                    if let Some(mut def) = self.temp.get_table(&target) {
                         if def.drop_index(&name).is_err() {
                             return TempDrop::Error(crate::executor::ExecutorError::CantDropKey(
                                 name,
                             ));
                         }
-                        if let Err(e) = self.temp.replace_table(&table, def) {
+                        if let Err(e) = self.temp.replace_table(&target, def) {
                             return TempDrop::Error(e);
                         }
                         return TempDrop::Done;
                     }
                 }
-                TempDrop::Plan(Box::new(PhysicalPlan::DropIndex { name }))
+                TempDrop::Plan(Box::new(PhysicalPlan::DropIndex {
+                    name,
+                    table,
+                    algorithm,
+                    lock,
+                }))
             }
             PhysicalPlan::TruncateTable { table } => {
                 if self.truncate_own_temp_table(&table) {
@@ -2163,19 +2304,6 @@ impl QueryEngine {
     /// MySQL (1046).
     fn table_name(&self, written: &str) -> ProtocolResult<TableName> {
         self.table_name_parts(&name_parts(written))
-    }
-
-    /// As `table_name`, for a name the parser read.
-    fn object_name(&self, name: &sqlparser::ast::ObjectName) -> ProtocolResult<TableName> {
-        let parts: Vec<String> = name
-            .0
-            .iter()
-            .map(|part| match part.as_ident() {
-                Some(ident) => ident.value.clone(),
-                None => part.to_string(),
-            })
-            .collect();
-        self.table_name_parts(&parts)
     }
 
     /// The database and name of a routine or trigger, for its name as a
@@ -2440,20 +2568,38 @@ impl QueryEngine {
             | PhysicalPlan::TruncateTable { table: name } => {
                 table(&mut names, name);
             }
+            PhysicalPlan::AlterTable {
+                table: name, ops, ..
+            } => {
+                table(&mut names, name);
+                for op in ops {
+                    if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
+                        table(&mut names, new_name);
+                    }
+                }
+            }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {
                 for name in tables {
                     table(&mut names, name);
                 }
             }
             PhysicalPlan::CreateIndex { table: on, .. } => table(&mut names, on),
-            PhysicalPlan::DropIndex { name } => {
-                let on = self
-                    .catalog
-                    .read()
-                    .find_index_by_name(name)
-                    .map(|(table, _)| table.clone());
-                if let Some(on) = on {
-                    table(&mut names, &on);
+            PhysicalPlan::DropIndex {
+                name,
+                table: target,
+                ..
+            } => {
+                if let Some(on) = target {
+                    table(&mut names, on);
+                } else {
+                    let on = self
+                        .catalog
+                        .read()
+                        .find_index_by_name(name)
+                        .map(|(table, _)| table.clone());
+                    if let Some(on) = on {
+                        table(&mut names, &on);
+                    }
                 }
             }
             PhysicalPlan::CreateDatabase { name, .. } => {
@@ -2741,19 +2887,13 @@ impl QueryEngine {
         }
 
         // Parse with sqlparser to detect UNION
-        let dialect = sqlparser::dialect::MySqlDialect {};
-        let normalized = crate::sql::Parser::normalize_for_alter(sql);
-        let ast = match sqlparser::parser::Parser::parse_sql(&dialect, &normalized) {
-            Ok(ast) => ast,
+        let stmt = match crate::sql::Parser::parse_one(sql) {
+            Ok(stmt) => stmt,
             Err(_) => return Ok(None),
         };
 
-        if ast.len() != 1 {
-            return Ok(None);
-        }
-
         // Check if it's a UNION query
-        let is_union = match &ast[0] {
+        let is_union = match &stmt {
             sqlparser::ast::Statement::Query(q) => {
                 matches!(
                     q.body.as_ref(),
@@ -2911,7 +3051,7 @@ impl QueryEngine {
 
         // Apply trailing ORDER BY to the combined UNION result
         // Extract ORDER BY from the parsed statement (sqlparser already parsed it)
-        if let sqlparser::ast::Statement::Query(q) = &ast[0] {
+        if let sqlparser::ast::Statement::Query(q) = &stmt {
             // Apply ORDER BY from the full UNION query
             if let Some(ref order_by) = q.order_by {
                 if let sqlparser::ast::OrderByKind::Expressions(ref exprs) = order_by.kind {
@@ -3038,22 +3178,38 @@ impl QueryEngine {
         };
 
         // Extract table name, columns, constraints, and indexes from resolved statement
-        let (name, columns, constraints, indexes, if_not_exists) = match resolved {
+        let (name, columns, constraints, indexes, auto_increment, if_not_exists) = match resolved {
             crate::planner::logical::ResolvedStatement::CreateTable {
                 name,
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
-            } => (name, columns, constraints, indexes, if_not_exists),
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+            ),
             crate::planner::logical::ResolvedStatement::CreateTableAs {
                 name,
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
                 ..
-            } => (name, columns, constraints, indexes, if_not_exists),
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+            ),
             _ => {
                 return self
                     .send_error(
@@ -3113,445 +3269,18 @@ impl QueryEngine {
             .validate_table(&table_def)
             .map_err(|e| ProtocolError::Internal(e.to_string()))?;
 
+        let has_auto_inc = table_def.columns.iter().any(|c| c.auto_increment);
         // Store both definition and row range exclusively in this session.
         self.temp
             .add_table(table_def)
             .map_err(ProtocolError::Executor)?;
+        if let Some(n) = auto_increment {
+            if has_auto_inc {
+                self.txn_manager.auto_increment().set(table_id, n.max(1));
+            }
+        }
 
         self.send_ok().await.map(|_| Some(()))
-    }
-
-    /// Handle ALTER TABLE statements.
-    /// Modifies the catalog and persists changes to system tables via Raft.
-    async fn try_handle_alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // A statement that fails is answered with an error; only a failure
-        // to talk to the client ends the connection.
-        match self.alter_table(sql).await {
-            Err(ProtocolError::Sql(e)) => self.send_sql_error(&e).await.map(Some),
-            Err(ProtocolError::Planner(e)) => self.send_planner_error(&e).await.map(Some),
-            Err(ProtocolError::Executor(ref e)) => {
-                let (code, state, msg) = executor_error_code_and_state(e);
-                self.send_error(code, state, &msg).await.map(Some)
-            }
-            Err(
-                e @ (ProtocolError::Unsupported(_)
-                | ProtocolError::Transaction(_)
-                | ProtocolError::Raft(_)
-                | ProtocolError::Internal(_)),
-            ) => self
-                .send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &e.to_string(),
-                )
-                .await
-                .map(Some),
-            other => other,
-        }
-    }
-
-    async fn alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let trimmed = sql.trim();
-        if trimmed.len() < 12 || !trimmed.as_bytes()[..12].eq_ignore_ascii_case(b"ALTER TABLE ") {
-            return Ok(None);
-        }
-
-        // Parse using sqlparser
-        let dialect = sqlparser::dialect::MySqlDialect {};
-        let normalized = crate::sql::Parser::normalize_for_alter(sql);
-        let ast = sqlparser::parser::Parser::parse_sql(&dialect, &normalized)
-            .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string())))?;
-
-        if ast.is_empty() {
-            return self.send_ok().await.map(|_| Some(()));
-        }
-
-        match &ast[0] {
-            sqlparser::ast::Statement::AlterTable(alter) => {
-                let table_name = self.object_name(&alter.name)?;
-                // A change to a stored table is a schema change: the open
-                // transaction is committed, and the table (with its new
-                // name, if it is given one) is taken from everyone else
-                // before its definition is read. A temporary table is its
-                // session's own.
-                let is_temp = self.temp.is_temp_table(&table_name);
-                if !is_temp {
-                    use crate::txn::MdlMode::{Exclusive, Shared};
-                    let mut names = vec![
-                        (database_lock(&table_name.database), Shared),
-                        (table_name.clone(), Exclusive),
-                    ];
-                    for op in &alter.operations {
-                        if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } = op
-                        {
-                            let (sqlparser::ast::RenameTableNameKind::As(to)
-                            | sqlparser::ast::RenameTableNameKind::To(to)) = table_name;
-                            let to = self.object_name(to)?;
-                            names.push((database_lock(&to.database), Shared));
-                            names.push((to, Exclusive));
-                        }
-                    }
-                    if !self.begin_schema_change(names).await? {
-                        return Ok(Some(()));
-                    }
-                }
-
-                // Clone current table def (session temporary table shadows permanent)
-                let old_table_name = table_name.clone();
-                let mut new_def = if is_temp {
-                    self.temp.get_table(&table_name).ok_or_else(|| {
-                        ProtocolError::Sql(crate::sql::SqlError::TableNotFound(
-                            table_name.to_string(),
-                        ))
-                    })?
-                } else {
-                    let catalog = self.catalog.read();
-                    catalog
-                        .get_table(&table_name)
-                        .ok_or_else(|| {
-                            ProtocolError::Sql(crate::sql::SqlError::TableNotFound(
-                                table_name.to_string(),
-                            ))
-                        })?
-                        .clone()
-                };
-                if crate::catalog::system_tables::is_system_table_id(new_def.id) {
-                    return Err(ProtocolError::Executor(
-                        crate::executor::ExecutorError::NoSystemTableAccess(table_name.to_string()),
-                    ));
-                }
-
-                // Apply each operation to the cloned def
-                for op in &alter.operations {
-                    self.apply_alter_op(&mut new_def, op)?;
-                }
-
-                // A temporary table is known to this session only: update it in
-                // `self.temp` and never touch the shared catalog or Raft log.
-                if is_temp {
-                    if new_def.name != old_table_name {
-                        return Err(ProtocolError::Unsupported(
-                            "renaming a temporary table".to_string(),
-                        ));
-                    }
-                    new_def.is_temporary = true;
-                    self.temp
-                        .replace_table(&old_table_name, new_def)
-                        .map_err(ProtocolError::Executor)?;
-                    return self.send_ok().await.map(|_| Some(()));
-                }
-
-                // The new definition is checked here, before it is proposed:
-                // what is in the log is applied as it is.
-                {
-                    let catalog = self.catalog.read();
-                    catalog
-                        .validate_table(&new_def)
-                        .map_err(|e| ProtocolError::Internal(e.to_string()))?;
-                    if new_def.name != old_table_name && catalog.table_exists(&new_def.name) {
-                        return Err(ProtocolError::Internal(format!(
-                            "Table '{}' already exists",
-                            new_def.name
-                        )));
-                    }
-                }
-                self.persist_alter_table(&old_table_name, new_def).await?;
-
-                self.send_ok().await.map(|_| Some(()))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Apply a single ALTER TABLE operation to a cloned TableDef.
-    fn apply_alter_op(
-        &self,
-        def: &mut crate::catalog::TableDef,
-        op: &sqlparser::ast::AlterTableOperation,
-    ) -> ProtocolResult<()> {
-        use sqlparser::ast::AlterTableOperation;
-
-        match op {
-            AlterTableOperation::AddColumn {
-                column_def,
-                column_position,
-                ..
-            } => {
-                let mut col = crate::sql::resolver::convert_column_def_pub(column_def)?;
-                // A key written with the column would re-key the rows.
-                let keyed = column_def.options.iter().any(|option| {
-                    matches!(option.option, sqlparser::ast::ColumnOption::PrimaryKey(_))
-                });
-                if keyed {
-                    return Err(needs_rebuild(format!(
-                        "adding the primary key column '{}'",
-                        col.name
-                    )));
-                }
-                // What the rows that are already there read as for it.
-                col.missing = missing_value(&col)?;
-                def.alter_add_column(col, &column_place(column_position.as_ref()))
-                    .map_err(alter_error)?;
-            }
-
-            AlterTableOperation::DropColumn { column_names, .. } => {
-                for ident in column_names {
-                    def.alter_drop_column(&ident.value).map_err(|e| match e {
-                        // MySQL's words for a column that is not there.
-                        crate::catalog::AlterError::NoSuchColumn(name) => {
-                            ProtocolError::Sql(crate::sql::SqlError::Parse(format!(
-                                "Can't DROP '{name}'; check that column/key exists"
-                            )))
-                        }
-                        other => alter_error(other),
-                    })?;
-                }
-            }
-
-            AlterTableOperation::AddConstraint { constraint, .. } => {
-                let temp_map = self.temp.table_defs_snapshot();
-                let resolved = crate::sql::Resolver::new(&self.catalog.read())
-                    .for_session(temp_map.as_ref(), self.session.database.clone())
-                    .table_constraint(constraint)?;
-                if let Some(crate::catalog::Constraint::PrimaryKey(_)) = resolved {
-                    // The rows are stored under their key.
-                    return Err(needs_rebuild("adding a primary key".to_string()));
-                }
-                if let Some(c) = resolved {
-                    def.add_constraint(c);
-                }
-            }
-
-            AlterTableOperation::ModifyColumn {
-                col_name,
-                data_type,
-                options,
-                column_position,
-            } => {
-                let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                self.alter_column(def, &col_name.value, new_type, options)?;
-                if let Some(position) = column_position {
-                    def.alter_move_column(&col_name.value, &column_place(Some(position)))
-                        .map_err(alter_error)?;
-                }
-            }
-
-            AlterTableOperation::ChangeColumn {
-                old_name,
-                new_name,
-                data_type,
-                options,
-                column_position,
-            } => {
-                let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                self.alter_column(def, &old_name.value, new_type, options)?;
-                def.alter_rename_column(&old_name.value, &new_name.value)
-                    .map_err(alter_error)?;
-                if let Some(position) = column_position {
-                    def.alter_move_column(&new_name.value, &column_place(Some(position)))
-                        .map_err(alter_error)?;
-                }
-            }
-
-            AlterTableOperation::RenameTable { table_name } => {
-                let new_name = match table_name {
-                    sqlparser::ast::RenameTableNameKind::As(name)
-                    | sqlparser::ast::RenameTableNameKind::To(name) => self.object_name(name)?,
-                };
-                def.name = new_name;
-            }
-
-            AlterTableOperation::RenameColumn {
-                old_column_name,
-                new_column_name,
-            } => {
-                def.alter_rename_column(&old_column_name.value, &new_column_name.value)
-                    .map_err(alter_error)?;
-            }
-
-            AlterTableOperation::DropPrimaryKey { .. } => {
-                // The rows are stored under their key.
-                return Err(needs_rebuild("dropping the primary key".to_string()));
-            }
-
-            AlterTableOperation::DropForeignKey { name, .. } => {
-                let fk_name = name.value.clone();
-                let before = def.constraints.len();
-                def.constraints.retain(|c| {
-                    if let crate::catalog::Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(&fk_name)
-                    } else {
-                        true
-                    }
-                });
-                if def.constraints.len() == before {
-                    warn!("DROP FOREIGN KEY '{}': no foreign key found", fk_name);
-                }
-            }
-
-            AlterTableOperation::DropIndex { name } => {
-                def.drop_index(&name.value).map_err(|_| {
-                    ProtocolError::Executor(crate::executor::ExecutorError::CantDropKey(
-                        name.value.clone(),
-                    ))
-                })?;
-            }
-
-            AlterTableOperation::DropConstraint { name, .. } => {
-                // A constraint may be backed by an index of the same name.
-                let _ = def.drop_index(&name.value);
-            }
-
-            AlterTableOperation::AlterColumn { column_name, op } => {
-                let name = column_name.value.clone();
-                if let Some(col) = def
-                    .columns
-                    .iter_mut()
-                    .find(|c| c.name.eq_ignore_ascii_case(&name))
-                {
-                    use sqlparser::ast::AlterColumnOperation;
-                    match op {
-                        AlterColumnOperation::SetDefault { value } => {
-                            col.default = Some(value.to_string());
-                        }
-                        AlterColumnOperation::DropDefault => {
-                            col.default = None;
-                        }
-                        AlterColumnOperation::SetNotNull => {
-                            col.nullable = false;
-                        }
-                        AlterColumnOperation::DropNotNull => {
-                            col.nullable = true;
-                        }
-                        AlterColumnOperation::SetDataType { data_type, .. } => {
-                            let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                            if !col.data_type.values_fit(&new_type) {
-                                return Err(needs_rebuild(format!(
-                                    "changing column '{}' from {:?} to {:?}",
-                                    col.name, col.data_type, new_type
-                                )));
-                            }
-                            col.data_type = new_type;
-                        }
-                        _ => {}
-                    }
-                } else {
-                    return Err(ProtocolError::Sql(crate::sql::SqlError::Parse(format!(
-                        "Unknown column '{}' in '{}'",
-                        name, def.name
-                    ))));
-                }
-            }
-
-            AlterTableOperation::Algorithm { .. }
-            | AlterTableOperation::Lock { .. }
-            | AlterTableOperation::AutoIncrement { .. } => {
-                // MySQL-specific options that don't affect schema — silently accept
-            }
-
-            _ => {
-                return Err(ProtocolError::Sql(crate::sql::SqlError::Unsupported(
-                    format!("ALTER TABLE operation: {:?}", op),
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// `MODIFY`/`CHANGE COLUMN`: the column's new type and options.
-    fn alter_column(
-        &self,
-        def: &mut crate::catalog::TableDef,
-        name: &str,
-        new_type: crate::catalog::DataType,
-        options: &[sqlparser::ast::ColumnOption],
-    ) -> ProtocolResult<()> {
-        def.alter_column_type(name, new_type).map_err(alter_error)?;
-        let Some(col) = def
-            .columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
-        else {
-            return Err(alter_error(crate::catalog::AlterError::NoSuchColumn(
-                name.to_string(),
-            )));
-        };
-        let counted = col.auto_increment;
-        self.apply_column_options(col, options);
-        if col.auto_increment && !counted {
-            // The counter would have to start above the values the column
-            // already has, which means reading every row.
-            return Err(needs_rebuild(format!(
-                "making column '{}' AUTO_INCREMENT",
-                col.name
-            )));
-        }
-        Ok(())
-    }
-
-    /// Apply sqlparser ColumnOption list to our ColumnDef (used by MODIFY/CHANGE COLUMN).
-    fn apply_column_options(
-        &self,
-        col: &mut crate::catalog::ColumnDef,
-        options: &[sqlparser::ast::ColumnOption],
-    ) {
-        // Reset to defaults before reapplying
-        col.nullable = true;
-        col.default = None;
-        col.auto_increment = false;
-
-        for option in options {
-            match option {
-                sqlparser::ast::ColumnOption::Null => col.nullable = true,
-                sqlparser::ast::ColumnOption::NotNull => col.nullable = false,
-                sqlparser::ast::ColumnOption::Default(expr) => {
-                    col.default = Some(expr.to_string());
-                }
-                sqlparser::ast::ColumnOption::PrimaryKey(_) => {
-                    col.nullable = false;
-                }
-                sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
-                    let token_str: String = tokens
-                        .iter()
-                        .map(|t| t.to_string())
-                        .collect::<String>()
-                        .to_uppercase();
-                    if token_str.contains("AUTO_INCREMENT") || token_str.contains("AUTOINCREMENT") {
-                        col.auto_increment = true;
-                        col.nullable = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Replace a table's record with its new definition: one change, so
-    /// the alteration is applied whole or not at all. A renamed table's
-    /// record moves to its new name.
-    async fn persist_alter_table(
-        &mut self,
-        old_table_name: &TableName,
-        def: crate::catalog::TableDef,
-    ) -> ProtocolResult<()> {
-        use crate::catalog::store;
-
-        let record = store::TableRecord { def };
-        let mut changeset = ChangeSet::new(0);
-        if *old_table_name == record.def.name {
-            changeset.push(store::replace_table(&record));
-        } else {
-            changeset.push(store::drop_table(old_table_name, record.def.id));
-            changeset.push(store::create_table(&record));
-        }
-        // The catalog is updated when the change is applied, before the
-        // proposal returns.
-        self.raft_node
-            .propose_changes(changeset)
-            .await
-            .map_err(|e| ProtocolError::Internal(format!("Raft propose ALTER TABLE: {}", e)))?;
-        Ok(())
     }
 
     /// Handle SQL-level PREPARE/EXECUTE/DEALLOCATE for text protocol prepared statements.
@@ -6923,7 +6652,7 @@ impl QueryEngine {
             (plan, plan_use)
         };
 
-        let plan = match self.drop_temp_tables(plan) {
+        let plan = match self.drop_temp_tables(plan).await {
             TempDrop::Plan(plan) => *plan,
             TempDrop::Done => return Ok(0),
             TempDrop::Error(err) => return Err(err.to_string()),
@@ -7231,6 +6960,11 @@ fn executor_error_code_and_state(
     use crate::executor::ExecutorError;
 
     match exec_err {
+        ExecutorError::Mysql {
+            code,
+            state,
+            message,
+        } => (*code, *state, message.clone()),
         ExecutorError::TableNotFound(_) => (
             codes::ER_BAD_TABLE_ERROR,
             states::NO_SUCH_TABLE,
@@ -7466,60 +7200,6 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
         crate::txn::MdlError::Deadlock => crate::executor::ExecutorError::LockDeadlock,
         crate::txn::MdlError::Timeout => crate::executor::ExecutorError::LockWaitTimeout,
     })
-}
-
-/// The error for a change to a table that cannot be made without
-/// rewriting its rows or storing them under other keys (MySQL error 1235,
-/// until the online rebuild of a table does it).
-fn needs_rebuild(change: String) -> ProtocolError {
-    ProtocolError::Sql(crate::sql::SqlError::NotSupportedYet(change))
-}
-
-/// A refused change to a table's columns, as the client is told.
-fn alter_error(e: crate::catalog::AlterError) -> ProtocolError {
-    match e {
-        crate::catalog::AlterError::NeedsRebuild(change) => needs_rebuild(change),
-        other => ProtocolError::Sql(crate::sql::SqlError::Parse(other.to_string())),
-    }
-}
-
-/// Where `ALTER TABLE` says a column goes: `FIRST`, `AFTER column`, or
-/// (saying nothing) after all the others.
-fn column_place(
-    position: Option<&sqlparser::ast::MySQLColumnPosition>,
-) -> crate::catalog::ColumnPlace {
-    use crate::catalog::ColumnPlace;
-    match position {
-        None => ColumnPlace::Last,
-        Some(sqlparser::ast::MySQLColumnPosition::First) => ColumnPlace::First,
-        Some(sqlparser::ast::MySQLColumnPosition::After(column)) => {
-            ColumnPlace::After(column.value.clone())
-        }
-    }
-}
-
-/// What the rows a table already has read as for a column added to it:
-/// the column's default, the type's own default for a column that has
-/// none and cannot be NULL, or nothing (NULL). Encoded as the catalog
-/// keeps it (`ColumnDef::missing`).
-fn missing_value(col: &crate::catalog::ColumnDef) -> ProtocolResult<Option<Vec<u8>>> {
-    let datum = match &col.default {
-        Some(default) => {
-            let literal = crate::sql::resolver::parse_default_value(default);
-            crate::executor::eval::coerce_to_column_type(
-                Datum::from_literal(&literal),
-                &col.data_type,
-            )?
-        }
-        None if col.nullable => Datum::Null,
-        None => Datum::default_for_type(&col.data_type),
-    };
-    if datum.is_null() {
-        return Ok(None);
-    }
-    let mut encoded = Vec::new();
-    crate::executor::encoding::encode_value(&mut encoded, &datum);
-    Ok(Some(encoded))
 }
 
 /// SELECT on every table and view a query reads from, in its FROM clause

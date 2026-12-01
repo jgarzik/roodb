@@ -560,6 +560,7 @@ async fn test_create_and_drop_table() {
         columns: vec![ColumnDef::new("id", DataType::Int)],
         constraints: vec![],
         indexes: vec![],
+        auto_increment: None,
         if_not_exists: false,
     };
 

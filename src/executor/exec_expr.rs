@@ -1772,6 +1772,7 @@ fn compile_plan_exprs(
         | PhysicalPlan::Empty { .. }
         | PhysicalPlan::Explain { .. }
         | PhysicalPlan::CreateTable { .. }
+        | PhysicalPlan::AlterTable { .. }
         | PhysicalPlan::DropTable { .. }
         | PhysicalPlan::DropMultipleTables { .. }
         | PhysicalPlan::TruncateTable { .. }

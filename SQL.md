@@ -125,8 +125,9 @@ keys (1068), more than 64 keys per table (1069), more than 16 parts per key
 (1070), keys exceeding 3072 bytes (1071), missing key columns (1072), invalid
 prefix lengths (1089), unprefixed `TEXT`/`BLOB` keys (1170), invisible primary
 keys (3522), and `FULLTEXT`, `SPATIAL`, or functional indexes (1235).
-Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`,
-`AUTO_INCREMENT=`) and column `COMMENT` are accepted and ignored.
+Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`) and column
+`COMMENT` are accepted and ignored; `AUTO_INCREMENT=n` sets the table's initial
+`AUTO_INCREMENT` counter (persisted and replicated).
 `CREATE TABLE ... AS SELECT` creates the table from the query's columns and
 copies the rows. With `IF NOT EXISTS` and a table that is already there, nothing
 is done: the query's rows are not stored.
@@ -139,11 +140,11 @@ is done: the query's rows are not stored.
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
-| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. Not yet: the `AUTO_INCREMENT=` table option is ignored. |
-| `UNIQUE` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `UNIQUE` is ignored entirely. |
+| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option). `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
+| `UNIQUE` (table-level and column-level) | Recorded as a per-table secondary index (shown by `SHOW INDEX` and `SHOW CREATE TABLE`); enforcement arrives in a subsequent step. |
 | `FOREIGN KEY` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**: no check on insert, update, delete or `DROP TABLE` of the referenced table. Naming a referenced table or column that does not exist is refused. A column-level `REFERENCES` clause is ignored. |
 | `CHECK` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `CHECK` is ignored. |
-| `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Accepted and ignored (no index entry is recorded). |
+| `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
 | Generated columns (`GENERATED ALWAYS AS`) | Accepted; the expression is not evaluated (the column reads `NULL`). |
 | `ON UPDATE CURRENT_TIMESTAMP` | Accepted and ignored. |
 
@@ -159,15 +160,18 @@ ALTER TABLE name operation [, operation ...]
 | Operation | |
 |-----------|---|
 | `ADD [COLUMN] column_definition [FIRST \| AFTER column]` | Rows already there read the column as its `DEFAULT`; as the type's own default (`0`, empty) if it has none and is `NOT NULL`; otherwise as `NULL` |
-| `DROP [COLUMN] name` | A unique constraint loses the column; a foreign key naming it is removed |
+| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); a foreign key naming it is removed |
 | `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | The type may change only as described below |
 | `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | |
 | `RENAME COLUMN old TO new` | Constraints and indexes follow |
 | `ALTER [COLUMN] name SET DEFAULT value` / `DROP DEFAULT` | |
-| `ADD [CONSTRAINT name] {UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} ...` | Recorded only, as in `CREATE TABLE` |
-| `DROP FOREIGN KEY name`, `DROP INDEX name`, `DROP CONSTRAINT name` | |
-| `RENAME TO new_name` | |
-| `ALGORITHM=...`, `LOCK=...` | Accepted, no effect |
+| `ADD [CONSTRAINT name] {UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table |
+| `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | |
+| `RENAME {INDEX \| KEY} old TO new` | Renames a secondary index (1176 if missing, 1061 if duplicate, 1280 for `PRIMARY`) |
+| `ALTER INDEX name {VISIBLE \| INVISIBLE}` | Toggles secondary index visibility (3522 for `PRIMARY INVISIBLE`, 1176 if missing) |
+| `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
+| `RENAME TO new_name` | Requires `ALTER` + `DROP` on the old table and `CREATE` + `INSERT` on the new table |
+| `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; 1235 for `ALGORITHM=COPY`) |
 
 Adding, dropping, moving and renaming columns change the table's definition
 and no stored row, whatever the table's size: each column has a number, and
@@ -209,18 +213,18 @@ to a fresh internal ID, forgets the old range in one log entry, and resets
 ### Indexes
 
 ```
-CREATE [UNIQUE] INDEX name ON table (column, ...)
-DROP INDEX name [ON table]
+CREATE [UNIQUE] INDEX name ON table (column[(len)] [ASC | DESC], ...) [VISIBLE | INVISIBLE] [COMMENT '...'] [ALGORITHM=...] [LOCK=...]
+DROP INDEX name [ON table] [ALGORITHM=...] [LOCK=...]
 ```
 
-Secondary indexes are **metadata only**. `CREATE INDEX` records the index
-with its table (shown by `SHOW INDEX`); it does not build an index
-structure, is not used by queries, and `UNIQUE` is not enforced. Only the
-primary key speeds up lookups. Index names are global. Prefix lengths
-(`col(10)`) and `FULLTEXT` / `SPATIAL` indexes are refused. Creating an
-index whose name exists fails with error 1061; dropping one that does not
-exist fails with error 1091. A table's indexes stay with it through
-`ALTER TABLE`, including `RENAME TO`.
+Secondary indexes are scoped per table and stored with the table definition
+(shown by `SHOW INDEX` and `SHOW CREATE TABLE`). Prefix lengths (`col(10)`),
+`ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and `ALGORITHM`/`LOCK` are
+parsed and validated; `FULLTEXT` and `SPATIAL` indexes are refused with error
+1235. Creating a duplicate index name on the same table fails with error 1061;
+dropping an index that does not exist fails with error 1091 (or 1146 if the
+target table in `ON table` does not exist). A table's indexes stay with it
+through `ALTER TABLE`, including `RENAME TO`.
 
 ### Views
 
@@ -857,10 +861,11 @@ and bypasses all privilege checks.
 
 In practice, `root` is the only account that can be used. For a non-root
 session the server checks `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX` against
-`mysql.grants`, with the host pattern matched against the client address;
-other statements (views, procedures, functions, triggers, `ALTER TABLE`,
-`CREATE/DROP DATABASE`, `GRANT` itself, `LOAD DATA`) are not checked.
+`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
+`DROP INDEX`, `CREATE DATABASE` and `DROP DATABASE` against `mysql.grants`,
+with the host pattern matched against the client address; other statements
+(views, procedures, functions, triggers, `GRANT` itself, `LOAD DATA`) are not
+checked.
 
 ## SHOW, DESCRIBE, EXPLAIN
 
@@ -960,7 +965,7 @@ fixed compatibility values; setting them changes nothing.
 `SELECT`, `INSERT`, `UPDATE` and `DELETE` can be prepared with parameters,
 as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` without parameters (a `SET`
 with parameters is error 1295). Statements that the server handles outside
-its planner (`SHOW`, `USE`, `CALL`, `ALTER TABLE`, and the like) should be
+its planner (`SHOW`, `USE`, `CALL`, and the like) should be
 sent as plain queries. The plan is cached per statement and rebuilt when
 the schema changes.
 
@@ -1137,8 +1142,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - No `RENAME TABLE`, `CREATE TABLE ... LIKE`, generated columns,
   `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`, partitioning, `FULLTEXT` or
   `SPATIAL` indexes, events.
-- The `AUTO_INCREMENT=` table option cannot be set yet (`AUTO_INCREMENT=` is
-  ignored).
 
 **Administration through SQL**
 

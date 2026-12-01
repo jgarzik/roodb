@@ -367,6 +367,128 @@ pub struct ResolvedSelect {
 }
 
 /// Resolved statement
+/// `ALGORITHM` option for `ALTER TABLE`, `CREATE INDEX`, and `DROP INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlterAlgorithm {
+    #[default]
+    Default,
+    Instant,
+    Inplace,
+    Copy,
+}
+
+impl AlterAlgorithm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlterAlgorithm::Default => "DEFAULT",
+            AlterAlgorithm::Instant => "INSTANT",
+            AlterAlgorithm::Inplace => "INPLACE",
+            AlterAlgorithm::Copy => "COPY",
+        }
+    }
+}
+
+/// `LOCK` option for `ALTER TABLE`, `CREATE INDEX`, and `DROP INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlterLock {
+    #[default]
+    Default,
+    None,
+    Shared,
+    Exclusive,
+}
+
+impl AlterLock {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlterLock::Default => "DEFAULT",
+            AlterLock::None => "NONE",
+            AlterLock::Shared => "SHARED",
+            AlterLock::Exclusive => "EXCLUSIVE",
+        }
+    }
+}
+
+/// A single resolved operation inside `ALTER TABLE`.
+#[derive(Debug, Clone)]
+pub enum AlterTableOp {
+    AddColumn {
+        column: ColumnDef,
+        place: crate::catalog::ColumnPlace,
+        inline_primary_key: bool,
+        inline_unique: bool,
+    },
+    DropColumn {
+        name: String,
+    },
+    ModifyColumn {
+        name: String,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<String>,
+        auto_increment: bool,
+        inline_primary_key: bool,
+        inline_unique: bool,
+        place: Option<crate::catalog::ColumnPlace>,
+    },
+    ChangeColumn {
+        old_name: String,
+        new_name: String,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<String>,
+        auto_increment: bool,
+        inline_primary_key: bool,
+        inline_unique: bool,
+        place: Option<crate::catalog::ColumnPlace>,
+    },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
+    AlterColumnSetDefault {
+        name: String,
+        default: String,
+    },
+    AlterColumnDropDefault {
+        name: String,
+    },
+    AlterColumnSetNotNull {
+        name: String,
+    },
+    AlterColumnDropNotNull {
+        name: String,
+    },
+    AlterColumnSetDataType {
+        name: String,
+        data_type: DataType,
+    },
+    AddIndex(crate::catalog::IndexSpec),
+    DropIndex {
+        name: String,
+    },
+    RenameIndex {
+        old_name: String,
+        new_name: String,
+    },
+    AlterIndexVisibility {
+        name: String,
+        visible: bool,
+    },
+    AddConstraint(Constraint),
+    DropPrimaryKey,
+    DropForeignKey {
+        name: String,
+    },
+    DropConstraint {
+        name: String,
+    },
+    RenameTable {
+        new_name: TableName,
+    },
+    AutoIncrement(u64),
+}
+
 #[derive(Debug, Clone)]
 pub enum ResolvedStatement {
     /// CREATE TABLE (passthrough, no resolution needed)
@@ -375,7 +497,15 @@ pub enum ResolvedStatement {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
+    },
+    /// ALTER TABLE
+    AlterTable {
+        table: TableName,
+        ops: Vec<AlterTableOp>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
     /// DROP TABLE
     DropTable { name: TableName, if_exists: bool },
@@ -388,13 +518,18 @@ pub enum ResolvedStatement {
     TruncateTable { table: TableName },
     /// CREATE INDEX
     CreateIndex {
-        name: String,
         table: TableName,
-        columns: Vec<(String, usize)>, // (name, index)
-        unique: bool,
+        spec: crate::catalog::IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
     /// DROP INDEX
-    DropIndex { name: String },
+    DropIndex {
+        name: String,
+        table: Option<TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
     /// CREATE DATABASE
     CreateDatabase { name: String, if_not_exists: bool },
     /// DROP DATABASE
@@ -449,6 +584,7 @@ pub enum ResolvedStatement {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
         source: Box<ResolvedStatement>,
     },
@@ -638,6 +774,7 @@ pub enum LogicalPlan {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
     },
 
@@ -647,8 +784,17 @@ pub enum LogicalPlan {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
         source: Box<LogicalPlan>,
+    },
+
+    /// ALTER TABLE
+    AlterTable {
+        table: TableName,
+        ops: Vec<AlterTableOp>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
 
     /// DROP TABLE
@@ -664,14 +810,19 @@ pub enum LogicalPlan {
 
     /// CREATE INDEX
     CreateIndex {
-        name: String,
         table: TableName,
-        columns: Vec<(String, usize)>,
-        unique: bool,
+        spec: crate::catalog::IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
 
     /// DROP INDEX
-    DropIndex { name: String },
+    DropIndex {
+        name: String,
+        table: Option<TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
 
     /// CREATE DATABASE
     CreateDatabase { name: String, if_not_exists: bool },
@@ -820,6 +971,7 @@ impl LogicalPlan {
             // DDL operations don't produce output columns
             LogicalPlan::CreateTable { .. }
             | LogicalPlan::CreateTableAs { .. }
+            | LogicalPlan::AlterTable { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::DropMultipleTables { .. }
             | LogicalPlan::TruncateTable { .. }
@@ -855,6 +1007,7 @@ impl LogicalPlan {
         matches!(
             self,
             LogicalPlan::CreateTable { .. }
+                | LogicalPlan::AlterTable { .. }
                 | LogicalPlan::DropTable { .. }
                 | LogicalPlan::DropMultipleTables { .. }
                 | LogicalPlan::TruncateTable { .. }

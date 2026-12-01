@@ -287,6 +287,9 @@ impl ExplainOutput {
                 writeln!(out, "{}CreateTableAs: {}", prefix, name).unwrap();
                 Self::format_node(source, indent + 1, out);
             }
+            PhysicalPlan::AlterTable { table, .. } => {
+                writeln!(out, "{}AlterTable: {}", prefix, table).unwrap();
+            }
 
             PhysicalPlan::DropTable { name, .. } => {
                 writeln!(out, "{}DropTable: {}", prefix, name).unwrap();
@@ -301,12 +304,17 @@ impl ExplainOutput {
                 writeln!(out, "{}TruncateTable: {}", prefix, table).unwrap();
             }
 
-            PhysicalPlan::CreateIndex { name, table, .. } => {
-                writeln!(out, "{}CreateIndex: {} on {}", prefix, name, table).unwrap();
+            PhysicalPlan::CreateIndex { table, spec, .. } => {
+                let idx_name = spec.name.as_deref().unwrap_or("");
+                writeln!(out, "{}CreateIndex: {} on {}", prefix, idx_name, table).unwrap();
             }
 
-            PhysicalPlan::DropIndex { name } => {
-                writeln!(out, "{}DropIndex: {}", prefix, name).unwrap();
+            PhysicalPlan::DropIndex { name, table, .. } => {
+                if let Some(table) = table {
+                    writeln!(out, "{}DropIndex: {} on {}", prefix, name, table).unwrap();
+                } else {
+                    writeln!(out, "{}DropIndex: {}", prefix, name).unwrap();
+                }
             }
             PhysicalPlan::Materialize { input } => {
                 writeln!(out, "{}Materialize", prefix).unwrap();

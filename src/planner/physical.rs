@@ -242,6 +242,7 @@ pub enum PhysicalPlan {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
     },
 
@@ -251,8 +252,17 @@ pub enum PhysicalPlan {
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
         indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
         source: Box<PhysicalPlan>,
+    },
+
+    /// ALTER TABLE
+    AlterTable {
+        table: TableName,
+        ops: Vec<crate::planner::logical::AlterTableOp>,
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
     },
 
     /// DROP TABLE
@@ -282,14 +292,19 @@ pub enum PhysicalPlan {
 
     /// CREATE INDEX
     CreateIndex {
-        name: String,
         table: TableName,
-        columns: Vec<(String, usize)>,
-        unique: bool,
+        spec: crate::catalog::IndexSpec,
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
     },
 
     /// DROP INDEX
-    DropIndex { name: String },
+    DropIndex {
+        name: String,
+        table: Option<TableName>,
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+    },
 
     /// CREATE DATABASE
     CreateDatabase { name: String, if_not_exists: bool },
@@ -433,6 +448,7 @@ impl PhysicalPlan {
             | PhysicalPlan::Delete { .. }
             | PhysicalPlan::CreateTable { .. }
             | PhysicalPlan::CreateTableAs { .. }
+            | PhysicalPlan::AlterTable { .. }
             | PhysicalPlan::CreateView { .. }
             | PhysicalPlan::DropView { .. }
             | PhysicalPlan::DropTable { .. }
@@ -515,6 +531,7 @@ impl PhysicalPlan {
         matches!(
             self,
             PhysicalPlan::CreateTable { .. }
+                | PhysicalPlan::AlterTable { .. }
                 | PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
                 | PhysicalPlan::TruncateTable { .. }
@@ -1824,12 +1841,14 @@ impl PhysicalPlanner {
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
             } => Ok(PhysicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
             }),
 
@@ -1838,6 +1857,7 @@ impl PhysicalPlanner {
                 columns,
                 constraints,
                 indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => {
@@ -1847,10 +1867,23 @@ impl PhysicalPlanner {
                     columns,
                     constraints,
                     indexes,
+                    auto_increment,
                     if_not_exists,
                     source: Box::new(source_plan),
                 })
             }
+
+            LogicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => Ok(PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            }),
 
             LogicalPlan::DerivedTable { input, .. } => {
                 let inner = Self::plan_node(*input, catalog, needed)?;
@@ -1884,18 +1917,28 @@ impl PhysicalPlanner {
             LogicalPlan::TruncateTable { table } => Ok(PhysicalPlan::TruncateTable { table }),
 
             LogicalPlan::CreateIndex {
-                name,
                 table,
-                columns,
-                unique,
+                spec,
+                algorithm,
+                lock,
             } => Ok(PhysicalPlan::CreateIndex {
-                name,
                 table,
-                columns,
-                unique,
+                spec,
+                algorithm,
+                lock,
             }),
 
-            LogicalPlan::DropIndex { name } => Ok(PhysicalPlan::DropIndex { name }),
+            LogicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => Ok(PhysicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            }),
 
             // Database DDL passthrough
             LogicalPlan::CreateDatabase {

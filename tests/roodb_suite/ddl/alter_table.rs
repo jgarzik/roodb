@@ -454,3 +454,420 @@ async fn a_change_that_needs_the_rows_rewritten_is_refused() {
         .unwrap();
     server.shutdown().await;
 }
+
+/// ALTER TABLE must enforce ALTER privilege (and DROP + CREATE + INSERT when
+/// renaming a table) rather than bypassing authorization.
+#[tokio::test]
+async fn test_alter_table_requires_privileges() {
+    let server = TestServer::start("alter_privs").await;
+    let mut root = server.connect().await;
+
+    root.query_drop("CREATE TABLE alt_priv (id INT PRIMARY KEY, a INT)")
+        .await
+        .unwrap();
+    root.query_drop(
+        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
+         VALUES ('alt_reader', '%', '', 'mysql_native_password', FALSE, FALSE)",
+    )
+    .await
+    .unwrap();
+    root.query_drop(
+        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
+         VALUES ('alt_reader', '%', 'USER', 'SELECT', 'TABLE', 'test', 'alt_priv', FALSE)",
+    )
+    .await
+    .unwrap();
+
+    // User with only SELECT must be denied ALTER TABLE.
+    let mut reader = server.connect_as("alt_reader", "").await.unwrap();
+    let err = reader
+        .query_drop("ALTER TABLE alt_priv ADD COLUMN b INT")
+        .await
+        .expect_err("unprivileged user must not be allowed to ALTER TABLE");
+    assert_eq!(code(&err), 1045, "expected access denied, got {err}");
+
+    // Granting ALTER allows ADD COLUMN, but NOT RENAME TO (needs DROP + CREATE + INSERT).
+    root.query_drop(
+        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
+         VALUES ('alt_reader', '%', 'USER', 'ALTER', 'TABLE', 'test', 'alt_priv', FALSE)",
+    )
+    .await
+    .unwrap();
+    reader
+        .query_drop("ALTER TABLE alt_priv ADD COLUMN b INT")
+        .await
+        .expect("ALTER privilege should permit ADD COLUMN");
+
+    let err = reader
+        .query_drop("ALTER TABLE alt_priv RENAME TO alt_priv2")
+        .await
+        .expect_err("ALTER alone must not permit RENAME TO");
+    assert_eq!(code(&err), 1045, "expected access denied, got {err}");
+
+    // Granting DROP on old table + CREATE, INSERT on new table permits RENAME TO.
+    root.query_drop(
+        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
+         VALUES ('alt_reader', '%', 'USER', 'DROP', 'TABLE', 'test', 'alt_priv', FALSE), \
+                ('alt_reader', '%', 'USER', 'CREATE', 'TABLE', 'test', 'alt_priv2', FALSE), \
+                ('alt_reader', '%', 'USER', 'INSERT', 'TABLE', 'test', 'alt_priv2', FALSE)",
+    )
+    .await
+    .unwrap();
+    reader
+        .query_drop("ALTER TABLE alt_priv RENAME TO alt_priv2")
+        .await
+        .expect("ALTER + DROP + CREATE + INSERT should permit RENAME TO");
+
+    drop(reader);
+    root.query_drop("DROP TABLE alt_priv2").await.unwrap();
+    root.query_drop("DELETE FROM mysql.grants WHERE grantee = 'alt_reader'")
+        .await
+        .unwrap();
+    root.query_drop("DELETE FROM mysql.users WHERE username = 'alt_reader'")
+        .await
+        .unwrap();
+    server.shutdown().await;
+}
+
+/// ALTER TABLE index operations: ADD/DROP/RENAME INDEX/KEY, ALTER INDEX
+/// VISIBLE/INVISIBLE, DROP COLUMN trimming/dropping indexes, and CREATE/DROP
+/// INDEX ... ON table with ALGORITHM/LOCK validation.
+#[tokio::test]
+async fn test_alter_table_index_ops_and_algorithm_lock() {
+    let server = TestServer::start("alter_idx_ops").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE alt_i (id INT PRIMARY KEY, a INT, b VARCHAR(40), c INT)")
+        .await
+        .unwrap();
+
+    // ADD INDEX / ADD KEY / ADD UNIQUE with prefix, DESC, INVISIBLE, COMMENT, auto-naming.
+    conn.query_drop("ALTER TABLE alt_i ADD INDEX (a)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "ALTER TABLE alt_i ADD UNIQUE KEY uq_b (b(12) DESC) INVISIBLE COMMENT 'b key', ALGORITHM=INPLACE, LOCK=NONE",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("ALTER TABLE alt_i ADD INDEX idx_ac (a, c)")
+        .await
+        .unwrap();
+    assert_eq!(
+        index_names(&mut conn, "alt_i").await,
+        ["PRIMARY", "a", "idx_ac", "uq_b"]
+    );
+
+    // RENAME INDEX / RENAME KEY and error codes (1176, 1061, 1280).
+    conn.query_drop("ALTER TABLE alt_i RENAME INDEX a TO idx_a")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_i RENAME KEY idx_a TO idx_a2")
+        .await
+        .unwrap();
+    assert_eq!(
+        index_names(&mut conn, "alt_i").await,
+        ["PRIMARY", "idx_a2", "idx_ac", "uq_b"]
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i RENAME INDEX no_such TO x")
+                .await
+                .unwrap_err()
+        ),
+        1176
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i RENAME INDEX idx_a2 TO uq_b")
+                .await
+                .unwrap_err()
+        ),
+        1061
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i RENAME INDEX idx_a2 TO PRIMARY")
+                .await
+                .unwrap_err()
+        ),
+        1280
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i RENAME INDEX PRIMARY TO p2")
+                .await
+                .unwrap_err()
+        ),
+        1280
+    );
+
+    // ALTER INDEX VISIBLE / INVISIBLE and error codes (3522, 1176).
+    conn.query_drop("ALTER TABLE alt_i ALTER INDEX uq_b VISIBLE")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_i ALTER INDEX idx_a2 INVISIBLE")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i ALTER INDEX PRIMARY INVISIBLE")
+                .await
+                .unwrap_err()
+        ),
+        3522
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i ALTER INDEX no_such INVISIBLE")
+                .await
+                .unwrap_err()
+        ),
+        1176
+    );
+
+    // DROP KEY alias.
+    conn.query_drop("ALTER TABLE alt_i DROP KEY uq_b")
+        .await
+        .unwrap();
+    assert_eq!(
+        index_names(&mut conn, "alt_i").await,
+        ["PRIMARY", "idx_a2", "idx_ac"]
+    );
+
+    // DROP COLUMN drops single-column index (idx_a2) and trims multi-column index (idx_ac).
+    conn.query_drop("ALTER TABLE alt_i DROP COLUMN a")
+        .await
+        .unwrap();
+    assert_eq!(index_names(&mut conn, "alt_i").await, ["PRIMARY", "idx_ac"]);
+    let show_rows: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM alt_i").await.unwrap();
+    let idx_ac_cols: Vec<String> = show_rows
+        .iter()
+        .filter(|r| r.get::<String, _>(2).unwrap() == "idx_ac")
+        .map(|r| r.get::<String, _>(4).unwrap())
+        .collect();
+    assert_eq!(idx_ac_cols, vec!["c"]);
+
+    // CREATE INDEX / DROP INDEX ... ON table with options and FULLTEXT/SPATIAL rejection.
+    conn.query_drop(
+        "CREATE INDEX idx_b_pref ON alt_i (b(10) DESC) INVISIBLE COMMENT 'pref' ALGORITHM=INPLACE LOCK=NONE",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("CREATE FULLTEXT INDEX ft_b ON alt_i (b)")
+                .await
+                .unwrap_err()
+        ),
+        1235
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("CREATE SPATIAL INDEX sp_b ON alt_i (b)")
+                .await
+                .unwrap_err()
+        ),
+        1235
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("DROP INDEX idx_b_pref ON no_such_table")
+                .await
+                .unwrap_err()
+        ),
+        1146
+    );
+    conn.query_drop("CREATE TABLE alt_other (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("DROP INDEX idx_b_pref ON alt_other")
+                .await
+                .unwrap_err()
+        ),
+        1091
+    );
+    conn.query_drop("DROP INDEX idx_b_pref ON test.alt_i ALGORITHM=INPLACE LOCK=NONE")
+        .await
+        .unwrap();
+    assert_eq!(index_names(&mut conn, "alt_i").await, ["PRIMARY", "idx_ac"]);
+
+    // ALGORITHM / LOCK validation (1845, 1846, 1235).
+    conn.query_drop("ALTER TABLE alt_i ADD COLUMN d INT, ALGORITHM=INSTANT")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i ADD COLUMN e INT, ALGORITHM=INSTANT, LOCK=SHARED")
+                .await
+                .unwrap_err()
+        ),
+        1846
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i ADD INDEX idx_d (d), ALGORITHM=INSTANT")
+                .await
+                .unwrap_err()
+        ),
+        1845
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i ADD COLUMN e INT, ALGORITHM=COPY")
+                .await
+                .unwrap_err()
+        ),
+        1235
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("ALTER TABLE alt_i RENAME TO alt_i2, LOCK=NONE")
+                .await
+                .unwrap_err()
+        ),
+        1846
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("CREATE INDEX idx_d ON alt_i (d) ALGORITHM=INSTANT")
+                .await
+                .unwrap_err()
+        ),
+        1845
+    );
+    assert_eq!(
+        code(
+            &conn
+                .query_drop("DROP INDEX idx_ac ON alt_i ALGORITHM=COPY")
+                .await
+                .unwrap_err()
+        ),
+        1235
+    );
+
+    conn.query_drop("DROP TABLE alt_i, alt_other")
+        .await
+        .unwrap();
+    server.shutdown().await;
+}
+
+/// CREATE TABLE ... AUTO_INCREMENT=n and ALTER TABLE ... AUTO_INCREMENT=n set
+/// the counter, clamp below max(existing)+1, work on temporary tables, and
+/// survive server restarts.
+#[tokio::test]
+async fn test_auto_increment_table_option_and_alter() {
+    use crate::test_utils::process::ServerProcess;
+
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+
+    // CREATE TABLE with explicit AUTO_INCREMENT=100.
+    conn.query_drop(
+        "CREATE TABLE ai_opt (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(16)) AUTO_INCREMENT = 100",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO ai_opt (v) VALUES ('a'), ('b')")
+        .await
+        .unwrap();
+    let rows_before: Vec<(i32, String)> = conn
+        .query("SELECT id, v FROM ai_opt ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_before,
+        vec![(100, "a".to_string()), (101, "b".to_string())]
+    );
+
+    // Raise via ALTER TABLE AUTO_INCREMENT = 500.
+    conn.query_drop("ALTER TABLE ai_opt AUTO_INCREMENT = 500")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_opt (v) VALUES ('c')")
+        .await
+        .unwrap();
+    let c_id: Option<i32> = conn
+        .query_first("SELECT id FROM ai_opt WHERE v = 'c'")
+        .await
+        .unwrap();
+    assert_eq!(c_id, Some(500));
+
+    // Attempt to lower below max(id)+1 must clamp to 501.
+    conn.query_drop("ALTER TABLE ai_opt AUTO_INCREMENT = 10")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_opt (v) VALUES ('d')")
+        .await
+        .unwrap();
+    let d_id: Option<i32> = conn
+        .query_first("SELECT id FROM ai_opt WHERE v = 'd'")
+        .await
+        .unwrap();
+    assert_eq!(d_id, Some(501));
+
+    // Explicit AUTO_INCREMENT=1000 persisted without any insert before restart.
+    conn.query_drop("ALTER TABLE ai_opt AUTO_INCREMENT = 1000")
+        .await
+        .unwrap();
+
+    // Also test temporary table AUTO_INCREMENT=50 and ALTER TABLE AUTO_INCREMENT=80.
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE ai_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 50",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO ai_tmp (v) VALUES (1)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE ai_tmp AUTO_INCREMENT = 80")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_tmp (v) VALUES (2)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE ai_tmp AUTO_INCREMENT = 5")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_tmp (v) VALUES (3)")
+        .await
+        .unwrap();
+    let tmp_rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM ai_tmp ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(tmp_rows, vec![(50, 1), (80, 2), (81, 3)]);
+    drop(conn);
+
+    // Restart server and verify persisted AUTO_INCREMENT=1000 survives.
+    server.kill();
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("INSERT INTO ai_opt (v) VALUES ('after_restart')")
+        .await
+        .unwrap();
+    let after_id: Option<i32> = conn
+        .query_first("SELECT id FROM ai_opt WHERE v = 'after_restart'")
+        .await
+        .unwrap();
+    assert_eq!(after_id, Some(1000));
+    conn.query_drop("DROP TABLE ai_opt").await.unwrap();
+}

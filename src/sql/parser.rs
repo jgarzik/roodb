@@ -28,21 +28,44 @@ fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
 /// parse directly inside `parse_index_options`).
 pub const INDEX_VISIBLE_SENTINEL: &str = "__ROODB_VISIBLE__";
 pub const INDEX_INVISIBLE_SENTINEL: &str = "__ROODB_INVISIBLE__";
+/// Sentinel column-name prefix used to carry `ALTER TABLE ... RENAME INDEX`
+/// through `sqlparser` 0.61's `RenameColumn` AST node.
+pub const ALTER_RENAME_INDEX_PREFIX: &str = "__roodb_idx__";
+/// Sentinel column-name prefix used to carry `ALTER TABLE ... ALTER INDEX ...
+/// VISIBLE|INVISIBLE` through `sqlparser` 0.61's `AlterColumn` AST node.
+pub const ALTER_INDEX_VIS_PREFIX: &str = "__roodb_idx_vis__";
+/// Sentinel prefixes used to carry `ALGORITHM` / `LOCK` options on
+/// `DROP INDEX name ON table` through `sqlparser` 0.61's `Statement::Drop`.
+pub const DROP_INDEX_ALG_PREFIX: &str = "__roodb_alg__";
+pub const DROP_INDEX_LOCK_PREFIX: &str = "__roodb_lock__";
 
 /// SQL parser
 pub struct Parser;
 
 impl Parser {
-    /// Normalize SQL for ALTER TABLE parsing (subset of full normalization)
-    pub fn normalize_for_alter(sql: &str) -> String {
-        Self::normalize_mysql_syntax(sql).into_owned()
-    }
-
     /// Parse a single SQL statement
     pub fn parse_one(sql: &str) -> SqlResult<Statement> {
         let dialect = MySqlDialect {};
         // Normalize MySQL-specific syntax that sqlparser doesn't handle
         let normalized = Self::normalize_mysql_syntax(sql);
+        // Reject CREATE FULLTEXT/SPATIAL INDEX explicitly with MySQL error 1235.
+        {
+            let mut words = normalized.split_whitespace();
+            if words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("CREATE"))
+                && words.next().is_some_and(|w| {
+                    w.eq_ignore_ascii_case("FULLTEXT") || w.eq_ignore_ascii_case("SPATIAL")
+                })
+                && words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("INDEX"))
+            {
+                return Err(SqlError::NotSupportedYet(
+                    "FULLTEXT and SPATIAL indexes".to_string(),
+                ));
+            }
+        }
         let mut ast = SqlParser::parse_sql(&dialect, &normalized)?;
 
         // Fix DIV associativity: sqlparser's MySQL dialect makes DIV right-associative
@@ -315,9 +338,13 @@ impl Parser {
         }
 
         // Normalize MySQL index clauses (VISIBLE/INVISIBLE index options,
-        // column-level `UNIQUE KEY` and `KEY`) in CREATE/ALTER statements.
-        if (contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
-            && (contains_ascii_ci(&cur, "VISIBLE") || contains_ascii_ci(&cur, "KEY"))
+        // column-level `UNIQUE KEY` and `KEY`, `ALTER TABLE` index ops, and
+        // `DROP INDEX name ON table`).
+        if ((contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+            && (contains_ascii_ci(&cur, "VISIBLE")
+                || contains_ascii_ci(&cur, "KEY")
+                || contains_ascii_ci(&cur, "INDEX")))
+            || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
                 cur = Cow::Owned(s);
@@ -468,6 +495,21 @@ impl Parser {
                 t.kind == TokKind::Word && sql[t.start..t.end].eq_ignore_ascii_case(upper)
             })
         };
+        let is_ident_tok = |idx: usize| -> bool {
+            toks.get(idx).is_some_and(|t| {
+                t.kind == TokKind::Word
+                    || (t.kind == TokKind::Other && sql.as_bytes()[t.start] == b'`')
+            })
+        };
+        let unquote_ident = |t: &Tok| -> String {
+            let raw = &sql[t.start..t.end];
+            if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {
+                raw[1..raw.len() - 1].replace("``", "`")
+            } else {
+                raw.to_string()
+            }
+        };
+        let quote_backtick = |s: &str| -> String { format!("`{}`", s.replace('`', "``")) };
 
         // Detect `CREATE [TEMPORARY] TABLE ... (` opening paren token index.
         let create_table_lparen: Option<usize> = if word_eq(0, "CREATE") {
@@ -487,19 +529,66 @@ impl Parser {
         } else {
             None
         };
+        let is_alter_table = word_eq(0, "ALTER") && word_eq(1, "TABLE");
+        let is_drop_index = word_eq(0, "DROP") && word_eq(1, "INDEX");
 
         // Collect `(byte_start, byte_end, replacement)` edits.
-        let mut edits: Vec<(usize, usize, &'static str)> = Vec::new();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut depth: i32 = 0;
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
 
-        for idx in 0..toks.len() {
+        // Top-level `DROP INDEX name ON table [ALGORITHM [=] a] [LOCK [=] l]`
+        if is_drop_index && toks.len() >= 5 && is_ident_tok(2) && word_eq(3, "ON") {
+            // Replace `ON` with `,` so sqlparser parses `[index_name, table_name]`.
+            edits.push((toks[3].start, toks[3].end, ",".to_string()));
+            // Advance past table name (`tbl` or `db.tbl`).
+            let mut k = 4;
+            if is_ident_tok(k) {
+                k += 1;
+                if toks
+                    .get(k)
+                    .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == ".")
+                    && is_ident_tok(k + 1)
+                {
+                    k += 2;
+                }
+            }
+            // Encode optional trailing `ALGORITHM [=] val` and `LOCK [=] val`.
+            while k < toks.len() {
+                if word_eq(k, "ALGORITHM") || word_eq(k, "LOCK") {
+                    let prefix = if word_eq(k, "ALGORITHM") {
+                        DROP_INDEX_ALG_PREFIX
+                    } else {
+                        DROP_INDEX_LOCK_PREFIX
+                    };
+                    let start = toks[k].start;
+                    k += 1;
+                    if toks
+                        .get(k)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == "=")
+                    {
+                        k += 1;
+                    }
+                    if let Some(val_tok) = toks.get(k) {
+                        let val = unquote_ident(val_tok).to_ascii_uppercase();
+                        edits.push((start, val_tok.end, format!(", {prefix}{val}")));
+                        k += 1;
+                        continue;
+                    }
+                }
+                k += 1;
+            }
+        }
+
+        let mut idx = 0usize;
+        while idx < toks.len() {
             let tok = &toks[idx];
             if Some(idx) == create_table_lparen {
                 in_create_body = true;
                 depth = 1;
                 clause_start_idx = Some(idx + 1);
+                idx += 1;
                 continue;
             }
             if in_create_body {
@@ -517,12 +606,72 @@ impl Parser {
                     }
                     _ => {}
                 }
+            } else if is_alter_table {
+                match tok.kind {
+                    TokKind::LParen => depth += 1,
+                    TokKind::RParen => depth -= 1,
+                    _ => {}
+                }
             }
 
             if tok.kind != TokKind::Word {
+                idx += 1;
                 continue;
             }
             let text = &sql[tok.start..tok.end];
+
+            // 0. ALTER TABLE index operations not natively parsed by sqlparser 0.61
+            if is_alter_table && depth == 0 && idx >= 2 {
+                // `DROP KEY <name>` -> `DROP INDEX <name>` (not `DROP PRIMARY KEY` or `DROP FOREIGN KEY`)
+                if text.eq_ignore_ascii_case("DROP")
+                    && word_eq(idx + 1, "KEY")
+                    && is_ident_tok(idx + 2)
+                {
+                    edits.push((toks[idx + 1].start, toks[idx + 1].end, "INDEX".to_string()));
+                    idx += 3;
+                    continue;
+                }
+                // `RENAME INDEX|KEY <old> TO <new>` -> `RENAME COLUMN `__roodb_idx__<old>` TO <new>`
+                if text.eq_ignore_ascii_case("RENAME")
+                    && (word_eq(idx + 1, "INDEX") || word_eq(idx + 1, "KEY"))
+                    && is_ident_tok(idx + 2)
+                    && word_eq(idx + 3, "TO")
+                    && is_ident_tok(idx + 4)
+                {
+                    let old_unquoted = unquote_ident(&toks[idx + 2]);
+                    let sentinel =
+                        quote_backtick(&format!("{ALTER_RENAME_INDEX_PREFIX}{old_unquoted}"));
+                    edits.push((
+                        toks[idx + 1].start,
+                        toks[idx + 2].end,
+                        format!("COLUMN {sentinel}"),
+                    ));
+                    idx += 5;
+                    continue;
+                }
+                // `ALTER INDEX <name> VISIBLE|INVISIBLE` -> `ALTER COLUMN `__roodb_idx_vis__<name>` SET DEFAULT 'VISIBLE'|'INVISIBLE'`
+                if text.eq_ignore_ascii_case("ALTER")
+                    && word_eq(idx + 1, "INDEX")
+                    && is_ident_tok(idx + 2)
+                    && (word_eq(idx + 3, "VISIBLE") || word_eq(idx + 3, "INVISIBLE"))
+                {
+                    let name_unquoted = unquote_ident(&toks[idx + 2]);
+                    let sentinel =
+                        quote_backtick(&format!("{ALTER_INDEX_VIS_PREFIX}{name_unquoted}"));
+                    let vis_lit = if word_eq(idx + 3, "INVISIBLE") {
+                        "'INVISIBLE'"
+                    } else {
+                        "'VISIBLE'"
+                    };
+                    edits.push((
+                        toks[idx + 1].start,
+                        toks[idx + 3].end,
+                        format!("COLUMN {sentinel} SET DEFAULT {vis_lit}"),
+                    ));
+                    idx += 4;
+                    continue;
+                }
+            }
 
             // 1. Index option VISIBLE / INVISIBLE (never inside a column definition)
             if text.eq_ignore_ascii_case("INVISIBLE") || text.eq_ignore_ascii_case("VISIBLE") {
@@ -558,7 +707,8 @@ impl Parser {
                     } else {
                         "COMMENT '__ROODB_VISIBLE__'"
                     };
-                    edits.push((tok.start, tok.end, repl));
+                    edits.push((tok.start, tok.end, repl.to_string()));
+                    idx += 1;
                     continue;
                 }
             }
@@ -579,19 +729,21 @@ impl Parser {
                         if !first_is_constraint {
                             if word_eq(idx - 1, "UNIQUE") {
                                 // `col TYPE UNIQUE KEY` → drop redundant `KEY`
-                                edits.push((tok.start, tok.end, ""));
+                                edits.push((tok.start, tok.end, String::new()));
                             } else if !word_eq(idx - 1, "PRIMARY")
                                 && !word_eq(idx - 1, "FOREIGN")
                                 && !word_eq(idx - 1, "FULLTEXT")
                                 && !word_eq(idx - 1, "SPATIAL")
                             {
                                 // `col TYPE KEY` → `col TYPE PRIMARY KEY`
-                                edits.push((tok.start, tok.end, "PRIMARY KEY"));
+                                edits.push((tok.start, tok.end, "PRIMARY KEY".to_string()));
                             }
                         }
                     }
                 }
             }
+
+            idx += 1;
         }
 
         if edits.is_empty() {
@@ -601,7 +753,7 @@ impl Parser {
         let mut last = 0;
         for (start, end, repl) in edits {
             out.push_str(&sql[last..start]);
-            out.push_str(repl);
+            out.push_str(&repl);
             last = end;
         }
         out.push_str(&sql[last..]);
