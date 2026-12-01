@@ -640,3 +640,293 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
 
     node.shutdown().await.unwrap();
 }
+
+/// Forgetting a dropped table's key range replicates across a 3-node cluster,
+/// survives restart + log replay, and omits the forgotten rows from snapshots.
+#[tokio::test]
+async fn forget_table_survives_replication_restart_and_snapshot() {
+    use roodb::catalog::store::{self, TableRecord};
+    use roodb::catalog::{ColumnDef, DataType, TableDef};
+    use roodb::executor::encoding::{encode_row_key, table_range, TableId};
+
+    let (tls1, tls2, tls3, _certs) = generate_cluster_tls_configs();
+    let base = test_port(15400);
+    let addr1: SocketAddr = format!("127.0.0.1:{base}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base + 2).parse().unwrap();
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let dir3 = tempfile::tempdir().unwrap();
+
+    let open_dir = |path: &std::path::Path| {
+        let path = path.to_path_buf();
+        async move {
+            let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig::for_data_dir(&path, Durability::Os),
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    let (s1, l1) = open_dir(dir1.path()).await;
+    let (s2, l2) = open_dir(dir2.path()).await;
+    let (s3, l3) = open_dir(dir3.path()).await;
+
+    let mut n1 = RaftNode::new(
+        1,
+        addr1,
+        tls1.clone(),
+        s1.clone(),
+        test_catalog(),
+        l1,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut n2 = RaftNode::new(
+        2,
+        addr2,
+        tls2.clone(),
+        s2.clone(),
+        test_catalog(),
+        l2,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut n3 = RaftNode::new(
+        3,
+        addr3,
+        tls3.clone(),
+        s3.clone(),
+        test_catalog(),
+        l3,
+        false,
+    )
+    .await
+    .unwrap();
+
+    n1.start_rpc_server().await.unwrap();
+    n2.start_rpc_server().await.unwrap();
+    n3.start_rpc_server().await.unwrap();
+
+    n1.bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+    let nodes = [&n1, &n2, &n3];
+    let leader = wait_for_leader(&nodes, 30_000)
+        .await
+        .expect("leader elected");
+
+    let tid = TableId(7100);
+    let rec = TableRecord {
+        def: TableDef::new("forget_me")
+            .with_id(tid)
+            .column(ColumnDef::new("a", DataType::Int)),
+        indexes: Vec::new(),
+    };
+    leader
+        .propose_changes(ChangeSet::new_with_changes(
+            1,
+            vec![store::create_table(&rec)],
+        ))
+        .await
+        .unwrap();
+
+    let mut insert_cs = ChangeSet::new(2);
+    for i in 1..=20u64 {
+        insert_cs.push(RowChange::insert(encode_row_key(tid, i), vec![i as u8; 16]));
+    }
+    leader.propose_changes(insert_cs).await.unwrap();
+
+    // Wait for replication and flush so the table's rows live in SSTables.
+    let (r_start, r_end) = table_range(tid);
+    for s in [&s1, &s2, &s3] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while s.scan(Some(&r_start), Some(&r_end)).await.unwrap().len() < 20 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for inserted rows to replicate"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        s.flush().await.unwrap();
+    }
+
+    // Forgetting a live table must be rejected and leave rows intact.
+    let mut bad = ChangeSet::new(3);
+    bad.forget_table(tid);
+    assert!(leader.propose_changes(bad).await.is_err());
+    assert_eq!(
+        s1.scan(Some(&r_start), Some(&r_end)).await.unwrap().len(),
+        20
+    );
+
+    // Drop the table and forget its range in one log entry.
+    let mut drop_cs =
+        ChangeSet::new_with_changes(4, vec![store::drop_table(&"forget_me".into(), tid)]);
+    drop_cs.forget_table(tid);
+    leader.propose_changes(drop_cs).await.unwrap();
+
+    // Every node must see the forgotten range as empty.
+    for s in [&s1, &s2, &s3] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !s
+            .scan(Some(&r_start), Some(&r_end))
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for forgotten table range to vanish"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Snapshot view on node 1 after flush must omit the forgotten rows.
+    s1.flush().await.unwrap();
+    let view = s1.snapshot_view().await.unwrap();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (chunk, done) = view.next_chunk(after.as_deref(), 4096).await.unwrap();
+        for (k, _) in &chunk {
+            assert!(
+                !(k.as_slice() >= r_start.as_slice() && k.as_slice() < r_end.as_slice()),
+                "snapshot_view must not emit keys from a forgotten table"
+            );
+        }
+        after = chunk.last().map(|(k, _)| k.clone());
+        if done {
+            break;
+        }
+    }
+
+    n1.shutdown().await.unwrap();
+    n2.shutdown().await.unwrap();
+    n3.shutdown().await.unwrap();
+    s1.close().await.unwrap();
+    s2.close().await.unwrap();
+    s3.close().await.unwrap();
+
+    // Restart node 1 with a fresh catalog and verify forgotten rows remain gone.
+    let (s1_reopened, l1_reopened) = open_dir(dir1.path()).await;
+    let n1_reopened = RaftNode::new(
+        1,
+        addr1,
+        tls1,
+        s1_reopened.clone(),
+        test_catalog(),
+        l1_reopened,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(s1_reopened
+        .scan(Some(&r_start), Some(&r_end))
+        .await
+        .unwrap()
+        .is_empty());
+    n1_reopened.shutdown().await.unwrap();
+    s1_reopened.close().await.unwrap();
+
+    // Also test crash-style restart (unflushed forget replayed from the Raft log).
+    let replay_dir = tempfile::tempdir().unwrap();
+    let tid2 = TableId(7101);
+    let (rs_start, rs_end) = table_range(tid2);
+    {
+        let (s, l) = open_dir(replay_dir.path()).await;
+        let mut node = RaftNode::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            test_raft_tls_config(),
+            s.clone(),
+            test_catalog(),
+            l,
+            true,
+        )
+        .await
+        .unwrap();
+        node.start_rpc_server().await.unwrap();
+        node.bootstrap_single_node().await.unwrap();
+        assert!(wait_for_leader(&[&node], 5000).await.is_some());
+
+        let rec2 = TableRecord {
+            def: TableDef::new("replay_forget")
+                .with_id(tid2)
+                .column(ColumnDef::new("a", DataType::Int)),
+            indexes: Vec::new(),
+        };
+        node.propose_changes(ChangeSet::new_with_changes(
+            1,
+            vec![store::create_table(&rec2)],
+        ))
+        .await
+        .unwrap();
+        node.propose_changes(ChangeSet::new_with_changes(
+            2,
+            vec![RowChange::insert(encode_row_key(tid2, 1), vec![42; 16])],
+        ))
+        .await
+        .unwrap();
+        // Flush rows to SSTable, then forget WITHOUT flushing storage before drop.
+        s.flush().await.unwrap();
+
+        let mut drop2 =
+            ChangeSet::new_with_changes(3, vec![store::drop_table(&"replay_forget".into(), tid2)]);
+        drop2.forget_table(tid2);
+        node.propose_changes(drop2).await.unwrap();
+        assert!(s
+            .scan(Some(&rs_start), Some(&rs_end))
+            .await
+            .unwrap()
+            .is_empty());
+        // Drop without closing/flushing LSM so recovery replays the forget from the log.
+        node.shutdown().await.unwrap();
+        drop(node);
+        drop(s);
+    }
+    {
+        let (s, l) = open_dir(replay_dir.path()).await;
+        let mut node = RaftNode::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            test_raft_tls_config(),
+            s.clone(),
+            test_catalog(),
+            l,
+            true,
+        )
+        .await
+        .unwrap();
+        node.start_rpc_server().await.unwrap();
+        node.bootstrap_single_node().await.unwrap();
+        assert!(wait_for_leader(&[&node], 5000).await.is_some());
+        assert!(
+            s.scan(Some(&rs_start), Some(&rs_end))
+                .await
+                .unwrap()
+                .is_empty(),
+            "replayed Raft log entry must re-apply Forget::Table over flushed SSTables"
+        );
+        node.shutdown().await.unwrap();
+        s.close().await.unwrap();
+    }
+}

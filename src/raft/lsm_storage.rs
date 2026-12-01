@@ -681,6 +681,43 @@ impl LsmRaftStorage {
                 plan.dropped_tables.push(id);
             }
         }
+        // Validate and emit forgotten ranges. A table's range may be forgotten
+        // only when this changeset drops (or switches away from) that table's
+        // record, and writes nothing new under its ID.
+        if !changeset.forget.is_empty() {
+            let mut forgotten_tables: Vec<TableId> = Vec::new();
+            for forget in &changeset.forget {
+                match *forget {
+                    crate::raft::Forget::Table(id) => {
+                        if !plan.dropped_tables.contains(&id) {
+                            return Ok(Err(format!(
+                                "cannot forget table {id}: not dropped or replaced by this changeset"
+                            )));
+                        }
+                        if !forgotten_tables.contains(&id) {
+                            forgotten_tables.push(id);
+                        }
+                    }
+                }
+            }
+            for change in &changeset.changes {
+                if matches!(change.op, ChangeOp::Insert | ChangeOp::Update)
+                    && change.value.is_some()
+                    && change
+                        .table()
+                        .is_some_and(|id| forgotten_tables.contains(&id))
+                {
+                    return Ok(Err(format!(
+                        "cannot write to table {} in the same changeset that forgets it",
+                        change.table().unwrap()
+                    )));
+                }
+            }
+            for id in forgotten_tables {
+                let (start, end) = crate::executor::encoding::table_range(id);
+                plan.writes.push(WriteOp::ForgetRange { start, end });
+            }
+        }
         // AUTO_INCREMENT counters. A dropped table's counter goes with it;
         // an inserted row raises its table's stored counter to the value
         // the row carries. (A row's table is the ID its key begins with.)
@@ -1128,5 +1165,97 @@ impl RaftSnapshotBuilder<TypeConfig> for LsmRaftStorage {
             meta,
             snapshot: SnapshotData::None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::store::{create_table, drop_table, TableRecord};
+    use crate::catalog::{ColumnDef, DataType, TableDef};
+    use crate::executor::encoding::{encode_row_key, table_range};
+    use crate::io::{IoBackend, IoEngine};
+    use crate::raft::RowChange;
+    use crate::storage::{LsmConfig, LsmEngine};
+
+    async fn test_state_machine() -> (LsmRaftStorage, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let storage: Arc<dyn StorageEngine> = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let catalog = Arc::new(RwLock::new(Catalog::with_system_tables()));
+        let sm = LsmRaftStorage::new(storage, catalog).await.unwrap();
+        (sm, dir)
+    }
+
+    fn sample_record(name: &str, id: TableId) -> TableRecord {
+        TableRecord {
+            def: TableDef::new(name)
+                .with_id(id)
+                .column(ColumnDef::new("a", DataType::Int)),
+            indexes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_forgets_dropped_table_and_refuses_live_table() {
+        let (sm, _dir) = test_state_machine().await;
+        let id = TableId(5001);
+        let rec = sample_record("t_forget", id);
+
+        // Create the table directly via plan_changeset + write_batch so stored_table sees it.
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(create_plan.writes).await.unwrap();
+
+        // Refused: forgetting a live table whose record is not dropped.
+        let mut bad_cs = ChangeSet::new(2);
+        bad_cs.forget_table(id);
+        let err = sm
+            .plan_changeset(&bad_cs)
+            .await
+            .unwrap()
+            .err()
+            .expect("forgetting a live table must be rejected");
+        assert!(err.contains("not dropped or replaced"), "unexpected: {err}");
+
+        // Refused: dropping and forgetting a table while also inserting into it.
+        let mut mixed_cs = ChangeSet::new_with_changes(
+            3,
+            vec![
+                drop_table(&"t_forget".into(), id),
+                RowChange::insert(encode_row_key(id, 1), vec![1, 2, 3]),
+            ],
+        );
+        mixed_cs.forget_table(id);
+        let err = sm
+            .plan_changeset(&mixed_cs)
+            .await
+            .unwrap()
+            .err()
+            .expect("writing to a table forgotten in the same changeset must be rejected");
+        assert!(err.contains("cannot write to table"), "unexpected: {err}");
+
+        // Accepted: dropping the table record and forgetting its key range.
+        let mut drop_cs = ChangeSet::new_with_changes(4, vec![drop_table(&"t_forget".into(), id)]);
+        drop_cs.forget_table(id);
+        let plan = sm.plan_changeset(&drop_cs).await.unwrap().unwrap();
+        let (start, end) = table_range(id);
+        assert!(
+            plan.writes.iter().any(
+                |w| matches!(w, WriteOp::ForgetRange { start: s, end: e } if *s == start && *e == end)
+            ),
+            "planned writes must include WriteOp::ForgetRange for dropped table"
+        );
+        sm.storage.close().await.unwrap();
     }
 }

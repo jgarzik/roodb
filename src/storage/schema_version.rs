@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::storage::{StorageEngine, StorageResult};
 
 /// Current schema version
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Key for schema version marker in storage
 const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

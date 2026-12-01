@@ -126,6 +126,18 @@ impl RowChange {
     }
 }
 
+/// A key range to forget in the same batch as a changeset's catalog change.
+///
+/// Validated at Raft apply before any write is emitted: forgetting is accepted
+/// only when the changeset itself drops or replaces the table whose range is
+/// being forgotten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Forget {
+    /// Forget every key under this table ID (`table_range(id)`): rows and all
+    /// secondary indexes.
+    Table(crate::executor::encoding::TableId),
+}
+
 /// A set of row changes from a single transaction
 ///
 /// When the executor completes a DML operation, it produces a ChangeSet
@@ -147,6 +159,9 @@ pub struct ChangeSet {
     /// Empty for a change of the schema itself.
     #[serde(default)]
     pub tables: Vec<(crate::executor::encoding::TableId, u64)>,
+    /// Key ranges to forget as part of applying this changeset.
+    #[serde(default)]
+    pub forget: Vec<Forget>,
 }
 
 impl ChangeSet {
@@ -157,6 +172,7 @@ impl ChangeSet {
             changes: Vec::new(),
             ignore_duplicates: false,
             tables: Vec::new(),
+            forget: Vec::new(),
         }
     }
 
@@ -167,6 +183,7 @@ impl ChangeSet {
             changes,
             ignore_duplicates: false,
             tables: Vec::new(),
+            forget: Vec::new(),
         }
     }
 
@@ -181,6 +198,7 @@ impl ChangeSet {
             changes,
             ignore_duplicates,
             tables: Vec::new(),
+            forget: Vec::new(),
         }
     }
 
@@ -191,6 +209,11 @@ impl ChangeSet {
         self
     }
 
+    /// Add a table range to forget when this changeset is applied.
+    pub fn forget_table(&mut self, table: crate::executor::encoding::TableId) {
+        self.forget.push(Forget::Table(table));
+    }
+
     /// Add a change to the set
     pub fn push(&mut self, change: RowChange) {
         self.changes.push(change);
@@ -198,7 +221,7 @@ impl ChangeSet {
 
     /// Check if the change set is empty
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.forget.is_empty()
     }
 
     /// Get the number of changes
@@ -268,14 +291,19 @@ mod tests {
 
     #[test]
     fn test_changeset_serialization() {
+        use crate::executor::encoding::TableId;
+
         let mut cs = ChangeSet::new(123);
         cs.push(RowChange::insert(vec![1], vec![2]));
         cs.push(RowChange::update(vec![3], vec![4]));
+        cs.forget_table(TableId(2048));
 
         let serialized = bincode::serialize(&cs).unwrap();
         let deserialized: ChangeSet = bincode::deserialize(&serialized).unwrap();
 
         assert_eq!(cs.txn_id, deserialized.txn_id);
         assert_eq!(cs.len(), deserialized.len());
+        assert_eq!(deserialized.forget, vec![Forget::Table(TableId(2048))]);
+        assert!(!deserialized.is_empty());
     }
 }
