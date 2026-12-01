@@ -7029,13 +7029,14 @@ async fn execute_inline_subquery_values(
         None => return Ok(Vec::new()),
     };
 
-    // Build the full pipeline: resolve → plan → physical plan → executor
+    // Build the full pipeline: resolve → logical → optimize → physical → executor
     let stmt = ResolvedStatement::Select(select.clone());
     let logical = LogicalPlanBuilder::build(stmt)
         .map_err(|e| ExecutorError::Internal(format!("Subquery plan error: {}", e)))?;
+    let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
     let physical = {
         let catalog_guard = ctx.catalog.read();
-        crate::planner::physical::PhysicalPlanner::plan(logical, &catalog_guard)
+        crate::planner::physical::PhysicalPlanner::plan(optimized, &catalog_guard)
             .map_err(|e| ExecutorError::Internal(format!("Subquery physical plan error: {}", e)))?
     };
 

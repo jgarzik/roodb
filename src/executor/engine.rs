@@ -521,8 +521,9 @@ impl ExecutorEngine {
         let resolved_stmt = ResolvedStatement::Select(query.clone());
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
+        let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
         let catalog_read = self.catalog.read();
-        let physical = PhysicalPlanner::plan(logical, &catalog_read).map_err(|e| {
+        let physical = PhysicalPlanner::plan(optimized, &catalog_read).map_err(|e| {
             ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
         })?;
         Ok(physical)
