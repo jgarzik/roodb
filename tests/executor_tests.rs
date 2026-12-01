@@ -192,10 +192,10 @@ async fn test_table_scan_all_rows() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut count = 0;
-    while exec.next().await.unwrap().is_some() {
-        count += 1;
-    }
+    let count = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .len();
     assert_eq!(count, 3);
 
     exec.close().await.unwrap();
@@ -233,10 +233,12 @@ async fn test_table_scan_with_filter() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut ids = Vec::new();
-    while let Some(row) = exec.next().await.unwrap() {
-        ids.push(row.get(0).unwrap().as_int().unwrap());
-    }
+    let ids: Vec<_> = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0).unwrap().as_int().unwrap())
+        .collect();
 
     assert_eq!(ids, vec![2, 3]);
     exec.close().await.unwrap();
@@ -287,11 +289,15 @@ async fn test_project_single_column() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut names = Vec::new();
-    while let Some(row) = exec.next().await.unwrap() {
-        assert_eq!(row.len(), 1);
-        names.push(row.get(0).unwrap().as_str().unwrap().to_string());
-    }
+    let names: Vec<_> = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.len(), 1);
+            row.get(0).unwrap().as_str().unwrap().to_string()
+        })
+        .collect();
 
     assert_eq!(names, vec!["alice", "bob", "carol"]);
     exec.close().await.unwrap();
@@ -334,10 +340,12 @@ async fn test_sort_descending() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut ids = Vec::new();
-    while let Some(row) = exec.next().await.unwrap() {
-        ids.push(row.get(0).unwrap().as_int().unwrap());
-    }
+    let ids: Vec<_> = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0).unwrap().as_int().unwrap())
+        .collect();
 
     assert_eq!(ids, vec![3, 2, 1]);
     exec.close().await.unwrap();
@@ -370,10 +378,10 @@ async fn test_limit_offset() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut count = 0;
-    while exec.next().await.unwrap().is_some() {
-        count += 1;
-    }
+    let count = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .len();
 
     assert_eq!(count, 2);
     exec.close().await.unwrap();
@@ -415,10 +423,9 @@ async fn test_count_aggregate() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let row = exec.next().await.unwrap().unwrap();
-    assert_eq!(row.get(0).unwrap().as_int(), Some(3));
-
-    assert!(exec.next().await.unwrap().is_none());
+    let rows = roodb::executor::collect_rows(exec.as_mut()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get(0).unwrap().as_int(), Some(3));
     exec.close().await.unwrap();
 }
 
@@ -464,7 +471,10 @@ async fn test_insert() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let result = exec.next().await.unwrap().unwrap();
+    let result = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row inserted
 
     exec.close().await.unwrap();
@@ -510,7 +520,10 @@ async fn test_delete_with_filter() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let result = exec.next().await.unwrap().unwrap();
+    let result = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row deleted
 
     exec.close().await.unwrap();
@@ -543,7 +556,9 @@ async fn test_create_and_drop_table() {
 
     let mut exec = engine.build(create_plan).unwrap();
     exec.open().await.unwrap();
-    exec.next().await.unwrap();
+    roodb::executor::drain_executor(exec.as_mut())
+        .await
+        .unwrap();
     exec.close().await.unwrap();
 
     // Verify table exists
@@ -560,7 +575,9 @@ async fn test_create_and_drop_table() {
 
     let mut exec = engine.build(drop_plan).unwrap();
     exec.open().await.unwrap();
-    exec.next().await.unwrap();
+    roodb::executor::drain_executor(exec.as_mut())
+        .await
+        .unwrap();
     exec.close().await.unwrap();
 
     // Verify table is gone
@@ -622,10 +639,10 @@ async fn test_distinct() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let mut count = 0;
-    while exec.next().await.unwrap().is_some() {
-        count += 1;
-    }
+    let count = roodb::executor::collect_rows(exec.as_mut())
+        .await
+        .unwrap()
+        .len();
 
     assert_eq!(count, 2); // 1 and 2 (no duplicate 1)
     exec.close().await.unwrap();
@@ -711,13 +728,12 @@ async fn test_full_query_pipeline() {
     let mut exec = engine.build(plan).unwrap();
     exec.open().await.unwrap();
 
-    let row = exec.next().await.unwrap().unwrap();
-    let name = row.get(0).unwrap().as_str().unwrap();
+    let rows = roodb::executor::collect_rows(exec.as_mut()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let name = rows[0].get(0).unwrap().as_str().unwrap();
     // After filtering id > 1, we have bob (2) and carol (3)
     // After sorting by name DESC: carol, bob
     // After LIMIT 1: carol
     assert_eq!(name, "carol");
-
-    assert!(exec.next().await.unwrap().is_none());
     exec.close().await.unwrap();
 }

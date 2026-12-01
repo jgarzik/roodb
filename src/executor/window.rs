@@ -46,10 +46,21 @@ impl Executor for Window {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.input.open().await?;
 
-        // Buffer all input rows
+        // Buffer all input rows in batches with cooperative yielding
         let mut rows = Vec::new();
-        while let Some(row) = self.input.next().await? {
-            rows.push(row);
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.input.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            rows.append(&mut buf);
+            batches += 1;
         }
 
         if rows.is_empty() {
@@ -319,14 +330,13 @@ impl Executor for Window {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.output_idx < self.output.len() {
-            let row = self.output[self.output_idx].clone();
-            self.output_idx += 1;
-            Ok(Some(row))
-        } else {
-            Ok(None)
+            let end = (self.output_idx + super::DEFAULT_BATCH_SIZE).min(self.output.len());
+            out.extend(self.output[self.output_idx..end].iter().cloned());
+            self.output_idx = end;
         }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -358,13 +368,12 @@ mod tests {
             self.pos = 0;
             Ok(())
         }
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.pos >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.pos < self.rows.len() {
+                out.push(self.rows[self.pos].clone());
+                self.pos += 1;
             }
-            let r = self.rows[self.pos].clone();
-            self.pos += 1;
-            Ok(Some(r))
+            Ok(())
         }
         async fn close(&mut self) -> ExecutorResult<()> {
             Ok(())
@@ -407,9 +416,11 @@ mod tests {
         let vars = Arc::new(RwLock::new(HashMap::new()));
         let mut win = Window::new(Box::new(MockExec { rows, pos: 0 }), vec![wf], vars);
         win.open().await.unwrap();
-        let r0 = win.next().await.unwrap().unwrap();
-        let r1 = win.next().await.unwrap().unwrap();
+        let out = crate::executor::collect_rows(&mut win).await.unwrap();
         win.close().await.unwrap();
+        assert_eq!(out.len(), 2);
+        let r0 = &out[0];
+        let r1 = &out[1];
 
         assert_eq!(*r0.get(2).unwrap(), Datum::Int(1));
         assert_eq!(

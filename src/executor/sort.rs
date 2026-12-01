@@ -49,10 +49,21 @@ impl Executor for Sort {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.input.open().await?;
 
-        // Collect all rows
+        // Collect all rows in batches with cooperative yielding
         self.rows.clear();
-        while let Some(row) = self.input.next().await? {
-            self.rows.push(row);
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.input.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            self.rows.append(&mut buf);
+            batches += 1;
         }
 
         // Sort rows
@@ -60,15 +71,22 @@ impl Executor for Sort {
         // doesn't support fallible comparisons. We evaluate sort keys upfront.
         let order_by = &self.order_by;
 
-        // Precompute sort keys for each row
+        // Precompute sort keys for each row, yielding periodically on large inputs
         let mut keyed_rows: Vec<(Vec<super::datum::Datum>, Row)> =
             Vec::with_capacity(self.rows.len());
-        for row in self.rows.drain(..) {
+        for (i, row) in self.rows.drain(..).enumerate() {
+            if i > 0 && i.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                super::cancel::yield_checkpoint().await?;
+            }
             let mut keys = Vec::with_capacity(order_by.len());
             for (expr, _) in order_by {
                 keys.push(evaluate(expr, &row, &self.user_variables)?);
             }
             keyed_rows.push((keys, row));
+        }
+
+        if keyed_rows.len() > super::DEFAULT_BATCH_SIZE * 2 {
+            super::cancel::yield_checkpoint().await?;
         }
 
         // Sort by keys
@@ -91,13 +109,14 @@ impl Executor for Sort {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.position >= self.rows.len() {
-            return Ok(None);
+            return Ok(());
         }
-        let row = self.rows[self.position].clone();
-        self.position += 1;
-        Ok(Some(row))
+        let end = (self.position + super::DEFAULT_BATCH_SIZE).min(self.rows.len());
+        out.extend(self.rows[self.position..end].iter().cloned());
+        self.position = end;
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -134,13 +153,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -173,19 +191,13 @@ mod tests {
         let mut sort = Sort::new(input, order_by, empty_vars());
         sort.open().await.unwrap();
 
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(1)
-        );
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(2)
-        );
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(3)
-        );
-        assert!(sort.next().await.unwrap().is_none());
+        let vals: Vec<_> = crate::executor::collect_rows(&mut sort)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        assert_eq!(vals, vec![1, 2, 3]);
 
         sort.close().await.unwrap();
     }
@@ -215,19 +227,41 @@ mod tests {
         let mut sort = Sort::new(input, order_by, empty_vars());
         sort.open().await.unwrap();
 
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(3)
-        );
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(2)
-        );
-        assert_eq!(
-            sort.next().await.unwrap().unwrap().get(0).unwrap().as_int(),
-            Some(1)
-        );
+        let vals: Vec<_> = crate::executor::collect_rows(&mut sort)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        assert_eq!(vals, vec![3, 2, 1]);
 
         sort.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_sort_respects_cancel_checkpoint() {
+        use crate::executor::cancel::{reason, scope, Interrupt};
+        use crate::executor::error::ExecutorError;
+
+        let rows: Vec<Row> = (0..1000).map(|i| Row::new(vec![Datum::Int(i)])).collect();
+        let input = Box::new(MockExecutor { rows, position: 0 });
+        let order_by = vec![(
+            ResolvedExpr::Column(ResolvedColumn {
+                table: "t".to_string(),
+                name: "c".to_string(),
+                index: 0,
+                data_type: DataType::Int,
+                nullable: false,
+                default_value: None,
+                is_outer_ref: false,
+            }),
+            true,
+        )];
+
+        let interrupt = Interrupt::new();
+        interrupt.raise(reason::KILL_QUERY);
+        let mut sort = Sort::new(input, order_by, empty_vars());
+        let err = scope(interrupt, sort.open()).await.unwrap_err();
+        assert!(matches!(err, ExecutorError::QueryInterrupted));
     }
 }

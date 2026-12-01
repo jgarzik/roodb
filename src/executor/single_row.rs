@@ -28,13 +28,12 @@ impl Executor for SingleRow {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        if self.returned {
-            Ok(None)
-        } else {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if !self.returned {
             self.returned = true;
-            Ok(Some(Row::empty()))
+            out.push(Row::empty());
         }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

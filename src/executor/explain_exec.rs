@@ -54,14 +54,13 @@ impl Executor for ExplainExecutor {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.cursor < self.rows.len() {
-            let row = self.rows[self.cursor].clone();
-            self.cursor += 1;
-            Ok(Some(row))
-        } else {
-            Ok(None)
+            let end = (self.cursor + super::DEFAULT_BATCH_SIZE).min(self.rows.len());
+            out.extend(self.rows[self.cursor..end].iter().cloned());
+            self.cursor = end;
         }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

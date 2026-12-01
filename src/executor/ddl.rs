@@ -82,14 +82,31 @@ impl CreateTable {
     }
 }
 
-#[async_trait]
-impl Executor for CreateTable {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
+macro_rules! impl_one_shot_ddl {
+    ($ty:ty) => {
+        #[async_trait]
+        impl Executor for $ty {
+            async fn open(&mut self) -> ExecutorResult<()> {
+                self.done = false;
+                Ok(())
+            }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+            async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+                if let Some(row) = self.execute_one().await? {
+                    out.push(row);
+                }
+                Ok(())
+            }
+
+            async fn close(&mut self) -> ExecutorResult<()> {
+                Ok(())
+            }
+        }
+    };
+}
+
+impl CreateTable {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -166,11 +183,9 @@ impl Executor for CreateTable {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(CreateTable);
 
 /// The changes that drop a table: its record (and with it its definition
 /// and its indexes), its triggers, and its rows. `triggers` is what
@@ -262,14 +277,8 @@ impl DropTable {
     }
 }
 
-#[async_trait]
-impl Executor for DropTable {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl DropTable {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -321,11 +330,9 @@ impl Executor for DropTable {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(DropTable);
 
 /// CREATE INDEX executor
 pub struct CreateIndex {
@@ -386,14 +393,8 @@ impl CreateIndex {
     }
 }
 
-#[async_trait]
-impl Executor for CreateIndex {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl CreateIndex {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -444,11 +445,9 @@ impl Executor for CreateIndex {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(CreateIndex);
 
 /// DROP INDEX executor
 pub struct DropIndex {
@@ -488,14 +487,8 @@ impl DropIndex {
     }
 }
 
-#[async_trait]
-impl Executor for DropIndex {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl DropIndex {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -540,11 +533,9 @@ impl Executor for DropIndex {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(DropIndex);
 
 /// CREATE DATABASE executor
 pub struct CreateDatabase {
@@ -582,14 +573,8 @@ impl CreateDatabase {
     }
 }
 
-#[async_trait]
-impl Executor for CreateDatabase {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl CreateDatabase {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -629,11 +614,9 @@ impl Executor for CreateDatabase {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(0)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(CreateDatabase);
 
 /// DROP DATABASE executor
 pub struct DropDatabase {
@@ -675,14 +658,8 @@ impl DropDatabase {
     }
 }
 
-#[async_trait]
-impl Executor for DropDatabase {
-    async fn open(&mut self) -> ExecutorResult<()> {
-        self.done = false;
-        Ok(())
-    }
-
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+impl DropDatabase {
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
         }
@@ -780,11 +757,9 @@ impl Executor for DropDatabase {
         self.done = true;
         Ok(Some(Row::new(vec![Datum::Int(tables.len() as i64)])))
     }
-
-    async fn close(&mut self) -> ExecutorResult<()> {
-        Ok(())
-    }
 }
+
+impl_one_shot_ddl!(DropDatabase);
 
 // ============ CREATE TABLE ... SELECT ============
 
@@ -929,56 +904,70 @@ impl Executor for CreateTableAs {
         self.source.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
         // Phase 1: Create the table (DDL)
         // If the table already existed (IF NOT EXISTS): 0 rows affected.
         let Some((layout, pk_indices)) = self.create_table_ddl().await? else {
             self.done = true;
-            return Ok(Some(Row::new(vec![Datum::Int(0)])));
+            out.push(Row::new(vec![Datum::Int(0)]));
+            return Ok(());
         };
 
-        // Phase 2: Stream rows from source SELECT into the new table
-        // Allocate row IDs in batches for performance
+        // Phase 2: Stream rows from source SELECT into the new table in batches
         let batch_size = 1000u64;
         let mut next_local = allocate_row_id_batch(batch_size);
         let mut batch_remaining = batch_size;
 
-        while let Some(row) = self.source.next().await? {
-            if batch_remaining == 0 {
-                next_local = allocate_row_id_batch(batch_size);
-                batch_remaining = batch_size;
+        let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
             }
-
-            let row_id = next_local;
-            next_local += 1;
-            batch_remaining -= 1;
-
-            // Encode storage key (PK-based or row-ID-based)
-            let key = if !pk_indices.is_empty() {
-                let pk_values: Vec<_> = pk_indices
-                    .iter()
-                    .filter_map(|&idx| row.get(idx).ok().cloned())
-                    .collect();
-                encode_pk_key(layout.id, &pk_values)
-            } else {
-                encode_row_key(layout.id, row_id)
-            };
-            let value = layout.encode(&row)?;
-
-            // Buffer the row change for Raft replication
-            if let Some(ref mut ctx) = self.txn_context {
-                ctx.add_change(RowChange::insert(key.clone(), value.clone()));
-                ctx.buffer_write(key, value);
+            src_batch.clear();
+            self.source.next_batch(&mut src_batch).await?;
+            if src_batch.is_empty() {
+                break;
             }
-            self.rows_inserted += 1;
+            batches += 1;
+            for row in src_batch.drain(..) {
+                if batch_remaining == 0 {
+                    next_local = allocate_row_id_batch(batch_size);
+                    batch_remaining = batch_size;
+                }
+
+                let row_id = next_local;
+                next_local += 1;
+                batch_remaining -= 1;
+
+                // Encode storage key (PK-based or row-ID-based)
+                let key = if !pk_indices.is_empty() {
+                    let pk_values: Vec<_> = pk_indices
+                        .iter()
+                        .filter_map(|&idx| row.get(idx).ok().cloned())
+                        .collect();
+                    encode_pk_key(layout.id, &pk_values)
+                } else {
+                    encode_row_key(layout.id, row_id)
+                };
+                let value = layout.encode(&row)?;
+
+                // Buffer the row change for Raft replication
+                if let Some(ref mut ctx) = self.txn_context {
+                    ctx.add_change(RowChange::insert(key.clone(), value.clone()));
+                    ctx.buffer_write(key, value);
+                }
+                self.rows_inserted += 1;
+            }
         }
 
         self.done = true;
-        Ok(Some(Row::new(vec![Datum::Int(self.rows_inserted as i64)])))
+        out.push(Row::new(vec![Datum::Int(self.rows_inserted as i64)]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -1020,20 +1009,31 @@ impl Executor for Materialize {
         self.rows.clear();
         self.position = 0;
         self.input.open().await?;
-        while let Some(row) = self.input.next().await? {
-            self.rows.push(row);
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.input.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            self.rows.append(&mut buf);
+            batches += 1;
         }
         self.input.close().await?;
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        if self.position >= self.rows.len() {
-            return Ok(None);
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if self.position < self.rows.len() {
+            let end = (self.position + super::DEFAULT_BATCH_SIZE).min(self.rows.len());
+            out.extend(self.rows[self.position..end].iter().cloned());
+            self.position = end;
         }
-        let row = self.rows[self.position].clone();
-        self.position += 1;
-        Ok(Some(row))
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -1068,8 +1068,8 @@ mod tests {
             CreateTable::new("users".into(), columns, constraints, false, catalog.clone());
         create.open().await.unwrap();
 
-        let result = create.next().await.unwrap();
-        assert!(result.is_some());
+        let result = crate::executor::collect_rows(&mut create).await.unwrap();
+        assert!(!result.is_empty());
 
         create.close().await.unwrap();
 
@@ -1092,7 +1092,7 @@ mod tests {
             catalog.clone(),
         );
         create1.open().await.unwrap();
-        create1.next().await.unwrap();
+        crate::executor::drain_executor(&mut create1).await.unwrap();
 
         // Try to create again with IF NOT EXISTS
         let mut create2 = CreateTable::new(
@@ -1103,8 +1103,8 @@ mod tests {
             catalog.clone(),
         );
         create2.open().await.unwrap();
-        let result = create2.next().await.unwrap();
-        assert!(result.is_some()); // Should succeed silently
+        let result = crate::executor::collect_rows(&mut create2).await.unwrap();
+        assert!(!result.is_empty()); // Should succeed silently
     }
 
     #[tokio::test]
@@ -1121,7 +1121,7 @@ mod tests {
         // Drop it
         let mut drop = DropTable::new("users".into(), false, catalog.clone());
         drop.open().await.unwrap();
-        drop.next().await.unwrap();
+        crate::executor::drain_executor(&mut drop).await.unwrap();
 
         // Verify table is gone
         let cat = catalog.read();
@@ -1135,7 +1135,7 @@ mod tests {
         // Try to drop non-existent table with IF EXISTS
         let mut drop = DropTable::new("nonexistent".into(), true, catalog.clone());
         drop.open().await.unwrap();
-        let result = drop.next().await.unwrap();
-        assert!(result.is_some()); // Should succeed silently
+        let result = crate::executor::collect_rows(&mut drop).await.unwrap();
+        assert!(!result.is_empty()); // Should succeed silently
     }
 }

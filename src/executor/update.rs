@@ -299,7 +299,11 @@ impl Update {
             None
         };
 
+        let mut scanned = 0usize;
         'scan: loop {
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
             let chunk: Vec<(Vec<u8>, Vec<u8>, u64)> = match &mut source {
                 UpdateScanSource::Locking {
                     raw,
@@ -361,6 +365,10 @@ impl Update {
             }
 
             for (key, value, row_version) in chunk {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
                 // Lock each row the scan passes, then look at it as it stands
                 // now (it may have changed, or gone, while we waited).
                 let mut new_lock = false;
@@ -465,9 +473,9 @@ impl Executor for Update {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
         // RAII guard: strict DML context cleared on drop (even on early return/error)
@@ -481,9 +489,10 @@ impl Executor for Update {
 
         self.done = true;
 
-        Ok(Some(Row::new(vec![super::datum::Datum::Int(
+        out.push(Row::new(vec![super::datum::Datum::Int(
             self.rows_updated as i64,
-        )])))
+        )]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -704,7 +713,10 @@ mod tests {
         });
         update.open().await.unwrap();
 
-        let result = update.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut update)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row updated
 
         update.close().await.unwrap();
@@ -783,7 +795,10 @@ mod tests {
         });
         update.open().await.unwrap();
 
-        let result = update.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut update)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row updated
 
         update.close().await.unwrap();

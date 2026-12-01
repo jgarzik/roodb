@@ -51,11 +51,18 @@ use async_trait::async_trait;
 
 use crate::raft::RowChange;
 
-/// Volcano-style iterator executor
+/// Default number of rows produced per [`Executor::next_batch`] call across
+/// row-streaming operators (amortizes per-row `async_trait` Future boxing and
+/// sets the cooperative-scheduling work quantum).
+pub const DEFAULT_BATCH_SIZE: usize = 128;
+
+/// Chunked row-batch Volcano-style executor.
 ///
 /// Each operator implements:
 /// - `open()`: Initialize the operator
-/// - `next()`: Return the next row, or None if exhausted
+/// - `next_batch(&mut self, out)`: Append the next batch of rows (up to
+///   [`DEFAULT_BATCH_SIZE`]) to `out`; callers clear `out` first, and an empty
+///   `out` on return signals end of stream
 /// - `close()`: Clean up resources
 /// - `take_changes()`: Extract collected row changes (DML executors only)
 #[async_trait]
@@ -63,8 +70,9 @@ pub trait Executor: Send {
     /// Initialize the executor
     async fn open(&mut self) -> ExecutorResult<()>;
 
-    /// Get the next row, or None if exhausted
-    async fn next(&mut self) -> ExecutorResult<Option<Row>>;
+    /// Produce the next batch of rows into `out` (caller clears `out` first).
+    /// Leaving `out` empty signals that the executor is exhausted.
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()>;
 
     /// Close the executor and release resources
     async fn close(&mut self) -> ExecutorResult<()>;
@@ -86,6 +94,33 @@ pub trait Executor: Send {
     /// so the Raft apply skips duplicate-key conflicts instead of erroring.
     fn is_ignore_duplicates(&self) -> bool {
         false
+    }
+}
+
+/// Collect all remaining rows from an opened executor into a `Vec<Row>`.
+pub async fn collect_rows(executor: &mut dyn Executor) -> ExecutorResult<Vec<Row>> {
+    let mut all = Vec::new();
+    let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
+    loop {
+        batch.clear();
+        executor.next_batch(&mut batch).await?;
+        if batch.is_empty() {
+            break;
+        }
+        all.append(&mut batch);
+    }
+    Ok(all)
+}
+
+/// Drain an opened executor until exhaustion, discarding all rows.
+pub async fn drain_executor(executor: &mut dyn Executor) -> ExecutorResult<()> {
+    let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
+    loop {
+        batch.clear();
+        executor.next_batch(&mut batch).await?;
+        if batch.is_empty() {
+            return Ok(());
+        }
     }
 }
 

@@ -79,6 +79,10 @@ pub enum ExecutorError {
     /// NOWAIT (MySQL error 3572).
     LockNoWait,
 
+    /// Query execution was interrupted by `KILL`, client cancel, or disconnect
+    /// (MySQL error 1317 when killed).
+    QueryInterrupted,
+
     /// Internal executor error
     Internal(String),
 }
@@ -140,6 +144,7 @@ impl fmt::Display for ExecutorError {
                 f,
                 "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
             ),
+            ExecutorError::QueryInterrupted => write!(f, "Query execution was interrupted"),
             ExecutorError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
     }

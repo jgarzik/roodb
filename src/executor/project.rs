@@ -21,6 +21,8 @@ pub struct Project {
     expressions: Vec<(ResolvedExpr, String)>,
     /// User variables
     user_variables: UserVariables,
+    /// Reusable input batch buffer
+    in_batch: Vec<Row>,
 }
 
 impl Project {
@@ -34,6 +36,7 @@ impl Project {
             input,
             expressions,
             user_variables,
+            in_batch: Vec::new(),
         }
     }
 }
@@ -41,24 +44,30 @@ impl Project {
 #[async_trait]
 impl Executor for Project {
     async fn open(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        match self.input.next().await? {
-            Some(input_row) => {
-                let mut values = Vec::with_capacity(self.expressions.len());
-                for (expr, _alias) in &self.expressions {
-                    let datum = evaluate(expr, &input_row, &self.user_variables)?;
-                    values.push(datum);
-                }
-                Ok(Some(Row::new(values)))
-            }
-            None => Ok(None),
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        self.in_batch.clear();
+        self.input.next_batch(&mut self.in_batch).await?;
+        if self.in_batch.is_empty() {
+            return Ok(());
         }
+        out.reserve(self.in_batch.len());
+        for input_row in self.in_batch.drain(..) {
+            let mut values = Vec::with_capacity(self.expressions.len());
+            for (expr, _alias) in &self.expressions {
+                let datum = evaluate(expr, &input_row, &self.user_variables)?;
+                values.push(datum);
+            }
+            out.push(Row::new(values));
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.close().await
     }
 }
@@ -82,13 +91,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -158,14 +166,13 @@ mod tests {
         let mut project = Project::new(input, expressions, empty_vars());
         project.open().await.unwrap();
 
-        let r1 = project.next().await.unwrap().unwrap();
-        assert_eq!(r1.len(), 2);
-        assert_eq!(r1.get(0).unwrap().as_int(), Some(1));
-        assert_eq!(r1.get(1).unwrap().as_int(), Some(11));
-
-        let r2 = project.next().await.unwrap().unwrap();
-        assert_eq!(r2.get(0).unwrap().as_int(), Some(2));
-        assert_eq!(r2.get(1).unwrap().as_int(), Some(22));
+        let rows = crate::executor::collect_rows(&mut project).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[0].get(0).unwrap().as_int(), Some(1));
+        assert_eq!(rows[0].get(1).unwrap().as_int(), Some(11));
+        assert_eq!(rows[1].get(0).unwrap().as_int(), Some(2));
+        assert_eq!(rows[1].get(1).unwrap().as_int(), Some(22));
 
         project.close().await.unwrap();
     }

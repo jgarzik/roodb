@@ -81,7 +81,11 @@ impl Executor for AnalyzeTable {
 
         let mut row_count: i64 = 0;
         let mut data_size: i64 = 0;
+        let mut chunks = 0usize;
         loop {
+            if chunks > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
             let chunk = scan
                 .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
                 .await
@@ -89,6 +93,7 @@ impl Executor for AnalyzeTable {
             if chunk.is_empty() {
                 break;
             }
+            chunks += 1;
             for (key, value) in &chunk {
                 // Skip MVCC deleted rows
                 if is_mvcc_tombstone(value) {
@@ -143,12 +148,15 @@ impl Executor for AnalyzeTable {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
         self.done = true;
-        Ok(self.result_row.take())
+        if let Some(row) = self.result_row.take() {
+            out.push(row);
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

@@ -122,10 +122,16 @@ impl Executor for TableScan {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         let expected_cols = self.schema_column_types.len();
+        let mut scanned = 0usize;
         loop {
             while self.position < self.raw_pairs.len() {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
+
                 let mut row = self.layout.decode(&self.raw_pairs[self.position])?;
                 self.position += 1;
 
@@ -146,18 +152,28 @@ impl Executor for TableScan {
                     }
                 }
 
-                return Ok(Some(row));
+                out.push(row);
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
+            }
+
+            if !out.is_empty() {
+                return Ok(());
             }
 
             let Some(ref mut stream) = self.stream else {
-                return Ok(None);
+                return Ok(());
             };
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
             let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
             if chunk.is_empty() {
                 self.stream = None;
                 self.raw_pairs.clear();
                 self.position = 0;
-                return Ok(None);
+                return Ok(());
             }
             self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
             self.position = 0;
@@ -306,16 +322,10 @@ mod tests {
 
         scan.open().await.unwrap();
 
-        let row1 = scan.next().await.unwrap();
-        assert!(row1.is_some());
-        assert_eq!(row1.unwrap().get(0).unwrap().as_int(), Some(1));
-
-        let row2 = scan.next().await.unwrap();
-        assert!(row2.is_some());
-        assert_eq!(row2.unwrap().get(0).unwrap().as_int(), Some(2));
-
-        let row3 = scan.next().await.unwrap();
-        assert!(row3.is_none());
+        let rows = crate::executor::collect_rows(&mut scan).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get(0).unwrap().as_int(), Some(1));
+        assert_eq!(rows[1].get(0).unwrap().as_int(), Some(2));
 
         scan.close().await.unwrap();
     }

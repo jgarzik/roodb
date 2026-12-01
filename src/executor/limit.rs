@@ -20,6 +20,8 @@ pub struct Limit {
     skipped: u64,
     /// Number of rows returned so far
     returned: u64,
+    /// Reusable input batch buffer
+    in_batch: Vec<Row>,
 }
 
 impl Limit {
@@ -31,6 +33,7 @@ impl Limit {
             offset: offset.unwrap_or(0),
             skipped: 0,
             returned: 0,
+            in_batch: Vec::new(),
         }
     }
 }
@@ -40,35 +43,55 @@ impl Executor for Limit {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.skipped = 0;
         self.returned = 0;
+        self.in_batch.clear();
         self.input.open().await
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        // Check if we've reached the limit
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if let Some(limit) = self.limit {
             if self.returned >= limit {
-                return Ok(None);
+                return Ok(());
             }
         }
 
+        let mut pulls = 0usize;
         loop {
-            match self.input.next().await? {
-                Some(row) => {
-                    // Skip rows for offset
-                    if self.skipped < self.offset {
-                        self.skipped += 1;
-                        continue;
-                    }
+            if pulls > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            self.in_batch.clear();
+            self.input.next_batch(&mut self.in_batch).await?;
+            if self.in_batch.is_empty() {
+                return Ok(());
+            }
+            pulls += 1;
 
-                    self.returned += 1;
-                    return Ok(Some(row));
+            for row in self.in_batch.drain(..) {
+                if self.skipped < self.offset {
+                    self.skipped += 1;
+                    continue;
                 }
-                None => return Ok(None),
+                if let Some(limit) = self.limit {
+                    if self.returned >= limit {
+                        return Ok(());
+                    }
+                }
+                self.returned += 1;
+                out.push(row);
+                if let Some(limit) = self.limit {
+                    if self.returned >= limit {
+                        return Ok(());
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return Ok(());
             }
         }
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
+        self.in_batch.clear();
         self.input.close().await
     }
 }
@@ -90,13 +113,12 @@ mod tests {
             Ok(())
         }
 
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
 
         async fn close(&mut self) -> ExecutorResult<()> {
@@ -112,16 +134,12 @@ mod tests {
         let mut limit = Limit::new(input, Some(3), None);
         limit.open().await.unwrap();
 
-        let r1 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r1.get(0).unwrap().as_int(), Some(0));
-
-        let r2 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r2.get(0).unwrap().as_int(), Some(1));
-
-        let r3 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r3.get(0).unwrap().as_int(), Some(2));
-
-        assert!(limit.next().await.unwrap().is_none());
+        let got = crate::executor::collect_rows(&mut limit).await.unwrap();
+        let vals: Vec<_> = got
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        assert_eq!(vals, vec![0, 1, 2]);
 
         limit.close().await.unwrap();
     }
@@ -134,13 +152,12 @@ mod tests {
         let mut limit = Limit::new(input, None, Some(3));
         limit.open().await.unwrap();
 
-        let r1 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r1.get(0).unwrap().as_int(), Some(3));
-
-        let r2 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r2.get(0).unwrap().as_int(), Some(4));
-
-        assert!(limit.next().await.unwrap().is_none());
+        let got = crate::executor::collect_rows(&mut limit).await.unwrap();
+        let vals: Vec<_> = got
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        assert_eq!(vals, vec![3, 4]);
 
         limit.close().await.unwrap();
     }
@@ -153,13 +170,12 @@ mod tests {
         let mut limit = Limit::new(input, Some(2), Some(5));
         limit.open().await.unwrap();
 
-        let r1 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r1.get(0).unwrap().as_int(), Some(5));
-
-        let r2 = limit.next().await.unwrap().unwrap();
-        assert_eq!(r2.get(0).unwrap().as_int(), Some(6));
-
-        assert!(limit.next().await.unwrap().is_none());
+        let got = crate::executor::collect_rows(&mut limit).await.unwrap();
+        let vals: Vec<_> = got
+            .iter()
+            .map(|r| r.get(0).unwrap().as_int().unwrap())
+            .collect();
+        assert_eq!(vals, vec![5, 6]);
 
         limit.close().await.unwrap();
     }

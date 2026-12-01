@@ -630,6 +630,7 @@ impl QueryEngine {
         let mut row_error = None;
         let mut row_count = 0u64;
         let mut killed = false;
+        let mut batch = Vec::with_capacity(crate::executor::DEFAULT_BATCH_SIZE);
         loop {
             if self.interrupt.is_raised() {
                 // A client's own cancel, or a client that went away, just
@@ -641,28 +642,40 @@ impl QueryEngine {
                 // unless it has no rows left, or the next row came from a
                 // SLEEP the KILL cut short (which returns 1 instead).
                 self.interrupt.take_sleep_interrupted();
-                match executor.next().await {
-                    Ok(None) => break,
-                    Ok(Some(row)) if self.interrupt.take_sleep_interrupted() => {
-                        row_count += 1;
-                        self.out.row(&row);
+                batch.clear();
+                match executor.next_batch(&mut batch).await {
+                    Ok(()) if batch.is_empty() => break,
+                    Ok(()) if self.interrupt.take_sleep_interrupted() => {
+                        for row in &batch {
+                            row_count += 1;
+                            self.out.row(row);
+                        }
                         continue;
                     }
-                    Ok(Some(_)) | Err(_) => {
+                    Ok(()) | Err(_) => {
                         killed = true;
                         break;
                     }
                 }
             }
-            match executor.next().await {
-                Ok(Some(row)) => {
-                    row_count += 1;
-                    self.out.row(&row);
-                    if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
-                        self.out.flush().await?;
+            batch.clear();
+            match executor.next_batch(&mut batch).await {
+                Ok(()) if batch.is_empty() => break,
+                Ok(()) => {
+                    for row in &batch {
+                        row_count += 1;
+                        self.out.row(row);
+                        if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
+                            self.out.flush().await?;
+                        }
                     }
                 }
-                Ok(None) => break,
+                Err(crate::executor::ExecutorError::QueryInterrupted) => {
+                    if self.interrupt.has(reason::KILLED) {
+                        killed = true;
+                    }
+                    break;
+                }
                 Err(e) => {
                     row_error = Some(e);
                     break;
@@ -1468,6 +1481,12 @@ impl QueryEngine {
                 | PhysicalPlan::HashDistinct { .. }
                 | PhysicalPlan::HashAggregate { .. }
                 | PhysicalPlan::NestedLoopJoin { .. }
+                | PhysicalPlan::HashJoin { .. }
+                | PhysicalPlan::Union { .. }
+                | PhysicalPlan::Window { .. }
+                | PhysicalPlan::SingleRow
+                | PhysicalPlan::Materialize { .. }
+                | PhysicalPlan::ShowGrants { .. }
                 | PhysicalPlan::AnalyzeTable { .. }
                 | PhysicalPlan::Explain { .. }
         );
@@ -1609,16 +1628,24 @@ impl QueryEngine {
             executor.open().await?;
             let mut affected = 0u64;
             let mut last_insert_id = 0u64;
-            while let Some(row) = executor.next().await? {
-                // For INSERT, the result row contains [rows_inserted] as first datum
-                if let Some(Datum::Int(n)) = row.get_opt(0) {
-                    affected += *n as u64;
-                } else {
-                    affected += 1;
+            let mut batch = Vec::with_capacity(4);
+            loop {
+                batch.clear();
+                executor.next_batch(&mut batch).await?;
+                if batch.is_empty() {
+                    break;
                 }
-                // Check for last_insert_id in second datum (from auto_increment)
-                if let Some(Datum::Int(id)) = row.get_opt(1) {
-                    last_insert_id = *id as u64;
+                for row in &batch {
+                    // For INSERT, the result row contains [rows_inserted] as first datum
+                    if let Some(Datum::Int(n)) = row.get_opt(0) {
+                        affected += *n as u64;
+                    } else {
+                        affected += 1;
+                    }
+                    // Check for last_insert_id in second datum (from auto_increment)
+                    if let Some(Datum::Int(id)) = row.get_opt(1) {
+                        last_insert_id = *id as u64;
+                    }
                 }
             }
             executor.close().await?;
@@ -2661,10 +2688,7 @@ impl QueryEngine {
         );
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
-        let mut all_rows = Vec::new();
-        while let Some(row) = executor.next().await? {
-            all_rows.push(row);
-        }
+        let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
         executor.close().await?;
 
         // Execute remaining parts and collect rows
@@ -2730,9 +2754,7 @@ impl QueryEngine {
             );
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
-            while let Some(row) = executor.next().await? {
-                all_rows.push(row);
-            }
+            all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
             executor.close().await?;
         }
 
@@ -6676,10 +6698,9 @@ impl QueryEngine {
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
-        let mut rows = Vec::new();
-        while let Some(row) = executor.next().await.map_err(|e| e.to_string())? {
-            rows.push(row);
-        }
+        let rows = crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(|e| e.to_string())?;
         executor.close().await.map_err(|e| e.to_string())?;
         Ok(rows)
     }
@@ -6805,7 +6826,10 @@ impl QueryEngine {
 
         executor.open().await.map_err(|e| e.to_string())?;
         let mut affected = 0u64;
-        while let Some(row) = executor.next().await.map_err(|e| e.to_string())? {
+        for row in crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(|e| e.to_string())?
+        {
             if let Some(Datum::Int(n)) = row.get_opt(0) {
                 affected += *n as u64;
             } else {
@@ -7016,6 +7040,8 @@ impl QueryEngine {
                     (1091, "42000", exec_err.to_string())
                 } else if let crate::executor::ExecutorError::LockNoWait = exec_err {
                     (3572, states::GENERAL_ERROR, exec_err.to_string())
+                } else if let crate::executor::ExecutorError::QueryInterrupted = exec_err {
+                    (1317, "70100", exec_err.to_string())
                 } else if let crate::executor::ExecutorError::LockWaitTimeout = exec_err {
                     (
                         codes::ER_LOCK_WAIT_TIMEOUT,

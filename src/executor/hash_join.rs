@@ -3,7 +3,7 @@
 //! Builds a hash table from the right (build) side, then probes with each
 //! left (probe) row for O(n+m) equi-join performance.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use async_trait::async_trait;
 
@@ -48,6 +48,8 @@ pub struct HashJoin {
 
     // Probe state
     current_left: Option<Row>,
+    left_batch: VecDeque<Row>,
+    left_buf: Vec<Row>,
     /// Indices into right_rows that match current left key
     current_matches: Vec<usize>,
     match_pos: usize,
@@ -87,6 +89,8 @@ impl HashJoin {
             right_rows: Vec::new(),
             right_matched: Vec::new(),
             current_left: None,
+            left_batch: VecDeque::new(),
+            left_buf: Vec::new(),
             current_matches: Vec::new(),
             match_pos: 0,
             left_matched: false,
@@ -127,6 +131,27 @@ impl HashJoin {
             None => Ok(true),
         }
     }
+    async fn advance_left(&mut self) -> ExecutorResult<()> {
+        if self.left_batch.is_empty() {
+            self.left_buf.clear();
+            self.left.next_batch(&mut self.left_buf).await?;
+            self.left_batch.extend(self.left_buf.drain(..));
+        }
+        self.current_left = self.left_batch.pop_front();
+        if let Some(ref lr) = self.current_left {
+            let key = Self::extract_key(lr, &self.left_keys);
+            self.current_matches = if Self::key_has_null(&key) {
+                Vec::new()
+            } else {
+                self.hash_table.get(&key).cloned().unwrap_or_default()
+            };
+        } else {
+            self.current_matches.clear();
+        }
+        self.match_pos = 0;
+        self.left_matched = false;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -135,42 +160,47 @@ impl Executor for HashJoin {
         self.left.open().await?;
         self.right.open().await?;
 
-        // Build phase: materialize right side into hash table
+        // Build phase: materialize right side into hash table in batches
         self.right_rows.clear();
         self.hash_table.clear();
 
-        while let Some(row) = self.right.next().await? {
-            let key = Self::extract_key(&row, &self.right_keys);
-            let idx = self.right_rows.len();
-            self.right_rows.push(row);
-            // SQL: NULL keys never match, so skip indexing them
-            if !Self::key_has_null(&key) {
-                self.hash_table.entry(key).or_default().push(idx);
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
             }
+            buf.clear();
+            self.right.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            for row in buf.drain(..) {
+                let key = Self::extract_key(&row, &self.right_keys);
+                let idx = self.right_rows.len();
+                self.right_rows.push(row);
+                // SQL: NULL keys never match, so skip indexing them
+                if !Self::key_has_null(&key) {
+                    self.hash_table.entry(key).or_default().push(idx);
+                }
+            }
+            batches += 1;
         }
 
         self.right_matched = vec![false; self.right_rows.len()];
+        self.left_batch.clear();
+        self.left_buf.clear();
 
         // Start probe phase
-        self.current_left = self.left.next().await?;
-        if let Some(ref left_row) = self.current_left {
-            let key = Self::extract_key(left_row, &self.left_keys);
-            // SQL: NULL keys never match
-            self.current_matches = if Self::key_has_null(&key) {
-                Vec::new()
-            } else {
-                self.hash_table.get(&key).cloned().unwrap_or_default()
-            };
-        }
-        self.match_pos = 0;
-        self.left_matched = false;
+        self.advance_left().await?;
         self.main_loop_done = false;
         self.unmatched_right_pos = 0;
 
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let mut work = 0usize;
         if !self.main_loop_done {
             loop {
                 let left_row = match &self.current_left {
@@ -181,8 +211,12 @@ impl Executor for HashJoin {
                     }
                 };
 
-                // Try remaining matches for current left row
                 while self.match_pos < self.current_matches.len() {
+                    if work > 0 && work.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                        super::cancel::yield_checkpoint().await?;
+                    }
+                    work += 1;
+
                     let right_idx = self.current_matches[self.match_pos];
                     self.match_pos += 1;
 
@@ -194,44 +228,28 @@ impl Executor for HashJoin {
                         if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                             self.right_matched[right_idx] = true;
                         }
-                        return Ok(Some(combined));
+                        out.push(combined);
+                        if out.len() >= super::DEFAULT_BATCH_SIZE {
+                            return Ok(());
+                        }
                     }
                 }
 
                 // No more matches for this left row
-                // For left/full outer join, emit unmatched left row with NULL right
                 if !self.left_matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
                     let null_right = Self::null_row(self.right_width);
-                    let combined = Row::concat_ref(&left_row, &null_right);
-
-                    // Advance to next left row before returning
-                    self.current_left = self.left.next().await?;
-                    if let Some(ref lr) = self.current_left {
-                        let key = Self::extract_key(lr, &self.left_keys);
-                        self.current_matches = if Self::key_has_null(&key) {
-                            Vec::new()
-                        } else {
-                            self.hash_table.get(&key).cloned().unwrap_or_default()
-                        };
-                    }
-                    self.match_pos = 0;
-                    self.left_matched = false;
-
-                    return Ok(Some(combined));
+                    out.push(Row::concat_ref(&left_row, &null_right));
                 }
 
-                // Advance to next left row
-                self.current_left = self.left.next().await?;
-                if let Some(ref lr) = self.current_left {
-                    let key = Self::extract_key(lr, &self.left_keys);
-                    self.current_matches = if Self::key_has_null(&key) {
-                        Vec::new()
-                    } else {
-                        self.hash_table.get(&key).cloned().unwrap_or_default()
-                    };
+                self.advance_left().await?;
+                if work > 0 && work.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
                 }
-                self.match_pos = 0;
-                self.left_matched = false;
+                work += 1;
+
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
             }
         }
 
@@ -244,12 +262,15 @@ impl Executor for HashJoin {
                 if !self.right_matched[pos] {
                     let null_left = Self::null_row(self.left_width);
                     let right_row = self.right_rows[pos].clone();
-                    return Ok(Some(null_left.concat(right_row)));
+                    out.push(null_left.concat(right_row));
+                    if out.len() >= super::DEFAULT_BATCH_SIZE {
+                        return Ok(());
+                    }
                 }
             }
         }
 
-        Ok(None)
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -257,6 +278,8 @@ impl Executor for HashJoin {
         self.right_rows.clear();
         self.right_matched.clear();
         self.current_left = None;
+        self.left_batch.clear();
+        self.left_buf.clear();
         self.current_matches.clear();
         self.left.close().await?;
         self.right.close().await
@@ -288,13 +311,12 @@ mod tests {
             self.position = 0;
             Ok(())
         }
-        async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-            if self.position >= self.rows.len() {
-                return Ok(None);
+        async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+            if self.position < self.rows.len() {
+                out.push(self.rows[self.position].clone());
+                self.position += 1;
             }
-            let row = self.rows[self.position].clone();
-            self.position += 1;
-            Ok(Some(row))
+            Ok(())
         }
         async fn close(&mut self) -> ExecutorResult<()> {
             Ok(())
@@ -333,10 +355,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // alice matches 2, bob matches 1, carol matches 0
         assert_eq!(results.len(), 3);
@@ -368,10 +387,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 3); // 1→a, 2→b, 3→NULL,NULL
 
@@ -408,10 +424,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 2); // 1→a, NULL→c
         join.close().await.unwrap();
@@ -441,10 +454,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // 1→a, 3→NULL,NULL, NULL→2,b
         assert_eq!(results.len(), 3);
@@ -498,10 +508,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Only (1,10) matches because 10 > 7, (1,5) fails because 5 > 7 is false
         assert_eq!(results.len(), 1);
@@ -528,10 +535,10 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut count = 0;
-        while join.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(&mut join)
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 0);
         join.close().await.unwrap();
     }
@@ -554,10 +561,10 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut count = 0;
-        while join.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(&mut join)
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 0);
         join.close().await.unwrap();
     }
@@ -595,10 +602,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         assert_eq!(results.len(), 2);
         // (1,"a") matches (1,"a",100)
@@ -635,10 +639,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Only Int(1) matches; NULL keys must not join
         assert_eq!(results.len(), 1);
@@ -671,10 +672,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // Both left rows appear; NULL-keyed left row gets NULL right columns
         assert_eq!(results.len(), 2);
@@ -715,10 +713,7 @@ mod tests {
         );
         join.open().await.unwrap();
 
-        let mut results = Vec::new();
-        while let Some(row) = join.next().await.unwrap() {
-            results.push(row);
-        }
+        let results = crate::executor::collect_rows(&mut join).await.unwrap();
 
         // 3 rows: joined(1,1), unmatched left(NULL), unmatched right(NULL)
         assert_eq!(results.len(), 3);

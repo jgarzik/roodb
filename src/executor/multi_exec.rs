@@ -30,15 +30,15 @@ impl Executor for MultiExecutor {
         // Open and run each executor sequentially
         for exec in &mut self.executors {
             exec.open().await?;
-            while exec.next().await?.is_some() {}
+            super::drain_executor(exec.as_mut()).await?;
             exec.close().await?;
         }
         self.current = self.executors.len();
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
-        Ok(None)
+    async fn next_batch(&mut self, _out: &mut Vec<Row>) -> ExecutorResult<()> {
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

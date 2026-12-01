@@ -134,12 +134,15 @@ impl Executor for PointGet {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.returned {
-            return Ok(None);
+            return Ok(());
         }
         self.returned = true;
-        Ok(self.result.take())
+        if let Some(row) = self.result.take() {
+            out.push(row);
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {

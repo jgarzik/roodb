@@ -102,6 +102,24 @@ pub fn requested() -> bool {
         .unwrap_or(false)
 }
 
+/// Synchronously check whether the current statement has been interrupted.
+pub fn check_cancelled() -> super::error::ExecutorResult<()> {
+    if requested() {
+        Err(super::error::ExecutorError::QueryInterrupted)
+    } else {
+        Ok(())
+    }
+}
+
+/// Cooperative scheduling checkpoint for long-running operators and DML loops:
+/// abort immediately if interrupted, otherwise yield once so sibling
+/// connections sharing the same connection thread make progress.
+pub async fn yield_checkpoint() -> super::error::ExecutorResult<()> {
+    check_cancelled()?;
+    tokio::task::yield_now().await;
+    check_cancelled()
+}
+
 /// Record that a wait was cut short by the interruption.
 fn note_sleep_interrupted() {
     let _ =

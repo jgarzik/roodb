@@ -6958,9 +6958,17 @@ async fn execute_inline_subquery_values(
     executor.open().await?;
 
     let mut values = Vec::new();
-    while let Some(row) = executor.next().await? {
-        if let Ok(val) = row.get(0) {
-            values.push(val.clone());
+    let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+    loop {
+        batch.clear();
+        executor.next_batch(&mut batch).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch.drain(..) {
+            if let Ok(val) = row.get(0) {
+                values.push(val.clone());
+            }
         }
     }
     executor.close().await?;

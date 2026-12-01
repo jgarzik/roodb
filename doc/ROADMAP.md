@@ -100,17 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-4. Row-batch `Executor` and cooperative scheduling:
-   - Evolve `Executor` from row-at-a-time `next() -> Option<Row>` to
-     chunked row batches `next_batch(&mut self, out: &mut Vec<Row>)`
-     (64–256 rows per batch across the 15 row-streaming operators; thin
-     single-step wrapper for the 19 one-shot DDL/DML/Auth operators; zero
-     regression on `PointGet`). Eliminates per-row `async_trait` Future
-     heap boxing.
-   - Check `cancel::requested()` and yield cooperatively (`yield_now()`)
-     once per batch / work quantum across scans, filters, joins, sorts,
-     aggregates and DML loops so long operators neither starve sibling
-     connections on the same connection thread nor ignore `KILL`.
 5. Thin compiled `ExecExpr` and prepared predicates:
    - Compile `ResolvedExpr` once per `PhysicalPlan` / `CachedPlan` into an
      `ExecExpr` evaluated against `(&Row, &[Datum], &UserVariables)`,

@@ -121,9 +121,9 @@ impl Executor for Insert {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
         if self.done {
-            return Ok(None);
+            return Ok(());
         }
 
         // Row IDs are allocated in open()
@@ -139,7 +139,10 @@ impl Executor for Insert {
         // RAII guard: strict DML context cleared on drop (even on early return/error)
         let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
 
-        'row_loop: for value_row in &self.values {
+        'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
+            if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                super::cancel::yield_checkpoint().await?;
+            }
             // Evaluate expressions to get datum values
             let mut datums = Vec::with_capacity(value_row.len());
             let mut skip_row = false;
@@ -364,10 +367,11 @@ impl Executor for Insert {
         self.done = true;
 
         // Return a row indicating number of rows inserted and last auto-generated ID
-        Ok(Some(Row::new(vec![
+        out.push(Row::new(vec![
             super::datum::Datum::Int(self.rows_inserted as i64),
             super::datum::Datum::Int(self.last_insert_id as i64),
-        ])))
+        ]));
+        Ok(())
     }
 
     async fn close(&mut self) -> ExecutorResult<()> {
@@ -461,7 +465,10 @@ mod tests {
         );
         insert.open().await.unwrap();
 
-        let result = insert.next().await.unwrap().unwrap();
+        let result = crate::executor::collect_rows(&mut insert)
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row inserted
 
         insert.close().await.unwrap();

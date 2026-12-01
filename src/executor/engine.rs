@@ -459,7 +459,21 @@ impl ExecutorEngine {
         let mut executor = self.build_node(physical)?;
         executor.open().await?;
 
-        let first_row = executor.next().await?;
+        let mut batch = Vec::with_capacity(2);
+        executor.next_batch(&mut batch).await?;
+        let first_row = batch.first().cloned();
+        let mut too_many = batch.len() > 1;
+        if !too_many && first_row.is_some() {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            too_many = !batch.is_empty();
+        }
+        if too_many {
+            executor.close().await?;
+            return Err(ExecutorError::Internal(
+                "Subquery returns more than 1 row".to_string(),
+            ));
+        }
         let result = match &first_row {
             Some(row) => {
                 if row.is_empty() {
@@ -470,14 +484,6 @@ impl ExecutorEngine {
             }
             None => Datum::Null,
         };
-
-        // Check that there's no second row
-        if first_row.is_some() && executor.next().await?.is_some() {
-            executor.close().await?;
-            return Err(ExecutorError::Internal(
-                "Subquery returns more than 1 row".to_string(),
-            ));
-        }
 
         executor.close().await?;
         Ok(result)
@@ -495,9 +501,17 @@ impl ExecutorEngine {
         executor.open().await?;
 
         let mut values = Vec::new();
-        while let Some(row) = executor.next().await? {
-            if !row.is_empty() {
-                values.push(row.get(0)?.clone());
+        let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        loop {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.drain(..) {
+                if !row.is_empty() {
+                    values.push(row.get(0)?.clone());
+                }
             }
         }
 
@@ -516,7 +530,9 @@ impl ExecutorEngine {
         let mut executor = self.build_node(physical)?;
         executor.open().await?;
 
-        let has_rows = executor.next().await?.is_some();
+        let mut batch = Vec::with_capacity(1);
+        executor.next_batch(&mut batch).await?;
+        let has_rows = !batch.is_empty();
 
         executor.close().await?;
         Ok(has_rows)
@@ -1298,10 +1314,10 @@ mod tests {
         let mut exec = engine.build(plan).unwrap();
         exec.open().await.unwrap();
 
-        let mut count = 0;
-        while exec.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 3);
 
         exec.close().await.unwrap();
@@ -1363,10 +1379,12 @@ mod tests {
         let mut exec = engine.build(project).unwrap();
         exec.open().await.unwrap();
 
-        let mut ids = Vec::new();
-        while let Some(row) = exec.next().await.unwrap() {
-            ids.push(row.get(0).unwrap().as_int().unwrap());
-        }
+        let ids: Vec<_> = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap().as_int().unwrap())
+            .collect();
 
         assert_eq!(ids, vec![2, 3]);
 
@@ -1397,10 +1415,10 @@ mod tests {
         let mut exec = engine.build(limit).unwrap();
         exec.open().await.unwrap();
 
-        let mut count = 0;
-        while exec.next().await.unwrap().is_some() {
-            count += 1;
-        }
+        let count = crate::executor::collect_rows(exec.as_mut())
+            .await
+            .unwrap()
+            .len();
         assert_eq!(count, 2);
 
         exec.close().await.unwrap();

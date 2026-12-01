@@ -189,9 +189,15 @@ impl Executor for RangeScan {
         Ok(())
     }
 
-    async fn next(&mut self) -> ExecutorResult<Option<Row>> {
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        let mut scanned = 0usize;
         loop {
             while self.position < self.raw_pairs.len() {
+                if scanned > 0 && scanned.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                scanned += 1;
+
                 let row = self.layout.decode(&self.raw_pairs[self.position])?;
                 self.position += 1;
 
@@ -202,18 +208,28 @@ impl Executor for RangeScan {
                     }
                 }
 
-                return Ok(Some(row));
+                out.push(row);
+                if out.len() >= super::DEFAULT_BATCH_SIZE {
+                    return Ok(());
+                }
+            }
+
+            if !out.is_empty() {
+                return Ok(());
             }
 
             let Some(ref mut stream) = self.stream else {
-                return Ok(None);
+                return Ok(());
             };
+            if scanned > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
             let chunk = stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
             if chunk.is_empty() {
                 self.stream = None;
                 self.raw_pairs.clear();
                 self.position = 0;
-                return Ok(None);
+                return Ok(());
             }
             self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
             self.position = 0;
