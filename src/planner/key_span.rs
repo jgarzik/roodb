@@ -138,40 +138,37 @@ pub enum BoundVal {
 
 impl BoundVal {
     /// Step an integer datum by `+1` (`up == true`) or `-1` (`up == false`)
-    /// within the column's valid range. Returns `None` if stepping goes out of
-    /// the column's representable range.
+    /// within the storage `Datum` representation width.
+    ///
+    /// Note: `TinyInt`, `SmallInt`, and `Int` also carry `UNSIGNED`, `MEDIUMINT`,
+    /// and `YEAR` values stored in `Datum::Int(i64)`, matching `key::for_lookup`,
+    /// so we step within `i64::MIN..=i64::MAX` rather than clamping to signed
+    /// `i8`/`i16`/`i32` limits.
     fn step_integer(d: &Datum, dt: &DataType, up: bool) -> Option<Datum> {
-        let (min_i, max_i): (i64, i64) = match dt {
-            DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64),
-            DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64),
-            DataType::Int => (i32::MIN as i64, i32::MAX as i64),
-            DataType::BigInt => (i64::MIN, i64::MAX),
+        match dt {
+            DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
+                if let Datum::Int(i) = d {
+                    if up {
+                        i.checked_add(1).map(Datum::Int)
+                    } else {
+                        i.checked_sub(1).map(Datum::Int)
+                    }
+                } else {
+                    None
+                }
+            }
             DataType::BigIntUnsigned => {
                 if let Datum::UnsignedInt(u) = d {
-                    return if up {
+                    if up {
                         u.checked_add(1).map(Datum::UnsignedInt)
                     } else {
                         u.checked_sub(1).map(Datum::UnsignedInt)
-                    };
-                }
-                return None;
-            }
-            _ => return None,
-        };
-        if let Datum::Int(i) = d {
-            if up {
-                if *i >= max_i {
-                    None
+                    }
                 } else {
-                    Some(Datum::Int(*i + 1))
+                    None
                 }
-            } else if *i <= min_i {
-                None
-            } else {
-                Some(Datum::Int(*i - 1))
             }
-        } else {
-            None
+            _ => None,
         }
     }
 
@@ -1576,6 +1573,45 @@ mod tests {
             Some(PartInterval {
                 low: BoundVal::Included(Datum::Int(100)),
                 high: BoundVal::Included(Datum::Int(110)),
+            })
+        );
+    }
+
+    #[test]
+    fn unsigned_small_int_pk_ranges_do_not_clamp_to_signed_max() {
+        // TINYINT UNSIGNED / INT UNSIGNED map onto DataType::TinyInt / DataType::Int
+        // with values stored in Datum::Int(i64) beyond signed i8::MAX / i32::MAX.
+        let tiny_schema = KeySchema::single(0, DataType::TinyInt, true);
+        let tiny_id = col(0, "id", DataType::TinyInt);
+        let pred = bin(tiny_id, BinaryOp::Gt, int_lit(150));
+        let ext = extract_access_path(&pred, &tiny_schema);
+        assert!(ext.narrowed);
+        assert!(
+            !ext.range_set.is_empty(),
+            "TINYINT UNSIGNED id > 150 must not collapse to Empty"
+        );
+        assert_eq!(
+            ext.range_set.spans[0].tail,
+            Some(PartInterval {
+                low: BoundVal::Included(Datum::Int(151)),
+                high: BoundVal::Unbounded,
+            })
+        );
+
+        let int_schema = KeySchema::single(0, DataType::Int, true);
+        let int_id = col(0, "id", DataType::Int);
+        let pred_u32 = bin(int_id, BinaryOp::Gt, int_lit(2_147_483_647));
+        let ext_u32 = extract_access_path(&pred_u32, &int_schema);
+        assert!(ext_u32.narrowed);
+        assert!(
+            !ext_u32.range_set.is_empty(),
+            "INT UNSIGNED id > 2147483647 must not collapse to Empty"
+        );
+        assert_eq!(
+            ext_u32.range_set.spans[0].tail,
+            Some(PartInterval {
+                low: BoundVal::Included(Datum::Int(2_147_483_648)),
+                high: BoundVal::Unbounded,
             })
         );
     }
