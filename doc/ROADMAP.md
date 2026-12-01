@@ -10,7 +10,6 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| WIN | Windows installer and service |
 | IDX | Indexes, table identity, ALTER TABLE, databases |
 | TXN | Transaction semantics |
 | COL | Character sets and collations |
@@ -21,50 +20,6 @@ multi-core machines.
 | OPT | Deep CPU and adaptive performance |
 
 ---
-
-## WIN — Windows installer and service
-
-Issue #19 states the problem and the acceptance criteria; read it with
-`gh issue view 19`. What follows is the subset taken, and why the rest is
-not.
-
-How the work is done: development is Claude Code on Ubuntu; Windows exists
-only on GitHub-hosted runners. Each Windows check needs a pushed ref:
-`updates` is pushed and the installer workflow started on it
-(`gh workflow run windows-installer.yml --ref updates`), and results are
-read with `gh run view --log-failed` and `gh run download`. Every run must
-report everything needed to diagnose it.
-
-**Not taken, and why**
-
-- A Windows Event Log source. The service control manager already writes
-  System-log events 7000/7024 with RooDB's service-specific exit code when
-  a start fails or the service dies; everything else is in the log file.
-  A source of our own needs a message-resource DLL to read properly.
-- Draining running statements with a grace period at stop. Stopping
-  already closes the listeners, drops the sessions, shuts Raft down and
-  flushes storage; everything acknowledged is in the log. mysqld also
-  kills its sessions at shutdown.
-- ACL code in Rust for key files. The installer gives `%ProgramData%\RooDB`
-  a protected, inherited ACL, and every file made under it inherits it.
-  On Unix key files are written with mode 600.
-- Progress reports from log replay to the service control manager. While
-  starting, the service raises its checkpoint on a timer.
-- Documentation installed beside the programs; `roodb.toml` points to
-  admin.md.
-
-All steps are done; what remains waits on something else.
-
-**Waiting on something else**
-
-- The first `v*` tag, which drafts the first release with the MSI: MIG
-  first, so that no upgrade ever needs a dump and reload.
-- Authenticode signing (Azure Artifact Signing), on tags: both programs,
-  then the MSI, verified with `signtool verify /pa`. Needs the owner to
-  set up the Azure side and the repository secrets.
-- Upgrade from the latest released MSI, once a release has one.
-- A data directory in a newer format refused and left untouched by the
-  installed service: MIG.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
@@ -122,64 +77,81 @@ below changes.
 
 **Steps, in order** (each is deleted when done)
 
-3. `TRUNCATE` as a schema change (commits, takes the table
-   exclusively).
-4. `ALTER TABLE` and `RENAME TABLE` through resolver, planner and
-   executor, with MySQL's error codes, privileges, and system tables
-   protected.
-   - Protect only the system's own tables: today every table in database
-     `mysql` counts as one, so a table a user creates there cannot be
-     dropped. A TDS login that names no database starts in `mysql`, so
-     .NET and JDBC users meet this first.
-5. The schema-change job runner (its record replicated; a new primary
-   carries on; cancelled, and rolled back, when its client goes away),
-   and with it the online rebuild of a table under a new ID using QEX's
-   streaming scans. From here on the changes `ALTER TABLE` refuses with
-   error 1235 work: a column type the stored values do not fit,
-   `ADD`/`DROP PRIMARY KEY` and dropping a key column, and an
-   `AUTO_INCREMENT` column added (or an existing column made one), whose
-   counter starts above the values there.
-6. Forgotten key ranges (`WriteOp::ForgetRange`, a write of a
-   `StorageEngine::write_batch`, is written; nothing uses it yet):
-   - `DROP TABLE`, `TRUNCATE` (which resets `AUTO_INCREMENT`) and
-     `DROP DATABASE` in one log entry, in place of a delete marker per
-     row.
-   - Dropping a table whose rows share level-0 files with other data
-     compacts all of level 0: measure a run of drops.
-7. Index definitions: `KEY`/`UNIQUE` in `CREATE TABLE` with MySQL's
-    naming; `CREATE`/`DROP INDEX` with errors 1061 and 1091; names per
-    table; `SHOW INDEX`, `SHOW CREATE TABLE`.
-8. Index entries maintained by every statement that writes, through one
-    helper; `UNIQUE` enforced, with MySQL's error text.
-9. `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE` and `LOAD DATA` as
-    real statements over that helper (`REPLACE` and `LOAD DATA` are read
-    with regular expressions today, and do not take `db.table`).
-10. `CREATE INDEX` on a table with rows, online, through the job runner
-    and QEX's streaming scans.
-11. Reading through indexes, directly on QEX's `KeySpan` algebra,
-    `MultiGet`/`MultiRange` and proof-based residual elimination: equality
-    prefix plus range, composite keys, `IN` lists, `LIKE 'prefix%'`
-    ordered bounds (subject to collation in COL), index-only reads.
-12. Locks on index entries and their gaps; `UPDATE` and `DELETE` through
-    indexes.
-13. Statistics that are read: row counts, distinct counts per index and
-    average row sizes from `ANALYZE TABLE`; algorithm-aware `CostEstimator`
-    in use (modeling CPU, I/O and preparation costs across table scans,
-    `MultiGet`, `MultiRange`, covering indexes and membership-set
-    strategies).
-14. `EXPLAIN` that reports what will be done (`MultiGet`, `MultiRange`,
-    covering index, residual filters); index hints; `ORDER BY` and `LIMIT`
-    from index order; bounded top-K heap (`BinaryHeap`) for non-indexed
-    `ORDER BY ... LIMIT`; `MIN`/`MAX` from an index.
-15. Temporary tables: names and IDs in the session, shadowing permanent
-    tables (today they are in the catalog's shared name map: another
-    session's shows in `SHOW TABLES` and takes the name); indexes;
-    `RENAME`.
-16. `information_schema` tables for tables, columns and indexes, of
-    every database (today a few are answered from the statement's text,
-    for the session's database only); `CHECK TABLE` and the other
-    statements read from text take `db.table`;
-    `ALTER TABLE ... AUTO_INCREMENT = n`; `RENAME INDEX`.
+- **A — Version guard, forgotten ranges, `DROP`, `TRUNCATE`**
+  - Compare `m:schema_version` at startup and refuse mismatches naming both
+    versions (bumped on each IDX format change).
+  - Forgotten key ranges (`WriteOp::ForgetRange`) carried through Raft
+    changesets and validated at apply; `DROP TABLE` and `DROP DATABASE`
+    forget all table/index ranges in one log entry; measure shared-L0 drops.
+  - `TRUNCATE TABLE` as a resolved schema change under a new `TableId`
+    (`CatalogOp::Switch` + forget old ID + drop old counter, implicit commit,
+    exclusive MDL, `DROP` privilege, `AUTO_INCREMENT` reset).
+- **B — Table/index catalog model and session temporary tables**
+  - System tables identified by ID (`< 1024`), not database name `mysql`, so
+    user tables in `mysql` (the TDS default database) work normally and DDL
+    on system tables returns 3554.
+  - Per-table `IndexDef` with monotonic IDs (`0` = clustered) inside
+    `TableRecord`, clustered-key choice (PK → first non-prefixed
+    `UNIQUE NOT NULL` → hidden row ID), deleting global `Catalog.indexes`.
+  - Session-local temporary tables (session name map + local IDs shadowing
+    permanent tables, invisible to other sessions and `SHOW TABLES`, never
+    wiped by snapshot install / catalog rebuild).
+- **C — Index DDL, planned `ALTER TABLE`, `RENAME TABLE`, `SHOW`**
+  - `KEY`/`INDEX`/`UNIQUE` in `CREATE TABLE` with MySQL naming, `ASC`/`DESC`,
+    prefix `col(n)`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and MySQL error codes.
+  - `ALTER TABLE` resolved, planned, and executed with `ALTER` privilege
+    checks, `ADD`/`DROP`/`RENAME INDEX`, `DROP COLUMN` trimming/dropping
+    affected indexes, `AUTO_INCREMENT=n`, `CREATE`/`DROP INDEX ... ON t`,
+    and `ALGORITHM`/`LOCK` validation (1235 on rebuilds until H).
+  - Atomic multi-pair `RENAME TABLE` (`CatalogOp::Rename`, sorted exclusive
+    MDL, cross-database, swap chains, views, triggers).
+  - `SHOW INDEX` (15 columns) and `SHOW CREATE TABLE` from the catalog.
+- **D — Index maintenance, gap-lock index, `UNIQUE`**
+  - Central `executor/index_maint.rs` helper wired into all DML writers;
+    refuse `CREATE INDEX`/`ADD UNIQUE` on non-empty tables (1235) until H.
+  - `CHECK TABLE` verifying secondary indexes against rows in both directions.
+  - Per-index augmented interval tree for gap locks (`O(log N + k)` lookup).
+  - `UNIQUE` enforced via prefix next-key locks at statement time and again
+    deterministically at Raft apply, with MySQL 1062 text.
+  - Inserts into PK tables take no generated row ID.
+- **E — Reading through indexes and index hints**
+  - `KeySchema` for every public visible index (`PointGet`, `MultiGet`,
+    `RangeScan`, `MultiRange`, `LIKE 'prefix%'`, `IS [NOT] NULL`),
+    placeholder-aware `KeySpan` bounds, batched MVCC secondary index scans,
+    covering index-only scans, and `USE`/`FORCE`/`IGNORE INDEX` hints.
+- **F — Index/gap locking and DML through indexes**
+  - Secondary index locking reads (lock order: index entry → row) and
+    insert-intention locks on every index gap; `UPDATE`/`DELETE` via all
+    index access paths.
+- **G — `REPLACE`, `ON DUPLICATE KEY UPDATE`, `LOAD DATA INFILE`**
+  - Planned `REPLACE` and locked-current-read `ODKU` across PK and every
+    `UNIQUE` index; full `LOAD DATA INFILE` parser and chunked executor under
+    `--secure-file-priv` (default `NULL` → 1290), deleting regex handlers.
+- **H — Replicated schema-change job runner (online DDL and rebuilds)**
+  - `mysql.schema_jobs`, primary-driven runner, `ChangeSet.expect`,
+    `Forget::Index`, cancel and failover resume.
+  - Online `CREATE INDEX` / `ADD INDEX`/`UNIQUE` (`LOCK=NONE`, `WriteOnly`
+    double-write + backfill) on populated tables.
+  - Table rebuild under a new `TableId` (`ADD`/`DROP PRIMARY KEY`, drop key
+    column, non-fitting type change, add `AUTO_INCREMENT`, drop promoted
+    clustered `UNIQUE`, `ALGORITHM=COPY`) under `LOCK=SHARED` (concurrent
+    reads allowed, writers wait), removing 1235 rebuild refusals.
+- **I — Statistics and cost model**
+  - Live per-table row count and data size maintained at apply; `ANALYZE TABLE`
+    per-index distinct-prefix cardinality (`mysql.index_statistics`);
+    algorithm-aware `CostEstimator` for `SELECT` and DML.
+- **J — `EXPLAIN`, reverse scans, `ORDER BY`/`LIMIT`, `MIN`/`MAX`**
+  - Traditional MySQL `EXPLAIN` columns + `EXPLAIN FORMAT=TREE`, LSM/MVCC
+    reverse streaming scans, index-ordered `ORDER BY`/`LIMIT` elimination,
+    bounded top-K heap (`BinaryHeap`), single-seek `MIN`/`MAX`.
+- **K — Temporary-table indexes and `CREATE TEMPORARY TABLE` extensions**
+  - Indexes, `UNIQUE`, `ALTER`, and `RENAME` on temporary tables;
+    `CREATE TEMPORARY TABLE ... AS SELECT` and `LIKE`.
+- **L — Virtual `information_schema` and close-out**
+  - Virtual planner source for `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`,
+    `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `ENGINES`, `VIEWS`, `ROUTINES`,
+    `TRIGGERS` (deleting the text handler); `db.table` support for
+    `CHECK TABLE` and remaining text-handled statements.
 
 ## TXN — Transaction semantics
 
@@ -189,7 +161,6 @@ below changes.
   and removed likewise.
 - `REPEATABLE READ`: one snapshot for the whole transaction. Today every
   statement takes a new one.
-- `UPDATE` and `DELETE` find rows the same transaction inserted.
 - `INSERT ... SELECT` takes locks and waits for them.
 - Savepoints; `COMMIT WORK`, `AND CHAIN`.
 - `SERIALIZABLE`.
@@ -263,7 +234,7 @@ by `roodb_init` and never compared. Row values, the MVCC row header, row
 keys, system-table rows and the bincode records in the Raft log carry no
 version at all.
 
-Must be finished before the first installer release in WIN, so that no
+Must be finished before the first Windows installer release, so that no
 upgrade ever needs a dump and reload.
 
 - One data-directory format number, recorded in `MANIFEST` and bumped by
@@ -297,6 +268,15 @@ upgrade ever needs a dump and reload.
   opens that data with the current build.
 - admin.md (Data Directory Layout, a new Upgrading section,
   Troubleshooting), design.md (storage format), CONTRIBUTING.md.
+- Windows installer release follow-ups (unblocked once MIG lands; see issue
+  #19):
+  - Installed Windows service refuses a newer-format data directory and
+    leaves it untouched.
+  - First `v*` tag drafting the first release with the MSI, and CI upgrade
+    test from the latest released MSI once a release exists.
+  - Authenticode signing (Azure Artifact Signing) on tags: both programs
+    and the MSI, verified with `signtool verify /pa` (needs owner setup of
+    the Azure side and repository secrets).
 
 ## MTS — MySQL test suite
 
@@ -350,10 +330,10 @@ finds. Known already, from an audit of SQL.md against a running server:
   `server/connections.rs`, has what PROCESSLIST lists).
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
-- Errors raised while rows are being returned come back as 1690.
 - `SET` of an unknown variable is accepted silently.
 
 **Protocol and interruption**
+- `LOAD DATA LOCAL INFILE` (`0xFB` client file request and `local_infile`).
 - `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
   exchange (it takes no reply); `COM_CHANGE_USER` is refused.
 - An unknown command byte closes the connection without an error packet.
@@ -397,7 +377,7 @@ runs alternated on the same machine, which is shared)
   whether lock waits or commits waking sessions across threads cost there.
 - Per statement, a point select costs the server about 7 µs of CPU, 3 µs
   of it in the kernel's socket path and about 9% in malloc/free:
-  re-measure after QEX removes prepared-statement plan cloning.
+  re-measure now that QEX has removed prepared-statement plan cloning.
 - Reads from table files are about half the speed of reads from memory.
 - Commit latency at one thread: the hops from session to Raft to log writer
   to I/O reactor. Registered buffers, reactor wake-up tuning; an own
@@ -411,10 +391,6 @@ runs alternated on the same machine, which is shared)
   into tables of bounded size.
 - The posix backend on Windows uses buffered I/O.
 
-- The functions that read system-table rows (`row_to_index_def` and its
-  siblings in `catalog/system_tables.rs`) index into the row without
-  checking its length: a malformed row panics the task that applies the
-  log. They should refuse the row instead.
 - Seen once, in a full run of the tests and not in 25 repeats of the crash
   tests alone: a restarted server (`generated_ids_do_not_repeat_after_a_kill`)
   answered the harness's TCP probe, and the first real connection was then
