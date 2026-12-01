@@ -272,8 +272,9 @@ may want that key, and comes first.
 
 `SELECT ... FOR UPDATE` / `FOR SHARE` lock in the scan executors
 (`TableScan`, `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`) through
-`TransactionContext::locking_scan` / `locked_read` / `locked_multi_get`:
-gap first, then each row, each read as it stands after it is locked.
+`TransactionContext::open_row_stream` / `open_multi_range_stream` /
+`locked_read` / `locked_multi_get`: gap first, then each row, each read as it
+stands after it is locked.
 `MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
 `locked_multi_get_dml`) sorts and deduplicates storage keys before taking
 row locks in ascending key order, preventing cyclic lock-order deadlocks
@@ -281,6 +282,35 @@ between concurrent transactions specifying keys in different orders.
 `NOWAIT` and `SKIP LOCKED` use `try_lock_record`, which never waits. A
 locking read outside a transaction runs in an implicit one that ends,
 releasing its locks, when the result has been sent.
+
+**Secondary index locking.** Gap locks are indexed in `LockManager` by
+`(table_id, index_id)` in a per-index augmented interval tree (`src/txn/lock.rs`),
+so each index's gap range is isolated to its own key space.
+- *Locking reads through a secondary index* (`SecondaryIndexScanner`,
+  `src/executor/index_scan.rs`) follow InnoDB's lock order: **secondary index
+  gap → secondary index entry → clustered row** (never covering-only). Clustered
+  rows within a fetch batch are locked in ascending clustered-key order. If a
+  clustered row is missing, skipped (`SKIP LOCKED`), stale (its indexed columns
+  moved under a concurrent update), or rejected by a residual predicate under
+  `READ COMMITTED`, freshly acquired record locks on that entry/row are released
+  at once; on `NOWAIT` / timeout / deadlock, freshly acquired batch locks are
+  released before returning the error.
+- *DML writers* (`INSERT`, `INSERT ... SELECT`, `CTAS`, `UPDATE`, `ODKU`) call
+  `lock_and_check_indexes` (`src/executor/index_maint.rs`) in ascending
+  `index_id` order for every maintained secondary index (`Public` and
+  `WriteOnly`, unique and non-unique) whose index entry is newly inserted or
+  moved. Each entry acquires an exclusive record lock on the full secondary
+  index key (`[t][tid][idx_id][parts...][clustered_suffix]`) while checking
+  insert-intention against gap locks (`insert_blocked` / `lock_insert`,
+  releasing freshly taken record locks before waiting on a gap). Public
+  `UNIQUE` indexes with non-`NULL` values additionally lock the index prefix
+  before the full entry (`new_prefix < new_idx_key`, matching scan order) to
+  serialize concurrent duplicate checks. Every freshly acquired lock is
+  released if a duplicate check or lock wait fails.
+- Because locking reads acquire `(secondary index → clustered row)` while
+  primary-key DML acquires `(clustered row → secondary index)`, opposite-order
+  concurrent access can form a cycle in `LockManager`'s wait-for graph and is
+  resolved immediately as deadlock error 1213.
 
 ### Metadata locks (`src/txn/mdl.rs`)
 

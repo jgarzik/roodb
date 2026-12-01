@@ -1082,3 +1082,280 @@ async fn unique_insert_deadlock_detected() {
         .unwrap();
     assert_eq!(rows, vec![(1, 10), (3, 20)]);
 }
+
+/// F1: A locking read via a non-unique secondary index locks its index gap so
+/// concurrent INSERTs and UPDATEs moving a row into that gap block, while
+/// writes outside the gap proceed immediately.
+#[tokio::test]
+async fn secondary_index_gap_lock_blocks_insert_and_update_into_gap() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop(
+        "CREATE TABLE sec_gap (
+            id INT PRIMARY KEY,
+            k INT,
+            note VARCHAR(32),
+            KEY idx_k (k)
+        )",
+    )
+    .await
+    .unwrap();
+    a.query_drop("INSERT INTO sec_gap VALUES (1, 10, 'a'), (2, 30, 'b'), (3, 50, 'c')")
+        .await
+        .unwrap();
+
+    // Confirm the query uses secondary index idx_k
+    let exp: Vec<mysql_async::Row> = a
+        .query("EXPLAIN SELECT * FROM sec_gap WHERE k BETWEEN 15 AND 25 FOR UPDATE")
+        .await
+        .unwrap();
+    let key: Option<String> = exp[0].get("key").unwrap_or(None);
+    assert_eq!(key.as_deref(), Some("idx_k"));
+
+    // A locks the empty gap between k=10 and k=30 in idx_k
+    a.query_drop("BEGIN").await.unwrap();
+    let r: Vec<(i32, i32, String)> = a
+        .query("SELECT * FROM sec_gap WHERE k BETWEEN 15 AND 25 FOR UPDATE")
+        .await
+        .unwrap();
+    assert!(r.is_empty());
+
+    // B inserts outside the locked gap (k=40, between 30 and 50) -> succeeds immediately
+    b.query_drop("INSERT INTO sec_gap VALUES (10, 40, 'outside')")
+        .await
+        .unwrap();
+
+    // B inserts into the locked gap (k=20) -> must block until A commits
+    let b_insert = tokio::spawn(async move {
+        let res = b
+            .query_drop("INSERT INTO sec_gap VALUES (11, 20, 'inside')")
+            .await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, res) = b_insert.await.unwrap();
+    res.expect("B's insert should succeed once A commits");
+
+    // Now test UPDATE moving an existing row (id=10, k=40) into A's locked gap (15..25)
+    a.query_drop("BEGIN").await.unwrap();
+    let r: Vec<(i32,)> = a
+        .query("SELECT id FROM sec_gap WHERE k BETWEEN 15 AND 25 FOR UPDATE")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(11,)]);
+
+    let b_update = tokio::spawn(async move {
+        let res = b
+            .query_drop("UPDATE sec_gap SET k = 22 WHERE id = 10")
+            .await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, res) = b_update.await.unwrap();
+    res.expect("B's update into gap should succeed once A commits");
+
+    let rows: Vec<(i32, i32)> = b
+        .query("SELECT id, k FROM sec_gap WHERE k BETWEEN 15 AND 25 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(10, 22), (11, 20)]);
+    assert_eq!(waiting(&mut watcher).await, 0);
+}
+
+/// F1: An uncommitted INSERT into a non-unique secondary index locks its
+/// secondary index entry so a concurrent `SELECT ... FOR UPDATE` on that index
+/// waits and sees the row if committed, or sees nothing if rolled back.
+#[tokio::test]
+async fn secondary_index_locking_read_waits_for_uncommitted_insert() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop("CREATE TABLE sec_ins (id INT PRIMARY KEY, k INT, KEY idx_k (k))")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO sec_ins VALUES (1, 10)")
+        .await
+        .unwrap();
+
+    // Case 1: A inserts (2, 20) uncommitted; B locks k=20 FOR UPDATE; A commits -> B sees (2, 20)
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO sec_ins VALUES (2, 20)")
+        .await
+        .unwrap();
+
+    let b_task = tokio::spawn(async move {
+        b.query_drop("BEGIN").await.unwrap();
+        let rows: Vec<(i32, i32)> = b
+            .query("SELECT id, k FROM sec_ins WHERE k = 20 FOR UPDATE")
+            .await
+            .unwrap();
+        b.query_drop("COMMIT").await.unwrap();
+        (b, rows)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, rows) = b_task.await.unwrap();
+    assert_eq!(rows, vec![(2, 20)]);
+
+    // Case 2: A inserts (3, 25) uncommitted; B locks k=25 FOR UPDATE; A rolls back -> B sees []
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO sec_ins VALUES (3, 25)")
+        .await
+        .unwrap();
+
+    let b_task2 = tokio::spawn(async move {
+        b.query_drop("BEGIN").await.unwrap();
+        let rows: Vec<(i32, i32)> = b
+            .query("SELECT id, k FROM sec_ins WHERE k = 25 FOR UPDATE")
+            .await
+            .unwrap();
+        b.query_drop("COMMIT").await.unwrap();
+        (b, rows)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    a.query_drop("ROLLBACK").await.unwrap();
+    let (_b, rows) = b_task2.await.unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(waiting(&mut watcher).await, 0);
+}
+
+/// F1: Secondary index `FOR SHARE`, `FOR UPDATE NOWAIT`, and `FOR UPDATE SKIP LOCKED`
+/// enforce secondary->clustered lock order without leaking secondary index locks.
+#[tokio::test]
+async fn secondary_index_for_share_nowait_and_skip_locked() {
+    let (server, mut a, mut b) = start().await;
+    let mut c = connect(&server).await;
+
+    a.query_drop(
+        "CREATE TABLE sec_opts (
+            id INT PRIMARY KEY,
+            k INT,
+            note VARCHAR(32),
+            KEY idx_k (k)
+        )",
+    )
+    .await
+    .unwrap();
+    a.query_drop("INSERT INTO sec_opts VALUES (1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c')")
+        .await
+        .unwrap();
+
+    // FOR SHARE is mutually compatible across sessions, while FOR UPDATE NOWAIT gets 3572
+    a.query_drop("BEGIN").await.unwrap();
+    let ra: Vec<(i32,)> = a
+        .query("SELECT id FROM sec_opts WHERE k = 10 FOR SHARE")
+        .await
+        .unwrap();
+    assert_eq!(ra, vec![(1,), (2,)]);
+
+    b.query_drop("BEGIN").await.unwrap();
+    let rb: Vec<(i32,)> = b
+        .query("SELECT id FROM sec_opts WHERE k = 10 FOR SHARE")
+        .await
+        .unwrap();
+    assert_eq!(rb, vec![(1,), (2,)]);
+
+    let err = c
+        .query_drop("SELECT id FROM sec_opts WHERE k = 10 FOR UPDATE NOWAIT")
+        .await
+        .expect_err("NOWAIT must fail against FOR SHARE holders");
+    assert_eq!(error_code(&err), 3572, "{err}");
+
+    a.query_drop("COMMIT").await.unwrap();
+    b.query_drop("COMMIT").await.unwrap();
+
+    // A locks clustered row id=1 via PK UPDATE (does not lock idx_k entry)
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("UPDATE sec_opts SET note = 'a1' WHERE id = 1")
+        .await
+        .unwrap();
+
+    // B tries FOR UPDATE NOWAIT via idx_k -> fails 3572 at clustered row id=1,
+    // and must release freshly taken secondary index locks on (10,1)/(10,2).
+    b.query_drop("BEGIN").await.unwrap();
+    let err = b
+        .query_drop("SELECT id FROM sec_opts WHERE k = 10 FOR UPDATE NOWAIT")
+        .await
+        .expect_err("NOWAIT via secondary index must fail on locked clustered row");
+    assert_eq!(error_code(&err), 3572, "{err}");
+
+    // C tries FOR UPDATE SKIP LOCKED via idx_k -> skips id=1 (and unlocks (10,1)),
+    // locks and returns id=2 (proving B did not leak (10,2)).
+    c.query_drop("BEGIN").await.unwrap();
+    let rc: Vec<(i32,)> = c
+        .query("SELECT id FROM sec_opts WHERE k = 10 FOR UPDATE SKIP LOCKED")
+        .await
+        .unwrap();
+    assert_eq!(rc, vec![(2,)]);
+
+    // A commits, releasing id=1; C still holds id=2.
+    // B retries SKIP LOCKED -> immediately acquires (10,1) + id=1 (proving C did not leak (10,1)).
+    a.query_drop("COMMIT").await.unwrap();
+    let rb: Vec<(i32,)> = b
+        .query("SELECT id FROM sec_opts WHERE k = 10 FOR UPDATE SKIP LOCKED")
+        .await
+        .unwrap();
+    assert_eq!(rb, vec![(1,)]);
+
+    b.query_drop("COMMIT").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+}
+
+/// F1: Secondary-index locking read (index -> clustered row) vs PK DML
+/// (clustered row -> secondary index) forms a cycle detected as deadlock 1213.
+#[tokio::test]
+async fn secondary_index_vs_clustered_row_deadlock() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop(
+        "CREATE TABLE sec_dl (
+            id INT PRIMARY KEY,
+            k INT,
+            note VARCHAR(32),
+            KEY idx_k (k)
+        )",
+    )
+    .await
+    .unwrap();
+    a.query_drop("INSERT INTO sec_dl VALUES (1, 10, 'a'), (2, 20, 'b')")
+        .await
+        .unwrap();
+
+    // A locks clustered row id=1 via PK
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("UPDATE sec_dl SET note = 'a1' WHERE id = 1")
+        .await
+        .unwrap();
+
+    // B locks idx_k gap + entry (10, 1), then blocks on clustered row id=1 held by A
+    let b_wait = tokio::spawn(async move {
+        b.query_drop("BEGIN").await.unwrap();
+        let rows: Vec<(i32, i32, String)> = b
+            .query("SELECT id, k, note FROM sec_dl WHERE k = 10 FOR UPDATE")
+            .await
+            .unwrap();
+        b.query_drop("COMMIT").await.unwrap();
+        (b, rows)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    // A attempts to insert into B's locked idx_k gap -> deadlock 1213
+    let err = a
+        .query_drop("INSERT INTO sec_dl VALUES (3, 10, 'c')")
+        .await
+        .expect_err("opposite-order index/row lock wait must report deadlock");
+    assert_eq!(error_code(&err), 1213, "{err}");
+
+    a.query_drop("ROLLBACK").await.unwrap();
+    let (_b, rows) = b_wait.await.unwrap();
+    assert_eq!(rows, vec![(1, 10, "a".to_string())]);
+    assert_eq!(waiting(&mut watcher).await, 0);
+}

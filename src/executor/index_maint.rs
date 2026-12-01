@@ -275,28 +275,35 @@ pub enum UniqueCheckOutcome {
     Duplicate(String),
 }
 
-/// Lock and verify every `Public` `UNIQUE` secondary index for one row write.
+/// Lock and verify every maintained secondary index (`Public` and `WriteOnly`,
+/// unique and non-unique) for one row write.
 ///
 /// - For `INSERT` / `INSERT ... SELECT` / `CTAS`: `old = None`, `new = (new_row_key, new_row)`.
 /// - For `UPDATE` / `ODKU`: `old = Some((old_row_key, old_row))`, `new = (new_row_key, new_row)`.
 ///
-/// SQL/MySQL NULL semantics: if any key part of a `UNIQUE` index is `NULL`,
-/// the row never conflicts on that index and no lock or scan is performed.
-/// On `UPDATE`, if an index's prefix is unchanged (`old_prefix == new_prefix`),
-/// no lock or scan is performed.
+/// Whenever a secondary index entry is newly inserted or moved
+/// (`old_idx_key != new_idx_key`) and `ctx.locks_rows()` is true:
+/// - Acquires an exclusive record lock on the new secondary index entry
+///   `new_idx_key` while respecting gap locks (`insert_blocked` / `lock_insert`),
+///   so concurrent secondary-index locking scans wait on uncommitted inserts
+///   and concurrent inserts wait on secondary-index gap locks.
+/// - For every `Public` `UNIQUE` index whose non-NULL prefix changed, acquires
+///   an exclusive lock on `new_prefix` before `new_idx_key` (canonical byte
+///   order `new_prefix < new_idx_key`) and scans the transaction write buffer
+///   and committed storage for duplicates. SQL/MySQL NULL semantics: if any
+///   key part of a `UNIQUE` index is `NULL`, duplicate checking is skipped
+///   (while insert-intention / entry locking still runs).
 ///
-/// When `ctx.locks_rows()` is true, each non-NULL unique prefix is locked
-/// exclusively (while respecting gap locks on the full secondary index key)
-/// before scanning the current write buffer and committed storage. On any
-/// duplicate or lock error, newly acquired locks for this row are released.
-pub async fn check_and_lock_unique_indexes(
+/// On any duplicate or lock error, all record locks newly acquired by this
+/// call are released before returning.
+pub async fn lock_and_check_indexes(
     indexes: &TableIndexes,
     old: Option<(&[u8], &Row)>,
     new: (&[u8], &Row),
     mvcc: Option<&MvccStorage>,
     ctx: &TransactionContext,
 ) -> ExecutorResult<UniqueCheckOutcome> {
-    if !indexes.has_public_unique() {
+    if indexes.is_empty() {
         return Ok(UniqueCheckOutcome::Ok);
     }
 
@@ -308,47 +315,65 @@ pub async fn check_and_lock_unique_indexes(
     };
 
     for idx in &indexes.indexes {
-        if !idx.unique || !idx.is_public {
-            continue;
-        }
         let (new_prefix, new_has_null) = encode_index_prefix(indexes.table_id, idx, new.1);
-        if new_has_null {
-            continue;
-        }
-
-        let old_idx_key = match old {
-            Some((old_rk, old_row)) => {
-                let (old_prefix, old_has_null) =
-                    encode_index_prefix(indexes.table_id, idx, old_row);
-                if !old_has_null && old_prefix == new_prefix {
-                    continue;
-                }
-                let mut ok = old_prefix;
-                ok.extend_from_slice(clustered_key_suffix(old_rk));
-                Some(ok)
-            }
-            None => None,
-        };
-
         let mut new_idx_key = new_prefix.clone();
         new_idx_key.extend_from_slice(clustered_key_suffix(new.0));
 
+        let (old_idx_key, old_prefix_same) = match old {
+            Some((old_rk, old_row)) => {
+                let (old_prefix, old_has_null) =
+                    encode_index_prefix(indexes.table_id, idx, old_row);
+                let same_prefix = !old_has_null && !new_has_null && old_prefix == new_prefix;
+                let mut ok = old_prefix;
+                ok.extend_from_slice(clustered_key_suffix(old_rk));
+                if ok == new_idx_key {
+                    // Secondary index entry did not move at all: no lock or check needed.
+                    continue;
+                }
+                (Some(ok), same_prefix)
+            }
+            None => (None, false),
+        };
+
+        let needs_unique_check = idx.unique && idx.is_public && !new_has_null && !old_prefix_same;
+
         if ctx.locks_rows() {
             loop {
-                let new_lock = match ctx.lock_record(&new_prefix, LockMode::Exclusive).await {
+                let new_lock_prefix = if needs_unique_check {
+                    match ctx.lock_record(&new_prefix, LockMode::Exclusive).await {
+                        Ok(nl) => nl,
+                        Err(e) => {
+                            release_acquired(&acquired_locks);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    false
+                };
+                let new_lock_entry = match ctx.lock_record(&new_idx_key, LockMode::Exclusive).await
+                {
                     Ok(nl) => nl,
                     Err(e) => {
+                        if new_lock_prefix {
+                            ctx.unlock_record(&new_prefix);
+                        }
                         release_acquired(&acquired_locks);
                         return Err(e);
                     }
                 };
                 if !ctx.insert_blocked(&new_idx_key) {
-                    if new_lock {
+                    if new_lock_prefix {
                         acquired_locks.push(new_prefix.clone());
+                    }
+                    if new_lock_entry {
+                        acquired_locks.push(new_idx_key.clone());
                     }
                     break;
                 }
-                if new_lock {
+                if new_lock_entry {
+                    ctx.unlock_record(&new_idx_key);
+                }
+                if new_lock_prefix {
                     ctx.unlock_record(&new_prefix);
                 }
                 if let Err(e) = ctx.lock_insert(&new_idx_key).await {
@@ -356,6 +381,10 @@ pub async fn check_and_lock_unique_indexes(
                     return Err(e);
                 }
             }
+        }
+
+        if !needs_unique_check {
+            continue;
         }
 
         let end = prefix_end(&new_prefix);

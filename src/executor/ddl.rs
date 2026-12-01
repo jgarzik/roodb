@@ -2709,7 +2709,7 @@ impl Executor for CreateTableAs {
                         )));
                     }
                     if let super::index_maint::UniqueCheckOutcome::Duplicate(msg) =
-                        super::index_maint::check_and_lock_unique_indexes(
+                        super::index_maint::lock_and_check_indexes(
                             &indexes,
                             None,
                             (&key, &row),

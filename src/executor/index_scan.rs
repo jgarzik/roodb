@@ -32,6 +32,13 @@ use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 /// round-trip so memory stays strictly bounded and cooperative yields fire.
 const SECONDARY_FETCH_BATCH: usize = 512;
 
+/// Outcome of decoding and verifying a clustered row against its secondary index entry.
+enum VerifyOutcome {
+    Matched(Row),
+    StalePrefix,
+    FilterFailed,
+}
+
 /// Batched secondary-index-to-clustered-row reader (with optional covering
 /// index-only fast path and automatic row fallback).
 pub struct SecondaryIndexScanner {
@@ -52,7 +59,8 @@ pub struct SecondaryIndexScanner {
     stream: RowStream,
     decoder: SelectiveDecoder,
     scratch: Row,
-    pending_entries: VecDeque<Vec<u8>>,
+    /// Pending secondary index entries `(idx_key, idx_new_lock)`.
+    pending_entries: VecDeque<(Vec<u8>, bool)>,
     ready_rows: VecDeque<Row>,
     prefix_buf: Vec<u8>,
     stream_done: bool,
@@ -194,14 +202,21 @@ impl SecondaryIndexScanner {
     /// Fetch the next batch of clustered rows for up to `SECONDARY_FETCH_BATCH`
     /// secondary index entries, restoring index order and filtering.
     async fn fill_batch(&mut self) -> ExecutorResult<bool> {
+        let locking_read = self
+            .txn_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.read_locks(&self.table));
         while self.pending_entries.len() < SECONDARY_FETCH_BATCH && !self.stream_done {
-            let chunk = self.stream.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
+            let chunk = self
+                .stream
+                .next_chunk_with_lock_flags(DEFAULT_SCAN_CHUNK_BYTES)
+                .await?;
             if chunk.is_empty() {
                 self.stream_done = true;
                 break;
             }
-            for (k, _) in chunk {
-                self.pending_entries.push_back(k);
+            for (k, _, new_lock) in chunk {
+                self.pending_entries.push_back((k, new_lock));
             }
         }
         if self.pending_entries.is_empty() {
@@ -219,11 +234,7 @@ impl SecondaryIndexScanner {
         // lock clustered rows too), and falls back per-entry if the row has an
         // uncommitted write in this transaction's buffer or cannot be decoded
         // losslessly from the index key.
-        let can_cover = self.covering
-            && !self
-                .txn_context
-                .as_ref()
-                .is_some_and(|ctx| ctx.read_locks(&self.table));
+        let can_cover = self.covering && !locking_read;
 
         if can_cover {
             enum CoverItem {
@@ -233,7 +244,7 @@ impl SecondaryIndexScanner {
             let mut items: Vec<CoverItem> = Vec::with_capacity(take_n);
             let mut fallback_keys: Vec<Vec<u8>> = Vec::new();
             for _ in 0..take_n {
-                let idx_key = self.pending_entries.pop_front().unwrap();
+                let (idx_key, _) = self.pending_entries.pop_front().unwrap();
                 if let Some((row, row_key)) = self.decode_covering_row(&idx_key) {
                     let buffered_row = self
                         .txn_context
@@ -289,7 +300,7 @@ impl SecondaryIndexScanner {
                         let Some(raw) = row_map.get(&row_key) else {
                             continue;
                         };
-                        if let Some(row) =
+                        if let VerifyOutcome::Matched(row) =
                             self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)?
                         {
                             self.ready_rows.push_back(row);
@@ -300,41 +311,66 @@ impl SecondaryIndexScanner {
             return Ok(true);
         }
 
-        let mut batch_entries: Vec<(Vec<u8>, usize, Vec<u8>)> = Vec::with_capacity(take_n);
+        let mut batch_entries: Vec<(Vec<u8>, bool, usize, Vec<u8>)> = Vec::with_capacity(take_n);
         let mut unique_keys: Vec<Vec<u8>> = Vec::with_capacity(take_n);
 
         for _ in 0..take_n {
-            let idx_key = self.pending_entries.pop_front().unwrap();
+            let (idx_key, idx_new_lock) = self.pending_entries.pop_front().unwrap();
             let Some((prefix_len, suffix)) = self.split_key(&idx_key) else {
                 continue;
             };
             let row_key = row_key_from_suffix(self.layout.id, suffix);
             unique_keys.push(row_key.clone());
-            batch_entries.push((idx_key, prefix_len, row_key));
+            batch_entries.push((idx_key, idx_new_lock, prefix_len, row_key));
         }
         if batch_entries.is_empty() {
             return Ok(true);
         }
 
-        let mut row_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::with_capacity(unique_keys.len());
+        // Map clustered row key -> (raw bytes, rk_new_lock).
+        let mut row_map: HashMap<Vec<u8>, (Vec<u8>, bool)> =
+            HashMap::with_capacity(unique_keys.len());
         if let Some(ref ctx) = self.txn_context {
-            if ctx.read_locks(&self.table) {
+            if locking_read {
+                // Lock order: secondary index entries were already locked by
+                // `self.stream`; now lock their clustered rows in ascending
+                // clustered-key order. On any error (NOWAIT, timeout, deadlock),
+                // release all freshly acquired locks from this batch before
+                // propagating the error.
                 unique_keys.sort();
                 unique_keys.dedup();
                 for rk in unique_keys {
-                    match ctx.locked_read(&self.mvcc, &rk).await? {
-                        LockedRow::Row(data) => {
-                            row_map.insert(rk, data);
+                    match ctx.locked_read(&self.mvcc, &rk).await {
+                        Ok(LockedRow::Row { data, new_lock }) => {
+                            row_map.insert(rk, (data, new_lock));
                         }
-                        LockedRow::Missing { new_lock: true } => {
+                        Ok(LockedRow::Missing { new_lock: true }) => {
                             ctx.unlock_record(&rk);
                         }
-                        LockedRow::Missing { new_lock: false } | LockedRow::Skipped => {}
+                        Ok(LockedRow::Missing { new_lock: false } | LockedRow::Skipped) => {}
+                        Err(e) => {
+                            for (locked_rk, (_, rk_new_lock)) in &row_map {
+                                if *rk_new_lock {
+                                    ctx.unlock_record(locked_rk);
+                                }
+                            }
+                            for (idx_key, idx_new_lock, _, _) in &batch_entries {
+                                if *idx_new_lock {
+                                    ctx.unlock_record(idx_key);
+                                }
+                            }
+                            for (idx_key, idx_new_lock) in self.pending_entries.drain(..) {
+                                if idx_new_lock {
+                                    ctx.unlock_record(&idx_key);
+                                }
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             } else {
                 for (k, v) in ctx.multi_get_visible(&self.mvcc, &unique_keys).await? {
-                    row_map.insert(k, v);
+                    row_map.insert(k, (v, false));
                 }
             }
         } else {
@@ -343,19 +379,62 @@ impl SecondaryIndexScanner {
             let fetched = self.mvcc.inner().multi_get(&unique_keys).await?;
             for (k, v_opt) in unique_keys.into_iter().zip(fetched) {
                 if let Some(v) = v_opt {
-                    row_map.insert(k, v);
+                    row_map.insert(k, (v, false));
                 }
             }
         }
 
-        for (idx_key, prefix_len, row_key) in batch_entries {
-            let Some(raw) = row_map.get(&row_key) else {
+        let unlock_on_filter_miss = locking_read
+            && self
+                .txn_context
+                .as_ref()
+                .is_some_and(|ctx| !ctx.locks_gaps());
+
+        for (idx_key, idx_new_lock, prefix_len, row_key) in batch_entries {
+            let Some((raw, rk_new_lock)) = row_map.get(&row_key) else {
+                // Clustered row was Missing or Skipped (SKIP LOCKED): release
+                // the freshly acquired secondary index lock so we don't pin an
+                // entry whose row we did not lock.
+                if locking_read && idx_new_lock {
+                    if let Some(ref ctx) = self.txn_context {
+                        ctx.unlock_record(&idx_key);
+                    }
+                }
                 continue;
             };
-            if let Some(row) =
-                self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)?
-            {
-                self.ready_rows.push_back(row);
+            let rk_new_lock = *rk_new_lock;
+            match self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)? {
+                VerifyOutcome::Matched(row) => {
+                    self.ready_rows.push_back(row);
+                }
+                VerifyOutcome::StalePrefix => {
+                    // Index entry no longer matches the committed clustered row
+                    // (concurrent update moved it): unlock freshly acquired locks.
+                    if locking_read {
+                        if let Some(ref ctx) = self.txn_context {
+                            if rk_new_lock {
+                                ctx.unlock_record(&row_key);
+                            }
+                            if idx_new_lock {
+                                ctx.unlock_record(&idx_key);
+                            }
+                        }
+                    }
+                }
+                VerifyOutcome::FilterFailed => {
+                    // Under READ COMMITTED, release locks on rows that fail the
+                    // residual predicate.
+                    if unlock_on_filter_miss {
+                        if let Some(ref ctx) = self.txn_context {
+                            if rk_new_lock {
+                                ctx.unlock_record(&row_key);
+                            }
+                            if idx_new_lock {
+                                ctx.unlock_record(&idx_key);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -368,7 +447,7 @@ impl SecondaryIndexScanner {
         idx_key: &[u8],
         prefix_len: usize,
         strict: StrictFlags,
-    ) -> ExecutorResult<Option<Row>> {
+    ) -> ExecutorResult<VerifyOutcome> {
         let row = match self.decoder.mode() {
             DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
                 decode_into(
@@ -385,7 +464,7 @@ impl SecondaryIndexScanner {
                     key::encode_part(&mut self.prefix_buf, datum, &spec.to_key_part());
                 }
                 if self.prefix_buf.as_slice() != &idx_key[..prefix_len] {
-                    return Ok(None);
+                    return Ok(VerifyOutcome::StalePrefix);
                 }
                 if let Some(ref filter) = self.remaining_filter {
                     let ctx = EvalCtx::with_strict(
@@ -395,7 +474,7 @@ impl SecondaryIndexScanner {
                         strict,
                     );
                     if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
-                        return Ok(None);
+                        return Ok(VerifyOutcome::FilterFailed);
                     }
                 }
                 self.decoder
@@ -404,19 +483,19 @@ impl SecondaryIndexScanner {
             _ => {
                 let row = self.decoder.decode_direct(&self.layout.shape, raw, &[])?;
                 if !self.prefix_matches(&row, idx_key, prefix_len) {
-                    return Ok(None);
+                    return Ok(VerifyOutcome::StalePrefix);
                 }
                 if let Some(ref filter) = self.remaining_filter {
                     let ctx =
                         EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                     if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
-                        return Ok(None);
+                        return Ok(VerifyOutcome::FilterFailed);
                     }
                 }
                 row
             }
         };
-        Ok(Some(row))
+        Ok(VerifyOutcome::Matched(row))
     }
 
     /// Emit up to `DEFAULT_BATCH_SIZE` visible, verified rows in index order.

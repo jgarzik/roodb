@@ -49,8 +49,9 @@ pub enum LockWait {
 
 /// A row as a locking read finds it.
 pub enum LockedRow {
-    /// Locked; this is the row as it stands now.
-    Row(Vec<u8>),
+    /// Locked; this is the row as it stands now. `new_lock` is `true` if this
+    /// call freshly acquired the record lock (rather than already holding it).
+    Row { data: Vec<u8>, new_lock: bool },
     /// There is no such row (any more). The key is still locked if this
     /// read locked it (`new_lock`): the caller decides what to hold in its
     /// place before giving it back with `unlock_record`.
@@ -153,7 +154,12 @@ impl TransactionContext {
     /// it holds that row already.
     pub async fn locked_read(&self, mvcc: &MvccStorage, key: &[u8]) -> ExecutorResult<LockedRow> {
         match self.write_buffer.get(key) {
-            Some(Some(own)) => return Ok(LockedRow::Row(own.clone())),
+            Some(Some(own)) => {
+                return Ok(LockedRow::Row {
+                    data: own.clone(),
+                    new_lock: false,
+                });
+            }
             Some(None) => return Ok(LockedRow::Missing { new_lock: false }),
             None => {}
         }
@@ -163,7 +169,10 @@ impl TransactionContext {
             .and_then(|locks| locks.read.as_ref().map(|read| (locks, read)))
         else {
             return Ok(match mvcc.get_current(key).await? {
-                Some((data, _)) => LockedRow::Row(data),
+                Some((data, _)) => LockedRow::Row {
+                    data,
+                    new_lock: false,
+                },
                 None => LockedRow::Missing { new_lock: false },
             });
         };
@@ -182,7 +191,7 @@ impl TransactionContext {
             }
         };
         match mvcc.get_current(key).await? {
-            Some((data, _)) => Ok(LockedRow::Row(data)),
+            Some((data, _)) => Ok(LockedRow::Row { data, new_lock }),
             None => Ok(LockedRow::Missing { new_lock }),
         }
     }
@@ -237,7 +246,7 @@ impl TransactionContext {
                 continue;
             }
             match self.locked_read(mvcc, &key).await? {
-                LockedRow::Row(data) => rows.push((key, data)),
+                LockedRow::Row { data, .. } => rows.push((key, data)),
                 LockedRow::Missing { new_lock: true } => self.unlock_record(&key),
                 LockedRow::Missing { new_lock: false } | LockedRow::Skipped => {}
             }
@@ -275,23 +284,28 @@ impl TransactionContext {
     /// Wait until this transaction may insert a row at `key`, and (for a
     /// key another transaction could also choose, `lock_key`) lock the key.
     ///
+    /// Returns `true` if a new exclusive record lock was acquired on `key`
+    /// (so the caller can release it with `unlock_record` if a subsequent
+    /// check rejects the insert).
+    ///
     /// The key is locked before the gap is looked at: otherwise another
     /// transaction could look for the key while this one waits for it,
     /// find nothing, lock the gap, and then see this row appear in it. But
     /// the key is not held while waiting for a gap lock to go away: the
     /// holder of that gap may want to insert this very key, and it comes
     /// first.
-    pub async fn lock_for_insert(&self, key: &[u8], lock_key: bool) -> ExecutorResult<()> {
+    pub async fn lock_for_insert(&self, key: &[u8], lock_key: bool) -> ExecutorResult<bool> {
         let Some(locks) = &self.locks else {
-            return Ok(());
+            return Ok(false);
         };
         if !lock_key {
-            return self.lock_insert(key).await;
+            self.lock_insert(key).await?;
+            return Ok(false);
         }
         loop {
             let new_lock = self.lock_record(key, LockMode::Exclusive).await?;
             if !locks.manager.insert_blocked(self.txn_id, key) {
-                return Ok(());
+                return Ok(new_lock);
             }
             if new_lock {
                 self.unlock_record(key);
@@ -955,7 +969,10 @@ struct LockingScanState {
 }
 
 impl LockingScanState {
-    async fn next_chunk(&mut self, max_bytes: usize) -> ExecutorResult<Vec<KeyValue>> {
+    async fn next_chunk_with_flags(
+        &mut self,
+        max_bytes: usize,
+    ) -> ExecutorResult<Vec<(Vec<u8>, Vec<u8>, bool)>> {
         loop {
             let raw = if self.raw_done {
                 Vec::new()
@@ -993,15 +1010,23 @@ impl LockingScanState {
                 }
             }
 
-            let mut out = Vec::with_capacity(candidate_keys.len());
+            let mut out: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::with_capacity(candidate_keys.len());
             for key in candidate_keys {
                 if self.ctx.write_buffer.contains_key(&key) {
                     continue;
                 }
-                match self.ctx.locked_read(&self.mvcc, &key).await? {
-                    LockedRow::Row(data) => out.push((key, data)),
-                    LockedRow::Missing { new_lock: true } => self.ctx.unlock_record(&key),
-                    LockedRow::Missing { new_lock: false } | LockedRow::Skipped => {}
+                match self.ctx.locked_read(&self.mvcc, &key).await {
+                    Ok(LockedRow::Row { data, new_lock }) => out.push((key, data, new_lock)),
+                    Ok(LockedRow::Missing { new_lock: true }) => self.ctx.unlock_record(&key),
+                    Ok(LockedRow::Missing { new_lock: false } | LockedRow::Skipped) => {}
+                    Err(e) => {
+                        for (locked_k, _, new_lock) in &out {
+                            if *new_lock {
+                                self.ctx.unlock_record(locked_k);
+                            }
+                        }
+                        return Err(e);
+                    }
                 }
             }
             if !out.is_empty() {
@@ -1024,15 +1049,38 @@ impl RowStream {
     /// Fetch the next chunk of live `(key, value)` pairs in ascending key order.
     /// Empty `Vec` signals EOF.
     pub async fn next_chunk(&mut self, max_bytes: usize) -> ExecutorResult<Vec<KeyValue>> {
+        let flagged = self.next_chunk_with_lock_flags(max_bytes).await?;
+        Ok(flagged.into_iter().map(|(k, v, _)| (k, v)).collect())
+    }
+
+    /// Fetch the next chunk of live `(key, value, new_lock)` tuples in ascending
+    /// key order, where `new_lock` is `true` iff a locking scan freshly acquired
+    /// a record lock on `key` (allowing secondary index scanners to release
+    /// freshly locked index entries when clustered rows are skipped or filtered
+    /// out under `READ COMMITTED`).
+    pub async fn next_chunk_with_lock_flags(
+        &mut self,
+        max_bytes: usize,
+    ) -> ExecutorResult<Vec<(Vec<u8>, Vec<u8>, bool)>> {
         let budget = max_bytes.max(1);
         loop {
-            let chunk = if self.source_done {
+            let chunk: Vec<(Vec<u8>, Vec<u8>, bool)> = if self.source_done {
                 Vec::new()
             } else {
                 let c = match &mut self.source {
-                    RowStreamSource::Raw(s) => s.next_chunk(budget).await?,
-                    RowStreamSource::Mvcc(s) => s.next_chunk(budget).await?,
-                    RowStreamSource::Locking(s) => s.next_chunk(budget).await?,
+                    RowStreamSource::Raw(s) => s
+                        .next_chunk(budget)
+                        .await?
+                        .into_iter()
+                        .map(|(k, v)| (k, v, false))
+                        .collect(),
+                    RowStreamSource::Mvcc(s) => s
+                        .next_chunk(budget)
+                        .await?
+                        .into_iter()
+                        .map(|(k, v)| (k, v, false))
+                        .collect(),
+                    RowStreamSource::Locking(s) => s.next_chunk_with_flags(budget).await?,
                 };
                 if c.is_empty() {
                     self.source_done = true;
@@ -1044,21 +1092,21 @@ impl RowStream {
                 return Ok(Vec::new());
             }
 
-            let mut out = Vec::with_capacity(chunk.len());
-            for (sk, sv) in chunk {
+            let mut out: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::with_capacity(chunk.len());
+            for (sk, sv, new_lock) in chunk {
                 let mut overridden = false;
                 while let Some((bk, _)) = self.buffered.front() {
                     match bk.cmp(&sk) {
                         std::cmp::Ordering::Less => {
                             let (k, v_opt) = self.buffered.pop_front().unwrap();
                             if let Some(v) = v_opt {
-                                out.push((k, v));
+                                out.push((k, v, false));
                             }
                         }
                         std::cmp::Ordering::Equal => {
                             let (k, v_opt) = self.buffered.pop_front().unwrap();
                             if let Some(v) = v_opt {
-                                out.push((k, v));
+                                out.push((k, v, false));
                             }
                             overridden = true;
                             break;
@@ -1067,16 +1115,16 @@ impl RowStream {
                     }
                 }
                 if !overridden {
-                    out.push((sk, sv));
+                    out.push((sk, sv, new_lock));
                 }
             }
 
             if self.source_done {
-                let mut bytes: usize = out.iter().map(|(k, v)| k.len() + v.len()).sum();
+                let mut bytes: usize = out.iter().map(|(k, v, _)| k.len() + v.len()).sum();
                 while let Some((k, v_opt)) = self.buffered.pop_front() {
                     if let Some(v) = v_opt {
                         bytes += k.len() + v.len();
-                        out.push((k, v));
+                        out.push((k, v, false));
                         if bytes >= budget {
                             break;
                         }

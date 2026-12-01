@@ -15,7 +15,7 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::index_maint::{
-    check_and_lock_unique_indexes, format_pk_duplicate_values, maintain_indexes, TableIndexes,
+    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
     UniqueCheckOutcome,
 };
 use super::row::Row;
@@ -262,9 +262,11 @@ impl Executor for InsertSelect {
                 })?;
 
                 let locked = !self.pk_column_indices.is_empty() && ctx.locks_rows();
-                if ctx.locks_rows() {
-                    ctx.lock_for_insert(&key, locked).await?;
-                }
+                let pk_new_lock = if ctx.locks_rows() {
+                    ctx.lock_for_insert(&key, locked).await?
+                } else {
+                    false
+                };
 
                 // Duplicate check against intra-batch buffer and existing storage
                 // (prevents INSERT IGNORE from emitting orphan secondary index entries).
@@ -306,19 +308,31 @@ impl Executor for InsertSelect {
                     )));
                 }
 
-                if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+                match lock_and_check_indexes(
                     &self.indexes,
                     None,
                     (&key, &row),
                     self.mvcc.as_deref(),
                     ctx,
                 )
-                .await?
+                .await
                 {
-                    if self.ignore {
-                        continue;
+                    Ok(UniqueCheckOutcome::Ok) => {}
+                    Ok(UniqueCheckOutcome::Duplicate(msg)) => {
+                        if pk_new_lock {
+                            ctx.unlock_record(&key);
+                        }
+                        if self.ignore {
+                            continue;
+                        }
+                        return Err(super::error::ExecutorError::DuplicateKey(msg));
                     }
-                    return Err(super::error::ExecutorError::DuplicateKey(msg));
+                    Err(e) => {
+                        if pk_new_lock {
+                            ctx.unlock_record(&key);
+                        }
+                        return Err(e);
+                    }
                 }
 
                 ctx.add_change(

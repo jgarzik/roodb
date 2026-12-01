@@ -20,7 +20,7 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::index_maint::{
-    check_and_lock_unique_indexes, format_pk_duplicate_values, maintain_indexes, TableIndexes,
+    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
     UniqueCheckOutcome,
 };
 use super::row::Row;
@@ -197,30 +197,47 @@ impl Update {
             // there. Lock the place as an insert does, then see whether it
             // is taken.
             let locked = ctx.locks_rows();
-            if locked {
-                ctx.lock_for_insert(&new_key, true).await?;
-            }
+            let new_pk_lock = if locked {
+                ctx.lock_for_insert(&new_key, true).await?
+            } else {
+                false
+            };
             let taken = ctx.has_buffered_key(&new_key)
                 || (locked
                     && !ctx.is_buffered_deleted(&new_key)
                     && self.mvcc.get_current(&new_key).await?.is_some());
             if taken {
+                if new_pk_lock {
+                    ctx.unlock_record(&new_key);
+                }
                 return Err(super::error::ExecutorError::DuplicateKey(format!(
                     "Duplicate entry '{}' for key '{}.PRIMARY'",
                     format_pk_duplicate_values(&self.pk_column_indices, row),
                     self.table
                 )));
             }
-            if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+            match lock_and_check_indexes(
                 &self.indexes,
                 Some((&old_key, old_row)),
                 (&new_key, row),
                 Some(self.mvcc.as_ref()),
                 ctx,
             )
-            .await?
+            .await
             {
-                return Err(super::error::ExecutorError::DuplicateKey(msg));
+                Ok(UniqueCheckOutcome::Ok) => {}
+                Ok(UniqueCheckOutcome::Duplicate(msg)) => {
+                    if new_pk_lock {
+                        ctx.unlock_record(&new_key);
+                    }
+                    return Err(super::error::ExecutorError::DuplicateKey(msg));
+                }
+                Err(e) => {
+                    if new_pk_lock {
+                        ctx.unlock_record(&new_key);
+                    }
+                    return Err(e);
+                }
             }
             // Delete old key, insert at new key
             let del = match row_version {
@@ -238,8 +255,8 @@ impl Update {
             );
             ctx.buffer_write(new_key, new_value);
         } else {
-            // Same key: check secondary UNIQUE indexes before emitting changes.
-            if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+            // Same key: lock/check all moved secondary index entries before emitting changes.
+            if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
                 &self.indexes,
                 Some((&old_key, old_row)),
                 (&old_key, row),
