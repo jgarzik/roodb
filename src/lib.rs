@@ -15,6 +15,8 @@ pub mod planner;
 pub mod protocol;
 pub mod raft;
 pub mod server;
+#[cfg(windows)]
+pub mod service;
 pub mod sql;
 pub mod storage;
 pub mod tls;

@@ -449,6 +449,10 @@ TCP server and connection management.
 - `isolation_level`: Default RepeatableRead
 - Transaction control: BEGIN, COMMIT, ROLLBACK, SET AUTOCOMMIT
 
+### `service.rs` (Windows only)
+
+`roodb --service --config FILE`, as the installed service runs it. `service::run` hands the command line's settings to `service_main` (through a `OnceLock`) and starts the service control dispatcher. `service_main` registers a control handler that forwards Stop and Pre-shutdown to the server's stop request (a `Notify`), resolves the settings and starts the log, builds a Tokio runtime and runs `startup::run` on it. The lifecycle sink becomes service states: StartPending, Running (which alone accepts Stop and Pre-shutdown), StopPending and, after `run` returns and storage is closed, Stopped. A thread raises the checkpoint every 2 s while a start or stop is pending (wait hint 10 s), so a long log replay is not taken for a hang. A failed start ends Stopped with the `RunErrorKind` exit code as a service-specific exit code (2 also for a bad config file or log); the service control manager records it in the System event log (event 7024). A panic is not caught: the process ends without a Stopped state, which counts as a crash.
+
 ### `sql/`
 
 SQL parsing and semantic analysis.

@@ -41,6 +41,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
 | `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
+| `--service` | | off | Windows only: run under the service control manager, as the installed `RooDB` service does. Needs `--config`; not for a console |
 | `--log-file` | `ROODB_LOG_FILE` | (standard output) | Log to this file, rotated daily (see Logging) |
 | `--log-keep-days` | `ROODB_LOG_KEEP_DAYS` | 14 | How many daily log files to keep |
 | `--log-level` | `RUST_LOG` | error | What to log: `error`, `warn`, `info`, `debug`, `trace`, or per-module directives such as `roodb=debug,info` |
@@ -192,7 +193,7 @@ SIGTERM or SIGINT (Ctrl-C) stops the server in order: it stops accepting connect
 | `6` | A port could not be bound (in use, or not permitted) |
 | `7` | The node could not form, join or rejoin its cluster |
 
-The reason is logged and printed to standard error.
+The reason is logged and printed to standard error. Run as the Windows service, the same code is the service-specific exit code (`sc query RooDB` shows it), and a configuration error also covers a config file or log file the service cannot use.
 
 ## SQL Server Protocol (TDS)
 

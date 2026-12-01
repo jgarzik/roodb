@@ -48,6 +48,7 @@ src/
 ├── planner/       # Logical plan, optimizer, physical plan, EXPLAIN
 ├── protocol/      # Wire protocols: roodb/ (MySQL-compatible) and tds/ (SQL Server)
 ├── raft/          # Raft consensus (OpenRaft), on-disk log, apply to storage
+├── service.rs     # Windows only: roodb --service under the service control manager
 ├── server/        # Listeners, authentication, session, query engine (server/query/)
 ├── sql/           # Parsing, name resolution, type checking, privileges
 ├── storage/       # LSM storage engine (storage/lsm/)

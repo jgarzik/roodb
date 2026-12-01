@@ -60,11 +60,6 @@ builds it and runs a PowerShell smoke test with a hard kill.
 
 **Steps, in order** (each is deleted when done)
 
-5. `roodb --service --config <file>` under the service control manager
-   (`src/service/`, `cfg(windows)`, `windows-service` crate): start
-   pending with checkpoints, running once ready, stop pending, stopped
-   once storage is closed; stop and pre-shutdown accepted; a failed start
-   ends Stopped with a service-specific exit code.
 6. Installer: `%ProgramData%\RooDB` with `data`, `certs`, `logs` and
    `roodb.toml` (absolute paths, `bind = "127.0.0.1"`, the log file),
    permanent and never overwritten; ACL: SYSTEM and Administrators full

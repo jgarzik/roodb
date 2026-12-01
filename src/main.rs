@@ -13,14 +13,28 @@ use roodb::server::startup::{self, Lifecycle, RunErrorKind};
 struct Cli {
     #[command(flatten)]
     server: ServerArgs,
+    /// Run under the Windows service control manager, as the installed
+    /// RooDB service does; needs --config
+    #[cfg(windows)]
+    #[arg(long)]
+    service: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
-    let Settings { server, log } = match Cli::parse().server.resolve() {
+    let cli = Cli::parse();
+    #[cfg(windows)]
+    if cli.service {
+        return roodb::service::run(cli.server);
+    }
+    foreground(cli.server)
+}
+
+/// Run the server in this console until asked to stop.
+fn foreground(args: ServerArgs) -> ExitCode {
+    let Settings { server, log } = match args.resolve() {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -31,7 +45,17 @@ async fn main() -> ExitCode {
         eprintln!("ERROR: {e}");
         return ExitCode::from(RunErrorKind::Config.exit_code());
     }
-    let result = startup::run(server, shutdown_signal(), |state| {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("ERROR: cannot start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(startup::run(server, shutdown_signal(), |state| {
         tracing::info!(?state, "Server lifecycle");
         if state == Lifecycle::Stopping {
             // Flushing can take a while. A second request means "now":
@@ -43,8 +67,7 @@ async fn main() -> ExitCode {
                 std::process::exit(1);
             });
         }
-    })
-    .await;
+    }));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
