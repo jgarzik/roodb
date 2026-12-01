@@ -25,6 +25,7 @@ impl ExplainOutput {
                 table,
                 columns,
                 filter,
+                ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
@@ -44,7 +45,7 @@ impl ExplainOutput {
                 table,
                 columns,
                 key_value,
-                key_type: _,
+                ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
@@ -66,7 +67,7 @@ impl ExplainOutput {
                 inclusive_start,
                 inclusive_end,
                 remaining_filter,
-                key_type: _,
+                ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 let start_bound = if *inclusive_start { "[" } else { "(" };

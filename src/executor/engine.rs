@@ -659,6 +659,7 @@ impl ExecutorEngine {
                 table,
                 columns,
                 filter,
+                required_cols,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let schema_types: Vec<_> = columns.iter().map(|c| c.data_type.clone()).collect();
@@ -671,6 +672,7 @@ impl ExecutorEngine {
                     self.txn_context.clone(),
                     self.user_variables.clone(),
                     schema_types,
+                    required_cols.clone(),
                 )))
             }
 
@@ -679,6 +681,7 @@ impl ExecutorEngine {
                 columns: _,
                 key_value: _,
                 key_type,
+                required_cols,
             } => {
                 let key_expr = Self::take_expr(exprs, cursor);
                 Ok(Box::new(PointGet::from_compiled(
@@ -690,6 +693,7 @@ impl ExecutorEngine {
                     self.mvcc.clone(),
                     self.txn_context.clone(),
                     self.user_variables.clone(),
+                    required_cols.clone(),
                 )))
             }
 
@@ -702,6 +706,7 @@ impl ExecutorEngine {
                 inclusive_end,
                 remaining_filter,
                 key_type,
+                required_cols,
             } => {
                 let start_expr = start_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let end_expr = end_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
@@ -718,6 +723,7 @@ impl ExecutorEngine {
                         inclusive_end: *inclusive_end,
                         remaining_filter: rem_filter,
                         key_type: Some(key_type.clone()),
+                        required_cols: required_cols.clone(),
                     },
                     Arc::clone(params),
                     self.mvcc.clone(),
@@ -1520,6 +1526,7 @@ mod tests {
                 },
             ],
             filter: None,
+            required_cols: None,
         };
 
         let mut exec = engine.build(plan).unwrap();
@@ -1569,6 +1576,7 @@ mod tests {
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
                 result_type: DataType::Boolean,
             }),
+            required_cols: Some(vec![0]),
         };
 
         let project = PhysicalPlan::Project {
@@ -1615,6 +1623,7 @@ mod tests {
                 nullable: false,
             }],
             filter: None,
+            required_cols: None,
         };
 
         let limit = PhysicalPlan::Limit {

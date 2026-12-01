@@ -187,6 +187,7 @@ async fn test_table_scan_all_rows() {
             },
         ],
         filter: None,
+        required_cols: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -228,6 +229,7 @@ async fn test_table_scan_with_filter() {
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
             result_type: DataType::Boolean,
         }),
+        required_cols: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -267,6 +269,7 @@ async fn test_project_single_column() {
             },
         ],
         filter: None,
+        required_cols: None,
     };
 
     // SELECT name FROM users
@@ -318,6 +321,7 @@ async fn test_sort_descending() {
             nullable: false,
         }],
         filter: None,
+        required_cols: None,
     };
 
     // SELECT * FROM users ORDER BY id DESC
@@ -366,6 +370,7 @@ async fn test_limit_offset() {
             nullable: false,
         }],
         filter: None,
+        required_cols: None,
     };
 
     // SELECT * FROM users LIMIT 2 OFFSET 1
@@ -402,6 +407,7 @@ async fn test_count_aggregate() {
             nullable: false,
         }],
         filter: None,
+        required_cols: None,
     };
 
     // SELECT COUNT(*) FROM users
@@ -630,6 +636,7 @@ async fn test_distinct() {
             nullable: true,
         }],
         filter: None,
+        required_cols: None,
     };
 
     let plan = PhysicalPlan::HashDistinct {
@@ -685,6 +692,7 @@ async fn test_full_query_pipeline() {
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
             result_type: DataType::Boolean,
         }),
+        required_cols: None,
     };
 
     let project = PhysicalPlan::Project {

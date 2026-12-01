@@ -100,14 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-6. Selective row decoding (filter-before-decode):
-   - Add early exit to `rowcodec::decode_columns()` once past the highest
-     wanted column ID (storage block CRC32 already checks on-disk
-     integrity; full-row framing validation remains in `decode()`,
-     `UPDATE`, online rebuild and `CHECK TABLE`).
-   - Track required columns (filter vs output) from `LogicalPlan` into
-     `TableScan`, `RangeScan` and `MultiGet`; decode filter columns first
-     and remaining output columns only for matching rows.
 7. Canonical predicate normalization, multi-part `KeySpan` algebra and
    proof-based residual elimination:
    - Iterative (non-recursive, stack-safe) normalization pass in

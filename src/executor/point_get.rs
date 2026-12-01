@@ -2,7 +2,7 @@
 //!
 //! O(log n) single-row lookup by primary key using storage get() instead of scan().
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{SelectiveDecoder, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -43,6 +43,8 @@ pub struct PointGet {
     returned: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Subset of column positions required by ancestors (`None` = all)
+    required_cols: Option<Vec<usize>>,
 }
 
 impl PointGet {
@@ -64,6 +66,7 @@ impl PointGet {
             mvcc,
             txn_context,
             user_variables,
+            None,
         )
     }
 
@@ -77,6 +80,7 @@ impl PointGet {
         mvcc: Arc<MvccStorage>,
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
+        required_cols: Option<Vec<usize>>,
     ) -> Self {
         PointGet {
             table,
@@ -89,6 +93,17 @@ impl PointGet {
             result: None,
             returned: false,
             user_variables,
+            required_cols,
+        }
+    }
+
+    fn decode_row(&self, data: &[u8]) -> ExecutorResult<Row> {
+        if let Some(ref req) = self.required_cols {
+            let decoder =
+                SelectiveDecoder::new(&self.layout, self.layout.shape.len(), Some(req), None)?;
+            decoder.decode_direct(&self.layout.shape, data, &[])
+        } else {
+            self.layout.decode(data)
         }
     }
 }
@@ -133,7 +148,7 @@ impl Executor for PointGet {
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
                     LockedRow::Row(data) => {
-                        self.result = Some(self.layout.decode(&data)?);
+                        self.result = Some(self.decode_row(&data)?);
                     }
                     LockedRow::Skipped => {}
                     LockedRow::Missing { new_lock } => {
@@ -160,7 +175,7 @@ impl Executor for PointGet {
             // Check uncommitted transaction write buffer before hitting storage
             if let Some(buffered) = ctx.get_buffered(&storage_key) {
                 if let Some(buf_data) = buffered {
-                    self.result = Some(self.layout.decode(buf_data)?);
+                    self.result = Some(self.decode_row(buf_data)?);
                 }
                 return Ok(());
             }
@@ -170,7 +185,7 @@ impl Executor for PointGet {
         };
 
         if let Some(data) = value {
-            self.result = Some(self.layout.decode(&data)?);
+            self.result = Some(self.decode_row(&data)?);
         }
 
         Ok(())

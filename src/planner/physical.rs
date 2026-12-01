@@ -20,6 +20,8 @@ pub enum PhysicalPlan {
         columns: Vec<OutputColumn>,
         /// Optional filter to apply during scan
         filter: Option<ResolvedExpr>,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
 
     /// Point lookup by primary key (O(log n) instead of O(n) scan)
@@ -31,6 +33,8 @@ pub enum PhysicalPlan {
         /// The key column's type: the value is put in it before it is
         /// looked up.
         key_type: DataType,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
 
     /// Range scan by primary key bounds (scans only matching PK range instead of full table)
@@ -49,6 +53,8 @@ pub enum PhysicalPlan {
         remaining_filter: Option<ResolvedExpr>,
         /// The key column's type: the bounds are put in it.
         key_type: DataType,
+        /// Subset of output column positions required by ancestors (`None` = all)
+        required_cols: Option<Vec<usize>>,
     },
 
     /// Filter rows based on a predicate
@@ -616,7 +622,7 @@ impl PhysicalPlanner {
 
     /// Convert a logical plan to a physical plan
     pub fn plan(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
-        Self::plan_node(logical, catalog)
+        Self::plan_node(logical, catalog, None)
     }
 
     /// The type of the table's primary key column, if the key is a single
@@ -1060,14 +1066,32 @@ impl PhysicalPlanner {
         None
     }
 
-    /// Plan a single logical node
-    fn plan_node(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
+    /// Plan a single logical node, propagating the set of output column
+    /// indices required by ancestor operators (`None` = all columns required).
+    fn plan_node(
+        logical: LogicalPlan,
+        catalog: &Catalog,
+        needed: Option<std::collections::BTreeSet<usize>>,
+    ) -> PlannerResult<PhysicalPlan> {
+        use crate::executor::exec_expr::collect_resolved_expr_columns;
+        use std::collections::BTreeSet;
+
         match logical {
             LogicalPlan::Scan {
                 table,
                 columns,
                 filter,
             } => {
+                let required_cols = needed.and_then(|set| {
+                    let cols: Vec<usize> =
+                        set.into_iter().filter(|&idx| idx < columns.len()).collect();
+                    if cols.len() < columns.len() {
+                        Some(cols)
+                    } else {
+                        None
+                    }
+                });
+
                 // Try to convert to PointGet if filter is PK equality lookup
                 if let Some(ref f) = filter {
                     let key_type = Self::single_key_type(&table, catalog);
@@ -1080,6 +1104,7 @@ impl PhysicalPlanner {
                             columns,
                             key_value,
                             key_type,
+                            required_cols,
                         });
                     }
                     // Try to convert to RangeScan if filter is PK range
@@ -1095,6 +1120,7 @@ impl PhysicalPlanner {
                             inclusive_start: rb.inclusive_start,
                             inclusive_end: rb.inclusive_end,
                             remaining_filter: rb.remaining_filter,
+                            required_cols,
                         });
                     }
                 }
@@ -1102,18 +1128,31 @@ impl PhysicalPlanner {
                     table,
                     columns,
                     filter,
+                    required_cols,
                 })
             }
 
-            LogicalPlan::Filter { input, predicate } => Ok(PhysicalPlan::Filter {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                predicate,
-            }),
+            LogicalPlan::Filter { input, predicate } => {
+                let child_needed = needed.map(|mut set| {
+                    collect_resolved_expr_columns(&predicate, &mut set);
+                    set
+                });
+                Ok(PhysicalPlan::Filter {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    predicate,
+                })
+            }
 
-            LogicalPlan::Project { input, expressions } => Ok(PhysicalPlan::Project {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                expressions,
-            }),
+            LogicalPlan::Project { input, expressions } => {
+                let mut child_needed = BTreeSet::new();
+                for (expr, _) in &expressions {
+                    collect_resolved_expr_columns(expr, &mut child_needed);
+                }
+                Ok(PhysicalPlan::Project {
+                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    expressions,
+                })
+            }
 
             LogicalPlan::Join {
                 left,
@@ -1121,9 +1160,36 @@ impl PhysicalPlanner {
                 join_type,
                 condition,
             } => {
-                let left_plan = Box::new(Self::plan_node(*left, catalog)?);
-                let right_plan = Box::new(Self::plan_node(*right, catalog)?);
-                let left_width = left_plan.output_columns().len();
+                let left_width = left.output_columns().len();
+                let (left_needed, right_needed) = match needed {
+                    Some(set) => {
+                        let mut ln = BTreeSet::new();
+                        let mut rn = BTreeSet::new();
+                        for idx in set {
+                            if idx < left_width {
+                                ln.insert(idx);
+                            } else {
+                                rn.insert(idx - left_width);
+                            }
+                        }
+                        if let Some(ref cond) = condition {
+                            let mut cond_cols = BTreeSet::new();
+                            collect_resolved_expr_columns(cond, &mut cond_cols);
+                            for idx in cond_cols {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                } else {
+                                    rn.insert(idx - left_width);
+                                }
+                            }
+                        }
+                        (Some(ln), Some(rn))
+                    }
+                    None => (None, None),
+                };
+
+                let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed)?);
+                let right_plan = Box::new(Self::plan_node(*right, catalog, right_needed)?);
 
                 // Try to extract equi-join keys for hash join
                 if join_type != JoinType::Cross {
@@ -1157,43 +1223,84 @@ impl PhysicalPlanner {
                 input,
                 group_by,
                 aggregates,
-            } => Ok(PhysicalPlan::HashAggregate {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                group_by,
-                aggregates,
-            }),
+            } => {
+                let mut child_needed = BTreeSet::new();
+                for g in &group_by {
+                    collect_resolved_expr_columns(g, &mut child_needed);
+                }
+                for (agg, _) in &aggregates {
+                    for arg in &agg.args {
+                        collect_resolved_expr_columns(arg, &mut child_needed);
+                    }
+                }
+                Ok(PhysicalPlan::HashAggregate {
+                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    group_by,
+                    aggregates,
+                })
+            }
 
-            LogicalPlan::Sort { input, order_by } => Ok(PhysicalPlan::Sort {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                order_by,
-            }),
+            LogicalPlan::Sort { input, order_by } => {
+                let child_needed = needed.map(|mut set| {
+                    for (expr, _) in &order_by {
+                        collect_resolved_expr_columns(expr, &mut set);
+                    }
+                    set
+                });
+                Ok(PhysicalPlan::Sort {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    order_by,
+                })
+            }
 
             LogicalPlan::Limit {
                 input,
                 limit,
                 offset,
             } => Ok(PhysicalPlan::Limit {
-                input: Box::new(Self::plan_node(*input, catalog)?),
+                input: Box::new(Self::plan_node(*input, catalog, needed)?),
                 limit,
                 offset,
             }),
 
             LogicalPlan::Distinct { input } => Ok(PhysicalPlan::HashDistinct {
-                input: Box::new(Self::plan_node(*input, catalog)?),
+                input: Box::new(Self::plan_node(*input, catalog, None)?),
             }),
 
             LogicalPlan::Window {
                 input,
                 window_funcs,
-            } => Ok(PhysicalPlan::Window {
-                input: Box::new(Self::plan_node(*input, catalog)?),
-                window_funcs,
-            }),
-            LogicalPlan::Union { left, right, all } => Ok(PhysicalPlan::Union {
-                left: Box::new(Self::plan_node(*left, catalog)?),
-                right: Box::new(Self::plan_node(*right, catalog)?),
-                all,
-            }),
+            } => {
+                let input_width = input.output_columns().len();
+                let child_needed = needed.map(|set| {
+                    let mut cn: BTreeSet<usize> =
+                        set.into_iter().filter(|&i| i < input_width).collect();
+                    for (_, _, args, partition_by, order_by, _) in &window_funcs {
+                        for a in args {
+                            collect_resolved_expr_columns(a, &mut cn);
+                        }
+                        for p in partition_by {
+                            collect_resolved_expr_columns(p, &mut cn);
+                        }
+                        for (o, _) in order_by {
+                            collect_resolved_expr_columns(o, &mut cn);
+                        }
+                    }
+                    cn
+                });
+                Ok(PhysicalPlan::Window {
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    window_funcs,
+                })
+            }
+            LogicalPlan::Union { left, right, all } => {
+                let branch_needed = if all { needed } else { None };
+                Ok(PhysicalPlan::Union {
+                    left: Box::new(Self::plan_node(*left, catalog, branch_needed.clone())?),
+                    right: Box::new(Self::plan_node(*right, catalog, branch_needed)?),
+                    all,
+                })
+            }
 
             LogicalPlan::SingleRow => Ok(PhysicalPlan::SingleRow),
 
@@ -1225,7 +1332,7 @@ impl PhysicalPlanner {
                 column_map,
                 ignore,
             } => {
-                let source_plan = Self::plan_node(*source, catalog)?;
+                let source_plan = Self::plan_node(*source, catalog, None)?;
                 let (auto_increment_indices, pk_column_indices) =
                     Self::lookup_insert_metadata(&table, &columns, catalog);
                 Ok(PhysicalPlan::InsertSelect {
@@ -1334,7 +1441,7 @@ impl PhysicalPlanner {
                 if_not_exists,
                 source,
             } => {
-                let source_plan = Self::plan_node(*source, catalog)?;
+                let source_plan = Self::plan_node(*source, catalog, None)?;
                 Ok(PhysicalPlan::CreateTableAs {
                     name,
                     columns,
@@ -1345,7 +1452,7 @@ impl PhysicalPlanner {
             }
 
             LogicalPlan::DerivedTable { input, .. } => {
-                let inner = Self::plan_node(*input, catalog)?;
+                let inner = Self::plan_node(*input, catalog, needed)?;
                 Ok(PhysicalPlan::Materialize {
                     input: Box::new(inner),
                 })
@@ -1468,7 +1575,7 @@ impl PhysicalPlanner {
             LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
 
             LogicalPlan::Explain { inner } => {
-                let inner_plan = Self::plan_node(*inner, catalog)?;
+                let inner_plan = Self::plan_node(*inner, catalog, None)?;
                 Ok(PhysicalPlan::Explain {
                     inner: Box::new(inner_plan),
                 })
@@ -1811,5 +1918,47 @@ mod tests {
             rb.remaining_filter.is_some(),
             "second placeholder bound must not be dropped"
         );
+    }
+
+    #[test]
+    fn test_required_cols_propagated_to_scans_and_point_get() {
+        let catalog = test_catalog();
+
+        // SELECT id FROM users WHERE age > 18 -> TableScan requires only [0] (id)
+        let plan = plan_sql(&catalog, "SELECT id FROM users WHERE age > 18");
+        match plan {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::TableScan { required_cols, .. } => {
+                    assert_eq!(required_cols, Some(vec![0]));
+                }
+                other => panic!("Expected TableScan, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
+
+        // SELECT COUNT(*) FROM users WHERE age > 18 -> TableScan requires [] (zero output cols)
+        let plan = plan_sql(&catalog, "SELECT COUNT(*) FROM users WHERE age > 18");
+        fn find_scan_req(p: &PhysicalPlan) -> Option<Option<Vec<usize>>> {
+            match p {
+                PhysicalPlan::TableScan { required_cols, .. } => Some(required_cols.clone()),
+                PhysicalPlan::Project { input, .. }
+                | PhysicalPlan::HashAggregate { input, .. }
+                | PhysicalPlan::Filter { input, .. } => find_scan_req(input),
+                _ => None,
+            }
+        }
+        assert_eq!(find_scan_req(&plan), Some(Some(vec![])));
+
+        // SELECT name FROM users WHERE id = 1 -> PointGet requires only [1] (name)
+        let plan = plan_sql(&catalog, "SELECT name FROM users WHERE id = 1");
+        match plan {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::PointGet { required_cols, .. } => {
+                    assert_eq!(required_cols, Some(vec![1]));
+                }
+                other => panic!("Expected PointGet, got {:?}", other),
+            },
+            other => panic!("Expected Project, got {:?}", other),
+        }
     }
 }

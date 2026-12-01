@@ -81,6 +81,11 @@ impl Row {
         &self.values
     }
 
+    /// Get all values as a mutable slice (used for zero-alloc scratch row decoding)
+    pub fn values_mut(&mut self) -> &mut [Datum] {
+        &mut self.values
+    }
+
     /// Take ownership of values
     pub fn into_values(self) -> Vec<Datum> {
         self.values

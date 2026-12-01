@@ -3,7 +3,7 @@
 //! Scans a range of rows by primary key bounds using storage scan() with
 //! tight byte-range bounds instead of full table scan.
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -55,6 +55,12 @@ pub struct RangeScan {
     position: usize,
     /// User variables
     user_variables: UserVariables,
+    /// Subset of column positions required by ancestors (`None` = all)
+    required_cols: Option<Vec<usize>>,
+    /// Precomputed selective / filter-before-decode plan (initialized in `open()`)
+    decoder: Option<SelectiveDecoder>,
+    /// Reused sparse row buffer for filter-before-decode
+    scratch: Row,
 }
 
 /// Configuration for a range scan's bounds
@@ -76,6 +82,7 @@ pub struct CompiledRangeScanBounds {
     pub inclusive_end: bool,
     pub remaining_filter: Option<Arc<ExecExpr>>,
     pub key_type: Option<crate::catalog::DataType>,
+    pub required_cols: Option<Vec<usize>>,
 }
 
 impl RangeScan {
@@ -97,6 +104,7 @@ impl RangeScan {
                 inclusive_end: bounds.inclusive_end,
                 remaining_filter: bounds.remaining_filter.as_ref().map(ExecExpr::compile_arc),
                 key_type: bounds.key_type,
+                required_cols: None,
             },
             empty_params(),
             mvcc,
@@ -130,6 +138,9 @@ impl RangeScan {
             raw_pairs: Vec::new(),
             position: 0,
             user_variables,
+            required_cols: bounds.required_cols,
+            decoder: None,
+            scratch: Row::empty(),
         }
     }
 
@@ -228,6 +239,22 @@ impl Executor for RangeScan {
             RowStream::from_raw(scan)
         };
 
+        let filter_cols: Option<Vec<usize>> = self.remaining_filter.as_ref().map(|f| {
+            let mut cols = std::collections::BTreeSet::new();
+            f.collect_columns(&mut cols);
+            cols.into_iter().collect()
+        });
+        let decoder = SelectiveDecoder::new(
+            &self.layout,
+            self.layout.shape.len(),
+            self.required_cols.as_deref(),
+            filter_cols.as_deref(),
+        )?;
+        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) {
+            self.scratch = decoder.make_scratch(&[]);
+        }
+        self.decoder = Some(decoder);
+
         self.stream = Some(stream);
         self.raw_pairs.clear();
         self.position = 0;
@@ -248,17 +275,65 @@ impl Executor for RangeScan {
                 }
                 scanned += 1;
 
-                let row = self.layout.decode(&self.raw_pairs[self.position])?;
+                let raw = &self.raw_pairs[self.position];
                 self.position += 1;
 
-                if let Some(filter) = &self.remaining_filter {
-                    let ctx =
-                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    let result = evaluate(filter, &ctx)?;
-                    if !result.as_bool().unwrap_or(false) {
-                        continue;
+                let row = match (self.decoder.as_ref(), self.remaining_filter.as_ref()) {
+                    (Some(decoder), Some(filter))
+                        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) =>
+                    {
+                        let DecodeMode::FilterBeforeDecode { filter_proj, .. } = decoder.mode()
+                        else {
+                            unreachable!()
+                        };
+                        decode_into(
+                            &self.layout.shape,
+                            raw,
+                            filter_proj,
+                            self.scratch.values_mut(),
+                        )?;
+                        let ctx = EvalCtx::with_strict(
+                            &self.scratch,
+                            &self.params,
+                            &self.user_variables,
+                            strict,
+                        );
+                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            continue;
+                        }
+                        decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
                     }
-                }
+                    (Some(decoder), filter_opt) => {
+                        let row = decoder.decode_direct(&self.layout.shape, raw, &[])?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                    (None, filter_opt) => {
+                        let row = self.layout.decode(raw)?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                };
 
                 out.push(row);
                 if out.len() >= super::DEFAULT_BATCH_SIZE {

@@ -2,7 +2,7 @@
 //!
 //! Deletes rows from a table that match a filter with MVCC support.
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{decode_into, ColumnProjection, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -176,8 +176,8 @@ impl Delete {
         let result = ctx.with_own_change(&storage_key, result);
 
         if let Some((data, row_version)) = result {
-            let row = self.layout.decode(&data)?;
             if let Some(filter) = &self.filter {
+                let row = self.layout.decode(&data)?;
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let result = evaluate(filter, &eval_ctx)?;
@@ -262,6 +262,35 @@ impl Delete {
             self.limit
         } else {
             None
+        };
+
+        // Precompute selective filter-only projection when ORDER BY is absent:
+        // DELETE without ORDER BY never needs non-filter columns, and DELETE
+        // with neither filter nor ORDER BY skips row decoding altogether.
+        let need_order_row = !self.order_by.is_empty();
+        let filter_proj: Option<ColumnProjection> = if !need_order_row {
+            if let Some(ref filter) = self.filter {
+                let mut cols = std::collections::BTreeSet::new();
+                filter.collect_columns(&mut cols);
+                let wanted: Vec<usize> = cols
+                    .into_iter()
+                    .filter(|&c| c < self.layout.shape.len())
+                    .collect();
+                if wanted.len() < self.layout.shape.len() {
+                    Some(ColumnProjection::new(&self.layout.shape, &wanted)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut scratch = if filter_proj.is_some() {
+            Row::new(vec![Datum::Null; self.layout.shape.len()])
+        } else {
+            Row::empty()
         };
 
         let mut scanned = 0usize;
@@ -358,23 +387,48 @@ impl Delete {
                     }
                     None => (value, row_version),
                 };
-                let row = self.layout.decode(&value)?;
-                if let Some(filter) = &self.filter {
-                    let eval_ctx =
-                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    let result = evaluate(filter, &eval_ctx)?;
-                    if !result.as_bool().unwrap_or(false) {
-                        // READ COMMITTED keeps locks only on the rows it
-                        // changes. (REPEATABLE READ keeps every row it read as
-                        // it was, so it keeps them all.)
-                        if let Some(ctx) = &self.txn_context {
-                            if new_lock && !ctx.locks_gaps() {
-                                ctx.unlock_record(&key);
+                let row = if !need_order_row && self.filter.is_none() {
+                    Row::empty()
+                } else if let Some(ref proj) = filter_proj {
+                    decode_into(&self.layout.shape, &value, proj, scratch.values_mut())?;
+                    if let Some(filter) = &self.filter {
+                        let eval_ctx = EvalCtx::with_strict(
+                            &scratch,
+                            &self.params,
+                            &self.user_variables,
+                            strict,
+                        );
+                        let result = evaluate(filter, &eval_ctx)?;
+                        if !result.as_bool().unwrap_or(false) {
+                            if let Some(ctx) = &self.txn_context {
+                                if new_lock && !ctx.locks_gaps() {
+                                    ctx.unlock_record(&key);
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     }
-                }
+                    Row::empty()
+                } else {
+                    let row = self.layout.decode(&value)?;
+                    if let Some(filter) = &self.filter {
+                        let eval_ctx =
+                            EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                        let result = evaluate(filter, &eval_ctx)?;
+                        if !result.as_bool().unwrap_or(false) {
+                            // READ COMMITTED keeps locks only on the rows it
+                            // changes. (REPEATABLE READ keeps every row it read as
+                            // it was, so it keeps them all.)
+                            if let Some(ctx) = &self.txn_context {
+                                if new_lock && !ctx.locks_gaps() {
+                                    ctx.unlock_record(&key);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    row
+                };
                 matching.push((key, row_version, row));
                 if early_limit.is_some_and(|lim| matching.len() >= lim) {
                     break 'scan;

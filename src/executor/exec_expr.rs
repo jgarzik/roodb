@@ -737,6 +737,90 @@ impl ExecExpr {
         }
     }
 
+    /// Collect every row column index referenced by this expression (including
+    /// outer-scope column references inside correlated subqueries).
+    pub fn collect_columns(&self, out: &mut std::collections::BTreeSet<usize>) {
+        match self {
+            ExecExpr::Column(idx) => {
+                out.insert(*idx);
+            }
+            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Function { args: v, .. } => {
+                for e in v {
+                    e.collect_columns(out);
+                }
+            }
+            ExecExpr::Assign { expr, .. }
+            | ExecExpr::UnaryOp { expr, .. }
+            | ExecExpr::IsNull { expr, .. }
+            | ExecExpr::BooleanTest { expr, .. }
+            | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::Regex { expr, .. }
+            | ExecExpr::Cast { expr, .. } => expr.collect_columns(out),
+            ExecExpr::BinaryOp { left, right, .. } => {
+                left.collect_columns(out);
+                right.collect_columns(out);
+            }
+            ExecExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_columns(out);
+                low.collect_columns(out);
+                high.collect_columns(out);
+            }
+            ExecExpr::InParameterized { expr, items, .. } => {
+                expr.collect_columns(out);
+                for i in items {
+                    i.collect_columns(out);
+                }
+            }
+            ExecExpr::InDynamic { expr, list, .. } => {
+                expr.collect_columns(out);
+                for i in list {
+                    i.collect_columns(out);
+                }
+            }
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.collect_columns(out);
+                then_expr.collect_columns(out);
+                else_expr.collect_columns(out);
+            }
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } => {
+                if let Some(op) = operand {
+                    op.collect_columns(out);
+                }
+                for c in conditions {
+                    c.collect_columns(out);
+                }
+                for r in results {
+                    r.collect_columns(out);
+                }
+                if let Some(el) = else_result {
+                    el.collect_columns(out);
+                }
+            }
+            ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
+                collect_outer_refs_in_select(query, out);
+            }
+            ExecExpr::InSubquery { expr, query, .. } => {
+                expr.collect_columns(out);
+                collect_outer_refs_in_select(query, out);
+            }
+            ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::WindowFunction => {}
+        }
+    }
+
     /// Bind all [`ExecExpr::InParameterized`] nodes using `params` once per execution.
     pub fn bind_param_in(
         &self,
@@ -888,6 +972,151 @@ impl ExecExpr {
             }),
             other => Ok(other.clone()),
         }
+    }
+}
+
+/// Iteratively collect column indices referenced by a `ResolvedExpr` into `out`.
+///
+/// When `outer_only` is `false`, collects normal column references (`!is_outer_ref`)
+/// and recurses into subqueries with `outer_only = true` to capture correlated
+/// outer-scope references.
+pub(crate) fn collect_resolved_expr_columns(
+    expr: &ResolvedExpr,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    collect_resolved_expr_columns_inner(expr, false, out);
+}
+
+fn collect_resolved_expr_columns_inner(
+    root: &ResolvedExpr,
+    outer_only: bool,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            ResolvedExpr::Column(col) => {
+                if col.is_outer_ref == outer_only {
+                    out.insert(col.index);
+                }
+            }
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            ResolvedExpr::UnaryOp { expr: inner, .. }
+            | ResolvedExpr::IsNull { expr: inner, .. }
+            | ResolvedExpr::BooleanTest { expr: inner, .. }
+            | ResolvedExpr::Cast { expr: inner, .. } => {
+                stack.push(inner);
+            }
+            ResolvedExpr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(inner);
+            }
+            ResolvedExpr::InList {
+                expr: inner, list, ..
+            } => {
+                for item in list {
+                    stack.push(item);
+                }
+                stack.push(inner);
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(el) = else_result {
+                    stack.push(el);
+                }
+                for r in results {
+                    stack.push(r);
+                }
+                for c in conditions {
+                    stack.push(c);
+                }
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+            }
+            ResolvedExpr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    stack.push(a);
+                }
+                for p in partition_by {
+                    stack.push(p);
+                }
+                for (o, _) in order_by {
+                    stack.push(o);
+                }
+            }
+            ResolvedExpr::ScalarSubquery { query, .. }
+            | ResolvedExpr::ExistsSubquery { query, .. } => {
+                collect_outer_refs_in_select(query, out);
+            }
+            ResolvedExpr::InSubquery {
+                expr: inner, query, ..
+            } => {
+                stack.push(inner);
+                collect_outer_refs_in_select(query, out);
+            }
+            ResolvedExpr::Literal(_) | ResolvedExpr::UserVariable { .. } => {}
+        }
+    }
+}
+
+fn collect_outer_refs_in_select(
+    select: &ResolvedSelect,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    for item in &select.columns {
+        if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+            collect_resolved_expr_columns_inner(expr, true, out);
+        }
+    }
+    for tbl in &select.from {
+        if let Some(ref inner) = tbl.inner_query {
+            collect_outer_refs_in_select(inner, out);
+        }
+    }
+    for join in &select.joins {
+        if let Some(ref inner) = join.table.inner_query {
+            collect_outer_refs_in_select(inner, out);
+        }
+        if let Some(ref cond) = join.condition {
+            collect_resolved_expr_columns_inner(cond, true, out);
+        }
+    }
+    if let Some(ref f) = select.filter {
+        collect_resolved_expr_columns_inner(f, true, out);
+    }
+    for g in &select.group_by {
+        collect_resolved_expr_columns_inner(g, true, out);
+    }
+    if let Some(ref h) = select.having {
+        collect_resolved_expr_columns_inner(h, true, out);
+    }
+    for o in &select.order_by {
+        collect_resolved_expr_columns_inner(&o.expr, true, out);
     }
 }
 

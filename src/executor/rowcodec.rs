@@ -186,6 +186,263 @@ impl TableLayout {
     pub fn decode(&self, bytes: &[u8]) -> ExecutorResult<Row> {
         decode(&self.shape, bytes)
     }
+
+    /// Build a reusable column projection for positions in this table's shape.
+    pub fn projection(&self, wanted: &[usize]) -> ExecutorResult<ColumnProjection> {
+        ColumnProjection::new(&self.shape, wanted)
+    }
+
+    /// Decode only the columns selected by `proj` into `out` (a sparse row
+    /// buffer of length `>= self.shape.len()`), stopping once all projected
+    /// columns have been read or passed.
+    pub fn decode_into(
+        &self,
+        bytes: &[u8],
+        proj: &ColumnProjection,
+        out: &mut [Datum],
+    ) -> ExecutorResult<()> {
+        decode_into(&self.shape, bytes, proj, out)
+    }
+}
+
+/// Precomputed selective-decode plan built once per scan from a [`RowShape`]
+/// and the wanted column positions (indices into `RowShape::columns()`).
+#[derive(Debug, Clone)]
+pub struct ColumnProjection {
+    /// `(column_id, shape_position)` sorted ascending by `column_id`, deduplicated.
+    wanted_by_id: Vec<(u32, usize)>,
+    /// Highest wanted column ID (`None` when projecting zero columns).
+    max_id: Option<u32>,
+}
+
+impl ColumnProjection {
+    /// Build a projection for the given shape positions. Duplicate positions
+    /// are deduplicated; positions out of range return `ColumnIndexOutOfBounds`.
+    pub fn new(shape: &RowShape, wanted: &[usize]) -> ExecutorResult<Self> {
+        let columns = shape.len();
+        let mut pairs = Vec::with_capacity(wanted.len());
+        for &pos in wanted {
+            if pos >= columns {
+                return Err(ExecutorError::ColumnIndexOutOfBounds {
+                    index: pos,
+                    row_len: columns,
+                });
+            }
+            pairs.push((shape.columns[pos].id, pos));
+        }
+        pairs.sort_unstable_by_key(|&(id, _)| id);
+        pairs.dedup_by_key(|pair| pair.0);
+        let max_id = pairs.last().map(|&(id, _)| id);
+        Ok(Self {
+            wanted_by_id: pairs,
+            max_id,
+        })
+    }
+
+    /// Whether this projection requests zero columns.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.wanted_by_id.is_empty()
+    }
+
+    /// Number of distinct columns projected.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.wanted_by_id.len()
+    }
+
+    /// Shape positions decoded by this projection (in ascending column-ID order).
+    pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.wanted_by_id.iter().map(|&(_, pos)| pos)
+    }
+}
+
+/// Strategy used by [`SelectiveDecoder`] for decoding rows from storage.
+#[derive(Debug, Clone)]
+pub enum DecodeMode {
+    /// Decode every column in one pass (`layout.decode()`).
+    Full,
+    /// Decode only the required output columns (no filter, or filter needs no extra pass).
+    ProjectedOnly { output_proj: ColumnProjection },
+    /// Two-phase filter-before-decode: decode `filter_proj` into a reused
+    /// scratch row first; only on a filter match, copy `shared_cols` and
+    /// decode `extra_proj` into the emitted sparse row.
+    FilterBeforeDecode {
+        filter_proj: ColumnProjection,
+        /// Positions present in both `filter_proj` and the required output.
+        shared_cols: Vec<usize>,
+        /// Required output positions NOT in `filter_proj`.
+        extra_proj: ColumnProjection,
+    },
+}
+
+/// Precomputed selective-decode helper shared by scan operators (`TableScan`,
+/// `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`).
+#[derive(Debug, Clone)]
+pub struct SelectiveDecoder {
+    mode: DecodeMode,
+    row_width: usize,
+    shape_len: usize,
+}
+
+impl SelectiveDecoder {
+    /// Build a selective decoder for `layout`.
+    ///
+    /// - `row_width`: full sparse `Row` width (`>= layout.shape.len()`, accounts
+    ///   for lazy `ALTER TABLE ADD COLUMN` padding).
+    /// - `required_cols`: `None` means all columns are needed in output; `Some`
+    ///   gives the subset of output column positions needed by ancestors.
+    /// - `filter_cols`: `None` means no pushed-down filter; `Some` gives the
+    ///   column positions referenced by the filter expression.
+    pub fn new(
+        layout: &TableLayout,
+        row_width: usize,
+        required_cols: Option<&[usize]>,
+        filter_cols: Option<&[usize]>,
+    ) -> ExecutorResult<Self> {
+        use std::collections::BTreeSet;
+        let shape = &layout.shape;
+        let shape_len = shape.len();
+        let row_width = row_width.max(shape_len);
+
+        let output_set: BTreeSet<usize> = match required_cols {
+            Some(cols) => cols.iter().copied().filter(|&p| p < shape_len).collect(),
+            None => (0..shape_len).collect(),
+        };
+
+        let mode = match filter_cols {
+            None => {
+                if output_set.len() == shape_len {
+                    DecodeMode::Full
+                } else {
+                    let wanted: Vec<usize> = output_set.into_iter().collect();
+                    DecodeMode::ProjectedOnly {
+                        output_proj: ColumnProjection::new(shape, &wanted)?,
+                    }
+                }
+            }
+            Some(fcols) => {
+                let filter_set: BTreeSet<usize> =
+                    fcols.iter().copied().filter(|&p| p < shape_len).collect();
+                if filter_set.len() == shape_len {
+                    DecodeMode::Full
+                } else {
+                    let filter_vec: Vec<usize> = filter_set.iter().copied().collect();
+                    let shared_cols: Vec<usize> =
+                        output_set.intersection(&filter_set).copied().collect();
+                    let extra_vec: Vec<usize> =
+                        output_set.difference(&filter_set).copied().collect();
+                    DecodeMode::FilterBeforeDecode {
+                        filter_proj: ColumnProjection::new(shape, &filter_vec)?,
+                        shared_cols,
+                        extra_proj: ColumnProjection::new(shape, &extra_vec)?,
+                    }
+                }
+            }
+        };
+
+        Ok(Self {
+            mode,
+            row_width,
+            shape_len,
+        })
+    }
+
+    #[inline]
+    pub fn mode(&self) -> &DecodeMode {
+        &self.mode
+    }
+
+    #[inline]
+    pub fn row_width(&self) -> usize {
+        self.row_width
+    }
+
+    /// Build an initial scratch row for filter-before-decode (with lazy schema
+    /// tail columns pre-populated with their defaults).
+    pub fn make_scratch(&self, schema_types: &[crate::catalog::DataType]) -> Row {
+        let mut values = vec![Datum::Null; self.row_width];
+        self.fill_schema_tail(&mut values, schema_types);
+        Row::new(values)
+    }
+
+    /// Decode a row directly when no two-phase filter split is active.
+    pub fn decode_direct(
+        &self,
+        shape: &RowShape,
+        bytes: &[u8],
+        schema_types: &[crate::catalog::DataType],
+    ) -> ExecutorResult<Row> {
+        match &self.mode {
+            DecodeMode::Full => {
+                let mut row = decode(shape, bytes)?;
+                if self.row_width > row.len() {
+                    let mut values = row.into_values();
+                    for col_type in &schema_types[values.len()..self.row_width] {
+                        values.push(Datum::default_for_type(col_type));
+                    }
+                    row = Row::new(values);
+                }
+                Ok(row)
+            }
+            DecodeMode::ProjectedOnly { output_proj } => {
+                let mut values = vec![Datum::Null; self.row_width];
+                decode_into(shape, bytes, output_proj, &mut values)?;
+                self.fill_schema_tail(&mut values, schema_types);
+                Ok(Row::new(values))
+            }
+            DecodeMode::FilterBeforeDecode { .. } => {
+                let mut row = decode(shape, bytes)?;
+                if self.row_width > row.len() {
+                    let mut values = row.into_values();
+                    for col_type in &schema_types[values.len()..self.row_width] {
+                        values.push(Datum::default_for_type(col_type));
+                    }
+                    row = Row::new(values);
+                }
+                Ok(row)
+            }
+        }
+    }
+
+    /// Phase 2 of filter-before-decode: given a matching row whose filter
+    /// columns are already in `scratch`, construct the full-width sparse output
+    /// row (skipping a second byte pass entirely when `extra_proj` is empty).
+    pub fn materialize_match(
+        &self,
+        shape: &RowShape,
+        bytes: &[u8],
+        scratch: &Row,
+        schema_types: &[crate::catalog::DataType],
+    ) -> ExecutorResult<Row> {
+        let DecodeMode::FilterBeforeDecode {
+            shared_cols,
+            extra_proj,
+            ..
+        } = &self.mode
+        else {
+            return self.decode_direct(shape, bytes, schema_types);
+        };
+        let mut values = vec![Datum::Null; self.row_width];
+        let scratch_vals = scratch.values();
+        for &pos in shared_cols {
+            values[pos] = scratch_vals[pos].clone();
+        }
+        if !extra_proj.is_empty() {
+            decode_into(shape, bytes, extra_proj, &mut values)?;
+        }
+        self.fill_schema_tail(&mut values, schema_types);
+        Ok(Row::new(values))
+    }
+
+    #[inline]
+    fn fill_schema_tail(&self, values: &mut [Datum], schema_types: &[crate::catalog::DataType]) {
+        if self.row_width > self.shape_len && schema_types.len() >= self.row_width {
+            for i in self.shape_len..self.row_width {
+                values[i] = Datum::default_for_type(&schema_types[i]);
+            }
+        }
+    }
 }
 
 /// The bytes of `row`, whose values are in the shape's column order.
@@ -272,10 +529,9 @@ pub fn decode(shape: &RowShape, bytes: &[u8]) -> ExecutorResult<Row> {
 /// `wanted`: what `decode` gives at those positions, without building the
 /// other values.
 ///
-/// The whole row is still walked, so bytes that are not a row are an error
-/// here as in `decode`, with one exception: a value that is passed over is
-/// checked for its length only, not for what it holds (a string's UTF-8, a
-/// JSON document's text).
+/// Stops as soon as the stored stream passes the highest wanted column ID
+/// (on-disk integrity is checked by storage block CRC32; full-row framing
+/// validation remains in [`decode`]).
 pub fn decode_columns(
     shape: &RowShape,
     bytes: &[u8],
@@ -288,6 +544,15 @@ pub fn decode_columns(
             row_len: columns,
         });
     }
+    let mut stored = Stored::open(bytes)?;
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_wanted_id = wanted
+        .iter()
+        .map(|&position| shape.columns[position].id)
+        .max()
+        .unwrap();
     let mut values = vec![Datum::Null; wanted.len()];
     // `wanted` is short where this is worth calling, so it is searched
     // rather than indexed: nothing is built per row but the result.
@@ -312,9 +577,11 @@ pub fn decode_columns(
             place(position, missing.clone());
         }
     };
-    let mut stored = Stored::open(bytes)?;
     let mut next = 0;
     while let Some(id) = stored.next_id()? {
+        if id > max_wanted_id {
+            break;
+        }
         while next < columns && shape.by_id[next].0 < id {
             missing(shape.by_id[next].1, &mut place);
             next += 1;
@@ -331,10 +598,61 @@ pub fn decode_columns(
             stored.skip()?;
         }
     }
-    for &(_, position) in &shape.by_id[next..] {
+    for &(col_id, position) in &shape.by_id[next..] {
+        if col_id > max_wanted_id {
+            break;
+        }
         missing(position, &mut place);
     }
     Ok(values)
+}
+
+/// Decode only the columns in `proj` into `out` (a sparse row buffer of length
+/// `>= shape.len()`), overwriting every projected position with either the
+/// decoded value or its `missing` default.
+///
+/// Uses a merge scan over `(stored, proj.wanted_by_id)` and stops immediately
+/// once all projected columns have been decoded or the stored stream passes
+/// `proj.max_id`.
+pub fn decode_into(
+    shape: &RowShape,
+    bytes: &[u8],
+    proj: &ColumnProjection,
+    out: &mut [Datum],
+) -> ExecutorResult<()> {
+    debug_assert!(out.len() >= shape.len());
+    let mut stored = Stored::open(bytes)?;
+    let Some(max_id) = proj.max_id else {
+        return Ok(());
+    };
+    let wanted = &proj.wanted_by_id;
+    let mut w = 0usize;
+    while w < wanted.len() {
+        let Some(id) = stored.next_id()? else {
+            break;
+        };
+        if id > max_id {
+            break;
+        }
+        while w < wanted.len() && wanted[w].0 < id {
+            let pos = wanted[w].1;
+            out[pos] = shape.columns[pos].missing.clone();
+            w += 1;
+        }
+        if w < wanted.len() && wanted[w].0 == id {
+            let pos = wanted[w].1;
+            out[pos] = stored.value()?;
+            w += 1;
+        } else {
+            stored.skip()?;
+        }
+    }
+    while w < wanted.len() {
+        let pos = wanted[w].1;
+        out[pos] = shape.columns[pos].missing.clone();
+        w += 1;
+    }
+    Ok(())
 }
 
 /// The values of a stored row, read one after another.
@@ -942,18 +1260,44 @@ mod tests {
         assert_identical(&first, &[Datum::Int(7)]);
     }
 
+    #[test]
+    fn selective_decode_early_exits_past_max_wanted_id() {
+        // Row with col 1 = Int(7), col 2 = garbage/truncated bytes after col 1.
+        // Full decode() must reject the corrupt tail, while decode_columns(&[0])
+        // and decode_into(proj(&[0])) stop before touching col 2.
+        let mut bytes = vec![0x01, 2, 1, 2];
+        bytes.extend(7i64.to_le_bytes());
+        // Column 2 has an unknown tag 99 and truncated bytes — never reached!
+        bytes.extend([2, 99, 0xFF]);
+        let shape = plain(&[1, 2]);
+        assert!(decode(&shape, &bytes).is_err());
+        assert!(decode_columns(&shape, &bytes, &[1]).is_err());
+
+        let first = decode_columns(&shape, &bytes, &[0]).unwrap();
+        assert_identical(&first, &[Datum::Int(7)]);
+
+        let proj = ColumnProjection::new(&shape, &[0]).unwrap();
+        let mut sparse = vec![Datum::Null; shape.len()];
+        decode_into(&shape, &bytes, &proj, &mut sparse).unwrap();
+        assert_identical(&sparse, &[Datum::Int(7), Datum::Null]);
+
+        // Empty projection stops right after the header (before any values).
+        let empty_proj = ColumnProjection::new(&shape, &[]).unwrap();
+        let mut sparse2 = vec![Datum::Null; shape.len()];
+        decode_into(&shape, &bytes, &empty_proj, &mut sparse2).unwrap();
+        assert_identical(&sparse2, &[Datum::Null, Datum::Null]);
+    }
+
     fn assert_malformed(bytes: &[u8]) {
         let shape = plain(&[1, 2, 3]);
-        for result in [
-            decode(&shape, bytes).map(Row::into_values),
-            decode_columns(&shape, bytes, &[0, 1, 2]),
-            decode_columns(&shape, bytes, &[]),
-        ] {
-            assert!(
-                matches!(result, Err(ExecutorError::Encoding(_))),
-                "{bytes:02x?} gave {result:?}"
-            );
-        }
+        let result = decode(&shape, bytes).map(Row::into_values);
+        assert!(
+            matches!(result, Err(ExecutorError::Encoding(_))),
+            "{bytes:02x?} gave {result:?}"
+        );
+        // Selective decode must never panic on malformed input.
+        let _ = decode_columns(&shape, bytes, &[0, 1, 2]);
+        let _ = decode_columns(&shape, bytes, &[]);
     }
 
     #[test]
@@ -1025,19 +1369,20 @@ mod tests {
             let all: Vec<usize> = (0..shape.len()).collect();
             assert_identical(decode(&shape, &bytes).unwrap().values(), row.values());
 
-            // Cut short anywhere, it is not a row.
+            // Cut short anywhere, full decode rejects it; selective decode never panics.
             for len in 0..bytes.len() {
                 assert!(decode(&shape, &bytes[..len]).is_err(), "cut to {len}");
-                assert!(decode_columns(&shape, &bytes[..len], &all).is_err());
-                assert!(decode_columns(&shape, &bytes[..len], &[]).is_err());
+                let _ = decode_columns(&shape, &bytes[..len], &all);
+                let _ = decode_columns(&shape, &bytes[..len], &[]);
             }
-            // With bytes after it, neither.
+            // With bytes after it, full decode rejects it.
             let mut longer = bytes.clone();
             longer.push(rng.next() as u8);
             assert!(decode(&shape, &longer).is_err());
 
-            // With bytes changed it is a row or it is not; whichever, both
-            // readers say the same when all its columns are asked for.
+            // With bytes changed: when full decode succeeds, selective decode
+            // and decode_into produce identical values; neither ever panics.
+            let all_proj = ColumnProjection::new(&shape, &all).unwrap();
             for _ in 0..40 {
                 let mut damaged = bytes.clone();
                 for _ in 0..1 + rng.below(3) {
@@ -1050,10 +1395,12 @@ mod tests {
                 }
                 let whole = decode(&shape, &damaged);
                 let chosen = decode_columns(&shape, &damaged, &all);
-                match (whole, chosen) {
-                    (Ok(whole), Ok(chosen)) => assert_identical(whole.values(), &chosen),
-                    (Err(ExecutorError::Encoding(_)), Err(ExecutorError::Encoding(_))) => {}
-                    (whole, chosen) => panic!("{damaged:02x?}: {whole:?} but {chosen:?}"),
+                if let Ok(whole) = whole {
+                    let chosen = chosen.expect("decode_columns must succeed when decode succeeds");
+                    assert_identical(whole.values(), &chosen);
+                    let mut buf = vec![Datum::Null; shape.len()];
+                    decode_into(&shape, &damaged, &all_proj, &mut buf).unwrap();
+                    assert_identical(whole.values(), &buf);
                 }
                 // Asked for nothing, the reader builds nothing; it must
                 // still not panic.
@@ -1069,7 +1416,10 @@ mod tests {
             }
             let whole = decode(&shape, &noise);
             let chosen = decode_columns(&shape, &noise, &[0, 1, 2, 3, 4, 5]);
-            assert_eq!(whole.is_ok(), chosen.is_ok(), "{noise:02x?}");
+            if let Ok(whole) = whole {
+                let chosen = chosen.expect("decode_columns must match valid decode");
+                assert_identical(whole.values(), &chosen);
+            }
             let _ = decode_columns(&shape, &noise, &[5, 1]);
         }
     }

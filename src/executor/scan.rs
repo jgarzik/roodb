@@ -2,7 +2,7 @@
 //!
 //! Scans all rows from a table using MVCC-aware storage.
 
-use super::rowcodec::TableLayout;
+use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -47,6 +47,12 @@ pub struct TableScan {
     user_variables: UserVariables,
     /// Expected column types from current schema (for lazy row padding after ALTER TABLE ADD COLUMN)
     schema_column_types: Vec<DataType>,
+    /// Subset of column positions required by ancestors (`None` = all)
+    required_cols: Option<Vec<usize>>,
+    /// Precomputed selective / filter-before-decode plan (initialized in `open()`)
+    decoder: Option<SelectiveDecoder>,
+    /// Reused sparse row buffer for filter-before-decode
+    scratch: Row,
 }
 
 impl TableScan {
@@ -68,6 +74,7 @@ impl TableScan {
             txn_context,
             user_variables,
             Vec::new(),
+            None,
         )
     }
 
@@ -90,6 +97,7 @@ impl TableScan {
             txn_context,
             user_variables,
             schema_column_types,
+            None,
         )
     }
 
@@ -104,6 +112,7 @@ impl TableScan {
         txn_context: Option<TransactionContext>,
         user_variables: UserVariables,
         schema_column_types: Vec<DataType>,
+        required_cols: Option<Vec<usize>>,
     ) -> Self {
         TableScan {
             table,
@@ -117,6 +126,9 @@ impl TableScan {
             position: 0,
             user_variables,
             schema_column_types,
+            required_cols,
+            decoder: None,
+            scratch: Row::empty(),
         }
     }
 }
@@ -142,6 +154,23 @@ impl Executor for TableScan {
             RowStream::from_raw(scan)
         };
 
+        let filter_cols: Option<Vec<usize>> = self.filter.as_ref().map(|f| {
+            let mut cols = std::collections::BTreeSet::new();
+            f.collect_columns(&mut cols);
+            cols.into_iter().collect()
+        });
+        let row_width = self.layout.shape.len().max(self.schema_column_types.len());
+        let decoder = SelectiveDecoder::new(
+            &self.layout,
+            row_width,
+            self.required_cols.as_deref(),
+            filter_cols.as_deref(),
+        )?;
+        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) {
+            self.scratch = decoder.make_scratch(&self.schema_column_types);
+        }
+        self.decoder = Some(decoder);
+
         self.stream = Some(stream);
         self.raw_pairs.clear();
         self.position = 0;
@@ -149,7 +178,6 @@ impl Executor for TableScan {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
-        let expected_cols = self.schema_column_types.len();
         let strict = if self.filter.is_some() {
             StrictFlags::from_vars(&self.user_variables)
         } else {
@@ -163,27 +191,74 @@ impl Executor for TableScan {
                 }
                 scanned += 1;
 
-                let mut row = self.layout.decode(&self.raw_pairs[self.position])?;
+                let raw = &self.raw_pairs[self.position];
                 self.position += 1;
 
-                // Lazy row padding: if the stored row has fewer columns than the
-                // current schema (e.g. after ALTER TABLE ADD COLUMN), pad with defaults.
-                if expected_cols > 0 && row.len() < expected_cols {
-                    let mut values = row.into_values();
-                    for col_type in &self.schema_column_types[values.len()..] {
-                        values.push(Datum::default_for_type(col_type));
+                let row = match (self.decoder.as_ref(), self.filter.as_ref()) {
+                    (Some(decoder), Some(filter))
+                        if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) =>
+                    {
+                        let DecodeMode::FilterBeforeDecode { filter_proj, .. } = decoder.mode()
+                        else {
+                            unreachable!()
+                        };
+                        decode_into(
+                            &self.layout.shape,
+                            raw,
+                            filter_proj,
+                            self.scratch.values_mut(),
+                        )?;
+                        let ctx = EvalCtx::with_strict(
+                            &self.scratch,
+                            &self.params,
+                            &self.user_variables,
+                            strict,
+                        );
+                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            continue;
+                        }
+                        decoder.materialize_match(
+                            &self.layout.shape,
+                            raw,
+                            &self.scratch,
+                            &self.schema_column_types,
+                        )?
                     }
-                    row = Row::new(values);
-                }
-
-                if let Some(filter) = &self.filter {
-                    let ctx =
-                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    let result = evaluate(filter, &ctx)?;
-                    if !result.as_bool().unwrap_or(false) {
-                        continue;
+                    (Some(decoder), filter_opt) => {
+                        let row = decoder.decode_direct(
+                            &self.layout.shape,
+                            raw,
+                            &self.schema_column_types,
+                        )?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
                     }
-                }
+                    (None, filter_opt) => {
+                        let row = self.layout.decode(raw)?;
+                        if let Some(filter) = filter_opt {
+                            let ctx = EvalCtx::with_strict(
+                                &row,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            );
+                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                        row
+                    }
+                };
 
                 out.push(row);
                 if out.len() >= super::DEFAULT_BATCH_SIZE {
@@ -361,5 +436,80 @@ mod tests {
         assert_eq!(rows[1].get(0).unwrap().as_int(), Some(2));
 
         scan.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_table_scan_filter_before_decode_skips_unneeded_tail_columns() {
+        use crate::planner::logical::{BinaryOp, Literal, ResolvedColumn};
+
+        // Wide table: col 0 (id), col 1 (status), col 2 (payload), col 3 (extra).
+        // Row 1 (status = 0, rejected): col 2 has invalid UTF-8 bytes after col 1!
+        //   Because filter-before-decode only decodes col 1 (status) and early-exits
+        //   before col 2, the rejected row never touches col 2 or col 3.
+        // Row 2 (status = 42, matched): valid row; required_cols = [0, 2] decodes
+        //   id and payload while leaving col 1 and col 3 as sparse Nulls.
+        let mut rejected_bytes = vec![0x01, 3, 1, 2]; // format=1, count=3, col1=Int(1)
+        rejected_bytes.extend(1i64.to_le_bytes());
+        rejected_bytes.extend([2, 2]); // col2=Int(0) (status)
+        rejected_bytes.extend(0i64.to_le_bytes());
+        rejected_bytes.extend([3, 4, 2, 0, 0, 0, 0xFF, 0xFE]); // col3=invalid UTF-8 string
+
+        let layout = TableLayout::numbered(tid("wide"), 4);
+        let matching_row = Row::new(vec![
+            Datum::Int(2),
+            Datum::Int(42),
+            Datum::String("matched-payload".to_string()),
+            Datum::String("unprojected-tail".to_string()),
+        ]);
+        let matching_bytes = layout.encode(&matching_row).unwrap();
+
+        let data = vec![
+            (encode_pk_key(tid("wide"), &[Datum::Int(1)]), rejected_bytes),
+            (encode_pk_key(tid("wide"), &[Datum::Int(2)]), matching_bytes),
+        ];
+        let storage = Arc::new(MockStorage { data }) as Arc<dyn StorageEngine>;
+        let txn_manager = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(storage, txn_manager));
+
+        // WHERE status = 42 (col 1), SELECT id, payload (cols 0, 2)
+        let filter = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::Column(ResolvedColumn {
+                table: "wide".to_string(),
+                name: "status".to_string(),
+                index: 1,
+                data_type: DataType::BigInt,
+                nullable: false,
+                default_value: None,
+                is_outer_ref: false,
+            })),
+            op: BinaryOp::Eq,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(42))),
+            result_type: DataType::Boolean,
+        };
+        let mut scan = TableScan::from_compiled(
+            "wide".into(),
+            layout,
+            Some(ExecExpr::compile_arc(&filter)),
+            empty_params(),
+            mvcc,
+            None,
+            empty_vars(),
+            Vec::new(),
+            Some(vec![0, 2]),
+        );
+
+        scan.open().await.unwrap();
+        let rows = crate::executor::collect_rows(&mut scan).await.unwrap();
+        scan.close().await.unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 4);
+        assert_eq!(rows[0].get(0).unwrap(), &Datum::Int(2));
+        assert_eq!(rows[0].get(1).unwrap(), &Datum::Null);
+        assert_eq!(
+            rows[0].get(2).unwrap(),
+            &Datum::String("matched-payload".to_string())
+        );
+        assert_eq!(rows[0].get(3).unwrap(), &Datum::Null);
     }
 }
