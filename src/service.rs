@@ -359,8 +359,18 @@ struct Reporter {
 }
 
 impl Reporter {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reported> {
+        self.reported.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn set(&self, state: ServiceState, exit_code: ServiceExitCode) {
-        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply(&mut self.lock(), state, exit_code);
+    }
+
+    /// Report `state`, with `reported` locked by the caller: what is
+    /// decided from the last report and the report itself happen under one
+    /// lock, so a heartbeat cannot put back a state that was just left.
+    fn apply(&self, reported: &mut Reported, state: ServiceState, exit_code: ServiceExitCode) {
         let pending = matches!(
             state,
             ServiceState::StartPending | ServiceState::StopPending
@@ -406,14 +416,11 @@ impl Reporter {
     /// Raise the checkpoint if a start or stop is pending; false once the
     /// service has stopped.
     fn heartbeat(&self) -> bool {
-        let state = self
-            .reported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .state;
+        let mut reported = self.lock();
+        let state = reported.state;
         match state {
             ServiceState::StartPending | ServiceState::StopPending => {
-                self.set(state, ServiceExitCode::NO_ERROR);
+                self.apply(&mut reported, state, ServiceExitCode::NO_ERROR);
                 true
             }
             ServiceState::Stopped => false,
