@@ -2063,11 +2063,13 @@ pub fn eval_function(
     vars: Option<&UserVariables>,
 ) -> ExecutorResult<Datum> {
     let name_upper = name.to_uppercase();
-    eval_function_upper(&name_upper, args, vars)
+    eval_function_upper(name, &name_upper, args, vars)
 }
 
 /// Evaluate a scalar function whose name is already uppercased.
+/// `name` preserves the original case for case-sensitive database-qualified UDF lookup.
 pub(crate) fn eval_function_upper(
+    name: &str,
     name_upper: &str,
     args: &[Datum],
     vars: Option<&UserVariables>,
@@ -5601,12 +5603,12 @@ pub(crate) fn eval_function_upper(
 
         // Check for user-defined functions via __udf_NAME in user variables
         _ => {
-            if let Some(udf_result) = try_eval_udf(name_upper, args, vars) {
+            if let Some(udf_result) = try_eval_udf(name, args, vars) {
                 return udf_result;
             }
             Err(ExecutorError::InvalidOperation(format!(
                 "unknown function: {}",
-                name_upper
+                name
             )))
         }
     }

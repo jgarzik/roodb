@@ -405,8 +405,10 @@ pub enum ExecExpr {
         results: Vec<ExecExpr>,
         else_result: Option<Box<ExecExpr>>,
     },
-    /// Scalar function call with pre-uppercased name.
+    /// Scalar function call with original name (for case-sensitive db-qualified
+    /// UDF lookup) and pre-uppercased name (for fast built-in dispatch).
     Function {
+        name: String,
         name_upper: String,
         args: Vec<ExecExpr>,
     },
@@ -593,6 +595,7 @@ impl ExecExpr {
                     }
                 }
                 ExecExpr::Function {
+                    name: name.clone(),
                     name_upper,
                     args: args.iter().map(Self::compile).collect(),
                 }
@@ -952,7 +955,12 @@ impl ExecExpr {
                     .map(|e| e.bind_param_in_ctx(ctx).map(Box::new))
                     .transpose()?,
             }),
-            ExecExpr::Function { name_upper, args } => Ok(ExecExpr::Function {
+            ExecExpr::Function {
+                name,
+                name_upper,
+                args,
+            } => Ok(ExecExpr::Function {
+                name: name.clone(),
                 name_upper: name_upper.clone(),
                 args: args
                     .iter()
@@ -1447,12 +1455,16 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             }
         }
 
-        ExecExpr::Function { name_upper, args } => {
+        ExecExpr::Function {
+            name,
+            name_upper,
+            args,
+        } => {
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
                 arg_vals.push(evaluate(a, ctx)?);
             }
-            eval_function_upper(name_upper, &arg_vals, Some(ctx.vars))
+            eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
         }
 
         ExecExpr::ScalarSubquery { query } => {
@@ -2080,5 +2092,32 @@ mod tests {
             evaluate(&bound, &EvalCtx::new(&row_miss, &params, &vars)).unwrap(),
             Datum::Bool(false)
         );
+    }
+
+    #[test]
+    fn test_db_qualified_udf_preserves_database_case() {
+        let vars = empty_vars();
+        {
+            let mut w = vars.write();
+            w.insert(
+                "__udf_dbs_r1.which".to_string(),
+                Datum::String("BEGIN RETURN 1; END".to_string()),
+            );
+            w.insert(
+                "__udf_dbs_r1.which_params".to_string(),
+                Datum::String(String::new()),
+            );
+        }
+        let expr = ResolvedExpr::Function {
+            name: "dbs_r1.WHICH".to_string(),
+            args: vec![],
+            result_type: DataType::Int,
+            distinct: false,
+            separator: None,
+        };
+        let compiled = ExecExpr::compile(&expr);
+        let row = Row::empty();
+        let val = evaluate(&compiled, &EvalCtx::new(&row, &[], &vars)).unwrap();
+        assert_eq!(val, Datum::Int(1));
     }
 }

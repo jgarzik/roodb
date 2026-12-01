@@ -500,12 +500,17 @@ impl ExecutorEngine {
                         else_result: el,
                     })
                 }
-                ExecExpr::Function { name_upper, args } => {
+                ExecExpr::Function {
+                    name,
+                    name_upper,
+                    args,
+                } => {
                     let mut out = Vec::with_capacity(args.len());
                     for a in args {
                         out.push(self.materialize_exec_expr_box(a, params).await?);
                     }
                     Ok(ExecExpr::Function {
+                        name: name.clone(),
                         name_upper: name_upper.clone(),
                         args: out,
                     })

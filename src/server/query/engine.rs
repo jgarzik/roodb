@@ -704,17 +704,32 @@ impl QueryEngine {
             .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
 
         if killed {
+            self.abandon_implicit_txn().await;
             self.out.error(&interrupted());
         } else if let Some(e) = row_error {
             let msg = e.to_string();
-            let (code, state) =
-                if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
+            let (code, state) = match &e {
+                crate::executor::ExecutorError::LockDeadlock => {
+                    self.abandon_implicit_txn().await;
+                    self.roll_back_open_transaction().await;
+                    (codes::ER_LOCK_DEADLOCK, "40001")
+                }
+                crate::executor::ExecutorError::LockNoWait => {
+                    self.abandon_implicit_txn().await;
+                    (3572, states::GENERAL_ERROR)
+                }
+                crate::executor::ExecutorError::LockWaitTimeout => {
+                    self.abandon_implicit_txn().await;
+                    (codes::ER_LOCK_WAIT_TIMEOUT, states::GENERAL_ERROR)
+                }
+                _ if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") => {
                     (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
-                } else if msg.contains("Truncated incorrect") {
+                }
+                _ if msg.contains("Truncated incorrect") => {
                     (codes::ER_TRUNCATED_WRONG_VALUE, "22007")
-                } else {
-                    (codes::ER_DATA_OUT_OF_RANGE, "22003")
-                };
+                }
+                _ => (codes::ER_DATA_OUT_OF_RANGE, "22003"),
+            };
             self.out.error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
@@ -1635,8 +1650,10 @@ impl QueryEngine {
             self.send_result_set(&compiled.output_columns, &mut *executor)
                 .await?;
             if let Some(txn_id) = implicit_txn_id {
-                self.txn_manager.commit(txn_id).await?;
-                self.implicit_txns.retain(|id| *id != txn_id);
+                if self.implicit_txns.contains(&txn_id) {
+                    self.txn_manager.commit(txn_id).await?;
+                    self.implicit_txns.retain(|id| *id != txn_id);
+                }
             }
             Ok(())
         } else {
