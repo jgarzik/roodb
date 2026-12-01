@@ -100,15 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-3. Native `MultiGet` and `MultiRange` storage access:
-   - Add `multi_get(keys)` and `multi_range(ranges)` to `StorageEngine`
-     (with default fallbacks for test mocks) and implement in `LsmEngine`:
-     one `read_sources()` snapshot, sorted/deduplicated keys, memtable
-     probe first, per-SSTable bloom filtering, deduplicated block indices,
-     and one `SstableReader::fetch_blocks()` call through `IoEngine`.
-   - Add MVCC, buffered-write and sorted-key locking variants on
-     `MvccStorage` so `FOR UPDATE`, `UPDATE` and `DELETE` cannot deadlock
-     on unsorted `IN` lists.
 4. Row-batch `Executor` and cooperative scheduling:
    - Evolve `Executor` from row-at-a-time `next() -> Option<Row>` to
      chunked row batches `next_batch(&mut self, out: &mut Vec<Row>)`

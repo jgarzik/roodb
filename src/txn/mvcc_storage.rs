@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::{ReadView, TransactionManager, TransactionResult, UndoType};
-use crate::storage::{StorageEngine, StorageResult, StorageScan};
+use crate::storage::{KeyRange, StorageEngine, StorageResult, StorageScan};
 
 /// A key-value pair for scan results
 type KeyValue = (Vec<u8>, Vec<u8>);
@@ -194,6 +194,52 @@ impl MvccStorage {
         };
 
         Ok(self.resolve_visible_with_version(&encoded, read_view))
+    }
+
+    /// Batched MVCC point lookup returning visible versions in input key order.
+    pub async fn multi_get(
+        &self,
+        keys: &[Vec<u8>],
+        read_view: &ReadView,
+    ) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| opt.and_then(|enc| self.resolve_visible_owned(enc, read_view)))
+            .collect())
+    }
+
+    /// Batched MVCC point lookup returning `(data, txn_id)` in input key order.
+    pub async fn multi_get_with_versions(
+        &self,
+        keys: &[Vec<u8>],
+        read_view: &ReadView,
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| opt.and_then(|enc| self.resolve_visible_with_version(&enc, read_view)))
+            .collect())
+    }
+
+    /// Batched lookup of latest committed non-deleted `(data, txn_id)` per key,
+    /// ignoring any `ReadView` (used by locking reads and DML after locking).
+    pub async fn multi_get_current(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+        let raw = self.inner.multi_get(keys).await?;
+        Ok(raw
+            .into_iter()
+            .map(|opt| {
+                let encoded = opt?;
+                match Self::decode_row(&encoded) {
+                    Some((_, _, true, _)) => None,
+                    Some((txn_id, _, false, data)) => Some((data.to_vec(), txn_id)),
+                    None => Some((encoded, 0)),
+                }
+            })
+            .collect())
     }
 
     /// Resolve visible version synchronously and iteratively, taking ownership
@@ -411,6 +457,21 @@ impl MvccStorage {
         end: Vec<u8>,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.inner.open_scan(Some(start), Some(end)).await
+    }
+
+    /// Open a bounded streaming MVCC scan over multiple ranges visible to `read_view`.
+    pub async fn open_multi_range(
+        self: &Arc<Self>,
+        ranges: Vec<KeyRange>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccScan> {
+        let inner = self.inner.open_multi_range(ranges).await?;
+        Ok(MvccScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
     }
 
     /// Scan a range with version tracking for OCC conflict detection
