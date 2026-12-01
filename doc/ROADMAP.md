@@ -100,13 +100,6 @@ type-boundary coercion and the `Collation` hook).
 
 **Steps, in order** (each is deleted when done)
 
-1. Correctness prerequisites (live defects verified on `HEAD`):
-   - Fix `PhysicalPlanner::extract_range_scan` in `planner/physical.rs`:
-     repeated bounds (`id > 100 AND id > 10`) silently overwrite the
-     tighter bound and drop it from `remaining_filter`, multi-clause
-     `AND`s are not flattened, and `extract_pk_bound` / `Between` fail to
-     verify the bound expression is constant (`id > other_col`). Add
-     regression tests.
 2. Bounded streaming storage scans:
    - Replace full-range `Vec<KeyValue>` materialization on `StorageEngine`,
      `LsmEngine` and `MvccStorage` with a chunked / cursor scan so scans

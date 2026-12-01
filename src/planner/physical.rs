@@ -954,19 +954,213 @@ impl PhysicalPlanner {
         {
             // Check Column = Literal
             if let ResolvedExpr::Column(col) = left.as_ref() {
-                if col.index == pk_col_index && matches!(right.as_ref(), ResolvedExpr::Literal(_)) {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && matches!(right.as_ref(), ResolvedExpr::Literal(_))
+                {
                     return Some(right.as_ref().clone());
                 }
             }
             // Check Literal = Column
             if let ResolvedExpr::Column(col) = right.as_ref() {
-                if col.index == pk_col_index && matches!(left.as_ref(), ResolvedExpr::Literal(_)) {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && matches!(left.as_ref(), ResolvedExpr::Literal(_))
+                {
                     return Some(left.as_ref().clone());
                 }
             }
         }
 
         None
+    }
+
+    /// Returns `true` if `expr` can safely be evaluated once in `RangeScan::open`
+    /// against `Row::empty()` (no column references, user variables, assignments,
+    /// subqueries, window functions, or volatile/nondeterministic functions).
+    /// `Literal::Placeholder` is allowed so prepared statements still use range scans.
+    fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                ResolvedExpr::Literal(_) => {}
+                ResolvedExpr::Column(_)
+                | ResolvedExpr::UserVariable { .. }
+                | ResolvedExpr::ScalarSubquery { .. }
+                | ResolvedExpr::InSubquery { .. }
+                | ResolvedExpr::ExistsSubquery { .. }
+                | ResolvedExpr::WindowFunction { .. } => return false,
+                ResolvedExpr::UnaryOp { expr, .. }
+                | ResolvedExpr::Cast { expr, .. }
+                | ResolvedExpr::IsNull { expr, .. }
+                | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
+                ResolvedExpr::BinaryOp {
+                    left, op, right, ..
+                } => {
+                    if matches!(op, BinaryOp::Assign) {
+                        return false;
+                    }
+                    stack.push(left);
+                    stack.push(right);
+                }
+                ResolvedExpr::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                ResolvedExpr::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    for item in list {
+                        stack.push(item);
+                    }
+                }
+                ResolvedExpr::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        stack.push(op);
+                    }
+                    for c in conditions {
+                        stack.push(c);
+                    }
+                    for r in results {
+                        stack.push(r);
+                    }
+                    if let Some(e) = else_result {
+                        stack.push(e);
+                    }
+                }
+                ResolvedExpr::Function { name, args, .. } => {
+                    if Self::is_volatile_function(name) {
+                        return false;
+                    }
+                    for arg in args {
+                        stack.push(arg);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn is_volatile_function(name: &str) -> bool {
+        matches!(
+            name.to_ascii_uppercase().as_str(),
+            "RAND"
+                | "UUID"
+                | "UUID_SHORT"
+                | "RANDOM_BYTES"
+                | "NOW"
+                | "CURRENT_TIMESTAMP"
+                | "SYSDATE"
+                | "LOCALTIME"
+                | "LOCALTIMESTAMP"
+                | "CURDATE"
+                | "CURRENT_DATE"
+                | "CURTIME"
+                | "CURRENT_TIME"
+                | "UTC_DATE"
+                | "UTC_TIME"
+                | "UTC_TIMESTAMP"
+                | "UNIX_TIMESTAMP"
+                | "CONNECTION_ID"
+                | "LAST_INSERT_ID"
+                | "FOUND_ROWS"
+                | "ROW_COUNT"
+                | "GET_LOCK"
+                | "RELEASE_LOCK"
+                | "IS_FREE_LOCK"
+                | "IS_USED_LOCK"
+                | "SLEEP"
+                | "BENCHMARK"
+        )
+    }
+
+    /// Evaluate a literal-only bound expression (without placeholders) to a `Datum`.
+    fn eval_static_bound(expr: &ResolvedExpr) -> Option<crate::executor::datum::Datum> {
+        use crate::executor::datum::Datum;
+        match expr {
+            ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
+            ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
+            ResolvedExpr::UnaryOp {
+                op: super::logical::UnaryOp::Neg,
+                expr,
+                ..
+            } => Self::eval_static_bound(expr)?.negate(),
+            ResolvedExpr::UnaryOp {
+                op: super::logical::UnaryOp::Plus,
+                expr,
+                ..
+            } => Self::eval_static_bound(expr),
+            _ => None,
+        }
+    }
+
+    /// Compare two same-side bounds (both lower or both upper) in `pk_type`.
+    /// Returns `Some(true)` if `candidate` is strictly tighter than or equal to
+    /// `current` (so `candidate` replaces `current`), `Some(false)` if `current`
+    /// is strictly tighter (so `candidate` is redundant), or `None` if they
+    /// cannot be statically compared (e.g. placeholders) and both must be kept.
+    fn is_bound_tighter(
+        current: (&ResolvedExpr, bool),
+        candidate: (&ResolvedExpr, bool),
+        pk_type: &DataType,
+        lower: bool,
+    ) -> Option<bool> {
+        use crate::executor::key::{for_bound, Bound};
+        let cur_val = Self::eval_static_bound(current.0)?;
+        let cand_val = Self::eval_static_bound(candidate.0)?;
+        let cur_b = for_bound(cur_val, current.1, Some(pk_type), lower);
+        let cand_b = for_bound(cand_val, candidate.1, Some(pk_type), lower);
+        match (cur_b, cand_b) {
+            (_, Bound::Nothing) => Some(true),
+            (Bound::Nothing, _) => Some(false),
+            (Bound::Open, _) => Some(true),
+            (_, Bound::Open) => Some(false),
+            (
+                Bound::At {
+                    value: cv,
+                    inclusive: ci,
+                },
+                Bound::At {
+                    value: nv,
+                    inclusive: ni,
+                },
+            ) => {
+                let ord = nv.cmp(&cv);
+                let tighter = if lower {
+                    ord.is_gt() || (ord.is_eq() && (!ni || ci))
+                } else {
+                    ord.is_lt() || (ord.is_eq() && (!ni || ci))
+                };
+                Some(tighter)
+            }
+        }
+    }
+
+    /// Flatten nested `AND` expressions iteratively, left-to-right.
+    fn flatten_and<'a>(expr: &'a ResolvedExpr, out: &mut Vec<&'a ResolvedExpr>) {
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            if let ResolvedExpr::BinaryOp {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } = node
+            {
+                stack.push(right);
+                stack.push(left);
+            } else {
+                out.push(node);
+            }
+        }
     }
 
     /// Check if a filter expression is a range scan on the primary key.
@@ -983,173 +1177,177 @@ impl PhysicalPlanner {
         }
         let pk_col_name = &pk_cols[0];
         let pk_col_index = table_def.get_column_index(pk_col_name)?;
+        let pk_type = table_def.columns[pk_col_index].data_type.clone();
 
-        // Match BETWEEN: Column(pk) BETWEEN low AND high
-        if let ResolvedExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } = filter
-        {
-            if *negated {
-                return None;
-            }
-            if let ResolvedExpr::Column(col) = expr.as_ref() {
-                if col.index == pk_col_index {
-                    return Some(RangeBounds {
-                        start_key: Some(low.as_ref().clone()),
-                        end_key: Some(high.as_ref().clone()),
-                        inclusive_start: true,
-                        inclusive_end: true,
-                        remaining_filter: None,
-                    });
-                }
-            }
-        }
+        let mut conjuncts = Vec::new();
+        Self::flatten_and(filter, &mut conjuncts);
 
-        // Match AND of two comparisons on PK
-        if let ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } = filter
-        {
-            let mut start_key = None;
-            let mut end_key = None;
-            let mut inclusive_start = false;
-            let mut inclusive_end = false;
-            let mut remaining_parts = Vec::new();
+        let mut start: Option<(ResolvedExpr, bool)> = None;
+        let mut end: Option<(ResolvedExpr, bool)> = None;
+        let mut remaining_parts = Vec::new();
 
-            for part in [left.as_ref(), right.as_ref()] {
-                if let Some(bound_type) = Self::extract_pk_bound(part, pk_col_index) {
-                    match bound_type {
-                        BoundType::GtEq(v) => {
-                            start_key = Some(v);
-                            inclusive_start = true;
+        let merge_bound = |slot: &mut Option<(ResolvedExpr, bool)>,
+                           cand_expr: ResolvedExpr,
+                           cand_inc: bool,
+                           lower: bool,
+                           original_part: &ResolvedExpr,
+                           remaining: &mut Vec<ResolvedExpr>| {
+            match slot {
+                None => *slot = Some((cand_expr, cand_inc)),
+                Some((cur_expr, cur_inc)) => {
+                    match Self::is_bound_tighter(
+                        (cur_expr, *cur_inc),
+                        (&cand_expr, cand_inc),
+                        &pk_type,
+                        lower,
+                    ) {
+                        Some(true) => {
+                            *cur_expr = cand_expr;
+                            *cur_inc = cand_inc;
                         }
-                        BoundType::Gt(v) => {
-                            start_key = Some(v);
-                            inclusive_start = false;
+                        Some(false) => {
+                            // Existing bound already implies candidate.
                         }
-                        BoundType::LtEq(v) => {
-                            end_key = Some(v);
-                            inclusive_end = true;
-                        }
-                        BoundType::Lt(v) => {
-                            end_key = Some(v);
-                            inclusive_end = false;
+                        None => {
+                            // Cannot statically compare (e.g. placeholders): keep
+                            // existing scan bound and retain candidate as residual.
+                            remaining.push(original_part.clone());
                         }
                     }
-                } else {
-                    remaining_parts.push(part.clone());
+                }
+            }
+        };
+
+        for part in conjuncts {
+            if let ResolvedExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } = part
+            {
+                if let ResolvedExpr::Column(col) = expr.as_ref() {
+                    if !col.is_outer_ref
+                        && col.index == pk_col_index
+                        && Self::is_safe_constant_bound(low)
+                        && Self::is_safe_constant_bound(high)
+                    {
+                        let low_pred = ResolvedExpr::BinaryOp {
+                            left: expr.clone(),
+                            op: BinaryOp::GtEq,
+                            right: low.clone(),
+                            result_type: DataType::Boolean,
+                        };
+                        let high_pred = ResolvedExpr::BinaryOp {
+                            left: expr.clone(),
+                            op: BinaryOp::LtEq,
+                            right: high.clone(),
+                            result_type: DataType::Boolean,
+                        };
+                        merge_bound(
+                            &mut start,
+                            low.as_ref().clone(),
+                            true,
+                            true,
+                            &low_pred,
+                            &mut remaining_parts,
+                        );
+                        merge_bound(
+                            &mut end,
+                            high.as_ref().clone(),
+                            true,
+                            false,
+                            &high_pred,
+                            &mut remaining_parts,
+                        );
+                        continue;
+                    }
                 }
             }
 
-            if start_key.is_some() || end_key.is_some() {
-                let remaining_filter = if remaining_parts.is_empty() {
-                    None
-                } else if remaining_parts.len() == 1 {
-                    Some(remaining_parts.remove(0))
-                } else {
-                    Some(ResolvedExpr::BinaryOp {
-                        left: Box::new(remaining_parts.remove(0)),
-                        op: BinaryOp::And,
-                        right: Box::new(remaining_parts.remove(0)),
-                        result_type: DataType::Boolean,
-                    })
-                };
-                return Some(RangeBounds {
-                    start_key,
-                    end_key,
-                    inclusive_start,
-                    inclusive_end,
-                    remaining_filter,
-                });
+            if let Some(bound_type) = Self::extract_pk_bound(part, pk_col_index) {
+                match bound_type {
+                    BoundType::GtEq(v) => {
+                        merge_bound(&mut start, v, true, true, part, &mut remaining_parts)
+                    }
+                    BoundType::Gt(v) => {
+                        merge_bound(&mut start, v, false, true, part, &mut remaining_parts)
+                    }
+                    BoundType::LtEq(v) => {
+                        merge_bound(&mut end, v, true, false, part, &mut remaining_parts)
+                    }
+                    BoundType::Lt(v) => {
+                        merge_bound(&mut end, v, false, false, part, &mut remaining_parts)
+                    }
+                }
+            } else {
+                remaining_parts.push(part.clone());
             }
         }
 
-        // Match single comparison on PK (half-bounded range)
-        if let Some(bound_type) = Self::extract_pk_bound(filter, pk_col_index) {
-            let rb = match bound_type {
-                BoundType::GtEq(v) => RangeBounds {
-                    start_key: Some(v),
-                    end_key: None,
-                    inclusive_start: true,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-                BoundType::Gt(v) => RangeBounds {
-                    start_key: Some(v),
-                    end_key: None,
-                    inclusive_start: false,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-                BoundType::LtEq(v) => RangeBounds {
-                    start_key: None,
-                    end_key: Some(v),
-                    inclusive_start: false,
-                    inclusive_end: true,
-                    remaining_filter: None,
-                },
-                BoundType::Lt(v) => RangeBounds {
-                    start_key: None,
-                    end_key: Some(v),
-                    inclusive_start: false,
-                    inclusive_end: false,
-                    remaining_filter: None,
-                },
-            };
-            return Some(rb);
+        if start.is_none() && end.is_none() {
+            return None;
         }
 
-        None
+        let (start_key, inclusive_start) = match start {
+            Some((k, inc)) => (Some(k), inc),
+            None => (None, false),
+        };
+        let (end_key, inclusive_end) = match end {
+            Some((k, inc)) => (Some(k), inc),
+            None => (None, false),
+        };
+        let remaining_filter =
+            remaining_parts
+                .into_iter()
+                .reduce(|acc, expr| ResolvedExpr::BinaryOp {
+                    left: Box::new(acc),
+                    op: BinaryOp::And,
+                    right: Box::new(expr),
+                    result_type: DataType::Boolean,
+                });
+
+        Some(RangeBounds {
+            start_key,
+            end_key,
+            inclusive_start,
+            inclusive_end,
+            remaining_filter,
+        })
     }
 
-    /// Extract a PK bound from a comparison expression
+    /// Extract a constant PK bound from a comparison expression.
     fn extract_pk_bound(expr: &ResolvedExpr, pk_col_index: usize) -> Option<BoundType> {
         if let ResolvedExpr::BinaryOp {
             left, op, right, ..
         } = expr
         {
-            // Column op Literal
+            // Column op Constant
             if let ResolvedExpr::Column(col) = left.as_ref() {
-                if col.index == pk_col_index {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && Self::is_safe_constant_bound(right)
+                {
                     match op {
-                        BinaryOp::GtEq => {
-                            return Some(BoundType::GtEq(right.as_ref().clone()));
-                        }
-                        BinaryOp::Gt => {
-                            return Some(BoundType::Gt(right.as_ref().clone()));
-                        }
-                        BinaryOp::LtEq => {
-                            return Some(BoundType::LtEq(right.as_ref().clone()));
-                        }
-                        BinaryOp::Lt => {
-                            return Some(BoundType::Lt(right.as_ref().clone()));
-                        }
+                        BinaryOp::GtEq => return Some(BoundType::GtEq(right.as_ref().clone())),
+                        BinaryOp::Gt => return Some(BoundType::Gt(right.as_ref().clone())),
+                        BinaryOp::LtEq => return Some(BoundType::LtEq(right.as_ref().clone())),
+                        BinaryOp::Lt => return Some(BoundType::Lt(right.as_ref().clone())),
                         _ => {}
                     }
                 }
             }
-            // Literal op Column (reversed)
+            // Constant op Column (reversed)
             if let ResolvedExpr::Column(col) = right.as_ref() {
-                if col.index == pk_col_index {
+                if !col.is_outer_ref
+                    && col.index == pk_col_index
+                    && Self::is_safe_constant_bound(left)
+                {
                     match op {
-                        BinaryOp::GtEq => {
-                            return Some(BoundType::LtEq(left.as_ref().clone()));
-                        }
-                        BinaryOp::Gt => {
-                            return Some(BoundType::Lt(left.as_ref().clone()));
-                        }
-                        BinaryOp::LtEq => {
-                            return Some(BoundType::GtEq(left.as_ref().clone()));
-                        }
-                        BinaryOp::Lt => {
-                            return Some(BoundType::Gt(left.as_ref().clone()));
-                        }
+                        BinaryOp::GtEq => return Some(BoundType::LtEq(left.as_ref().clone())),
+                        BinaryOp::Gt => return Some(BoundType::Lt(left.as_ref().clone())),
+                        BinaryOp::LtEq => return Some(BoundType::GtEq(left.as_ref().clone())),
+                        BinaryOp::Lt => return Some(BoundType::Gt(left.as_ref().clone())),
                         _ => {}
                     }
                 }
@@ -1700,5 +1898,214 @@ mod tests {
         let physical = PhysicalPlanner::plan(logical, &catalog).unwrap();
 
         assert!(matches!(physical, PhysicalPlan::Insert { .. }));
+    }
+
+    #[test]
+    fn test_extract_range_scan_repeated_bounds_tighten() {
+        let catalog = test_catalog();
+        // Both orders: id > 100 AND id > 10, and id > 10 AND id > 100
+        for sql in [
+            "SELECT id FROM users WHERE id > 100 AND id > 10",
+            "SELECT id FROM users WHERE id > 10 AND id > 100",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => match *input {
+                    PhysicalPlan::RangeScan {
+                        start_key,
+                        inclusive_start,
+                        ..
+                    } => {
+                        assert!(
+                            matches!(
+                                start_key,
+                                Some(ResolvedExpr::Literal(Literal::Integer(100)))
+                            ),
+                            "tighter lower bound 100 must win for `{sql}`, got {start_key:?}"
+                        );
+                        assert!(!inclusive_start);
+                    }
+                    other => panic!("Expected RangeScan for `{sql}`, got {other:?}"),
+                },
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+
+        // id >= 10 AND id > 10 -> exclusive > 10 wins
+        let physical = plan_sql(&catalog, "SELECT id FROM users WHERE id >= 10 AND id > 10");
+        match physical {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    start_key,
+                    inclusive_start,
+                    ..
+                } => {
+                    assert!(matches!(
+                        start_key,
+                        Some(ResolvedExpr::Literal(Literal::Integer(10)))
+                    ));
+                    assert!(!inclusive_start, "strict `> 10` must win over `>= 10`");
+                }
+                other => panic!("Expected RangeScan, got {other:?}"),
+            },
+            other => panic!("Expected Project, got {other:?}"),
+        }
+
+        // id < 10 AND id < 20 -> tighter < 10 wins
+        let physical = plan_sql(&catalog, "SELECT id FROM users WHERE id < 10 AND id < 20");
+        match physical {
+            PhysicalPlan::Project { input, .. } => match *input {
+                PhysicalPlan::RangeScan {
+                    end_key,
+                    inclusive_end,
+                    ..
+                } => {
+                    assert!(
+                        matches!(end_key, Some(ResolvedExpr::Literal(Literal::Integer(10)))),
+                        "tighter upper bound 10 must win, got {end_key:?}"
+                    );
+                    assert!(!inclusive_end);
+                }
+                other => panic!("Expected RangeScan, got {other:?}"),
+            },
+            other => panic!("Expected Project, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_range_scan_flattened_and_and_between() {
+        let catalog = test_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id >= 10 AND id <= 20 AND age > 5",
+            "SELECT id FROM users WHERE id BETWEEN 10 AND 20 AND age > 5",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => match *input {
+                    PhysicalPlan::RangeScan {
+                        start_key,
+                        end_key,
+                        inclusive_start,
+                        inclusive_end,
+                        remaining_filter,
+                        ..
+                    } => {
+                        assert!(matches!(
+                            start_key,
+                            Some(ResolvedExpr::Literal(Literal::Integer(10)))
+                        ));
+                        assert!(matches!(
+                            end_key,
+                            Some(ResolvedExpr::Literal(Literal::Integer(20)))
+                        ));
+                        assert!(inclusive_start);
+                        assert!(inclusive_end);
+                        assert!(
+                            remaining_filter.is_some(),
+                            "age > 5 must remain in remaining_filter for `{sql}`"
+                        );
+                    }
+                    other => panic!("Expected RangeScan for `{sql}`, got {other:?}"),
+                },
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_range_scan_rejects_non_constant_and_outer_ref() {
+        let catalog = test_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id > age",
+            "SELECT id FROM users WHERE id BETWEEN age AND 100",
+            "SELECT id FROM users WHERE id > RAND()",
+            "SELECT id FROM users WHERE id > (@x := @x + 1)",
+        ] {
+            let physical = plan_sql(&catalog, sql);
+            match physical {
+                PhysicalPlan::Project { input, .. } => {
+                    assert!(
+                        matches!(*input, PhysicalPlan::TableScan { .. }),
+                        "Non-constant RHS in `{sql}` must stay TableScan, got {input:?}"
+                    );
+                }
+                other => panic!("Expected Project for `{sql}`, got {other:?}"),
+            }
+        }
+
+        // Outer-ref column with index == pk_col_index must NOT match PointGet or RangeScan
+        let outer_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "outer_t".into(),
+            name: "id".into(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: true,
+        });
+        let eq_filter = ResolvedExpr::BinaryOp {
+            left: Box::new(outer_col.clone()),
+            op: BinaryOp::Eq,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+            result_type: DataType::Boolean,
+        };
+        let gt_filter = ResolvedExpr::BinaryOp {
+            left: Box::new(outer_col),
+            op: BinaryOp::Gt,
+            right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
+            result_type: DataType::Boolean,
+        };
+        assert!(PhysicalPlanner::extract_point_get(
+            &TableName::bare("users"),
+            &eq_filter,
+            &catalog
+        )
+        .is_none());
+        assert!(PhysicalPlanner::extract_range_scan(
+            &TableName::bare("users"),
+            &gt_filter,
+            &catalog
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_extract_range_scan_preserves_repeated_placeholder_bound() {
+        let catalog = test_catalog();
+        let pk_col = ResolvedExpr::Column(ResolvedColumn {
+            table: "users".into(),
+            name: "id".into(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+        });
+        let filter = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(pk_col.clone()),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::Placeholder(0))),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(pk_col),
+                op: BinaryOp::Gt,
+                right: Box::new(ResolvedExpr::Literal(Literal::Placeholder(1))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let rb = PhysicalPlanner::extract_range_scan(&TableName::bare("users"), &filter, &catalog)
+            .expect("placeholder range scan should extract");
+        assert!(matches!(
+            rb.start_key,
+            Some(ResolvedExpr::Literal(Literal::Placeholder(0)))
+        ));
+        assert!(
+            rb.remaining_filter.is_some(),
+            "second placeholder bound must not be dropped"
+        );
     }
 }
