@@ -483,6 +483,25 @@ impl TransactionContext {
             .any(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig))
     }
 
+    /// Return all live (non-deleted) keys in this transaction's write buffer
+    /// within `[start, end)`, optionally ignoring `ignore_key`, in ascending key order.
+    pub fn buffered_live_keys_in_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        ignore_key: Option<&[u8]>,
+    ) -> Vec<Vec<u8>> {
+        if start >= end {
+            return Vec::new();
+        }
+        use std::ops::Bound::{Excluded, Included};
+        self.write_buffer
+            .range::<[u8], _>((Included(start), Excluded(end)))
+            .filter(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Get all buffered writes within `[start, end)`, in ascending key order.
     pub fn get_buffered_for_range(
         &self,

@@ -230,7 +230,7 @@ pub enum PhysicalPlan {
     },
 
     // ============ DML Operations ============
-    /// INSERT rows into a table
+    /// INSERT (or REPLACE) rows into a table
     Insert {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -241,11 +241,13 @@ pub enum PhysicalPlan {
         pk_column_indices: Vec<usize>,
         /// IGNORE modifier — suppress errors, convert to warnings
         ignore: bool,
+        /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
+        replace: bool,
         /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
-    /// INSERT ... SELECT — insert rows from a source query
+    /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
     InsertSelect {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -259,6 +261,8 @@ pub enum PhysicalPlan {
         column_map: Option<Vec<usize>>,
         /// IGNORE modifier — suppress errors, convert to warnings
         ignore: bool,
+        /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
+        replace: bool,
     },
 
     /// UPDATE rows in a table
@@ -1770,6 +1774,7 @@ impl PhysicalPlanner {
                 columns,
                 values,
                 ignore,
+                replace,
                 on_duplicate,
             } => {
                 let (auto_increment_indices, pk_column_indices) =
@@ -1781,6 +1786,7 @@ impl PhysicalPlanner {
                     auto_increment_indices,
                     pk_column_indices,
                     ignore,
+                    replace,
                     on_duplicate,
                 })
             }
@@ -1791,6 +1797,7 @@ impl PhysicalPlanner {
                 source,
                 column_map,
                 ignore,
+                replace,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None)?;
                 let (auto_increment_indices, pk_column_indices) =
@@ -1803,6 +1810,7 @@ impl PhysicalPlanner {
                     pk_column_indices,
                     column_map,
                     ignore,
+                    replace,
                 })
             }
 

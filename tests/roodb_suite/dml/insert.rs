@@ -438,3 +438,229 @@ async fn test_insert_ignore_select_intra_batch_duplicate_skip() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_replace_pk_unique_multi_conflict_and_check_table() {
+    let server = TestServer::start("replace_multi").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE rep_t (
+            id INT NOT NULL PRIMARY KEY,
+            u1 INT UNIQUE,
+            u2 INT UNIQUE,
+            tag VARCHAR(20),
+            INDEX idx_tag (tag)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Pure inserts: affected = 3
+    conn.query_drop(
+        "REPLACE INTO rep_t VALUES (1, 10, 100, 'a'), (2, 20, 200, 'b'), (3, 30, 300, 'c')",
+    )
+    .await
+    .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 3);
+
+    // Single row conflicting with THREE existing rows: id=1 (PK), u1=20 (row 2), u2=300 (row 3).
+    // All 3 old rows must be deleted and the 1 new row inserted => affected = 4.
+    conn.query_drop("REPLACE INTO rep_t VALUES (1, 20, 300, 'merged')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 4);
+
+    let rows: Vec<(i32, Option<i32>, Option<i32>, String)> = conn
+        .query("SELECT id, u1, u2, tag FROM rep_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, Some(20), Some(300), "merged".to_string())]);
+
+    // Multi-row intra-batch conflict: row 2 replaces row 1 => 1 insert + (1 delete + 1 insert) = 3
+    conn.query_drop("REPLACE INTO rep_t VALUES (5, 50, 500, 'x'), (5, 55, 550, 'y')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 3);
+
+    // NULLs in UNIQUE columns do not conflict
+    conn.query_drop("REPLACE INTO rep_t VALUES (6, NULL, NULL, 'n1'), (7, NULL, NULL, 'n2')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 2);
+
+    // Secondary index lookup reflects replacements and deletions cleanly
+    let by_tag: Vec<(i32,)> = conn
+        .query("SELECT id FROM rep_t WHERE tag = 'b'")
+        .await
+        .unwrap();
+    assert!(by_tag.is_empty(), "stale index entry for deleted row 2");
+    let by_u1: Vec<(i32,)> = conn
+        .query("SELECT id FROM rep_t WHERE u1 = 55")
+        .await
+        .unwrap();
+    assert_eq!(by_u1, vec![(5,)]);
+
+    // CHECK TABLE verifies every secondary index matches clustered rows
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE rep_t").await.unwrap();
+    assert!(
+        check
+            .iter()
+            .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    conn.query_drop("DROP TABLE rep_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_replace_set_select_no_pk_and_auto_increment() {
+    let server = TestServer::start("replace_forms").await;
+    let mut conn = server.connect().await;
+
+    // Table with AUTO_INCREMENT PK + secondary UNIQUE
+    conn.query_drop(
+        "CREATE TABLE rep_ai (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            code VARCHAR(20) UNIQUE,
+            val INT DEFAULT 7
+        )",
+    )
+    .await
+    .unwrap();
+
+    // REPLACE ... SET without explicit id draws from AUTO_INCREMENT counter
+    conn.query_drop("REPLACE INTO rep_ai SET code = 'k1', val = 10")
+        .await
+        .unwrap();
+    let id1: i64 = conn
+        .query_first("SELECT LAST_INSERT_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id1, 1);
+
+    // REPLACE ... SET conflicting on secondary UNIQUE deletes old id=1 and allocates id=2
+    conn.query_drop("REPLACE INTO rep_ai SET code = 'k1'")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 2);
+    let id2: i64 = conn
+        .query_first("SELECT LAST_INSERT_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id2, 2);
+
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, code, val FROM rep_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, "k1".to_string(), 7)]);
+
+    // Self-referencing REPLACE ... SELECT (Halloween safety + db.table qualification)
+    conn.query_drop("CREATE DATABASE rep_db").await.unwrap();
+    conn.query_drop(
+        "CREATE TABLE rep_db.rep_ai (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            code VARCHAR(20) UNIQUE,
+            val INT DEFAULT 7
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "REPLACE INTO rep_db.rep_ai (id, code, val) VALUES (2, 'k1', 7), (3, 'k3', 30)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "REPLACE INTO rep_db.rep_ai (id, code, val) SELECT id, code, val + 100 FROM rep_db.rep_ai",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, code, val FROM rep_db.rep_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(2, "k1".to_string(), 107), (3, "k3".to_string(), 130)]
+    );
+    conn.query_drop("DROP DATABASE rep_db").await.unwrap();
+
+    // Table with NO PRIMARY KEY, only secondary UNIQUE + non-unique index
+    conn.query_drop(
+        "CREATE TABLE rep_nopk (a INT UNIQUE, b INT NOT NULL UNIQUE, c INT NOT NULL, INDEX (c))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("REPLACE INTO rep_nopk VALUES (1, 1, 1), (2, 2, 2), (3, 1, 3)")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 4); // 1 + 1 + (1 delete + 1 insert)
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT a, b, c FROM rep_nopk ORDER BY a")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, 2, 2), (3, 1, 3)]);
+
+    // CHECK TABLE on both tables
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE rep_ai, rep_nopk").await.unwrap();
+    assert_eq!(
+        check
+            .iter()
+            .filter(|(_, _, t, msg)| t == "status" && msg == "OK")
+            .count(),
+        2,
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    // Invalid syntax: REPLACE cannot combine with ON DUPLICATE KEY UPDATE
+    let err = conn
+        .query_drop("REPLACE INTO rep_ai (id, code, val) VALUES (2, 'k1', 1) ON DUPLICATE KEY UPDATE val = 2")
+        .await;
+    assert!(err.is_err());
+
+    conn.query_drop("DROP TABLE rep_ai, rep_nopk")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

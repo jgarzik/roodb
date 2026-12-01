@@ -586,16 +586,17 @@ pub enum ResolvedStatement {
     CreateDatabase { name: String, if_not_exists: bool },
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
-    /// INSERT with resolved columns
+    /// INSERT (or REPLACE) with resolved columns
     Insert {
         table: TableName,
         columns: Vec<ResolvedColumn>,
         values: Vec<Vec<ResolvedExpr>>,
         ignore: bool,
+        replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
-    /// INSERT ... SELECT with resolved source query
+    /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -604,6 +605,7 @@ pub enum ResolvedStatement {
         /// None when all columns are targeted (1:1 mapping).
         column_map: Option<Vec<usize>>,
         ignore: bool,
+        replace: bool,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -791,16 +793,17 @@ pub enum LogicalPlan {
     },
 
     // ============ DML Operations ============
-    /// INSERT rows into a table
+    /// INSERT (or REPLACE) rows into a table
     Insert {
         table: TableName,
         columns: Vec<ResolvedColumn>,
         values: Vec<Vec<ResolvedExpr>>,
         ignore: bool,
+        replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
-    /// INSERT ... SELECT — insert rows from a source query
+    /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
     InsertSelect {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -809,6 +812,7 @@ pub enum LogicalPlan {
         /// None when all columns are targeted (1:1 mapping).
         column_map: Option<Vec<usize>>,
         ignore: bool,
+        replace: bool,
     },
 
     /// UPDATE rows in a table

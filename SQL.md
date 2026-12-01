@@ -495,13 +495,21 @@ INSERT [IGNORE] [INTO] table [(column, ...)] SELECT ...
 ### REPLACE
 
 ```
-REPLACE INTO table [(column, ...)] VALUES (...) [, (...)]
+REPLACE [INTO] [db.]table [(column, ...)] VALUES (expr | DEFAULT, ...) [, (...)]
+REPLACE [INTO] [db.]table SET column = expr [, ...]
+REPLACE [INTO] [db.]table [(column, ...)] SELECT ...
 ```
 
-Accepted, but incomplete: rows whose primary key does not yet exist are
-inserted; rows whose primary key already exists are currently **left
-unchanged**, without an error. Use `INSERT ... ON DUPLICATE KEY UPDATE`.
-`REPLACE ... SET` and `REPLACE ... SELECT` behave as plain `INSERT`.
+- Planned and executed through the normal DML pipeline with full primary-key and
+  secondary-index maintenance.
+- If a new row conflicts with one or more existing rows on the `PRIMARY KEY` or
+  any `UNIQUE` secondary index, every conflicting row (and all of its secondary
+  index entries) is locked and deleted before inserting the new row.
+- Affected-row count follows MySQL (`1` for a pure insert; `1 + deleted` when
+  existing rows are replaced).
+- `AUTO_INCREMENT` draws from the table's counter and updates `LAST_INSERT_ID()`.
+- Requires both `INSERT` and `DELETE` privileges on the target table (plus
+  `SELECT` on source tables for `REPLACE ... SELECT`).
 
 ### UPDATE
 
@@ -1131,7 +1139,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - `ALTER TABLE` cannot yet change the primary key, drop a column from a
   composite secondary index on a non-empty table, or change a column's type to
   one its values do not already fit (see [ALTER TABLE](#alter-table)).
-- `REPLACE` does not replace existing rows.
 - A row whose encoded primary key is larger than 65,535 bytes is refused
   (MySQL limits key length per index instead).
 

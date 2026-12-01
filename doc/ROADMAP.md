@@ -249,9 +249,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Statements**
 - `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
   `auto_increment_increment` and `auto_increment_offset` are not honoured;
-  unsigned columns above `BIGINT`'s positive range. Check `REPLACE` and
-  `LOAD DATA` draw from the table's counter.
-- `REPLACE` never replaces, and is parsed with a regular expression.
+  unsigned columns above `BIGINT`'s positive range. Check `LOAD DATA` draws
+  from the table's counter.
 - `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
   insert; `INSERT ... SELECT` fires nothing.
 - `CREATE TEMPORARY TABLE ... AS SELECT` copies no rows.

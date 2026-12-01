@@ -18,6 +18,7 @@ use super::encoding::{index_key_prefix, IndexId, TableId, ROWS};
 use super::error::ExecutorResult;
 use super::key::{self, KeyPart};
 use super::row::Row;
+use super::rowcodec::TableLayout;
 
 /// Byte length of the `[b't'][table_id: 8B][index_id: 4B]` header prefix.
 pub const INDEX_KEY_PREFIX_LEN: usize = 13;
@@ -444,6 +445,161 @@ pub async fn lock_and_check_indexes(
     }
 
     Ok(UniqueCheckOutcome::Ok)
+}
+
+/// An existing live row that conflicts with a candidate insert on the primary
+/// key or a public `UNIQUE` secondary index.
+#[derive(Debug, Clone)]
+pub struct ConflictingRow {
+    pub row_key: Vec<u8>,
+    pub row: Row,
+}
+
+/// Read the latest live bytes of `key`, checking this transaction's write
+/// buffer first and falling back to an MVCC current read (`get_current`).
+pub async fn read_current_row(
+    key: &[u8],
+    mvcc: Option<&MvccStorage>,
+    ctx: &TransactionContext,
+) -> ExecutorResult<Option<Vec<u8>>> {
+    match ctx.get_buffered(key) {
+        Some(Some(data)) => Ok(Some(data.clone())),
+        Some(None) => Ok(None),
+        None => match mvcc {
+            Some(mvcc) => Ok(mvcc.get_current(key).await?.map(|(data, _)| data)),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Find and lock existing live rows that conflict with `candidate_row` on the
+/// primary key (`pk_key`) and/or any `Public` `UNIQUE` secondary index in
+/// canonical index-id order.
+///
+/// - Caller must already hold the exclusive lock on `pk_key` (if `Some`).
+/// - For each checked `Public` `UNIQUE` secondary index with no `NULL` parts,
+///   acquires an exclusive lock on the index prefix (and any conflicting entry
+///   and clustered row key) when `ctx.locks_rows()` is true.
+/// - Re-verifies after locking the clustered row that it still matches the
+///   conflicting secondary index prefix (guarding against a concurrent updater
+///   that moved the row off the key before committing).
+/// - Deduplicates by clustered row key so a row conflicting on multiple keys
+///   is returned only once.
+/// - When `stop_after_first` is `true` (`ON DUPLICATE KEY UPDATE`), returns as
+///   soon as the first conflicting row in index order (PRIMARY first, then
+///   secondary UNIQUE indexes by id) is found. When `false` (`REPLACE`),
+///   collects every conflicting row across all unique keys.
+pub async fn find_unique_conflicts(
+    pk_key: Option<&[u8]>,
+    indexes: &TableIndexes,
+    layout: &TableLayout,
+    candidate_row: &Row,
+    mvcc: Option<&MvccStorage>,
+    ctx: &TransactionContext,
+    stop_after_first: bool,
+) -> ExecutorResult<Vec<ConflictingRow>> {
+    use std::collections::HashSet;
+
+    let mut conflicts = Vec::new();
+    let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+
+    if let Some(pk) = pk_key {
+        if let Some(data) = read_current_row(pk, mvcc, ctx).await? {
+            let old_row = layout.decode(&data)?;
+            seen_keys.insert(pk.to_vec());
+            conflicts.push(ConflictingRow {
+                row_key: pk.to_vec(),
+                row: old_row,
+            });
+            if stop_after_first {
+                return Ok(conflicts);
+            }
+        }
+    }
+
+    for idx in &indexes.indexes {
+        if !idx.unique || !idx.is_public {
+            continue;
+        }
+        let (prefix, has_null) = encode_index_prefix(indexes.table_id, idx, candidate_row);
+        if has_null {
+            continue;
+        }
+        if ctx.locks_rows() {
+            ctx.lock_record(&prefix, LockMode::Exclusive).await?;
+        }
+        let end = prefix_end(&prefix);
+
+        let mut sec_keys = ctx.buffered_live_keys_in_range(&prefix, &end, None);
+        if let Some(mvcc) = mvcc {
+            let mut scan = mvcc
+                .inner()
+                .open_scan(Some(prefix.clone()), Some(end))
+                .await?;
+            loop {
+                let chunk = scan
+                    .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                    .await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (k, raw) in chunk {
+                    if ctx.is_buffered_deleted(&k) || crate::raft::is_mvcc_tombstone(&raw) {
+                        continue;
+                    }
+                    if !sec_keys.contains(&k) {
+                        sec_keys.push(k);
+                    }
+                }
+            }
+        }
+        sec_keys.sort();
+
+        for sec_key in sec_keys {
+            if sec_key.len() < prefix.len() {
+                continue;
+            }
+            let suffix = &sec_key[prefix.len()..];
+            let conflict_rk = row_key_from_suffix(indexes.table_id, suffix);
+            if seen_keys.contains(&conflict_rk) {
+                continue;
+            }
+            if ctx.locks_rows() {
+                ctx.lock_record(&sec_key, LockMode::Exclusive).await?;
+            }
+            let rk_new_lock = if ctx.locks_rows() {
+                ctx.lock_record(&conflict_rk, LockMode::Exclusive).await?
+            } else {
+                false
+            };
+            let Some(data) = read_current_row(&conflict_rk, mvcc, ctx).await? else {
+                if rk_new_lock && !ctx.locks_gaps() {
+                    ctx.unlock_record(&conflict_rk);
+                }
+                continue;
+            };
+            let old_row = layout.decode(&data)?;
+            // Re-verify the locked clustered row still occupies this unique
+            // prefix (a concurrent updater may have moved it off before committing).
+            let (actual_prefix, actual_null) = encode_index_prefix(indexes.table_id, idx, &old_row);
+            if actual_null || actual_prefix != prefix {
+                if rk_new_lock && !ctx.locks_gaps() {
+                    ctx.unlock_record(&conflict_rk);
+                }
+                continue;
+            }
+            seen_keys.insert(conflict_rk.clone());
+            conflicts.push(ConflictingRow {
+                row_key: conflict_rk,
+                row: old_row,
+            });
+            if stop_after_first {
+                return Ok(conflicts);
+            }
+        }
+    }
+
+    Ok(conflicts)
 }
 
 /// Emit secondary index `RowChange`s and transaction-local write-buffer

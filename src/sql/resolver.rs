@@ -902,8 +902,21 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Resolve INSERT statement
+    /// Resolve INSERT (or REPLACE) statement
     fn resolve_insert(&self, insert: &sp::Insert) -> SqlResult<ResolvedStatement> {
+        if insert.replace_into {
+            if insert.on.is_some() {
+                return Err(SqlError::Parse(
+                    "REPLACE cannot be combined with ON DUPLICATE KEY UPDATE".to_string(),
+                ));
+            }
+            if insert.ignore {
+                return Err(SqlError::Parse(
+                    "REPLACE IGNORE is not valid SQL syntax".to_string(),
+                ));
+            }
+        }
+
         let table = match &insert.table {
             sp::TableObject::TableName(name) => self.canonical(name)?,
             other => {
@@ -974,6 +987,7 @@ impl<'a> Resolver<'a> {
                     source: Box::new(resolved_source),
                     column_map,
                     ignore: insert.ignore,
+                    replace: insert.replace_into,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -1131,11 +1145,12 @@ impl<'a> Resolver<'a> {
             columns: resolved_columns,
             values: resolved_values,
             ignore: insert.ignore,
+            replace: insert.replace_into,
             on_duplicate,
         })
     }
 
-    /// Resolve INSERT ... SET syntax (MySQL-specific)
+    /// Resolve INSERT/REPLACE ... SET syntax (MySQL-specific)
     /// Converts SET a=1, b=2 to equivalent VALUES form
     fn resolve_insert_set(
         &self,
@@ -1149,7 +1164,7 @@ impl<'a> Resolver<'a> {
         let mut resolved_columns = Vec::new();
         for (idx, col_def) in table_def.columns.iter().enumerate() {
             resolved_columns.push(ResolvedColumn {
-                table: table.to_string(),
+                table: table.table.clone(),
                 name: col_def.name.clone(),
                 index: idx,
                 data_type: col_def.data_type.clone(),
@@ -1167,25 +1182,33 @@ impl<'a> Resolver<'a> {
             .collect();
 
         // Fill in SET assignments
+        let mut specified_indices = HashSet::new();
         for assign in &insert.assignments {
-            let col_name = match &assign.target {
-                sp::AssignmentTarget::ColumnName(names) => names.to_string(),
-                sp::AssignmentTarget::Tuple(_) => {
-                    return Err(SqlError::Unsupported("Tuple assignment".to_string()))
-                }
-            };
+            let col_name = extract_assignment_target(&assign.target)?;
             let idx = table_def
                 .get_column_index(&col_name)
                 .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            let resolved_expr = self.resolve_expr(&assign.value, &scope)?;
+            let resolved_expr = if let sp::Expr::Identifier(ident) = &assign.value {
+                if ident.value == "__ROODB_DEFAULT__" {
+                    let col_def = &table_def.columns[idx];
+                    if let Some(ref default_expr) = col_def.default {
+                        ResolvedExpr::Literal(parse_default_value(default_expr))
+                    } else {
+                        ResolvedExpr::Literal(Literal::Null)
+                    }
+                } else {
+                    self.resolve_expr(&assign.value, &scope)?
+                }
+            } else {
+                self.resolve_expr(&assign.value, &scope)?
+            };
+            specified_indices.insert(idx);
             full_row[idx] = resolved_expr;
         }
 
-        // Apply defaults for unspecified columns (both nullable and non-nullable)
+        // Apply defaults for unspecified columns
         for (idx, col_def) in table_def.columns.iter().enumerate() {
-            if !col_def.auto_increment
-                && matches!(full_row[idx], ResolvedExpr::Literal(Literal::Null))
-            {
+            if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if let Some(ref default_expr) = col_def.default {
                     full_row[idx] = ResolvedExpr::Literal(parse_default_value(default_expr));
                 }
@@ -1197,6 +1220,7 @@ impl<'a> Resolver<'a> {
             columns: resolved_columns,
             values: vec![full_row],
             ignore: insert.ignore,
+            replace: insert.replace_into,
             on_duplicate: Vec::new(),
         })
     }
@@ -4777,12 +4801,15 @@ fn convert_table_constraint(
 fn extract_assignment_target(target: &sp::AssignmentTarget) -> SqlResult<String> {
     match target {
         sp::AssignmentTarget::ColumnName(names) => {
-            // For table-qualified names (t1.b), use only the column part
-            let s = names.to_string();
-            if let Some(dot_pos) = s.rfind('.') {
-                Ok(s[dot_pos + 1..].to_string())
+            if let Some(sp::ObjectNamePart::Identifier(ident)) = names.0.last() {
+                Ok(ident.value.clone())
             } else {
-                Ok(s)
+                let s = names.to_string();
+                if let Some(dot_pos) = s.rfind('.') {
+                    Ok(s[dot_pos + 1..].to_string())
+                } else {
+                    Ok(s)
+                }
             }
         }
         sp::AssignmentTarget::Tuple(_) => {

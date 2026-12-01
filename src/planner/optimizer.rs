@@ -158,12 +158,14 @@ impl PredicatePushdown {
                 source,
                 column_map,
                 ignore,
+                replace,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
             },
 
             LogicalPlan::CreateTableAs {
@@ -308,12 +310,14 @@ impl FilterMerge {
                 source,
                 column_map,
                 ignore,
+                replace,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
             },
 
             LogicalPlan::CreateTableAs {
@@ -467,12 +471,14 @@ impl PredicateNormalize {
                 source,
                 column_map,
                 ignore,
+                replace,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
             },
 
             LogicalPlan::CreateTableAs {

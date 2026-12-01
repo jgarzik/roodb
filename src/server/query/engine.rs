@@ -851,9 +851,6 @@ impl QueryEngine {
         if starts_with_ci("LOAD DATA ") {
             return self.handle_load_data(sql).await;
         }
-        if starts_with_ci("REPLACE ") {
-            return self.handle_replace(sql).await;
-        }
 
         // Handle CREATE TEMPORARY TABLE
         if let Some(()) = self.try_handle_create_temporary_table(sql).await? {
@@ -1255,12 +1252,24 @@ impl QueryEngine {
                 // it reads from
                 select_from(select)
             }
-            ResolvedStatement::Insert { table, .. } => {
-                vec![RequiredPrivilege::insert(&table.database, &table.table)]
-            }
-            // INSERT on the table, and SELECT on what the rows come from
-            ResolvedStatement::InsertSelect { table, source, .. } => {
+            ResolvedStatement::Insert { table, replace, .. } => {
                 let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
+                privs
+            }
+            // INSERT (and DELETE for REPLACE) on the table, and SELECT on what the rows come from
+            ResolvedStatement::InsertSelect {
+                table,
+                source,
+                replace,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
                 privs.extend(self.extract_required_privileges(source, catalog));
                 privs
             }
@@ -4990,6 +4999,7 @@ impl QueryEngine {
             table,
             columns,
             values,
+            replace: false,
             ..
         } = &compiled.physical
         {
@@ -5246,81 +5256,6 @@ impl QueryEngine {
                 .await
             }
         }
-    }
-
-    /// Handle CREATE FUNCTION via text parsing (MySQL syntax with BEGIN/END body)
-    /// Handle REPLACE INTO — MySQL semantics: if duplicate key, delete old row + insert new.
-    /// Approach: parse table + columns + values, for each row try INSERT;
-    /// on duplicate key, DELETE by PK then INSERT.
-    async fn handle_replace(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse REPLACE INTO table (cols) VALUES (vals), (vals)...
-        let re =
-            regex::Regex::new(r"(?is)REPLACE\s+INTO\s+(\w+)\s*(?:\(([^)]+)\))?\s+VALUES\s+(.*)")
-                .unwrap();
-
-        let caps = match re.captures(sql.trim().trim_end_matches(';')) {
-            Some(c) => c,
-            None => {
-                // Fallback: convert REPLACE to INSERT and try directly
-                let insert_sql = regex::Regex::new(r"(?i)^REPLACE\b")
-                    .unwrap()
-                    .replace(sql, "INSERT");
-                return self.handle_query(&insert_sql).await;
-            }
-        };
-
-        let table = caps.get(1).unwrap().as_str();
-        let cols = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let values_part = caps.get(3).unwrap().as_str();
-
-        // For each VALUES group, try INSERT; on dup key error, DELETE + INSERT
-        let col_clause = if cols.is_empty() {
-            String::new()
-        } else {
-            format!("({})", cols)
-        };
-
-        // Split value groups: (v1,v2), (v3,v4)
-        let mut total_affected = 0u64;
-        let val_re = regex::Regex::new(r"\(([^)]*)\)").unwrap();
-        for val_match in val_re.captures_iter(values_part) {
-            let vals = val_match.get(1).unwrap().as_str();
-            let insert_sql = format!("INSERT INTO {} {} VALUES ({})", table, col_clause, vals);
-            match self.execute_sql_silent(&insert_sql).await {
-                Ok(n) => total_affected += n,
-                Err(e) => {
-                    if e.contains("Duplicate entry") || e.contains("duplicate key") {
-                        // Build DELETE WHERE pk = val using the first column value
-                        // For multi-column PK, we'd need schema introspection.
-                        // Simplified: delete by first column value
-                        let first_val = vals.split(',').next().unwrap_or("").trim();
-                        let first_col = if cols.is_empty() {
-                            // No column list; assume first column is PK
-                            String::new()
-                        } else {
-                            cols.split(',').next().unwrap_or("").trim().to_string()
-                        };
-                        if !first_col.is_empty() {
-                            let delete_sql = format!(
-                                "DELETE FROM {} WHERE {} = {}",
-                                table, first_col, first_val
-                            );
-                            if let Ok(d) = self.execute_sql_silent(&delete_sql).await {
-                                total_affected += d;
-                            }
-                        }
-                        // Retry INSERT
-                        if let Ok(n) = self.execute_sql_silent(&insert_sql).await {
-                            total_affected += n;
-                        }
-                    }
-                    // Else: non-duplicate error, skip row
-                }
-            }
-        }
-
-        self.send_row_count(OkCommand::Insert, total_affected, 0)
-            .await
     }
 
     /// Handle LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table_name [CHARACTER SET cs]

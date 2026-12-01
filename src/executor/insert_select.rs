@@ -15,8 +15,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::index_maint::{
-    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
-    UniqueCheckOutcome,
+    find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
+    TableIndexes, UniqueCheckOutcome,
 };
 use super::row::Row;
 use super::Executor;
@@ -51,6 +51,8 @@ pub struct InsertSelect {
     mapped_targets: std::collections::HashSet<usize>,
     /// IGNORE modifier — suppress errors, skip bad rows
     ignore: bool,
+    /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
+    replace: bool,
     /// Storage, for the table's AUTO_INCREMENT counter (None when run
     /// without a server).
     mvcc: Option<std::sync::Arc<crate::txn::MvccStorage>>,
@@ -91,9 +93,17 @@ impl InsertSelect {
             column_map,
             mapped_targets,
             ignore,
+            replace: false,
             mvcc,
             indexes: TableIndexes::default(),
         }
+    }
+
+    /// Enable REPLACE semantics (delete conflicting PK and UNIQUE rows before insert).
+    #[must_use]
+    pub fn with_replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
     }
 
     /// Attach maintained secondary indexes for this table.
@@ -101,6 +111,228 @@ impl InsertSelect {
     pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
         self.indexes = indexes;
         self
+    }
+
+    async fn apply_source_row(&mut self, source_row: Row) -> ExecutorResult<()> {
+        // Build a full-width row with NULLs for all table columns
+        let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
+
+        if let Some(ref col_map) = self.column_map {
+            // Partial column list: map source values to target positions
+            for (src_idx, &target_idx) in col_map.iter().enumerate() {
+                let d = if src_idx < source_row.len() {
+                    source_row.get(src_idx).cloned().unwrap_or(Datum::Null)
+                } else {
+                    Datum::Null
+                };
+                if target_idx < self.columns.len() {
+                    datums[target_idx] =
+                        super::eval::coerce_to_column_type(d, &self.columns[target_idx].data_type)?;
+                }
+            }
+        } else {
+            // All columns targeted: 1:1 positional mapping
+            for (col_idx, col) in self.columns.iter().enumerate() {
+                let d = if col_idx < source_row.len() {
+                    source_row.get(col_idx).cloned().unwrap_or(Datum::Null)
+                } else {
+                    Datum::Null
+                };
+                datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
+            }
+        }
+
+        // Apply column DEFAULT values for unmapped columns that are still NULL.
+        if self.column_map.is_some() {
+            for (col_idx, datum) in datums.iter_mut().enumerate() {
+                if !self.mapped_targets.contains(&col_idx)
+                    && datum.is_null()
+                    && col_idx < self.columns.len()
+                {
+                    if let Some(ref default_expr) = self.columns[col_idx].default_value {
+                        let lit = parse_default_value(default_expr);
+                        *datum = Datum::from_literal(&lit);
+                    }
+                }
+            }
+        }
+
+        // Allocate a generated row ID only when rows need one (no PK, or
+        // storage-less unit tests exercising AUTO_INCREMENT).
+        let needs_row_id = self.pk_column_indices.is_empty()
+            || (self.mvcc.is_none() && !self.auto_increment_indices.is_empty());
+        let row_id = if needs_row_id {
+            allocate_row_id_batch(1)
+        } else {
+            0
+        };
+
+        // AUTO_INCREMENT: NULL and 0 ask for the table's next value; a value
+        // given moves the counter.
+        let mut auto_next: Option<u64> = None;
+        for &idx in &self.auto_increment_indices {
+            if idx >= datums.len() {
+                continue;
+            }
+            if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
+                let value = match &self.mvcc {
+                    Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
+                    None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                };
+                datums[idx] = Datum::Int(value as i64);
+                if self.last_insert_id == 0 {
+                    self.last_insert_id = value;
+                }
+                auto_next = Some(value + 1);
+            } else if let Datum::Int(given) = datums[idx] {
+                if given > 0 {
+                    if let Some(mvcc) = &self.mvcc {
+                        mvcc.observe_auto_increment(self.layout.id, given as u64)
+                            .await?;
+                    }
+                    auto_next = Some(given as u64 + 1);
+                }
+            }
+        }
+
+        // Validate NOT NULL constraints
+        for (col_idx, datum) in datums.iter_mut().enumerate() {
+            if col_idx < self.columns.len() && !self.columns[col_idx].nullable && datum.is_null() {
+                if self.ignore {
+                    *datum = if let Some(ref default_expr) = self.columns[col_idx].default_value {
+                        Datum::from_literal(&parse_default_value(default_expr))
+                    } else {
+                        Datum::default_for_type(&self.columns[col_idx].data_type)
+                    };
+                } else {
+                    return Err(super::error::ExecutorError::NullValue(format!(
+                        "Column '{}' cannot be null",
+                        self.columns[col_idx].name
+                    )));
+                }
+            }
+        }
+
+        let row = Row::new(datums);
+
+        // Build storage key
+        let key = if !self.pk_column_indices.is_empty() {
+            let pk_values: Vec<_> = self
+                .pk_column_indices
+                .iter()
+                .map(|&idx| row.get(idx).unwrap().clone())
+                .collect();
+            encode_pk_key(self.layout.id, &pk_values)
+        } else {
+            encode_row_key(self.layout.id, row_id)
+        };
+        let value = self.layout.encode(&row)?;
+
+        let ctx = self.txn_context.as_mut().ok_or_else(|| {
+            super::error::ExecutorError::Internal("INSERT requires transaction context".to_string())
+        })?;
+
+        let locked = !self.pk_column_indices.is_empty() && ctx.locks_rows();
+        let pk_new_lock = if ctx.locks_rows() {
+            ctx.lock_for_insert(&key, locked).await?
+        } else {
+            false
+        };
+
+        if self.replace {
+            let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
+            let conflicts = find_unique_conflicts(
+                pk_key_opt,
+                &self.indexes,
+                &self.layout,
+                &row,
+                self.mvcc.as_deref(),
+                ctx,
+                false,
+            )
+            .await?;
+            for conflict in conflicts {
+                ctx.add_change(RowChange::delete(conflict.row_key.clone()));
+                maintain_indexes(
+                    &self.indexes,
+                    Some((&conflict.row_key, &conflict.row)),
+                    None,
+                    ctx,
+                );
+                ctx.buffer_delete(conflict.row_key);
+                self.rows_inserted += 1;
+            }
+        } else {
+            // Duplicate check against intra-batch buffer and existing storage
+            // (prevents INSERT IGNORE from emitting orphan secondary index entries).
+            let is_duplicate = if !self.pk_column_indices.is_empty() {
+                if ctx.has_buffered_key(&key) {
+                    true
+                } else if ctx.is_buffered_deleted(&key) {
+                    false
+                } else if locked {
+                    match &self.mvcc {
+                        Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
+                        None => false,
+                    }
+                } else if self.ignore {
+                    match &self.mvcc {
+                        Some(mvcc) => mvcc
+                            .inner()
+                            .get(&key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw)),
+                        None => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_duplicate {
+                if pk_new_lock {
+                    ctx.unlock_record(&key);
+                }
+                if self.ignore {
+                    return Ok(());
+                }
+                return Err(super::error::ExecutorError::DuplicateKey(format!(
+                    "Duplicate entry '{}' for key '{}.PRIMARY'",
+                    format_pk_duplicate_values(&self.pk_column_indices, &row),
+                    self.table
+                )));
+            }
+        }
+
+        match lock_and_check_indexes(&self.indexes, None, (&key, &row), self.mvcc.as_deref(), ctx)
+            .await
+        {
+            Ok(UniqueCheckOutcome::Ok) => {}
+            Ok(UniqueCheckOutcome::Duplicate(msg)) => {
+                if pk_new_lock {
+                    ctx.unlock_record(&key);
+                }
+                if self.ignore {
+                    return Ok(());
+                }
+                return Err(super::error::ExecutorError::DuplicateKey(msg));
+            }
+            Err(e) => {
+                if pk_new_lock {
+                    ctx.unlock_record(&key);
+                }
+                return Err(e);
+            }
+        }
+
+        ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
+        maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
+        ctx.buffer_write(key, value);
+        self.rows_inserted += 1;
+        Ok(())
     }
 }
 
@@ -117,233 +349,47 @@ impl Executor for InsertSelect {
             return Ok(());
         }
 
-        // Stream rows from source in batches with cooperative yielding
-        let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
-        let mut batches = 0usize;
-        loop {
-            if batches > 0 {
-                super::cancel::yield_checkpoint().await?;
+        if self.replace {
+            // Materialize source rows before mutating to prevent Halloween
+            // hazards when REPLACE ... SELECT reads from the target table.
+            let mut buffered = Vec::new();
+            let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+            let mut batches = 0usize;
+            loop {
+                if batches > 0 {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                src_batch.clear();
+                self.source.next_batch(&mut src_batch).await?;
+                if src_batch.is_empty() {
+                    break;
+                }
+                batches += 1;
+                buffered.append(&mut src_batch);
             }
-            src_batch.clear();
-            self.source.next_batch(&mut src_batch).await?;
-            if src_batch.is_empty() {
-                break;
+            for (idx, source_row) in buffered.into_iter().enumerate() {
+                if idx > 0 && idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                self.apply_source_row(source_row).await?;
             }
-            batches += 1;
-            for source_row in src_batch.drain(..) {
-                // Build a full-width row with NULLs for all table columns
-                let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
-
-                if let Some(ref col_map) = self.column_map {
-                    // Partial column list: map source values to target positions
-                    for (src_idx, &target_idx) in col_map.iter().enumerate() {
-                        let d = if src_idx < source_row.len() {
-                            source_row.get(src_idx).cloned().unwrap_or(Datum::Null)
-                        } else {
-                            Datum::Null
-                        };
-                        if target_idx < self.columns.len() {
-                            datums[target_idx] = super::eval::coerce_to_column_type(
-                                d,
-                                &self.columns[target_idx].data_type,
-                            )?;
-                        }
-                    }
-                } else {
-                    // All columns targeted: 1:1 positional mapping
-                    for (col_idx, col) in self.columns.iter().enumerate() {
-                        let d = if col_idx < source_row.len() {
-                            source_row.get(col_idx).cloned().unwrap_or(Datum::Null)
-                        } else {
-                            Datum::Null
-                        };
-                        datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
-                    }
+        } else {
+            // Stream rows from source in batches with cooperative yielding
+            let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+            let mut batches = 0usize;
+            loop {
+                if batches > 0 {
+                    super::cancel::yield_checkpoint().await?;
                 }
-
-                // Apply column DEFAULT values for unmapped columns that are still NULL.
-                // When column_map is present, only mapped columns get source values;
-                // the rest should get their DEFAULT value if one is defined.
-                if self.column_map.is_some() {
-                    for (col_idx, datum) in datums.iter_mut().enumerate() {
-                        if !self.mapped_targets.contains(&col_idx)
-                            && datum.is_null()
-                            && col_idx < self.columns.len()
-                        {
-                            if let Some(ref default_expr) = self.columns[col_idx].default_value {
-                                let lit = parse_default_value(default_expr);
-                                *datum = Datum::from_literal(&lit);
-                            }
-                        }
-                    }
+                src_batch.clear();
+                self.source.next_batch(&mut src_batch).await?;
+                if src_batch.is_empty() {
+                    break;
                 }
-
-                // Allocate a generated row ID only when rows need one (no PK, or
-                // storage-less unit tests exercising AUTO_INCREMENT).
-                let needs_row_id = self.pk_column_indices.is_empty()
-                    || (self.mvcc.is_none() && !self.auto_increment_indices.is_empty());
-                let row_id = if needs_row_id {
-                    allocate_row_id_batch(1)
-                } else {
-                    0
-                };
-
-                // AUTO_INCREMENT, as for INSERT ... VALUES: NULL and 0 ask for
-                // the table's next value; a value given moves the counter.
-                let mut auto_next: Option<u64> = None;
-                for &idx in &self.auto_increment_indices {
-                    if idx >= datums.len() {
-                        continue;
-                    }
-                    if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
-                        let value = match &self.mvcc {
-                            Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
-                            None => row_id & 0x0000_FFFF_FFFF_FFFF,
-                        };
-                        datums[idx] = Datum::Int(value as i64);
-                        if self.last_insert_id == 0 {
-                            self.last_insert_id = value;
-                        }
-                        auto_next = Some(value + 1);
-                    } else if let Datum::Int(given) = datums[idx] {
-                        if given > 0 {
-                            if let Some(mvcc) = &self.mvcc {
-                                mvcc.observe_auto_increment(self.layout.id, given as u64)
-                                    .await?;
-                            }
-                            auto_next = Some(given as u64 + 1);
-                        }
-                    }
+                batches += 1;
+                for source_row in src_batch.drain(..) {
+                    self.apply_source_row(source_row).await?;
                 }
-
-                // Validate NOT NULL constraints
-                for (col_idx, datum) in datums.iter_mut().enumerate() {
-                    if col_idx < self.columns.len()
-                        && !self.columns[col_idx].nullable
-                        && datum.is_null()
-                    {
-                        if self.ignore {
-                            // Prefer column DEFAULT, fall back to type default
-                            *datum = if let Some(ref default_expr) =
-                                self.columns[col_idx].default_value
-                            {
-                                Datum::from_literal(&parse_default_value(default_expr))
-                            } else {
-                                Datum::default_for_type(&self.columns[col_idx].data_type)
-                            };
-                        } else {
-                            return Err(super::error::ExecutorError::NullValue(format!(
-                                "Column '{}' cannot be null",
-                                self.columns[col_idx].name
-                            )));
-                        }
-                    }
-                }
-
-                let row = Row::new(datums);
-
-                // Build storage key
-                let key = if !self.pk_column_indices.is_empty() {
-                    let pk_values: Vec<_> = self
-                        .pk_column_indices
-                        .iter()
-                        .map(|&idx| row.get(idx).unwrap().clone())
-                        .collect();
-                    encode_pk_key(self.layout.id, &pk_values)
-                } else {
-                    encode_row_key(self.layout.id, row_id)
-                };
-                let value = self.layout.encode(&row)?;
-
-                let ctx = self.txn_context.as_mut().ok_or_else(|| {
-                    super::error::ExecutorError::Internal(
-                        "INSERT requires transaction context".to_string(),
-                    )
-                })?;
-
-                let locked = !self.pk_column_indices.is_empty() && ctx.locks_rows();
-                let pk_new_lock = if ctx.locks_rows() {
-                    ctx.lock_for_insert(&key, locked).await?
-                } else {
-                    false
-                };
-
-                // Duplicate check against intra-batch buffer and existing storage
-                // (prevents INSERT IGNORE from emitting orphan secondary index entries).
-                let is_duplicate = if !self.pk_column_indices.is_empty() {
-                    if ctx.has_buffered_key(&key) {
-                        true
-                    } else if ctx.is_buffered_deleted(&key) {
-                        false
-                    } else if locked {
-                        match &self.mvcc {
-                            Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
-                            None => false,
-                        }
-                    } else if self.ignore {
-                        match &self.mvcc {
-                            Some(mvcc) => mvcc
-                                .inner()
-                                .get(&key)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw)),
-                            None => false,
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if is_duplicate {
-                    if pk_new_lock {
-                        ctx.unlock_record(&key);
-                    }
-                    if self.ignore {
-                        continue;
-                    }
-                    return Err(super::error::ExecutorError::DuplicateKey(format!(
-                        "Duplicate entry '{}' for key '{}.PRIMARY'",
-                        format_pk_duplicate_values(&self.pk_column_indices, &row),
-                        self.table
-                    )));
-                }
-
-                match lock_and_check_indexes(
-                    &self.indexes,
-                    None,
-                    (&key, &row),
-                    self.mvcc.as_deref(),
-                    ctx,
-                )
-                .await
-                {
-                    Ok(UniqueCheckOutcome::Ok) => {}
-                    Ok(UniqueCheckOutcome::Duplicate(msg)) => {
-                        if pk_new_lock {
-                            ctx.unlock_record(&key);
-                        }
-                        if self.ignore {
-                            continue;
-                        }
-                        return Err(super::error::ExecutorError::DuplicateKey(msg));
-                    }
-                    Err(e) => {
-                        if pk_new_lock {
-                            ctx.unlock_record(&key);
-                        }
-                        return Err(e);
-                    }
-                }
-
-                ctx.add_change(
-                    RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next),
-                );
-                maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
-                ctx.buffer_write(key, value);
-                self.rows_inserted += 1;
             }
         }
 

@@ -1174,6 +1174,7 @@ impl ExecutorEngine {
                 auto_increment_indices,
                 pk_column_indices,
                 ignore,
+                replace,
                 on_duplicate,
             } => {
                 let mut compiled_values = Vec::with_capacity(values.len());
@@ -1203,6 +1204,7 @@ impl ExecutorEngine {
                         compiled_on_dup,
                         Some(self.mvcc.clone()),
                     )
+                    .with_replace(*replace)
                     .with_indexes(self.table_indexes(table)?),
                 ))
             }
@@ -1215,6 +1217,7 @@ impl ExecutorEngine {
                 pk_column_indices,
                 column_map,
                 ignore,
+                replace,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 Ok(Box::new(
@@ -1230,6 +1233,7 @@ impl ExecutorEngine {
                         *ignore,
                         Some(self.mvcc.clone()),
                     )
+                    .with_replace(*replace)
                     .with_indexes(self.table_indexes(table)?),
                 ))
             }

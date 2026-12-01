@@ -22,8 +22,8 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::index_maint::{
-    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
-    UniqueCheckOutcome,
+    find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
+    TableIndexes, UniqueCheckOutcome,
 };
 use super::row::Row;
 use super::Executor;
@@ -64,6 +64,8 @@ pub struct Insert {
     user_variables: UserVariables,
     /// IGNORE modifier — suppress errors, skip bad rows
     ignore: bool,
+    /// REPLACE semantics — delete conflicting PK/UNIQUE rows before insert
+    replace: bool,
     /// ON DUPLICATE KEY UPDATE assignments: (column_index, compiled_expr)
     on_duplicate: Vec<(usize, Arc<ExecExpr>)>,
     /// MVCC storage for reading existing rows on duplicate (None in tests)
@@ -143,10 +145,18 @@ impl Insert {
             pk_column_indices,
             user_variables,
             ignore,
+            replace: false,
             on_duplicate,
             mvcc,
             indexes: TableIndexes::default(),
         }
+    }
+
+    /// Enable REPLACE semantics (delete conflicting PK and UNIQUE rows before insert).
+    #[must_use]
+    pub fn with_replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
     }
 
     /// Attach maintained secondary indexes for this table.
@@ -366,119 +376,144 @@ impl Executor for Insert {
                 false
             };
 
-            // Check for duplicate: intra-batch buffer or existing storage
-            let is_duplicate = if !self.pk_column_indices.is_empty() {
-                if ctx.has_buffered_key(&key) {
-                    true
-                } else if ctx.is_buffered_deleted(&key) {
-                    // Deleted earlier in this transaction: free to reuse.
-                    false
-                } else if locked {
-                    match &self.mvcc {
-                        Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
-                        None => false,
-                    }
-                } else if !self.on_duplicate.is_empty() || self.ignore {
-                    // Check storage for existing row (needed for ODKU and INSERT IGNORE
-                    // so skipped duplicate rows never emit orphan secondary index entries)
-                    if let Some(ref mvcc) = self.mvcc {
-                        mvcc.inner()
-                            .get(&key)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw))
+            if self.replace {
+                let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
+                let conflicts = find_unique_conflicts(
+                    pk_key_opt,
+                    &self.indexes,
+                    &self.layout,
+                    &row,
+                    self.mvcc.as_deref(),
+                    ctx,
+                    false,
+                )
+                .await?;
+                for conflict in conflicts {
+                    ctx.add_change(RowChange::delete(conflict.row_key.clone()));
+                    maintain_indexes(
+                        &self.indexes,
+                        Some((&conflict.row_key, &conflict.row)),
+                        None,
+                        ctx,
+                    );
+                    ctx.buffer_delete(conflict.row_key);
+                    self.rows_inserted += 1;
+                }
+            } else {
+                // Check for duplicate: intra-batch buffer or existing storage
+                let is_duplicate = if !self.pk_column_indices.is_empty() {
+                    if ctx.has_buffered_key(&key) {
+                        true
+                    } else if ctx.is_buffered_deleted(&key) {
+                        // Deleted earlier in this transaction: free to reuse.
+                        false
+                    } else if locked {
+                        match &self.mvcc {
+                            Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
+                            None => false,
+                        }
+                    } else if !self.on_duplicate.is_empty() || self.ignore {
+                        // Check storage for existing row (needed for ODKU and INSERT IGNORE
+                        // so skipped duplicate rows never emit orphan secondary index entries)
+                        if let Some(ref mvcc) = self.mvcc {
+                            mvcc.inner()
+                                .get(&key)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|raw| !crate::raft::is_mvcc_tombstone(&raw))
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
                 } else {
                     false
-                }
-            } else {
-                false
-            };
+                };
 
-            if is_duplicate && !self.on_duplicate.is_empty() {
-                // ON DUPLICATE KEY UPDATE: read existing row, apply updates
-                let existing_data = match ctx.get_buffered(&key) {
-                    Some(Some(data)) => Some(data.clone()),
-                    _ => {
-                        // Read from raw storage — strip MVCC header
-                        if let Some(ref mvcc) = self.mvcc {
-                            let storage = mvcc.inner();
-                            storage.get(&key).await.ok().flatten().and_then(|raw| {
-                                use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
-                                if raw.len() > MVCC_HEADER_SIZE && !is_mvcc_tombstone(&raw) {
-                                    Some(raw[MVCC_HEADER_SIZE..].to_vec())
-                                } else {
-                                    None
+                if is_duplicate && !self.on_duplicate.is_empty() {
+                    // ON DUPLICATE KEY UPDATE: read existing row, apply updates
+                    let existing_data = match ctx.get_buffered(&key) {
+                        Some(Some(data)) => Some(data.clone()),
+                        _ => {
+                            // Read from raw storage — strip MVCC header
+                            if let Some(ref mvcc) = self.mvcc {
+                                let storage = mvcc.inner();
+                                storage.get(&key).await.ok().flatten().and_then(|raw| {
+                                    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+                                    if raw.len() > MVCC_HEADER_SIZE && !is_mvcc_tombstone(&raw) {
+                                        Some(raw[MVCC_HEADER_SIZE..].to_vec())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(data) = existing_data {
+                        if let Ok(mut existing_row) = self.layout.decode(&data) {
+                            let old_row = (!self.indexes.is_empty()).then(|| existing_row.clone());
+                            // Apply each ON DUPLICATE KEY UPDATE assignment
+                            for (col_idx, expr) in &self.on_duplicate {
+                                let dup_ctx = EvalCtx::with_strict(
+                                    &existing_row,
+                                    &self.params,
+                                    &self.user_variables,
+                                    strict,
+                                );
+                                let new_val = evaluate(expr, &dup_ctx)?;
+                                if *col_idx < existing_row.len() {
+                                    existing_row.set(*col_idx, new_val)?;
                                 }
-                            })
-                        } else {
-                            None
+                            }
+                            if let Some(ref old_row) = old_row {
+                                if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
+                                    &self.indexes,
+                                    Some((&key, old_row)),
+                                    (&key, &existing_row),
+                                    self.mvcc.as_deref(),
+                                    ctx,
+                                )
+                                .await?
+                                {
+                                    if self.ignore {
+                                        continue 'row_loop;
+                                    }
+                                    return Err(super::error::ExecutorError::DuplicateKey(msg));
+                                }
+                            }
+                            let updated_value = self.layout.encode(&existing_row)?;
+                            ctx.add_change(RowChange::update(key.clone(), updated_value.clone()));
+                            if let Some(ref old_row) = old_row {
+                                maintain_indexes(
+                                    &self.indexes,
+                                    Some((&key, old_row)),
+                                    Some((&key, &existing_row)),
+                                    ctx,
+                                );
+                            }
+                            ctx.buffer_write(key, updated_value);
+                            self.rows_inserted += 1;
+                            continue 'row_loop;
                         }
                     }
-                };
-                if let Some(data) = existing_data {
-                    if let Ok(mut existing_row) = self.layout.decode(&data) {
-                        let old_row = (!self.indexes.is_empty()).then(|| existing_row.clone());
-                        // Apply each ON DUPLICATE KEY UPDATE assignment
-                        for (col_idx, expr) in &self.on_duplicate {
-                            let dup_ctx = EvalCtx::with_strict(
-                                &existing_row,
-                                &self.params,
-                                &self.user_variables,
-                                strict,
-                            );
-                            let new_val = evaluate(expr, &dup_ctx)?;
-                            if *col_idx < existing_row.len() {
-                                existing_row.set(*col_idx, new_val)?;
-                            }
-                        }
-                        if let Some(ref old_row) = old_row {
-                            if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
-                                &self.indexes,
-                                Some((&key, old_row)),
-                                (&key, &existing_row),
-                                self.mvcc.as_deref(),
-                                ctx,
-                            )
-                            .await?
-                            {
-                                if self.ignore {
-                                    continue 'row_loop;
-                                }
-                                return Err(super::error::ExecutorError::DuplicateKey(msg));
-                            }
-                        }
-                        let updated_value = self.layout.encode(&existing_row)?;
-                        ctx.add_change(RowChange::update(key.clone(), updated_value.clone()));
-                        if let Some(ref old_row) = old_row {
-                            maintain_indexes(
-                                &self.indexes,
-                                Some((&key, old_row)),
-                                Some((&key, &existing_row)),
-                                ctx,
-                            );
-                        }
-                        ctx.buffer_write(key, updated_value);
-                        self.rows_inserted += 1;
+                    // Fallback: insert normally if we couldn't read existing row
+                } else if is_duplicate {
+                    if pk_new_lock {
+                        ctx.unlock_record(&key);
+                    }
+                    if self.ignore {
                         continue 'row_loop;
                     }
+                    return Err(super::error::ExecutorError::DuplicateKey(format!(
+                        "Duplicate entry '{}' for key '{}.PRIMARY'",
+                        format_pk_duplicate_values(&self.pk_column_indices, &row),
+                        self.table
+                    )));
                 }
-                // Fallback: insert normally if we couldn't read existing row
-            } else if is_duplicate {
-                if pk_new_lock {
-                    ctx.unlock_record(&key);
-                }
-                if self.ignore {
-                    continue 'row_loop;
-                }
-                return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry '{}' for key '{}.PRIMARY'",
-                    format_pk_duplicate_values(&self.pk_column_indices, &row),
-                    self.table
-                )));
             }
 
             match lock_and_check_indexes(
