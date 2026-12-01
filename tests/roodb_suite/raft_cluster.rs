@@ -924,3 +924,161 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
         s.close().await.unwrap();
     }
 }
+
+/// Raft apply enforces secondary UNIQUE constraints deterministically across
+/// direct ChangeSets (bypassing statement locks): duplicate non-NULL unique
+/// prefixes are rejected atomically, NULL prefixes are allowed, and
+/// delete+insert in the same changeset succeeds.
+#[tokio::test]
+async fn raft_apply_enforces_secondary_unique_constraint() {
+    use roodb::catalog::store::{self, TableRecord};
+    use roodb::catalog::{ColumnDef, DataType, IndexPartSpec, IndexSpec, TableDef};
+    use roodb::executor::datum::Datum;
+    use roodb::executor::encoding::{encode_pk_key, TableId};
+    use roodb::executor::index_maint::{encode_index_key, TableIndexes};
+    use roodb::executor::row::Row;
+
+    let (node, storage) = single_node("raft_unique").await;
+
+    let tid = TableId(7200);
+    let mut def = TableDef::new("uq_raft")
+        .with_id(tid)
+        .column(ColumnDef::new("id", DataType::Int).nullable(false))
+        .column(ColumnDef::new("u", DataType::Int));
+    def.apply_index_spec(&IndexSpec {
+        is_primary: true,
+        name: Some("PRIMARY".to_string()),
+        parts: vec![IndexPartSpec {
+            column: "id".to_string(),
+            descending: false,
+            prefix_len: None,
+        }],
+        unique: true,
+        visible: true,
+        comment: String::new(),
+    })
+    .unwrap();
+    def.apply_index_spec(&IndexSpec {
+        is_primary: false,
+        name: Some("uq_u".to_string()),
+        parts: vec![IndexPartSpec {
+            column: "u".to_string(),
+            descending: false,
+            prefix_len: None,
+        }],
+        unique: true,
+        visible: true,
+        comment: String::new(),
+    })
+    .unwrap();
+
+    let indexes = TableIndexes::from_table_def(&def);
+    let uq_idx = &indexes.indexes[0];
+
+    let rec = TableRecord { def };
+    node.propose_changes(ChangeSet::new_with_changes(
+        1,
+        vec![store::create_table(&rec)],
+    ))
+    .await
+    .unwrap();
+
+    // Insert row (1, 100) + its unique index entry.
+    let rk1 = encode_pk_key(tid, &[Datum::Int(1)]);
+    let row1 = Row::new(vec![Datum::Int(1), Datum::Int(100)]);
+    let ik1 = encode_index_key(tid, uq_idx, &row1, &rk1);
+    node.propose_changes(ChangeSet::new_with_changes(
+        2,
+        vec![
+            RowChange::insert(rk1.clone(), b"row1".to_vec()),
+            RowChange::insert(ik1.clone(), Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Distinct PK (2, 100) with colliding unique prefix -> rejected atomically (no partial row).
+    let rk2 = encode_pk_key(tid, &[Datum::Int(2)]);
+    let row2 = Row::new(vec![Datum::Int(2), Datum::Int(100)]);
+    let ik2 = encode_index_key(tid, uq_idx, &row2, &rk2);
+    let err = node
+        .propose_changes(ChangeSet::new_with_changes(
+            3,
+            vec![
+                RowChange::insert(rk2.clone(), b"row2".to_vec()),
+                RowChange::insert(ik2.clone(), Vec::new()),
+            ],
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Duplicate entry for key 'uq_raft.uq_u'"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(stored_row(&storage, &rk2).await, None, "partial row write");
+
+    // Multiple NULL unique keys are allowed.
+    let rk3 = encode_pk_key(tid, &[Datum::Int(3)]);
+    let row3 = Row::new(vec![Datum::Int(3), Datum::Null]);
+    let ik3 = encode_index_key(tid, uq_idx, &row3, &rk3);
+    let rk4 = encode_pk_key(tid, &[Datum::Int(4)]);
+    let row4 = Row::new(vec![Datum::Int(4), Datum::Null]);
+    let ik4 = encode_index_key(tid, uq_idx, &row4, &rk4);
+    node.propose_changes(ChangeSet::new_with_changes(
+        4,
+        vec![
+            RowChange::insert(rk3, b"row3".to_vec()),
+            RowChange::insert(ik3, Vec::new()),
+            RowChange::insert(rk4, b"row4".to_vec()),
+            RowChange::insert(ik4, Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Intra-changeset duplicate unique key -> rejected atomically.
+    let rk5 = encode_pk_key(tid, &[Datum::Int(5)]);
+    let row5 = Row::new(vec![Datum::Int(5), Datum::Int(200)]);
+    let ik5 = encode_index_key(tid, uq_idx, &row5, &rk5);
+    let rk6 = encode_pk_key(tid, &[Datum::Int(6)]);
+    let row6 = Row::new(vec![Datum::Int(6), Datum::Int(200)]);
+    let ik6 = encode_index_key(tid, uq_idx, &row6, &rk6);
+    let err = node
+        .propose_changes(ChangeSet::new_with_changes(
+            5,
+            vec![
+                RowChange::insert(rk5.clone(), b"row5".to_vec()),
+                RowChange::insert(ik5, Vec::new()),
+                RowChange::insert(rk6.clone(), b"row6".to_vec()),
+                RowChange::insert(ik6, Vec::new()),
+            ],
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Duplicate entry for key 'uq_raft.uq_u'"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(stored_row(&storage, &rk5).await, None);
+    assert_eq!(stored_row(&storage, &rk6).await, None);
+
+    // Deleting row 1's unique entry and inserting row 2 with value 100 in the
+    // same changeset succeeds.
+    node.propose_changes(ChangeSet::new_with_changes(
+        6,
+        vec![
+            RowChange::delete(rk1.clone()),
+            RowChange::delete(ik1),
+            RowChange::insert(rk2.clone(), b"row2".to_vec()),
+            RowChange::insert(ik2, Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(stored_row(&storage, &rk1).await, None);
+    assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
+
+    node.shutdown().await.unwrap();
+}

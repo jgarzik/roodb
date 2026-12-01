@@ -10,10 +10,12 @@
 
 use crate::catalog::{IndexDef, IndexState, TableDef};
 use crate::raft::RowChange;
+use crate::txn::{LockMode, MvccStorage};
 
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{index_key_prefix, IndexId, TableId, ROWS};
+use super::error::ExecutorResult;
 use super::key::{self, KeyPart};
 use super::row::Row;
 
@@ -76,6 +78,9 @@ impl TableIndexes {
                 indexes.push(maintained);
             }
         }
+        // Deterministic index-id order so every session acquires secondary
+        // UNIQUE locks in the same canonical order.
+        indexes.sort_by_key(|idx| idx.id);
         Self {
             table_id: def.id,
             table_name: def.name.table.clone(),
@@ -110,6 +115,11 @@ impl TableIndexes {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.indexes.is_empty()
+    }
+
+    #[inline]
+    pub fn has_public_unique(&self) -> bool {
+        self.indexes.iter().any(|idx| idx.unique && idx.is_public)
     }
 }
 
@@ -210,6 +220,201 @@ pub fn format_duplicate_values(index: &MaintainedIndex, row: &Row) -> String {
         }
     }
     out
+}
+
+/// Format primary key values of `row` for MySQL duplicate-entry messages
+/// (`'v1-v2-...'` for composite keys, `'v1'` for single-column keys).
+pub fn format_pk_duplicate_values(pk_column_indices: &[usize], row: &Row) -> String {
+    let mut out = String::new();
+    for (i, &col_idx) in pk_column_indices.iter().enumerate() {
+        if i > 0 {
+            out.push('-');
+        }
+        let datum = row.get(col_idx).unwrap_or(&Datum::Null);
+        out.push_str(&datum.to_display_string());
+    }
+    out
+}
+
+/// Split a full secondary index storage key
+/// `[b't'][table_id: 8B][index_id: 4B][encoded_parts...][clustered_key_suffix]`
+/// into `(prefix_len, has_null)` using the index's column types and sort
+/// directions from `table_def`.
+///
+/// `key[..prefix_len]` is the exact index prefix (without clustered suffix),
+/// and `key[prefix_len..]` is the clustered key suffix. Returns `None` if the
+/// key is malformed or shorter than expected.
+pub fn split_index_prefix(
+    table_def: &TableDef,
+    index: &IndexDef,
+    key: &[u8],
+) -> Option<(usize, bool)> {
+    if key.len() < INDEX_KEY_PREFIX_LEN {
+        return None;
+    }
+    let mut pos = INDEX_KEY_PREFIX_LEN;
+    let mut has_null = false;
+    for part in &index.parts {
+        let col = table_def.get_column_by_id(part.column_id)?;
+        let (consumed, is_null) = key::skip_part(&key[pos..], &col.data_type, part.descending)?;
+        pos += consumed;
+        if is_null {
+            has_null = true;
+        }
+    }
+    Some((pos, has_null))
+}
+
+/// Outcome of checking secondary `UNIQUE` constraints for one row write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UniqueCheckOutcome {
+    /// All public `UNIQUE` constraints are satisfied (and locked if `ctx.locks_rows()`).
+    Ok,
+    /// A duplicate was found on a public `UNIQUE` index. Contains the formatted
+    /// MySQL 1062 message (`Duplicate entry '...' for key 'table.index'`).
+    Duplicate(String),
+}
+
+/// Lock and verify every `Public` `UNIQUE` secondary index for one row write.
+///
+/// - For `INSERT` / `INSERT ... SELECT` / `CTAS`: `old = None`, `new = (new_row_key, new_row)`.
+/// - For `UPDATE` / `ODKU`: `old = Some((old_row_key, old_row))`, `new = (new_row_key, new_row)`.
+///
+/// SQL/MySQL NULL semantics: if any key part of a `UNIQUE` index is `NULL`,
+/// the row never conflicts on that index and no lock or scan is performed.
+/// On `UPDATE`, if an index's prefix is unchanged (`old_prefix == new_prefix`),
+/// no lock or scan is performed.
+///
+/// When `ctx.locks_rows()` is true, each non-NULL unique prefix is locked
+/// exclusively (while respecting gap locks on the full secondary index key)
+/// before scanning the current write buffer and committed storage. On any
+/// duplicate or lock error, newly acquired locks for this row are released.
+pub async fn check_and_lock_unique_indexes(
+    indexes: &TableIndexes,
+    old: Option<(&[u8], &Row)>,
+    new: (&[u8], &Row),
+    mvcc: Option<&MvccStorage>,
+    ctx: &TransactionContext,
+) -> ExecutorResult<UniqueCheckOutcome> {
+    if !indexes.has_public_unique() {
+        return Ok(UniqueCheckOutcome::Ok);
+    }
+
+    let mut acquired_locks: Vec<Vec<u8>> = Vec::new();
+    let release_acquired = |acquired: &[Vec<u8>]| {
+        for lk in acquired {
+            ctx.unlock_record(lk);
+        }
+    };
+
+    for idx in &indexes.indexes {
+        if !idx.unique || !idx.is_public {
+            continue;
+        }
+        let (new_prefix, new_has_null) = encode_index_prefix(indexes.table_id, idx, new.1);
+        if new_has_null {
+            continue;
+        }
+
+        let old_idx_key = match old {
+            Some((old_rk, old_row)) => {
+                let (old_prefix, old_has_null) =
+                    encode_index_prefix(indexes.table_id, idx, old_row);
+                if !old_has_null && old_prefix == new_prefix {
+                    continue;
+                }
+                let mut ok = old_prefix;
+                ok.extend_from_slice(clustered_key_suffix(old_rk));
+                Some(ok)
+            }
+            None => None,
+        };
+
+        let mut new_idx_key = new_prefix.clone();
+        new_idx_key.extend_from_slice(clustered_key_suffix(new.0));
+
+        if ctx.locks_rows() {
+            loop {
+                let new_lock = match ctx.lock_record(&new_prefix, LockMode::Exclusive).await {
+                    Ok(nl) => nl,
+                    Err(e) => {
+                        release_acquired(&acquired_locks);
+                        return Err(e);
+                    }
+                };
+                if !ctx.insert_blocked(&new_idx_key) {
+                    if new_lock {
+                        acquired_locks.push(new_prefix.clone());
+                    }
+                    break;
+                }
+                if new_lock {
+                    ctx.unlock_record(&new_prefix);
+                }
+                if let Err(e) = ctx.lock_insert(&new_idx_key).await {
+                    release_acquired(&acquired_locks);
+                    return Err(e);
+                }
+            }
+        }
+
+        let end = prefix_end(&new_prefix);
+        let mut dup = ctx.has_buffered_live_in_range(&new_prefix, &end, old_idx_key.as_deref());
+        if !dup {
+            if let Some(mvcc) = mvcc {
+                let mut scan = match mvcc
+                    .inner()
+                    .open_scan(Some(new_prefix.clone()), Some(end))
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        release_acquired(&acquired_locks);
+                        return Err(e.into());
+                    }
+                };
+                'scan: loop {
+                    let chunk = match scan
+                        .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            release_acquired(&acquired_locks);
+                            return Err(e.into());
+                        }
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    for (k, raw) in chunk {
+                        if old_idx_key.as_deref() == Some(k.as_slice()) {
+                            continue;
+                        }
+                        if ctx.is_buffered_deleted(&k) {
+                            continue;
+                        }
+                        if !crate::raft::is_mvcc_tombstone(&raw) {
+                            dup = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+        }
+
+        if dup {
+            release_acquired(&acquired_locks);
+            return Ok(UniqueCheckOutcome::Duplicate(format!(
+                "Duplicate entry '{}' for key '{}.{}'",
+                format_duplicate_values(idx, new.1),
+                indexes.table_name,
+                idx.name
+            )));
+        }
+    }
+
+    Ok(UniqueCheckOutcome::Ok)
 }
 
 /// Emit secondary index `RowChange`s and transaction-local write-buffer

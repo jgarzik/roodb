@@ -530,7 +530,7 @@ impl LsmRaftStorage {
 
         let mut plan = ChangesetPlan::default();
         // Whether each key touched so far holds a live row after those changes.
-        let mut live: std::collections::HashMap<&[u8], bool> = std::collections::HashMap::new();
+        let mut live: std::collections::BTreeMap<&[u8], bool> = std::collections::BTreeMap::new();
         for change in &changeset.changes {
             match (&change.op, &change.value) {
                 (ChangeOp::Insert | ChangeOp::Update, Some(value)) => {
@@ -574,6 +574,91 @@ impl LsmRaftStorage {
                                 "Duplicate key: row in '{}' already exists",
                                 self.table_label(change)
                             )));
+                        }
+
+                        // Deterministic apply-time UNIQUE enforcement for public
+                        // secondary indexes: reject if any live entry shares the
+                        // same non-NULL index prefix.
+                        if let Some((tid, idx_id)) =
+                            crate::executor::encoding::parse_table_index_key(&change.key)
+                        {
+                            if idx_id != crate::executor::encoding::ROWS {
+                                let unique_prefix = {
+                                    let catalog = self.catalog.read();
+                                    let td = plan
+                                        .catalog
+                                        .iter()
+                                        .rev()
+                                        .find_map(|op| match op {
+                                            CatalogOp::Set(r)
+                                            | CatalogOp::Switch { record: r, .. }
+                                                if r.def.id == tid =>
+                                            {
+                                                Some(&r.def)
+                                            }
+                                            _ => None,
+                                        })
+                                        .or_else(|| catalog.table_by_id(tid));
+                                    td.and_then(|td| {
+                                        let idx = td.get_index_by_id(idx_id)?;
+                                        if !idx.unique || !idx.is_public() {
+                                            return None;
+                                        }
+                                        let (prefix_len, has_null) =
+                                            crate::executor::index_maint::split_index_prefix(
+                                                td,
+                                                idx,
+                                                &change.key,
+                                            )?;
+                                        if has_null {
+                                            None
+                                        } else {
+                                            Some((
+                                                td.name.table.clone(),
+                                                idx.name.clone(),
+                                                prefix_len,
+                                            ))
+                                        }
+                                    })
+                                };
+                                if let Some((table_name, idx_name, prefix_len)) = unique_prefix {
+                                    let prefix = &change.key[..prefix_len];
+                                    let end = crate::executor::index_maint::prefix_end(prefix);
+                                    use std::ops::Bound::{Excluded, Included};
+                                    let mut dup = live
+                                        .range::<[u8], _>((
+                                            Included(prefix),
+                                            Excluded(end.as_slice()),
+                                        ))
+                                        .any(|(_, &is_live)| is_live);
+                                    if !dup {
+                                        let existing = self
+                                            .storage
+                                            .scan(Some(prefix), Some(&end))
+                                            .await
+                                            .map_err(read_err)?;
+                                        for (k, v) in existing {
+                                            if live.get(k.as_slice()) == Some(&false) {
+                                                continue;
+                                            }
+                                            if !is_mvcc_tombstone(&v) {
+                                                dup = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if dup {
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            index = %idx_name,
+                                            "INSERT conflict: UNIQUE secondary index entry already exists"
+                                        );
+                                        return Ok(Err(format!(
+                                            "Duplicate entry for key '{table_name}.{idx_name}'"
+                                        )));
+                                    }
+                                }
+                            }
                         }
                     }
 

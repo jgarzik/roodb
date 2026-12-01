@@ -2833,7 +2833,7 @@ impl QueryEngine {
         if e.contains("Write conflict") {
             self.send_error(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
                 .await
-        } else if e.contains("Duplicate key") {
+        } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
             self.send_error(codes::ER_DUP_ENTRY, "23000", e).await
         } else {
             self.send_error(
@@ -6894,7 +6894,7 @@ impl QueryEngine {
             ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
             _ => {
                 let msg = e.to_string();
-                if msg.contains("Duplicate key") {
+                if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
                     (codes::ER_DUP_ENTRY, "23000", msg)
                 } else if msg.contains("Write conflict") {
                     // Another transaction changed a row this one read
@@ -6992,7 +6992,10 @@ fn executor_error_code_and_state(
             let msg = exec_err.to_string();
             if msg.contains("already exists") {
                 (1050, "42S01", msg)
-            } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
+            } else if msg.contains("Duplicate key")
+                || msg.contains("duplicate key")
+                || msg.contains("Duplicate entry")
+            {
                 (codes::ER_DUP_ENTRY, "23000", msg)
             } else {
                 (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)

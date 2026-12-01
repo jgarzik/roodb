@@ -21,7 +21,10 @@ use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
-use super::index_maint::{maintain_indexes, TableIndexes};
+use super::index_maint::{
+    check_and_lock_unique_indexes, format_pk_duplicate_values, maintain_indexes, TableIndexes,
+    UniqueCheckOutcome,
+};
 use super::row::Row;
 use super::Executor;
 
@@ -411,6 +414,23 @@ impl Executor for Insert {
                                 existing_row.set(*col_idx, new_val)?;
                             }
                         }
+                        if let Some(ref old_row) = old_row {
+                            if let UniqueCheckOutcome::Duplicate(msg) =
+                                check_and_lock_unique_indexes(
+                                    &self.indexes,
+                                    Some((&key, old_row)),
+                                    (&key, &existing_row),
+                                    self.mvcc.as_deref(),
+                                    ctx,
+                                )
+                                .await?
+                            {
+                                if self.ignore {
+                                    continue 'row_loop;
+                                }
+                                return Err(super::error::ExecutorError::DuplicateKey(msg));
+                            }
+                        }
                         let updated_value = self.layout.encode(&existing_row)?;
                         ctx.add_change(RowChange::update(key.clone(), updated_value.clone()));
                         if let Some(ref old_row) = old_row {
@@ -432,9 +452,25 @@ impl Executor for Insert {
                     continue 'row_loop;
                 }
                 return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry for key 'PRIMARY' in table '{}'",
+                    "Duplicate entry '{}' for key '{}.PRIMARY'",
+                    format_pk_duplicate_values(&self.pk_column_indices, &row),
                     self.table
                 )));
+            }
+
+            if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+                &self.indexes,
+                None,
+                (&key, &row),
+                self.mvcc.as_deref(),
+                ctx,
+            )
+            .await?
+            {
+                if self.ignore {
+                    continue 'row_loop;
+                }
+                return Err(super::error::ExecutorError::DuplicateKey(msg));
             }
 
             ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));

@@ -313,6 +313,14 @@ impl TransactionContext {
         self.locks.as_ref().is_some_and(|locks| locks.gap_locks)
     }
 
+    /// Whether an insert at `key` would currently be blocked by another
+    /// transaction's gap lock.
+    pub fn insert_blocked(&self, key: &[u8]) -> bool {
+        self.locks
+            .as_ref()
+            .is_some_and(|locks| locks.manager.insert_blocked(self.txn_id, key))
+    }
+
     /// Wait until this transaction may insert a row at `key`.
     pub async fn lock_insert(&self, key: &[u8]) -> ExecutorResult<()> {
         match &self.locks {
@@ -434,6 +442,23 @@ impl TransactionContext {
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k, v.as_ref()))
             .collect()
+    }
+
+    /// Return `true` if this transaction's write buffer contains any live
+    /// (non-deleted) key in `[start, end)`, optionally ignoring `ignore_key`.
+    pub fn has_buffered_live_in_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        ignore_key: Option<&[u8]>,
+    ) -> bool {
+        if start >= end {
+            return false;
+        }
+        use std::ops::Bound::{Excluded, Included};
+        self.write_buffer
+            .range::<[u8], _>((Included(start), Excluded(end)))
+            .any(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig))
     }
 
     /// Get all buffered writes within `[start, end)`, in ascending key order.

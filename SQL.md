@@ -141,7 +141,7 @@ is done: the query's rows are not stored.
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
 | `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option). `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
-| `UNIQUE` (table-level and column-level) | Recorded as a per-table secondary index (shown by `SHOW INDEX` and `SHOW CREATE TABLE`); enforcement arrives in a subsequent step. |
+| `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
 | `FOREIGN KEY` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**: no check on insert, update, delete or `DROP TABLE` of the referenced table. Naming a referenced table or column that does not exist is refused. A column-level `REFERENCES` clause is ignored. |
 | `CHECK` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `CHECK` is ignored. |
 | `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
@@ -1104,15 +1104,16 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Data integrity**
 
-- Only `PRIMARY KEY` is enforced. `UNIQUE`, `FOREIGN KEY` and `CHECK` are
+- `PRIMARY KEY` and `UNIQUE` constraints are enforced. `FOREIGN KEY` and `CHECK` are
   recorded but not checked.
 - `NOT NULL` is not enforced by `UPDATE`, multi-row `INSERT` or
   `INSERT IGNORE` (the value becomes the default or zero).
 - Declared type sizes are not enforced (integer ranges, `VARCHAR` length,
   `DECIMAL` scale); `ENUM` and `SET` are plain text; `sql_mode` strictness
   does not change this.
-- Secondary indexes are metadata: not used by queries, uniqueness not
-  enforced.
+- Secondary indexes are maintained on writes, verified by `CHECK TABLE`, and
+  enforce `UNIQUE` constraints; query planning through secondary indexes arrives
+  in a subsequent phase.
 - `ALTER TABLE` cannot yet change the primary key, or a column's type to one its values do not already fit (see [ALTER TABLE](#alter-table)).
 - `REPLACE` does not replace existing rows.
 - A row whose encoded primary key is larger than 65,535 bytes is refused

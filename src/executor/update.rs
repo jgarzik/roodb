@@ -19,7 +19,10 @@ use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
-use super::index_maint::{maintain_indexes, TableIndexes};
+use super::index_maint::{
+    check_and_lock_unique_indexes, format_pk_duplicate_values, maintain_indexes, TableIndexes,
+    UniqueCheckOutcome,
+};
 use super::row::Row;
 use super::Executor;
 
@@ -203,9 +206,21 @@ impl Update {
                     && self.mvcc.get_current(&new_key).await?.is_some());
             if taken {
                 return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry for key 'PRIMARY' in table '{}'",
+                    "Duplicate entry '{}' for key '{}.PRIMARY'",
+                    format_pk_duplicate_values(&self.pk_column_indices, row),
                     self.table
                 )));
+            }
+            if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                (&new_key, row),
+                Some(self.mvcc.as_ref()),
+                ctx,
+            )
+            .await?
+            {
+                return Err(super::error::ExecutorError::DuplicateKey(msg));
             }
             // Delete old key, insert at new key
             let del = match row_version {
@@ -223,7 +238,19 @@ impl Update {
             );
             ctx.buffer_write(new_key, new_value);
         } else {
-            // Same key: normal update
+            // Same key: check secondary UNIQUE indexes before emitting changes.
+            if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                (&old_key, row),
+                Some(self.mvcc.as_ref()),
+                ctx,
+            )
+            .await?
+            {
+                return Err(super::error::ExecutorError::DuplicateKey(msg));
+            }
+            // Normal update
             let upd = match row_version {
                 Some(v) => RowChange::update_with_version(old_key.clone(), new_value.clone(), v),
                 None => RowChange::update(old_key.clone(), new_value.clone()),

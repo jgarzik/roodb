@@ -982,3 +982,103 @@ async fn for_update_of_resolves_aliases() {
         .expect_err("an unknown name was accepted");
     assert_eq!(error_code(&err), 3568, "{err}");
 }
+
+/// Concurrent inserts with the same secondary UNIQUE key serialize on the
+/// unique prefix lock: COMMIT makes the waiter fail with 1062, ROLLBACK lets
+/// the waiter succeed.
+#[tokio::test]
+async fn unique_insert_waits_for_concurrent_holder_commit_and_rollback() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop("CREATE TABLE uq_lock (id INT PRIMARY KEY, u INT UNIQUE)")
+        .await
+        .unwrap();
+
+    // Case 1: holder commits -> waiter gets 1062.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO uq_lock VALUES (1, 42)")
+        .await
+        .unwrap();
+
+    let blocked = tokio::spawn(async move {
+        let res = b.query_drop("INSERT INTO uq_lock VALUES (2, 42)").await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+    assert!(!blocked.is_finished());
+
+    a.query_drop("COMMIT").await.unwrap();
+    let (mut b, res) = blocked.await.unwrap();
+    let err = res.expect_err("waiter should hit 1062 after holder commits");
+    assert_eq!(error_code(&err), 1062, "{err}");
+
+    // Case 2: holder rolls back -> waiter succeeds.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO uq_lock VALUES (3, 99)")
+        .await
+        .unwrap();
+
+    let blocked = tokio::spawn(async move {
+        let res = b.query_drop("INSERT INTO uq_lock VALUES (4, 99)").await;
+        (b, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+    assert!(!blocked.is_finished());
+
+    a.query_drop("ROLLBACK").await.unwrap();
+    let (mut b, res) = blocked.await.unwrap();
+    res.expect("waiter should succeed after holder rolls back");
+
+    let rows: Vec<(i32, i32)> = b
+        .query("SELECT id, u FROM uq_lock ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 42), (4, 99)]);
+    assert_eq!(waiting(&mut watcher).await, 0);
+}
+
+/// Cross-inserting two secondary UNIQUE keys in opposite orders deadlocks
+/// immediately (1213) and leaves the surviving transaction able to commit.
+#[tokio::test]
+async fn unique_insert_deadlock_detected() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+
+    a.query_drop("CREATE TABLE uq_dl (id INT PRIMARY KEY, u INT UNIQUE)")
+        .await
+        .unwrap();
+
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO uq_dl VALUES (1, 10)")
+        .await
+        .unwrap();
+
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("INSERT INTO uq_dl VALUES (2, 20)")
+        .await
+        .unwrap();
+
+    // A waits on B's unique key 20.
+    let a_wait = tokio::spawn(async move {
+        let res = a.query_drop("INSERT INTO uq_dl VALUES (3, 20)").await;
+        (a, res)
+    });
+    until_waiting(&mut watcher, 1).await;
+
+    // B requests A's unique key 10 -> cycle detected.
+    let b_res = b.query_drop("INSERT INTO uq_dl VALUES (4, 10)").await;
+    let err = b_res.expect_err("deadlock should abort the second waiter");
+    assert_eq!(error_code(&err), 1213, "{err}");
+
+    b.query_drop("ROLLBACK").await.unwrap();
+    let (mut a, a_res) = a_wait.await.unwrap();
+    a_res.expect("A should proceed once B rolls back");
+    a.query_drop("COMMIT").await.unwrap();
+
+    let rows: Vec<(i32, i32)> = a
+        .query("SELECT id, u FROM uq_dl ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 10), (3, 20)]);
+}

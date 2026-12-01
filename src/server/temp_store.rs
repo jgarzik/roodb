@@ -338,7 +338,7 @@ impl SessionStorage {
         if ignore_duplicates {
             return Ok(());
         }
-        let mut live: std::collections::HashMap<&[u8], bool> = std::collections::HashMap::new();
+        let mut live: std::collections::BTreeMap<&[u8], bool> = std::collections::BTreeMap::new();
         for change in changes {
             match change.op {
                 ChangeOp::Insert => {
@@ -354,6 +354,53 @@ impl SessionStorage {
                             "Duplicate key: row in '{}' already exists",
                             temp.table_of(&change.key)
                         ));
+                    }
+                    if let Some((tid, idx_id)) =
+                        crate::executor::encoding::parse_table_index_key(&change.key)
+                    {
+                        if idx_id != crate::executor::encoding::ROWS {
+                            if let Some(entry) = temp.tables.values().find(|e| e.def.id == tid) {
+                                if let Some(idx) = entry.def.get_index_by_id(idx_id) {
+                                    if idx.unique && idx.is_public() {
+                                        if let Some((prefix_len, false)) =
+                                            crate::executor::index_maint::split_index_prefix(
+                                                &entry.def,
+                                                idx,
+                                                &change.key,
+                                            )
+                                        {
+                                            let prefix = &change.key[..prefix_len];
+                                            let end =
+                                                crate::executor::index_maint::prefix_end(prefix);
+                                            use std::ops::Bound::{Excluded, Included};
+                                            let dup_live = live
+                                                .range::<[u8], _>((
+                                                    Included(prefix),
+                                                    Excluded(end.as_slice()),
+                                                ))
+                                                .any(|(_, &is_live)| is_live);
+                                            let dup_stored = !dup_live
+                                                && temp
+                                                    .rows
+                                                    .range::<[u8], _>((
+                                                        Included(prefix),
+                                                        Excluded(end.as_slice()),
+                                                    ))
+                                                    .any(|(k, v)| {
+                                                        live.get(k.as_slice()) != Some(&false)
+                                                            && !is_mvcc_tombstone(v)
+                                                    });
+                                            if dup_live || dup_stored {
+                                                return Err(format!(
+                                                    "Duplicate entry for key '{}.{}'",
+                                                    entry.def.name.table, idx.name
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     live.insert(change.key.as_slice(), true);
                 }

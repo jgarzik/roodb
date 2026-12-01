@@ -2701,6 +2701,25 @@ impl Executor for CreateTableAs {
 
                 // Buffer the row change and secondary index entries for Raft replication
                 if let Some(ref mut ctx) = self.txn_context {
+                    if !pk_indices.is_empty() && ctx.has_buffered_key(&key) {
+                        return Err(ExecutorError::DuplicateKey(format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            super::index_maint::format_pk_duplicate_values(&pk_indices, &row),
+                            self.name.table
+                        )));
+                    }
+                    if let super::index_maint::UniqueCheckOutcome::Duplicate(msg) =
+                        super::index_maint::check_and_lock_unique_indexes(
+                            &indexes,
+                            None,
+                            (&key, &row),
+                            None,
+                            ctx,
+                        )
+                        .await?
+                    {
+                        return Err(ExecutorError::DuplicateKey(msg));
+                    }
                     ctx.add_change(RowChange::insert(key.clone(), value.clone()));
                     super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
                     ctx.buffer_write(key, value);

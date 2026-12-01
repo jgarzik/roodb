@@ -14,7 +14,10 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
-use super::index_maint::{maintain_indexes, TableIndexes};
+use super::index_maint::{
+    check_and_lock_unique_indexes, format_pk_duplicate_values, maintain_indexes, TableIndexes,
+    UniqueCheckOutcome,
+};
 use super::row::Row;
 use super::Executor;
 
@@ -291,9 +294,25 @@ impl Executor for InsertSelect {
                         continue;
                     }
                     return Err(super::error::ExecutorError::DuplicateKey(format!(
-                        "Duplicate entry for key 'PRIMARY' in table '{}'",
+                        "Duplicate entry '{}' for key '{}.PRIMARY'",
+                        format_pk_duplicate_values(&self.pk_column_indices, &row),
                         self.table
                     )));
+                }
+
+                if let UniqueCheckOutcome::Duplicate(msg) = check_and_lock_unique_indexes(
+                    &self.indexes,
+                    None,
+                    (&key, &row),
+                    self.mvcc.as_deref(),
+                    ctx,
+                )
+                .await?
+                {
+                    if self.ignore {
+                        continue;
+                    }
+                    return Err(super::error::ExecutorError::DuplicateKey(msg));
                 }
 
                 ctx.add_change(

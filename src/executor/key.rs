@@ -213,6 +213,77 @@ fn encode_decimal(key: &mut Vec<u8>, value: i128, scale: u8) {
     }
 }
 
+/// Advance past one key part encoded with `encode_part`, returning
+/// `(bytes_consumed, is_null)`. Returns `None` if `bytes` is truncated or
+/// malformed for `(data_type, descending)`.
+pub fn skip_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option<(usize, bool)> {
+    let norm = |b: u8| if descending { !b } else { b };
+    let presence = norm(*bytes.first()?);
+    if presence == ABSENT {
+        return Some((1, true));
+    }
+    if presence != PRESENT {
+        return None;
+    }
+    match data_type {
+        DataType::Boolean => (bytes.len() >= 2).then_some((2, false)),
+        DataType::TinyInt
+        | DataType::SmallInt
+        | DataType::Int
+        | DataType::BigInt
+        | DataType::BigIntUnsigned
+        | DataType::Float
+        | DataType::Double
+        | DataType::Timestamp
+        | DataType::Bit(_) => (bytes.len() >= 9).then_some((9, false)),
+        DataType::Decimal { .. } => {
+            let sign = norm(*bytes.get(1)?);
+            match sign {
+                0x01 => Some((2, false)), // ZERO
+                0x00 | 0x02 => {
+                    // NEGATIVE (0x00, bytes after sign inverted -> terminator 0xFF)
+                    // or POSITIVE (0x02, terminator 0x00).
+                    if bytes.len() < 7 {
+                        return None;
+                    }
+                    let term = if sign == 0x00 { 0xFF } else { 0x00 };
+                    let mut i = 6; // 1 presence + 1 sign + 4 exponent
+                    while i < bytes.len() {
+                        if norm(bytes[i]) == term {
+                            return Some((i + 1, false));
+                        }
+                        i += 1;
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        DataType::Varchar(_)
+        | DataType::Text
+        | DataType::Blob
+        | DataType::Json
+        | DataType::Geometry => {
+            let mut i = 1;
+            while i < bytes.len() {
+                let b = norm(bytes[i]);
+                i += 1;
+                if b != 0x00 {
+                    continue;
+                }
+                let next = norm(*bytes.get(i)?);
+                i += 1;
+                match next {
+                    0x01 => return Some((i, false)),
+                    0xFF => continue,
+                    _ => return None,
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Which way a value that the key column cannot hold is moved to one it can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toward {
@@ -1114,5 +1185,103 @@ mod tests {
             ),
             Lookup::Exact(Datum::Int(7))
         );
+    }
+
+    #[test]
+    fn skip_part_every_type_asc_desc_and_null() {
+        let cases: Vec<(DataType, Datum)> = vec![
+            (DataType::Boolean, Datum::Bool(false)),
+            (DataType::Boolean, Datum::Bool(true)),
+            (DataType::TinyInt, Datum::Int(-128)),
+            (DataType::SmallInt, Datum::Int(32767)),
+            (DataType::Int, Datum::Int(0)),
+            (DataType::BigInt, Datum::Int(i64::MIN)),
+            (DataType::BigIntUnsigned, Datum::UnsignedInt(u64::MAX)),
+            (DataType::Float, Datum::Float(-0.0)),
+            (DataType::Double, Datum::Float(3.25)),
+            (DataType::Double, Datum::Float(f64::NEG_INFINITY)),
+            (DataType::Timestamp, Datum::Timestamp(1_700_000_000_000)),
+            (
+                DataType::Bit(8),
+                Datum::Bit {
+                    value: 0xAA,
+                    width: 8,
+                },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Datum::Decimal { value: 0, scale: 2 },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Datum::Decimal {
+                    value: 12345,
+                    scale: 2,
+                },
+            ),
+            (
+                DataType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Datum::Decimal {
+                    value: -98765,
+                    scale: 2,
+                },
+            ),
+            (DataType::Varchar(32), Datum::String(String::new())),
+            (DataType::Varchar(32), Datum::String("hello".to_string())),
+            (DataType::Text, Datum::String("a\0b\0\0c".to_string())),
+            (DataType::Blob, Datum::Bytes(vec![0x00, 0x01, 0xFF, 0x00])),
+            (
+                DataType::Json,
+                Datum::Json(serde_json::json!({"k": [1, true, "z"]})),
+            ),
+            (DataType::Geometry, Datum::Geometry(vec![1, 0, 2, 0, 3])),
+        ];
+
+        let trailing = b"TRAILING_PK_SUFFIX";
+        for descending in [false, true] {
+            for (dt, datum) in &cases {
+                let kp = KeyPart {
+                    descending,
+                    prefix: None,
+                    collation: &Binary,
+                };
+                // Non-NULL value followed by trailing suffix bytes
+                let mut buf = Vec::new();
+                encode_part(&mut buf, datum, &kp);
+                let part_len = buf.len();
+                buf.extend_from_slice(trailing);
+                assert_eq!(
+                    skip_part(&buf, dt, descending),
+                    Some((part_len, false)),
+                    "failed for {dt:?} ({datum:?}) desc={descending}"
+                );
+                assert_eq!(&buf[part_len..], trailing);
+
+                // NULL followed by trailing suffix bytes
+                let mut null_buf = Vec::new();
+                encode_part(&mut null_buf, &Datum::Null, &kp);
+                null_buf.extend_from_slice(trailing);
+                assert_eq!(
+                    skip_part(&null_buf, dt, descending),
+                    Some((1, true)),
+                    "failed NULL for {dt:?} desc={descending}"
+                );
+                assert_eq!(&null_buf[1..], trailing);
+            }
+        }
+
+        // Truncated inputs return None
+        assert_eq!(skip_part(&[], &DataType::Int, false), None);
+        assert_eq!(skip_part(&[0x01, 0x00], &DataType::Int, false), None);
+        assert_eq!(skip_part(&[0x01, b'a', b'b'], &DataType::Text, false), None);
     }
 }
