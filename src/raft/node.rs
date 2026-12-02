@@ -113,6 +113,26 @@ pub(crate) fn membership_change_in_progress(
     )
 }
 
+/// Map an openraft `client_write` / `change_membership` error, translating
+/// `ForwardToLeader` to `NOT_PRIMARY` so a leadership loss between
+/// `is_leader()` and the write reports the same MySQL 1290 read-only error
+/// as a follower write.
+fn client_write_error(
+    error: openraft::error::RaftError<
+        crate::raft::TypeConfig,
+        openraft::error::ClientWriteError<crate::raft::TypeConfig>,
+    >,
+) -> RaftNodeError {
+    use openraft::error::ClientWriteError;
+    if matches!(
+        error.api_error(),
+        Some(ClientWriteError::ForwardToLeader(_))
+    ) {
+        return RaftNodeError::Raft(NOT_PRIMARY.to_string());
+    }
+    RaftNodeError::Raft(error.to_string())
+}
+
 /// How often the log size is looked at.
 const CHECKPOINT_POLL: Duration = Duration::from_millis(250);
 
@@ -137,7 +157,7 @@ async fn reserve_row_ids(raft: &Raft, block: u64) -> Result<(), RaftNodeError> {
     let response = raft
         .client_write(Command::ReserveRowIds { upto })
         .await
-        .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
+        .map_err(client_write_error)?;
     match response.data {
         CommandResponse::Ok(_) => Ok(()),
         CommandResponse::Error(message) => Err(RaftNodeError::Raft(message)),
@@ -569,7 +589,7 @@ impl RaftNode {
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Err(e) => return Err(RaftNodeError::Raft(e.to_string())),
+                Err(e) => return Err(client_write_error(e)),
             }
         }
         tracing::info!(node_id = id, "A node was removed from the cluster");
@@ -950,7 +970,7 @@ impl RaftNode {
             .raft
             .client_write(cmd)
             .await
-            .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
+            .map_err(client_write_error)?;
         tracing::debug!(target: "roodb::perf", client_write_us = start.elapsed().as_micros() as u64, "raft_propose");
 
         // Check the state machine apply result for application-level errors
@@ -988,7 +1008,7 @@ impl RaftNode {
             .raft
             .client_write(cmd)
             .await
-            .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
+            .map_err(client_write_error)?;
         tracing::debug!(target: "roodb::perf", client_write_us = start.elapsed().as_micros() as u64, "raft_write");
         Ok(resp.data)
     }
@@ -1100,5 +1120,33 @@ impl Drop for RaftNode {
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::error::{ClientWriteError, Fatal, ForwardToLeader, RaftError};
+
+    #[test]
+    fn client_write_forward_to_leader_maps_to_not_primary() {
+        let err: RaftError<crate::raft::TypeConfig, ClientWriteError<crate::raft::TypeConfig>> =
+            RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+        let mapped = client_write_error(err);
+        assert!(
+            mapped.to_string().contains(NOT_PRIMARY),
+            "expected NOT_PRIMARY, got: {mapped}"
+        );
+    }
+
+    #[test]
+    fn client_write_fatal_error_is_preserved() {
+        let err: RaftError<crate::raft::TypeConfig, ClientWriteError<crate::raft::TypeConfig>> =
+            RaftError::Fatal(Fatal::Stopped);
+        let mapped = client_write_error(err);
+        assert!(
+            !mapped.to_string().contains(NOT_PRIMARY),
+            "fatal error should not be rewritten to NOT_PRIMARY: {mapped}"
+        );
     }
 }

@@ -63,6 +63,35 @@ async fn wait_for_leader<'a>(nodes: &[&'a RaftNode], timeout_ms: u64) -> Option<
     None
 }
 
+/// Propose a changeset to whichever node currently leads the cluster,
+/// re-resolving the leader if leadership moves before or during the proposal.
+async fn propose_on_leader(
+    nodes: &[&RaftNode],
+    changeset: ChangeSet,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        let leader = wait_for_leader(nodes, remaining)
+            .await
+            .expect("leader elected");
+        match leader.propose_changes(changeset.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains(roodb::raft::NOT_PRIMARY) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+}
+
 /// Generate mTLS configs for a 3-node cluster (CA + 3 unique node certs)
 fn generate_cluster_tls_configs() -> (
     RaftTlsConfig,
@@ -247,13 +276,13 @@ async fn test_log_replication() {
 
     // Wait for leader election with polling (30s timeout for system load)
     let nodes = [&node1, &node2, &node3];
-    let leader = wait_for_leader(&nodes, 30_000)
+    wait_for_leader(&nodes, 30_000)
         .await
         .expect("No leader found");
 
-    // Propose changes through leader
+    // Propose changes through the current leader
     let changeset = insert_change(b"replicated_key", b"replicated_value");
-    leader.propose_changes(changeset).await.unwrap();
+    propose_on_leader(&nodes, changeset, 30_000).await.unwrap();
 
     // Wait for replication
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -718,6 +747,13 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     .await
     .unwrap();
 
+    n1.add_peer(2, addr2);
+    n1.add_peer(3, addr3);
+    n2.add_peer(1, addr1);
+    n2.add_peer(3, addr3);
+    n3.add_peer(1, addr1);
+    n3.add_peer(2, addr2);
+
     n1.start_rpc_server().await.unwrap();
     n2.start_rpc_server().await.unwrap();
     n3.start_rpc_server().await.unwrap();
@@ -726,7 +762,7 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
         .await
         .unwrap();
     let nodes = [&n1, &n2, &n3];
-    let leader = wait_for_leader(&nodes, 30_000)
+    let initial_leader = wait_for_leader(&nodes, 30_000)
         .await
         .expect("leader elected");
 
@@ -736,19 +772,19 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
             .with_id(tid)
             .column(ColumnDef::new("a", DataType::Int)),
     };
-    leader
-        .propose_changes(ChangeSet::new_with_changes(
-            1,
-            vec![store::create_table(&rec)],
-        ))
-        .await
-        .unwrap();
+    propose_on_leader(
+        &nodes,
+        ChangeSet::new_with_changes(1, vec![store::create_table(&rec)]),
+        30_000,
+    )
+    .await
+    .unwrap();
 
     let mut insert_cs = ChangeSet::new(2);
     for i in 1..=20u64 {
         insert_cs.push(RowChange::insert(encode_row_key(tid, i), vec![i as u8; 16]));
     }
-    leader.propose_changes(insert_cs).await.unwrap();
+    propose_on_leader(&nodes, insert_cs, 30_000).await.unwrap();
 
     // Wait for replication and flush so the table's rows live in SSTables.
     let (r_start, r_end) = table_range(tid);
@@ -764,10 +800,29 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
         s.flush().await.unwrap();
     }
 
+    // Leadership can move to another voter while nodes flush (e.g. under CI load);
+    // force a transfer here so the subsequent live-table rejection and drop+forget
+    // are exercised across a leadership change.
+    if initial_leader.is_leader().await {
+        let next_primary = if initial_leader.id() == 1 { 2 } else { 1 };
+        if let Err(e) = initial_leader.transfer_primary(next_primary).await {
+            let msg = e.to_string();
+            assert!(
+                msg.contains(roodb::raft::NOT_PRIMARY)
+                    || msg.contains("The primary role went to node"),
+                "unexpected transfer_primary error: {msg}"
+            );
+        }
+    }
+
     // Forgetting a live table must be rejected and leave rows intact.
     let mut bad = ChangeSet::new(3);
     bad.forget_table(tid);
-    assert!(leader.propose_changes(bad).await.is_err());
+    let bad_err = propose_on_leader(&nodes, bad, 30_000).await.unwrap_err();
+    assert!(
+        bad_err.contains("cannot forget table"),
+        "expected live-table forget rejection, got: {bad_err}"
+    );
     assert_eq!(
         s1.scan(Some(&r_start), Some(&r_end)).await.unwrap().len(),
         20
@@ -777,7 +832,7 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     let mut drop_cs =
         ChangeSet::new_with_changes(4, vec![store::drop_table(&"forget_me".into(), tid)]);
     drop_cs.forget_table(tid);
-    leader.propose_changes(drop_cs).await.unwrap();
+    propose_on_leader(&nodes, drop_cs, 30_000).await.unwrap();
 
     // Every node must see the forgotten range as empty.
     for s in [&s1, &s2, &s3] {
