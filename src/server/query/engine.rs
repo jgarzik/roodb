@@ -4709,6 +4709,13 @@ impl QueryEngine {
                 .map(|_| Some(()));
         }
 
+        if crate::catalog::info_schema::is_info_schema_db(&db_name) {
+            self.session.set_database(Some(
+                crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+            ));
+            return self.send_ok().await.map(Some);
+        }
+
         // Check if database exists in the catalog
         let exists = {
             let catalog = self.catalog.read();
@@ -5294,99 +5301,6 @@ impl QueryEngine {
                 .map(Some);
         }
 
-        // INFORMATION_SCHEMA.SCHEMATA
-        if upper.contains("INFORMATION_SCHEMA.SCHEMATA") {
-            let databases = {
-                let catalog = self.catalog.read();
-                catalog.list_databases()
-            };
-            let rows: Vec<Vec<String>> = databases
-                .into_iter()
-                .map(|db| {
-                    vec![
-                        "def".to_string(),
-                        db,
-                        "utf8mb4".to_string(),
-                        "utf8mb4_general_ci".to_string(),
-                        String::new(),
-                        "NO".to_string(),
-                    ]
-                })
-                .collect();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "CATALOG_NAME",
-                        "SCHEMA_NAME",
-                        "DEFAULT_CHARACTER_SET_NAME",
-                        "DEFAULT_COLLATION_NAME",
-                        "SQL_PATH",
-                        "DEFAULT_ENCRYPTION",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.TABLES
-        if upper.contains("INFORMATION_SCHEMA.TABLES") {
-            let db = self.session.database.clone().unwrap_or_default();
-            let tables = {
-                let catalog = self.catalog.read();
-                catalog.get_tables_in_database(&db)
-            };
-            let rows: Vec<Vec<String>> = tables
-                .into_iter()
-                .map(|t| {
-                    vec![
-                        "def".to_string(),
-                        db.clone(),
-                        t,
-                        "BASE TABLE".to_string(),
-                        "RooDB".to_string(),
-                        "10".to_string(),
-                        "Dynamic".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        String::new(),
-                        "utf8mb4_general_ci".to_string(),
-                        String::new(),
-                        String::new(),
-                    ]
-                })
-                .collect();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "TABLE_CATALOG",
-                        "TABLE_SCHEMA",
-                        "TABLE_NAME",
-                        "TABLE_TYPE",
-                        "ENGINE",
-                        "VERSION",
-                        "ROW_FORMAT",
-                        "TABLE_ROWS",
-                        "AVG_ROW_LENGTH",
-                        "DATA_LENGTH",
-                        "MAX_DATA_LENGTH",
-                        "INDEX_LENGTH",
-                        "DATA_FREE",
-                        "CREATE_OPTIONS",
-                        "TABLE_COLLATION",
-                        "CHECKSUM",
-                        "TABLE_COMMENT",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
         // INFORMATION_SCHEMA.PLUGINS
         if upper.contains("INFORMATION_SCHEMA.PLUGINS") {
             let rows: Vec<Vec<String>> = Vec::new();
@@ -5404,33 +5318,6 @@ impl QueryEngine {
                         "PLUGIN_DESCRIPTION",
                         "PLUGIN_LICENSE",
                         "LOAD_OPTION",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.COLUMNS
-        if upper.contains("INFORMATION_SCHEMA.COLUMNS") {
-            let rows: Vec<Vec<String>> = Vec::new();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "TABLE_CATALOG",
-                        "TABLE_SCHEMA",
-                        "TABLE_NAME",
-                        "COLUMN_NAME",
-                        "ORDINAL_POSITION",
-                        "COLUMN_DEFAULT",
-                        "IS_NULLABLE",
-                        "DATA_TYPE",
-                        "CHARACTER_MAXIMUM_LENGTH",
-                        "COLUMN_TYPE",
-                        "COLUMN_KEY",
-                        "EXTRA",
-                        "PRIVILEGES",
-                        "COLUMN_COMMENT",
                     ],
                     &rows,
                 )
@@ -8349,7 +8236,9 @@ fn select_privileges(
     for table_ref in refs {
         match (&table_ref.table, &table_ref.inner_query) {
             (Some(table), _) => {
-                required.push(RequiredPrivilege::select(&table.database, &table.table));
+                if !crate::catalog::info_schema::is_info_schema_db(&table.database) {
+                    required.push(RequiredPrivilege::select(&table.database, &table.table));
+                }
             }
             (None, Some(inner)) => select_privileges(inner, required),
             // DUAL

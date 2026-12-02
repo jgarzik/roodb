@@ -140,6 +140,12 @@ impl<'a> Resolver<'a> {
     /// The name of `table` in `database`, which must exist (for a session;
     /// a resolver that works for none has no databases to speak of).
     fn in_database(&self, database: &str, table: &str) -> SqlResult<TableName> {
+        if crate::catalog::info_schema::is_info_schema_db(database) {
+            return Ok(TableName::new(
+                crate::catalog::info_schema::INFO_SCHEMA_DB,
+                table,
+            ));
+        }
         if self.for_session && !self.catalog.database_exists(database) {
             return Err(SqlError::UnknownDatabase(database.to_string()));
         }
@@ -403,6 +409,13 @@ impl<'a> Resolver<'a> {
     /// Resolve CREATE TABLE
     fn resolve_create_table(&self, create: &sp::CreateTable) -> SqlResult<ResolvedStatement> {
         let name = self.canonical(&create.name)?;
+        if crate::catalog::info_schema::is_info_schema_db(&name.database) {
+            return Err(SqlError::mysql(
+                1044,
+                "42000",
+                "Access denied for user to database 'information_schema'",
+            ));
+        }
         let if_not_exists = create.if_not_exists;
 
         // `CREATE [TEMPORARY] TABLE [IF NOT EXISTS] dst LIKE src` (or `(LIKE src)`).
@@ -2100,7 +2113,11 @@ impl<'a> Resolver<'a> {
                     .alias
                     .clone()
                     .unwrap_or_else(|| table_ref.name.clone());
-                if table_ref.inner_query.is_some() {
+                if table_ref.inner_query.is_some()
+                    || table_ref.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
                     scope.add_derived_table(&alias, &table_ref.columns);
                 } else if let Some(table_def) = self.table_of(table_ref) {
                     scope.add_table(&alias, &table_ref.name, table_def);
@@ -2112,7 +2129,11 @@ impl<'a> Resolver<'a> {
                     .alias
                     .clone()
                     .unwrap_or_else(|| join.table.name.clone());
-                if join.table.inner_query.is_some() {
+                if join.table.inner_query.is_some()
+                    || join.table.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
                     scope.add_derived_table(&alias, &join.table.columns);
                 } else if let Some(table_def) = self.table_of(&join.table) {
                     scope.add_table(&alias, &join.table.name, table_def);
@@ -2302,8 +2323,12 @@ impl<'a> Resolver<'a> {
                         continue;
                     }
 
-                    if table_ref.inner_query.is_some() {
-                        // Derived table or view — add columns directly to scope
+                    if table_ref.inner_query.is_some()
+                        || table_ref.table.as_ref().is_some_and(|t| {
+                            crate::catalog::info_schema::is_info_schema_db(&t.database)
+                        })
+                    {
+                        // Derived table, view, or virtual information_schema table
                         scope.add_derived_table(&alias, &table_ref.columns);
                     } else {
                         let table_def = self
@@ -2334,8 +2359,12 @@ impl<'a> Resolver<'a> {
                             .clone()
                             .unwrap_or_else(|| table_ref.name.clone());
 
-                        // For views (inner_query set), use derived table columns
-                        if table_ref.inner_query.is_some() {
+                        // For views (inner_query set) or virtual information_schema tables, use columns directly
+                        if table_ref.inner_query.is_some()
+                            || table_ref.table.as_ref().is_some_and(|t| {
+                                crate::catalog::info_schema::is_info_schema_db(&t.database)
+                            })
+                        {
                             scope.add_derived_table(&alias, &table_ref.columns);
                         } else {
                             let table_def = self
@@ -2660,6 +2689,24 @@ impl<'a> Resolver<'a> {
                 }
 
                 let table_name = self.canonical(name)?;
+
+                // Virtual `information_schema` tables backed by the live catalog.
+                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                    if let Some(info_tbl) =
+                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                    {
+                        self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
+                        return Ok(ResolvedTableRef {
+                            name: table_name.table.clone(),
+                            table: Some(table_name),
+                            alias: alias_name,
+                            columns: info_tbl.columns(),
+                            inner_query: None,
+                            index_hints: Vec::new(),
+                        });
+                    }
+                    return Err(SqlError::TableNotFound(table_name.to_string()));
+                }
 
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {

@@ -7,6 +7,7 @@
 //! `mysql`: one record per table in `mysql.tables`, with its columns and
 //! indexes), and the Catalog is a cache rebuilt from those tables on startup.
 
+pub mod info_schema;
 pub mod name;
 pub mod stats;
 pub mod store;

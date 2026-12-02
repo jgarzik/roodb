@@ -33,6 +33,7 @@ use super::exec_expr::{empty_params, CompiledPlan, ExecExpr, PreparedInSet};
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
 use super::hash_join::HashJoin;
+use super::info_schema::InfoSchemaScan;
 use super::insert::Insert;
 use super::insert_select::InsertSelect;
 use super::join::NestedLoopJoin;
@@ -745,6 +746,19 @@ impl ExecutorEngine {
                 required_cols,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                if crate::catalog::info_schema::is_info_schema_db(&table.database) {
+                    if let Some(info_tbl) =
+                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table.table)
+                    {
+                        return Ok(Box::new(InfoSchemaScan::new(
+                            info_tbl,
+                            self.catalog.clone(),
+                            compiled_filter,
+                            Arc::clone(params),
+                            self.user_variables.clone(),
+                        )));
+                    }
+                }
                 let schema_types: Vec<_> = columns.iter().map(|c| c.data_type.clone()).collect();
                 Ok(Box::new(TableScan::from_compiled(
                     table.clone(),

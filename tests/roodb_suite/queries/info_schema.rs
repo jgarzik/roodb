@@ -1,0 +1,234 @@
+//! Virtual `information_schema` integration tests.
+
+use mysql_async::prelude::*;
+
+use crate::roodb_suite::TestServer;
+
+#[tokio::test]
+async fn test_information_schema_schemata_tables_columns_statistics() {
+    let server = TestServer::start("info_schema_core").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS is_test_db")
+        .await
+        .unwrap();
+    conn.query_drop("USE is_test_db").await.unwrap();
+    conn.query_drop(
+        "CREATE TABLE is_items (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            sku VARCHAR(32) NOT NULL,
+            cat INT,
+            note VARCHAR(64),
+            price DECIMAL(10,2) DEFAULT 0.00,
+            UNIQUE KEY uq_sku (sku),
+            KEY idx_cat_note (cat DESC, note(8)) INVISIBLE COMMENT 'cat note idx'
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("CREATE VIEW is_items_v AS SELECT id, sku FROM is_items")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO is_items (sku, cat, note, price) VALUES
+            ('s1', 1, 'hello', 10.50),
+            ('s2', 1, 'world', 20.00),
+            ('s3', 2, 'hello', 30.25)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("ANALYZE TABLE is_items").await.unwrap();
+
+    // 1. SCHEMATA with WHERE / ORDER BY
+    let dbs: Vec<(String, String)> = conn
+        .query(
+            "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME
+             FROM information_schema.SCHEMATA
+             WHERE SCHEMA_NAME IN ('is_test_db', 'information_schema')
+             ORDER BY SCHEMA_NAME",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dbs,
+        vec![
+            ("information_schema".to_string(), "utf8mb4".to_string()),
+            ("is_test_db".to_string(), "utf8mb4".to_string()),
+        ]
+    );
+
+    // 2. TABLES with live row counts, data length, and VIEW entry
+    type TableRow = (String, String, Option<String>, Option<i64>, Option<i64>);
+    let tbls: Vec<TableRow> = conn
+        .query(
+            "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, DATA_LENGTH
+             FROM INFORMATION_SCHEMA.TABLES
+             WHERE TABLE_SCHEMA = 'is_test_db'
+             ORDER BY TABLE_NAME",
+        )
+        .await
+        .unwrap();
+    assert_eq!(tbls.len(), 2);
+    assert_eq!(tbls[0].0, "is_items");
+    assert_eq!(tbls[0].1, "BASE TABLE");
+    assert_eq!(tbls[0].2.as_deref(), Some("RooDB"));
+    assert_eq!(tbls[0].3, Some(3));
+    assert!(tbls[0].4.unwrap_or(0) > 0);
+    assert_eq!(tbls[1].0, "is_items_v");
+    assert_eq!(tbls[1].1, "VIEW");
+    assert_eq!(tbls[1].2, None);
+
+    // 3. COLUMNS with real types, keys, nullability, EXTRA, and JOIN against TABLES
+    let cols: Vec<(String, i64, String, String, String, String)> = conn
+        .query(
+            "SELECT c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE, c.COLUMN_TYPE, c.COLUMN_KEY, c.EXTRA
+             FROM information_schema.COLUMNS c
+             JOIN information_schema.TABLES t
+               ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+             WHERE c.TABLE_SCHEMA = 'is_test_db' AND c.TABLE_NAME = 'is_items'
+             ORDER BY c.ORDINAL_POSITION",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cols,
+        vec![
+            (
+                "id".to_string(),
+                1,
+                "NO".to_string(),
+                "int".to_string(),
+                "PRI".to_string(),
+                "auto_increment".to_string(),
+            ),
+            (
+                "sku".to_string(),
+                2,
+                "NO".to_string(),
+                "varchar(32)".to_string(),
+                "UNI".to_string(),
+                String::new(),
+            ),
+            (
+                "cat".to_string(),
+                3,
+                "YES".to_string(),
+                "int".to_string(),
+                "MUL".to_string(),
+                String::new(),
+            ),
+            (
+                "note".to_string(),
+                4,
+                "YES".to_string(),
+                "varchar(64)".to_string(),
+                String::new(),
+                String::new(),
+            ),
+            (
+                "price".to_string(),
+                5,
+                "YES".to_string(),
+                "decimal(10,2)".to_string(),
+                String::new(),
+                String::new(),
+            ),
+        ]
+    );
+
+    // 4. STATISTICS with ANALYZE cardinality, COLLATION, SUB_PART, IS_VISIBLE, INDEX_COMMENT
+    type StatRow = (
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+    );
+    let stats: Vec<StatRow> = conn
+        .query(
+            "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, COLLATION, CARDINALITY, SUB_PART, IS_VISIBLE, INDEX_COMMENT
+             FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = 'is_test_db' AND TABLE_NAME = 'is_items'
+             ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stats,
+        vec![
+            (
+                "PRIMARY".to_string(),
+                0,
+                1,
+                "id".to_string(),
+                "A".to_string(),
+                Some(3),
+                None,
+                "YES".to_string(),
+                String::new(),
+            ),
+            (
+                "idx_cat_note".to_string(),
+                1,
+                1,
+                "cat".to_string(),
+                "D".to_string(),
+                Some(2),
+                None,
+                "NO".to_string(),
+                "cat note idx".to_string(),
+            ),
+            (
+                "idx_cat_note".to_string(),
+                1,
+                2,
+                "note".to_string(),
+                "A".to_string(),
+                Some(3),
+                Some(8),
+                "NO".to_string(),
+                "cat note idx".to_string(),
+            ),
+            (
+                "uq_sku".to_string(),
+                0,
+                1,
+                "sku".to_string(),
+                "A".to_string(),
+                Some(3),
+                None,
+                "YES".to_string(),
+                String::new(),
+            ),
+        ]
+    );
+
+    // 5. USE information_schema + unqualified query + aggregate + LIMIT
+    conn.query_drop("USE information_schema").await.unwrap();
+    let cnt: Vec<(i64,)> = conn
+        .query("SELECT COUNT(*) FROM TABLES WHERE TABLE_SCHEMA = 'is_test_db'")
+        .await
+        .unwrap();
+    assert_eq!(cnt, vec![(2,)]);
+
+    // Creating a table inside information_schema is refused (1044)
+    let err = conn
+        .query_drop("CREATE TABLE information_schema.nope (id INT)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1044, "{se:?}"),
+        other => panic!("expected 1044, got {other:?}"),
+    }
+
+    conn.query_drop("USE is_test_db").await.unwrap();
+    conn.query_drop("DROP VIEW is_items_v").await.unwrap();
+    conn.query_drop("DROP TABLE is_items").await.unwrap();
+    conn.query_drop("DROP DATABASE is_test_db").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

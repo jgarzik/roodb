@@ -6,6 +6,7 @@
 mod aggregates;
 mod date_functions;
 mod grouping;
+mod info_schema;
 mod joins;
 mod key_order;
 mod ordering;
