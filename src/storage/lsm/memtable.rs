@@ -242,6 +242,54 @@ impl Memtable {
         (entries, ended, forgotten_ranges)
     }
 
+    /// Bounded reverse chunked scan of this memtable over `[start, end)` (exclusive
+    /// `end`), collecting roughly `max_bytes` from the high end down. Returned
+    /// `entries` are ordered ascending so callers can feed them directly into
+    /// [`crate::storage::lsm::MergeIterator`]; when `!ended`, `entries[0].0` is the
+    /// inclusive lower bound covered by this chunk.
+    pub fn scan_chunk_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> (Vec<Entry>, bool, Vec<KeyRange>) {
+        let forgotten = self.forgotten.read();
+        let budget = max_bytes.max(1);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut ended = true;
+
+        let mut prev = match end {
+            Some(e) => self.data.upper_bound(Bound::Excluded(e)),
+            None => self.data.back(),
+        };
+
+        while let Some(entry) = prev {
+            if let Some(s) = start {
+                if entry.key().as_slice() < s {
+                    break;
+                }
+            }
+            if bytes >= budget && !entries.is_empty() {
+                ended = false;
+                break;
+            }
+            let k = entry.key().clone();
+            let v = entry.value().clone();
+            bytes += k.len() + v.as_ref().map_or(0, Vec::len);
+            entries.push((k, v));
+            prev = entry.prev();
+        }
+        entries.reverse();
+
+        let forgotten_ranges = if self.has_forgotten.load(Ordering::SeqCst) {
+            ranges_within(&forgotten, start, end)
+        } else {
+            Vec::new()
+        };
+        (entries, ended, forgotten_ranges)
+    }
+
     /// Remove every entry, tombstones included, with a key in
     /// `[start, end)`. Unlike a delete this leaves nothing behind.
     fn remove_range(&self, start: &[u8], end: &[u8]) {

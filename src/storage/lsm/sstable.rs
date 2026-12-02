@@ -812,6 +812,116 @@ impl SstableReader {
         Ok((entries, true))
     }
 
+    /// Bounded reverse chunked scan over `[start, end)` (exclusive `end`), walking
+    /// data blocks backwards in coalesced read batches. Returned `entries` are
+    /// ordered ascending so callers can merge them directly; when `!ended`,
+    /// `entries[0].0` is the inclusive lower bound covered by this chunk.
+    pub async fn scan_chunk_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+        if self.index.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        if let Some(s) = start {
+            if s > self.metadata.max_key.as_slice() {
+                return Ok((Vec::new(), true));
+            }
+        }
+        if let Some(e) = end {
+            if self.metadata.min_key.as_slice() >= e {
+                return Ok((Vec::new(), true));
+            }
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Ok((Vec::new(), true));
+            }
+        }
+
+        let budget = max_bytes.max(1);
+        let min_block = start.map_or(0, |s| self.find_block(s));
+        let mut block_idx = match end {
+            Some(e) => {
+                let idx = self.find_block(e);
+                if self.index[idx].first_key.as_slice() >= e {
+                    if idx == 0 {
+                        return Ok((Vec::new(), true));
+                    }
+                    idx - 1
+                } else {
+                    idx
+                }
+            }
+            None => self.index.len() - 1,
+        };
+        if block_idx < min_block {
+            return Ok((Vec::new(), true));
+        }
+
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+
+        loop {
+            if bytes >= budget && !entries.is_empty() {
+                entries.reverse();
+                return Ok((entries, false));
+            }
+
+            // Pick a contiguous batch of blocks ending at `block_idx`, then
+            // reverse into ascending file order so `fetch_blocks` coalesces I/O.
+            let mut wanted_rev = Vec::new();
+            let mut planned_bytes = 0usize;
+            let remaining = budget.saturating_sub(bytes).min(MAX_READ_RUN);
+            let mut cur = block_idx;
+            loop {
+                let blen = self.index[cur].block_len as usize;
+                if !wanted_rev.is_empty() && planned_bytes + blen > remaining {
+                    break;
+                }
+                wanted_rev.push(cur);
+                planned_bytes += blen;
+                if cur == min_block {
+                    break;
+                }
+                cur -= 1;
+            }
+            let batch_start = *wanted_rev.last().unwrap();
+            wanted_rev.reverse();
+
+            let blocks = self.fetch_blocks(&wanted_rev).await?;
+            for block in blocks.iter().rev() {
+                for entry in BlockReader::parse_verified(block)?
+                    .into_entries()
+                    .into_iter()
+                    .rev()
+                {
+                    if let Some(e) = end {
+                        if entry.key.as_slice() >= e {
+                            continue;
+                        }
+                    }
+                    if let Some(s) = start {
+                        if entry.key.as_slice() < s {
+                            entries.reverse();
+                            return Ok((entries, true));
+                        }
+                    }
+                    bytes += entry.key.len() + entry.value.as_ref().map_or(0, Vec::len);
+                    entries.push((entry.key, entry.value));
+                }
+            }
+
+            if batch_start == min_block {
+                entries.reverse();
+                return Ok((entries, true));
+            }
+            block_idx = batch_start - 1;
+        }
+    }
+
     /// Scan all entries in the SSTable
     pub async fn scan(&self) -> StorageResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
         self.scan_range_batched(None, None).await

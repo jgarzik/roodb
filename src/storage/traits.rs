@@ -317,6 +317,21 @@ pub trait StorageEngine: Send + Sync {
         Ok(Box::new(VecScan::new(entries)))
     }
 
+    /// Open a bounded streaming reverse scan over `[start, end)`.
+    ///
+    /// Entries are yielded in strictly descending key order in bounded chunks
+    /// via [`StorageScan::next_chunk`]. Production engines override this to
+    /// stream backwards without buffering the entire range in memory.
+    async fn open_reverse_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        let mut entries = self.scan(start.as_deref(), end.as_deref()).await?;
+        entries.reverse();
+        Ok(Box::new(VecScan::new(entries)))
+    }
+
     /// Batched point lookup returning one `Option<Vec<u8>>` per input key in
     /// the caller's exact input order.
     ///
@@ -342,6 +357,26 @@ pub trait StorageEngine: Send + Sync {
                 self.scan(range.start.as_deref(), range.end.as_deref())
                     .await?,
             );
+        }
+        Ok(Box::new(VecScan::new(all)))
+    }
+
+    /// Open a bounded streaming reverse scan over multiple key ranges.
+    ///
+    /// Overlapping or unsorted ranges are normalized so each live key covered
+    /// by at least one range is yielded once in descending key order.
+    async fn open_reverse_multi_range(
+        &self,
+        ranges: Vec<KeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        let merged = merge_key_ranges(ranges);
+        let mut all = Vec::new();
+        for range in merged.into_iter().rev() {
+            let mut entries = self
+                .scan(range.start.as_deref(), range.end.as_deref())
+                .await?;
+            entries.reverse();
+            all.extend(entries);
         }
         Ok(Box::new(VecScan::new(all)))
     }

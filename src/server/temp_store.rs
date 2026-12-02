@@ -678,6 +678,21 @@ impl StorageEngine for SessionStorage {
         self.shared.open_scan(start, end).await
     }
 
+    async fn open_reverse_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        if let Some(ref start_key) = start {
+            if self.owns(start_key) {
+                let mut entries = self.scan(start.as_deref(), end.as_deref()).await?;
+                entries.reverse();
+                return Ok(Box::new(crate::storage::traits::VecScan::new(entries)));
+            }
+        }
+        self.shared.open_reverse_scan(start, end).await
+    }
+
     async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
         if !self.has_temp.load(Ordering::Relaxed) {
             return self.shared.multi_get(keys).await;
@@ -725,6 +740,34 @@ impl StorageEngine for SessionStorage {
                 self.scan(range.start.as_deref(), range.end.as_deref())
                     .await?,
             );
+        }
+        Ok(Box::new(crate::storage::traits::VecScan::new(all)))
+    }
+
+    async fn open_reverse_multi_range(
+        &self,
+        ranges: Vec<KeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.open_reverse_multi_range(ranges).await;
+        }
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(Box::new(crate::storage::traits::VecScan::new(Vec::new())));
+        }
+        let any_temp = merged
+            .iter()
+            .any(|r| r.start.as_deref().is_some_and(|s| self.owns(s)));
+        if !any_temp {
+            return self.shared.open_reverse_multi_range(merged).await;
+        }
+        let mut all = Vec::new();
+        for range in merged.into_iter().rev() {
+            let mut entries = self
+                .scan(range.start.as_deref(), range.end.as_deref())
+                .await?;
+            entries.reverse();
+            all.extend(entries);
         }
         Ok(Box::new(crate::storage::traits::VecScan::new(all)))
     }

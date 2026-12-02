@@ -446,6 +446,23 @@ impl MvccStorage {
         })
     }
 
+    /// Open a bounded streaming reverse MVCC scan over `[start, end)` visible
+    /// to `read_view`, yielding entries in strictly descending key order.
+    pub async fn open_reverse_scan(
+        self: &Arc<Self>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccScan> {
+        let inner = self.inner.open_reverse_scan(start, end).await?;
+        Ok(MvccScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
+    }
+
     /// Open a bounded streaming MVCC scan returning `(key, value, txn_id)` triples.
     pub async fn open_scan_with_versions(
         self: &Arc<Self>,
@@ -471,6 +488,15 @@ impl MvccStorage {
         self.inner.open_scan(Some(start), Some(end)).await
     }
 
+    /// Open a bounded streaming reverse raw scan without MVCC filtering.
+    pub async fn open_reverse_scan_raw(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_reverse_scan(Some(start), Some(end)).await
+    }
+
     /// Open a bounded streaming MVCC scan over multiple ranges visible to `read_view`.
     pub async fn open_multi_range(
         self: &Arc<Self>,
@@ -478,6 +504,22 @@ impl MvccStorage {
         read_view: ReadView,
     ) -> StorageResult<MvccScan> {
         let inner = self.inner.open_multi_range(ranges).await?;
+        Ok(MvccScan {
+            mvcc: Arc::clone(self),
+            inner,
+            read_view,
+            done: false,
+        })
+    }
+
+    /// Open a bounded streaming reverse MVCC scan over multiple ranges visible
+    /// to `read_view`, yielding entries in strictly descending key order.
+    pub async fn open_reverse_multi_range(
+        self: &Arc<Self>,
+        ranges: Vec<KeyRange>,
+        read_view: ReadView,
+    ) -> StorageResult<MvccScan> {
+        let inner = self.inner.open_reverse_multi_range(ranges).await?;
         Ok(MvccScan {
             mvcc: Arc::clone(self),
             inner,
@@ -663,5 +705,60 @@ mod tests {
 
         // Future
         assert!(!view.is_visible(101));
+    }
+
+    #[tokio::test]
+    async fn test_mvcc_reverse_scan_visibility_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = crate::io::IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            crate::storage::LsmEngine::open(
+                io,
+                crate::storage::LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let mvcc = Arc::new(MvccStorage::new(
+            lsm,
+            Arc::new(crate::txn::TransactionManager::new()),
+        ));
+
+        // Committed rows (txn 10), a tombstone (txn 11), and a future/uncommitted row (txn 50).
+        for (k, txn_id, deleted, val) in [
+            (b"r:1".as_slice(), 10u64, false, b"one".as_slice()),
+            (b"r:2", 10, false, b"two"),
+            (b"r:3", 11, true, b""),
+            (b"r:4", 50, false, b"future"),
+            (b"r:5", 10, false, b"five"),
+        ] {
+            let encoded = MvccStorage::encode_row(txn_id, 0, deleted, val);
+            mvcc.put_raw(k, &encoded).await.unwrap();
+        }
+
+        let rv = ReadView::new(20, HashSet::new(), 20);
+        let mut scan = mvcc
+            .open_reverse_scan(Some(b"r:0".to_vec()), Some(b"r:9".to_vec()), rv)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        loop {
+            let chunk = scan.next_chunk(64).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend(chunk);
+        }
+        assert_eq!(
+            got,
+            vec![
+                (b"r:5".to_vec(), b"five".to_vec()),
+                (b"r:2".to_vec(), b"two".to_vec()),
+                (b"r:1".to_vec(), b"one".to_vec()),
+            ]
+        );
     }
 }
