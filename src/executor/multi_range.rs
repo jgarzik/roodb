@@ -33,6 +33,7 @@ pub struct MultiRange {
     key_schema: KeySchema,
     pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
     covering: bool,
+    reverse: bool,
     remaining_filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
@@ -68,6 +69,7 @@ impl MultiRange {
             key_schema,
             pk_parts: Vec::new(),
             covering: false,
+            reverse: false,
             remaining_filter,
             params,
             mvcc,
@@ -92,6 +94,13 @@ impl MultiRange {
     ) -> Self {
         self.pk_parts = pk_parts;
         self.covering = covering;
+        self
+    }
+
+    /// Scan spans and entries in reverse (descending) index order.
+    #[must_use]
+    pub fn with_reverse(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
         self
     }
 }
@@ -121,10 +130,24 @@ impl Executor for MultiRange {
         }
 
         let stream = if let Some(ref ctx) = self.txn_context {
-            ctx.open_multi_range_stream(&self.table, &self.mvcc, storage_ranges, &prefix, &end)
-                .await?
+            ctx.open_multi_range_stream_ordered(
+                &self.table,
+                &self.mvcc,
+                storage_ranges,
+                &prefix,
+                &end,
+                self.reverse,
+            )
+            .await?
         } else {
-            let scan = self.mvcc.inner().open_multi_range(storage_ranges).await?;
+            let scan = if self.reverse {
+                self.mvcc
+                    .inner()
+                    .open_reverse_multi_range(storage_ranges)
+                    .await?
+            } else {
+                self.mvcc.inner().open_multi_range(storage_ranges).await?
+            };
             RowStream::from_raw(scan)
         };
 

@@ -10,7 +10,7 @@ use crate::executor::encoding::IndexId;
 use crate::planner::error::PlannerResult;
 use crate::planner::key_span::{
     datum_to_key_expr, extract_access_path, AccessExtraction, BoundVal, KeyColumnSpec, KeySchema,
-    RangeSource,
+    RangeSet, RangeSource,
 };
 use crate::planner::logical::expr::{AggregateFunc, OutputColumn};
 use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
@@ -23,6 +23,8 @@ use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
 pub struct DmlIndexScan {
     pub schema: KeySchema,
     pub range_source: RangeSource,
+    /// Scan index entries in reverse (descending) key order to satisfy `ORDER BY`.
+    pub reverse: bool,
 }
 
 struct DmlAccessPlan {
@@ -32,6 +34,9 @@ struct DmlAccessPlan {
     multi_key_types: Vec<DataType>,
     index_scan: Option<DmlIndexScan>,
     filter: Option<ResolvedExpr>,
+    /// True if `index_scan` already yields rows in the requested `ORDER BY`
+    /// order so in-memory sorting in `Update`/`Delete` can be skipped.
+    order_satisfied: bool,
 }
 
 impl DmlAccessPlan {
@@ -43,8 +48,19 @@ impl DmlAccessPlan {
             multi_key_types: Vec::new(),
             index_scan: None,
             filter,
+            order_satisfied: false,
         }
     }
+}
+
+/// Request parameters for index-ordered `ORDER BY` access-path selection.
+struct OrderedAccessRequest<'a> {
+    table: &'a TableName,
+    filter: Option<&'a ResolvedExpr>,
+    order_by: &'a [(ResolvedExpr, bool)],
+    required_cols: Option<&'a [usize]>,
+    index_hints: &'a [crate::planner::logical::ResolvedIndexHint],
+    limit_hint: Option<usize>,
 }
 
 /// Physical plan node
@@ -115,6 +131,8 @@ pub enum PhysicalPlan {
         index_name: String,
         /// True if all required columns can be served from the index key alone
         covering: bool,
+        /// Scan keys in reverse (descending) index order
+        reverse: bool,
         /// Positional index of the single key column in the table row
         key_col_index: usize,
         /// Start bound (None = unbounded start)
@@ -141,6 +159,8 @@ pub enum PhysicalPlan {
         index: IndexId,
         /// True if all required columns can be served from the index key alone
         covering: bool,
+        /// Scan spans and entries in reverse (descending) index order
+        reverse: bool,
         /// Static `RangeSet` or placeholder-evaluated `DynamicRangeExpr`
         range_source: RangeSource,
         /// Key schema used to encode spans into storage byte ranges
@@ -889,7 +909,7 @@ impl PhysicalPlanner {
 
     /// Convert a logical plan to a physical plan
     pub fn plan(logical: LogicalPlan, catalog: &Catalog) -> PlannerResult<PhysicalPlan> {
-        Self::plan_node(logical, SchemaView::new(catalog), None)
+        Self::plan_node(logical, SchemaView::new(catalog), None, None)
     }
 
     /// Convert a logical plan to a physical plan with a session's temporary
@@ -899,7 +919,7 @@ impl PhysicalPlanner {
         catalog: &Catalog,
         temp: Option<&std::collections::HashMap<TableName, TableDef>>,
     ) -> PlannerResult<PhysicalPlan> {
-        Self::plan_node(logical, SchemaView::with_temp(catalog, temp), None)
+        Self::plan_node(logical, SchemaView::with_temp(catalog, temp), None, None)
     }
 
     /// Build a [`KeySchema`] for `table_name`'s primary key (single or composite).
@@ -1157,6 +1177,360 @@ impl PhysicalPlanner {
         best.map(|(_, schema, ext, covering)| (schema, ext, covering))
     }
 
+    /// Return `(fixed_eq_cols, is_unique_single_row)` for `source` over `schema`.
+    ///
+    /// A column is fixed to a constant equality value across the scan only when
+    /// `source` consists of a single span whose prefix (or point tail) binds it
+    /// to a single value. `is_unique_single_row` is true when a unique index
+    /// fixes every key part to a non-NULL value (so at most one row can match).
+    fn extract_fixed_eq_cols(
+        schema: &KeySchema,
+        source: &RangeSource,
+    ) -> (std::collections::HashSet<usize>, bool) {
+        let mut fixed = std::collections::HashSet::new();
+        let mut unique_single = false;
+        match source {
+            RangeSource::Static(rs) if rs.spans.len() == 1 => {
+                let span = &rs.spans[0];
+                let mut any_null = false;
+                for (i, val) in span.prefix_eq.iter().enumerate() {
+                    if let Some(part) = schema.parts.get(i) {
+                        fixed.insert(part.col_index);
+                        if val.is_null() {
+                            any_null = true;
+                        }
+                    }
+                }
+                if let Some(ref tail) = span.tail {
+                    if let Some(pt) = tail.as_point() {
+                        if let Some(part) = schema.parts.get(span.prefix_eq.len()) {
+                            fixed.insert(part.col_index);
+                            if pt.is_null() {
+                                any_null = true;
+                            }
+                        }
+                    }
+                }
+                if schema.unique
+                    && !any_null
+                    && schema.parts.iter().all(|p| fixed.contains(&p.col_index))
+                {
+                    unique_single = true;
+                }
+            }
+            RangeSource::Dynamic(dyn_expr) if dyn_expr.as_single_point(schema).is_some() => {
+                for part in &schema.parts {
+                    fixed.insert(part.col_index);
+                }
+                if schema.unique {
+                    unique_single = true;
+                }
+            }
+            _ => {}
+        }
+        (fixed, unique_single)
+    }
+
+    /// Return `Some(reverse)` if scanning `schema` (in forward order when
+    /// `reverse == false` or reverse order when `reverse == true`) produces rows
+    /// already ordered according to `order_by`, given `fixed_eq_cols` (columns
+    /// held constant across the scan) and `unique_single_row`.
+    fn index_satisfies_order(
+        schema: &KeySchema,
+        table_def: &TableDef,
+        order_by: &[(ResolvedExpr, bool)],
+        fixed_eq_cols: &std::collections::HashSet<usize>,
+        unique_single_row: bool,
+    ) -> Option<bool> {
+        if order_by.is_empty() {
+            return None;
+        }
+        if unique_single_row {
+            return Some(false);
+        }
+
+        // Only pure non-outer column references (and literals) can be satisfied
+        // directly by index key order.
+        let mut order_items: Vec<(usize, bool)> = Vec::with_capacity(order_by.len());
+        for (expr, asc) in order_by {
+            match expr {
+                ResolvedExpr::Column(rc) if !rc.is_outer_ref => {
+                    order_items.push((rc.index, *asc));
+                }
+                ResolvedExpr::Literal(_) => {}
+                _ => return None,
+            }
+        }
+        if order_items.is_empty() {
+            return Some(false);
+        }
+
+        // Effective key parts: index parts followed by PK suffix for secondary indexes.
+        // Each entry is `(col_index, descending, usable_for_order)`.
+        let mut effective_parts: Vec<(usize, bool, bool)> = Vec::with_capacity(schema.len() + 2);
+        for part in &schema.parts {
+            let usable = !part.is_prefix_truncated()
+                && !matches!(part.data_type, DataType::Json | DataType::Geometry);
+            effective_parts.push((part.col_index, part.descending, usable));
+        }
+        if !schema.is_primary() {
+            if let Some(pk_cols) = table_def.primary_key() {
+                for pk_name in &pk_cols {
+                    if let Some(col_idx) = table_def.get_column_index(pk_name) {
+                        if !effective_parts.iter().any(|(c, _, _)| *c == col_idx) {
+                            let usable = !matches!(
+                                table_def.columns[col_idx].data_type,
+                                DataType::Json | DataType::Geometry
+                            );
+                            effective_parts.push((col_idx, false, usable));
+                        }
+                    }
+                }
+            }
+        }
+
+        let matches_dir = |reverse: bool| -> bool {
+            let mut order_idx = 0usize;
+            let mut part_idx = 0usize;
+            let mut seen_cols = std::collections::HashSet::new();
+            while order_idx < order_items.len() {
+                let (ord_col, ord_asc) = order_items[order_idx];
+                if fixed_eq_cols.contains(&ord_col) || seen_cols.contains(&ord_col) {
+                    order_idx += 1;
+                    continue;
+                }
+                while part_idx < effective_parts.len()
+                    && fixed_eq_cols.contains(&effective_parts[part_idx].0)
+                {
+                    part_idx += 1;
+                }
+                if part_idx >= effective_parts.len() {
+                    return false;
+                }
+                let (part_col, part_desc, usable) = effective_parts[part_idx];
+                let effective_asc = part_desc == reverse;
+                if part_col == ord_col && usable && effective_asc == ord_asc {
+                    seen_cols.insert(ord_col);
+                    order_idx += 1;
+                    part_idx += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if matches_dir(false) {
+            Some(false)
+        } else if matches_dir(true) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Select an index access path that eliminates `ORDER BY` (in forward or
+    /// reverse scan direction) whenever it is cheaper than unordered access +
+    /// in-memory sort, or forced via `FORCE INDEX [FOR ORDER BY]`.
+    ///
+    /// Returns `Some((schema, ext, covering, reverse))` when sort can be
+    /// eliminated.
+    fn select_ordered_access(
+        req: &OrderedAccessRequest<'_>,
+        catalog: SchemaView<'_>,
+    ) -> Option<(KeySchema, AccessExtraction, bool, bool)> {
+        use crate::planner::cost::CostEstimator;
+        use crate::planner::logical::IndexHintKind;
+
+        let table_def = catalog.get_table(req.table)?;
+        let table_id = table_def.id;
+        let table_rows = CostEstimator::table_rows(table_id, catalog.catalog);
+
+        // Compute baseline cost: best unordered access + in-memory sort.
+        let (base_scan_cost, base_rows) = if let Some(f) = req.filter {
+            if let Some((b_schema, b_ext, b_cov)) =
+                Self::select_best_access(req.table, f, req.required_cols, req.index_hints, catalog)
+            {
+                if b_ext.as_static().is_some_and(|rs| rs.is_empty()) {
+                    return Some((b_schema, b_ext, false, false));
+                }
+                let ac = CostEstimator::estimate_access_path(
+                    table_id,
+                    &b_schema,
+                    &b_ext,
+                    b_cov,
+                    catalog.catalog,
+                );
+                (ac.cost, ac.est_rows)
+            } else {
+                (
+                    CostEstimator::table_scan_cost(table_rows, Self::count_conjuncts(f)),
+                    table_rows,
+                )
+            }
+        } else {
+            (CostEstimator::table_scan_cost(table_rows, 0), table_rows)
+        };
+
+        let sort_cost = match req.limit_hint {
+            Some(k) => {
+                let eff_k = (k.max(2) as f64).min(base_rows.max(2.0));
+                base_rows * eff_k.log2() * 0.15
+            }
+            None => base_rows * base_rows.max(2.0).log2() * 0.15,
+        };
+        let baseline_total = base_scan_cost + sort_cost;
+
+        let mut use_or_force: Option<Vec<IndexId>> = None;
+        let mut ignored: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
+        let mut forced: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
+        for hint in req.index_hints {
+            if !hint.applies_to_order_by() {
+                continue;
+            }
+            match hint.kind {
+                IndexHintKind::Use => {
+                    use_or_force
+                        .get_or_insert_with(Vec::new)
+                        .extend(hint.indexes.iter().copied());
+                }
+                IndexHintKind::Force => {
+                    forced.extend(hint.indexes.iter().copied());
+                    use_or_force
+                        .get_or_insert_with(Vec::new)
+                        .extend(hint.indexes.iter().copied());
+                }
+                IndexHintKind::Ignore => {
+                    ignored.extend(hint.indexes.iter().copied());
+                }
+            }
+        }
+
+        let candidates: Vec<KeySchema> = Self::candidate_key_schemas(req.table, catalog)
+            .into_iter()
+            .filter(|s| {
+                use_or_force
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&s.index_id))
+                    && !ignored.contains(&s.index_id)
+            })
+            .collect();
+
+        // Score tuple: (cost, !is_primary, !covering, reverse, residual_len, index_id)
+        type Score = (f64, bool, bool, bool, usize, IndexId);
+        let score_lt = |a: &Score, b: &Score| -> bool {
+            let diff = a.0 - b.0;
+            if diff.abs() > 1e-9 {
+                diff < 0.0
+            } else {
+                (a.1, a.2, a.3, a.4, a.5) < (b.1, b.2, b.3, b.4, b.5)
+            }
+        };
+
+        let mut best: Option<(Score, KeySchema, AccessExtraction, bool, bool)> = None;
+
+        for schema in candidates {
+            let ext = match req.filter {
+                Some(f) => {
+                    let e = extract_access_path(f, &schema);
+                    if e.narrowed {
+                        e
+                    } else {
+                        AccessExtraction {
+                            source: RangeSource::Static(RangeSet::full()),
+                            residual: vec![f.clone()],
+                            narrowed: false,
+                        }
+                    }
+                }
+                None => AccessExtraction {
+                    source: RangeSource::Static(RangeSet::full()),
+                    residual: Vec::new(),
+                    narrowed: false,
+                },
+            };
+
+            if ext.as_static().is_some_and(|rs| rs.is_empty()) {
+                return Some((schema, ext, false, false));
+            }
+
+            let (fixed_eq, unique_single) = Self::extract_fixed_eq_cols(&schema, &ext.source);
+            let Some(reverse) = Self::index_satisfies_order(
+                &schema,
+                table_def,
+                req.order_by,
+                &fixed_eq,
+                unique_single,
+            ) else {
+                continue;
+            };
+
+            let covering = Self::is_index_covering(
+                req.table,
+                &schema,
+                &ext.residual,
+                req.required_cols,
+                catalog,
+            );
+            let is_forced = forced.contains(&schema.index_id);
+
+            let access = CostEstimator::estimate_access_path(
+                table_id,
+                &schema,
+                &ext,
+                covering,
+                catalog.catalog,
+            );
+            let scanned = match req.limit_hint {
+                Some(0) => 0.0,
+                Some(k) => {
+                    if ext.residual.is_empty() {
+                        access.est_rows.min(k as f64)
+                    } else {
+                        let res_conj = ext
+                            .residual
+                            .iter()
+                            .map(Self::count_conjuncts)
+                            .sum::<usize>()
+                            .clamp(1, 3) as i32;
+                        let sel = 0.1_f64.powi(res_conj);
+                        ((k as f64) / sel).min(access.est_rows)
+                    }
+                }
+                None => access.est_rows,
+            };
+            let per_row = if schema.is_primary() {
+                1.1
+            } else if covering {
+                0.9
+            } else {
+                4.5
+            } + 0.02 * (ext.residual.len() as f64);
+            let ordered_cost = 0.5 + scanned * per_row + if reverse { 0.01 } else { 0.0 };
+
+            if !is_forced && ordered_cost > baseline_total {
+                continue;
+            }
+
+            let score: Score = (
+                ordered_cost,
+                !schema.is_primary(),
+                !covering,
+                reverse,
+                ext.residual.len(),
+                schema.index_id,
+            );
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _, _, _, _)| score_lt(&score, best_score))
+            {
+                best = Some((score, schema, ext, covering, reverse));
+            }
+        }
+
+        best.map(|(_, schema, ext, covering, reverse)| (schema, ext, covering, reverse))
+    }
+
     /// Lower a narrowed [`AccessExtraction`] over `schema` into a physical scan
     /// operator (`Empty`, `PointGet`, `MultiGet`, `RangeScan`, or `MultiRange`).
     fn lower_access_path(
@@ -1164,7 +1538,7 @@ impl PhysicalPlanner {
         columns: Vec<OutputColumn>,
         schema: KeySchema,
         ext: AccessExtraction,
-        covering: bool,
+        (covering, reverse): (bool, bool),
         required_cols: Option<Vec<usize>>,
     ) -> PhysicalPlan {
         let remaining_filter = Self::combine_and(ext.residual);
@@ -1200,27 +1574,29 @@ impl PhysicalPlanner {
                                     };
                                 }
                             }
-                            let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
-                                .iter()
-                                .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
-                                .collect();
-                            if let Some(keys) = maybe_keys {
-                                let key_col_indices =
-                                    schema.parts.iter().map(|p| p.col_index).collect();
-                                let key_types =
-                                    schema.parts.iter().map(|p| p.data_type.clone()).collect();
-                                return PhysicalPlan::MultiGet {
-                                    table,
-                                    columns,
-                                    index,
-                                    index_name,
-                                    covering,
-                                    key_col_indices,
-                                    keys,
-                                    key_types,
-                                    remaining_filter,
-                                    required_cols,
-                                };
+                            if !reverse {
+                                let maybe_keys: Option<Vec<Vec<ResolvedExpr>>> = points
+                                    .iter()
+                                    .map(|tuple| tuple.iter().map(datum_to_key_expr).collect())
+                                    .collect();
+                                if let Some(keys) = maybe_keys {
+                                    let key_col_indices =
+                                        schema.parts.iter().map(|p| p.col_index).collect();
+                                    let key_types =
+                                        schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                                    return PhysicalPlan::MultiGet {
+                                        table,
+                                        columns,
+                                        index,
+                                        index_name,
+                                        covering,
+                                        key_col_indices,
+                                        keys,
+                                        key_types,
+                                        remaining_filter,
+                                        required_cols,
+                                    };
+                                }
                             }
                         }
                     }
@@ -1257,6 +1633,7 @@ impl PhysicalPlanner {
                                     index,
                                     index_name,
                                     covering,
+                                    reverse,
                                     key_col_index: schema.parts[0].col_index,
                                     key_type: schema.parts[0].data_type.clone(),
                                     start_key,
@@ -1276,6 +1653,7 @@ impl PhysicalPlanner {
                     columns,
                     index,
                     covering,
+                    reverse,
                     range_source: RangeSource::Static(range_set),
                     key_schema: schema,
                     remaining_filter,
@@ -1298,21 +1676,25 @@ impl PhysicalPlanner {
                             required_cols,
                         };
                     }
-                    if let Some(keys) = dyn_expr.as_multi_points(&schema) {
-                        let key_col_indices = schema.parts.iter().map(|p| p.col_index).collect();
-                        let key_types = schema.parts.iter().map(|p| p.data_type.clone()).collect();
-                        return PhysicalPlan::MultiGet {
-                            table,
-                            columns,
-                            index,
-                            index_name,
-                            covering,
-                            key_col_indices,
-                            keys,
-                            key_types,
-                            remaining_filter,
-                            required_cols,
-                        };
+                    if !reverse {
+                        if let Some(keys) = dyn_expr.as_multi_points(&schema) {
+                            let key_col_indices =
+                                schema.parts.iter().map(|p| p.col_index).collect();
+                            let key_types =
+                                schema.parts.iter().map(|p| p.data_type.clone()).collect();
+                            return PhysicalPlan::MultiGet {
+                                table,
+                                columns,
+                                index,
+                                index_name,
+                                covering,
+                                key_col_indices,
+                                keys,
+                                key_types,
+                                remaining_filter,
+                                required_cols,
+                            };
+                        }
                     }
                 }
                 if plain_parts {
@@ -1325,6 +1707,7 @@ impl PhysicalPlanner {
                             index,
                             index_name,
                             covering,
+                            reverse,
                             key_col_index: schema.parts[0].col_index,
                             key_type: schema.parts[0].data_type.clone(),
                             start_key,
@@ -1341,6 +1724,7 @@ impl PhysicalPlanner {
                     columns,
                     index,
                     covering,
+                    reverse,
                     range_source: RangeSource::Dynamic(dyn_expr),
                     key_schema: schema,
                     remaining_filter,
@@ -1351,20 +1735,60 @@ impl PhysicalPlanner {
     }
 
     /// Select the best access path for `UPDATE` / `DELETE` across `PRIMARY` and
-    /// all public visible secondary indexes (honouring index hints).
-    ///
-    /// When `allow_point_fast_path` is true (no `ORDER BY` or `LIMIT`), single-
-    /// and multi-point `PRIMARY` lookups use the direct O(1)/batched `key_value`
-    /// and `multi_keys` fast paths; every other narrowed access path (PK ranges,
-    /// PK with `ORDER BY`/`LIMIT`, and all secondary index lookups/ranges) uses
-    /// `DmlIndexScan`.
+    /// all public visible secondary indexes (honouring index hints, `ORDER BY`,
+    /// and `LIMIT`).
     fn extract_dml_access(
         table: &TableName,
         filter: Option<ResolvedExpr>,
+        order_by: &[(ResolvedExpr, bool)],
+        limit: Option<usize>,
         index_hints: &[crate::planner::logical::ResolvedIndexHint],
-        allow_point_fast_path: bool,
         catalog: SchemaView<'_>,
     ) -> DmlAccessPlan {
+        // When ORDER BY is present, try an index-ordered scan (forward or
+        // reverse) so the executor streams rows in ORDER BY order and stops
+        // after `LIMIT` rows without sorting the table in memory.
+        if !order_by.is_empty() {
+            if let Some(ref f) = filter {
+                if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
+                    return DmlAccessPlan::full_scan(Some(ResolvedExpr::Literal(
+                        Literal::Boolean(false),
+                    )));
+                }
+            }
+            let req = OrderedAccessRequest {
+                table,
+                filter: filter.as_ref(),
+                order_by,
+                required_cols: None,
+                index_hints,
+                limit_hint: limit,
+            };
+            if let Some((schema, ext, _covering, reverse)) =
+                Self::select_ordered_access(&req, catalog)
+            {
+                if ext.source.as_static().is_some_and(|rs| rs.is_empty()) {
+                    return DmlAccessPlan::full_scan(Some(ResolvedExpr::Literal(
+                        Literal::Boolean(false),
+                    )));
+                }
+                return DmlAccessPlan {
+                    key_value: None,
+                    key_type: None,
+                    multi_keys: Vec::new(),
+                    multi_key_types: Vec::new(),
+                    index_scan: Some(DmlIndexScan {
+                        schema,
+                        range_source: ext.source,
+                        reverse,
+                    }),
+                    filter: Self::combine_and(ext.residual),
+                    order_satisfied: true,
+                };
+            }
+        }
+
+        let allow_point_fast_path = order_by.is_empty() && limit.is_none();
         let Some(f) = filter else {
             return DmlAccessPlan::full_scan(None);
         };
@@ -1393,6 +1817,7 @@ impl PhysicalPlanner {
                                         multi_key_types: Vec::new(),
                                         index_scan: None,
                                         filter: residual,
+                                        order_satisfied: false,
                                     };
                                 }
                             } else {
@@ -1410,6 +1835,7 @@ impl PhysicalPlanner {
                                         multi_key_types: key_types,
                                         index_scan: None,
                                         filter: residual,
+                                        order_satisfied: false,
                                     };
                                 }
                             }
@@ -1425,6 +1851,7 @@ impl PhysicalPlanner {
                             multi_key_types: Vec::new(),
                             index_scan: None,
                             filter: residual,
+                            order_satisfied: false,
                         };
                     }
                     if let Some(keys) = dyn_expr.as_multi_points(&schema) {
@@ -1436,6 +1863,7 @@ impl PhysicalPlanner {
                             multi_key_types: key_types,
                             index_scan: None,
                             filter: residual,
+                            order_satisfied: false,
                         };
                     }
                 }
@@ -1450,17 +1878,21 @@ impl PhysicalPlanner {
             index_scan: Some(DmlIndexScan {
                 schema,
                 range_source: ext.source,
+                reverse: false,
             }),
             filter: residual,
+            order_satisfied: false,
         }
     }
 
     /// Plan a single logical node, propagating the set of output column
-    /// indices required by ancestor operators (`None` = all columns required).
+    /// indices required by ancestor operators (`None` = all columns required)
+    /// and any enclosing `LIMIT + OFFSET` row hint for order-by/top-K costing.
     fn plan_node(
         logical: LogicalPlan,
         catalog: SchemaView<'_>,
         needed: Option<std::collections::BTreeSet<usize>>,
+        limit_hint: Option<usize>,
     ) -> PlannerResult<PhysicalPlan> {
         use crate::executor::exec_expr::collect_resolved_expr_columns;
         use std::collections::BTreeSet;
@@ -1488,8 +1920,6 @@ impl PhysicalPlanner {
                         return Ok(PhysicalPlan::Empty { columns });
                     }
 
-                    // Unified KeySpan extraction across PRIMARY and every public
-                    // visible secondary index (rule-based selection until I3).
                     if let Some((schema, ext, covering)) = Self::select_best_access(
                         &table,
                         f,
@@ -1502,7 +1932,7 @@ impl PhysicalPlanner {
                             columns,
                             schema,
                             ext,
-                            covering,
+                            (covering, false),
                             required_cols,
                         ));
                     }
@@ -1521,7 +1951,7 @@ impl PhysicalPlanner {
                     set
                 });
                 Ok(PhysicalPlan::Filter {
-                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed, None)?),
                     predicate,
                 })
             }
@@ -1532,7 +1962,12 @@ impl PhysicalPlanner {
                     collect_resolved_expr_columns(expr, &mut child_needed);
                 }
                 Ok(PhysicalPlan::Project {
-                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    input: Box::new(Self::plan_node(
+                        *input,
+                        catalog,
+                        Some(child_needed),
+                        limit_hint,
+                    )?),
                     expressions,
                 })
             }
@@ -1571,8 +2006,8 @@ impl PhysicalPlanner {
                     None => (None, None),
                 };
 
-                let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed)?);
-                let right_plan = Box::new(Self::plan_node(*right, catalog, right_needed)?);
+                let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed, None)?);
+                let right_plan = Box::new(Self::plan_node(*right, catalog, right_needed, None)?);
 
                 // Try to extract equi-join keys for hash join
                 if join_type != JoinType::Cross {
@@ -1617,21 +2052,102 @@ impl PhysicalPlanner {
                     }
                 }
                 Ok(PhysicalPlan::HashAggregate {
-                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed))?),
+                    input: Box::new(Self::plan_node(*input, catalog, Some(child_needed), None)?),
                     group_by,
                     aggregates,
                 })
             }
 
             LogicalPlan::Sort { input, order_by } => {
+                // Attempt index-ordered scan elimination when sorting a single table scan.
+                if let LogicalPlan::Scan {
+                    table,
+                    columns,
+                    filter,
+                    index_hints,
+                } = *input
+                {
+                    if let Some(ref f) = filter {
+                        if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
+                            return Ok(PhysicalPlan::Empty { columns });
+                        }
+                    }
+                    let scan_required_cols = needed.as_ref().and_then(|set| {
+                        let cols: Vec<usize> = set
+                            .iter()
+                            .copied()
+                            .filter(|&idx| idx < columns.len())
+                            .collect();
+                        if cols.len() < columns.len() {
+                            Some(cols)
+                        } else {
+                            None
+                        }
+                    });
+                    let req = OrderedAccessRequest {
+                        table: &table,
+                        filter: filter.as_ref(),
+                        order_by: &order_by,
+                        required_cols: scan_required_cols.as_deref(),
+                        index_hints: &index_hints,
+                        limit_hint,
+                    };
+                    if let Some((schema, ext, covering, reverse)) =
+                        Self::select_ordered_access(&req, catalog)
+                    {
+                        return Ok(Self::lower_access_path(
+                            table,
+                            columns,
+                            schema,
+                            ext,
+                            (covering, reverse),
+                            scan_required_cols,
+                        ));
+                    }
+                    let child_needed = needed.map(|mut set| {
+                        for (expr, _) in &order_by {
+                            collect_resolved_expr_columns(expr, &mut set);
+                        }
+                        set
+                    });
+                    let child_plan = Self::plan_node(
+                        LogicalPlan::Scan {
+                            table,
+                            columns,
+                            filter,
+                            index_hints,
+                        },
+                        catalog,
+                        child_needed,
+                        None,
+                    )?;
+                    if matches!(
+                        child_plan,
+                        PhysicalPlan::Empty { .. } | PhysicalPlan::PointGet { .. }
+                    ) {
+                        return Ok(child_plan);
+                    }
+                    return Ok(PhysicalPlan::Sort {
+                        input: Box::new(child_plan),
+                        order_by,
+                    });
+                }
+
                 let child_needed = needed.map(|mut set| {
                     for (expr, _) in &order_by {
                         collect_resolved_expr_columns(expr, &mut set);
                     }
                     set
                 });
+                let child_plan = Self::plan_node(*input, catalog, child_needed, None)?;
+                if matches!(
+                    child_plan,
+                    PhysicalPlan::Empty { .. } | PhysicalPlan::PointGet { .. }
+                ) {
+                    return Ok(child_plan);
+                }
                 Ok(PhysicalPlan::Sort {
-                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    input: Box::new(child_plan),
                     order_by,
                 })
             }
@@ -1640,14 +2156,19 @@ impl PhysicalPlanner {
                 input,
                 limit,
                 offset,
-            } => Ok(PhysicalPlan::Limit {
-                input: Box::new(Self::plan_node(*input, catalog, needed)?),
-                limit,
-                offset,
-            }),
+            } => {
+                let child_limit = limit.map(|l| {
+                    usize::try_from(l.saturating_add(offset.unwrap_or(0))).unwrap_or(usize::MAX)
+                });
+                Ok(PhysicalPlan::Limit {
+                    input: Box::new(Self::plan_node(*input, catalog, needed, child_limit)?),
+                    limit,
+                    offset,
+                })
+            }
 
             LogicalPlan::Distinct { input } => Ok(PhysicalPlan::HashDistinct {
-                input: Box::new(Self::plan_node(*input, catalog, None)?),
+                input: Box::new(Self::plan_node(*input, catalog, None, None)?),
             }),
 
             LogicalPlan::Window {
@@ -1672,15 +2193,20 @@ impl PhysicalPlanner {
                     cn
                 });
                 Ok(PhysicalPlan::Window {
-                    input: Box::new(Self::plan_node(*input, catalog, child_needed)?),
+                    input: Box::new(Self::plan_node(*input, catalog, child_needed, None)?),
                     window_funcs,
                 })
             }
             LogicalPlan::Union { left, right, all } => {
                 let branch_needed = if all { needed } else { None };
                 Ok(PhysicalPlan::Union {
-                    left: Box::new(Self::plan_node(*left, catalog, branch_needed.clone())?),
-                    right: Box::new(Self::plan_node(*right, catalog, branch_needed)?),
+                    left: Box::new(Self::plan_node(
+                        *left,
+                        catalog,
+                        branch_needed.clone(),
+                        None,
+                    )?),
+                    right: Box::new(Self::plan_node(*right, catalog, branch_needed, None)?),
                     all,
                 })
             }
@@ -1719,7 +2245,7 @@ impl PhysicalPlanner {
                 replace,
                 on_duplicate,
             } => {
-                let source_plan = Self::plan_node(*source, catalog, None)?;
+                let source_plan = Self::plan_node(*source, catalog, None, None)?;
                 let (auto_increment_indices, pk_column_indices) =
                     Self::lookup_insert_metadata(&table, &columns, catalog);
                 Ok(PhysicalPlan::InsertSelect {
@@ -1743,16 +2269,19 @@ impl PhysicalPlanner {
                 limit,
                 index_hints,
             } => {
-                // Suppress direct PK PointGet/MultiGet when ORDER BY or LIMIT is
-                // present (ORDER BY needs sorting; LIMIT 0 must update 0 rows),
-                // while still allowing index scans to narrow candidate rows.
                 let access = Self::extract_dml_access(
                     &table,
                     filter,
+                    &order_by,
+                    limit,
                     &index_hints,
-                    order_by.is_empty() && limit.is_none(),
                     catalog,
                 );
+                let final_order_by = if access.order_satisfied {
+                    Vec::new()
+                } else {
+                    order_by
+                };
                 // Look up PK column indices so the executor can detect PK changes
                 let pk_column_indices = if let Some(table_def) = catalog.get_table(&table) {
                     if let Some(pk_cols) = table_def.primary_key() {
@@ -1780,7 +2309,7 @@ impl PhysicalPlanner {
                     multi_keys: access.multi_keys,
                     multi_key_types: access.multi_key_types,
                     index_scan: access.index_scan,
-                    order_by,
+                    order_by: final_order_by,
                     limit,
                     pk_column_indices,
                 })
@@ -1796,10 +2325,16 @@ impl PhysicalPlanner {
                 let access = Self::extract_dml_access(
                     &table,
                     filter,
+                    &order_by,
+                    limit,
                     &index_hints,
-                    order_by.is_empty() && limit.is_none(),
                     catalog,
                 );
+                let final_order_by = if access.order_satisfied {
+                    Vec::new()
+                } else {
+                    order_by
+                };
                 Ok(PhysicalPlan::Delete {
                     table,
                     filter: access.filter,
@@ -1808,7 +2343,7 @@ impl PhysicalPlanner {
                     multi_keys: access.multi_keys,
                     multi_key_types: access.multi_key_types,
                     index_scan: access.index_scan,
-                    order_by,
+                    order_by: final_order_by,
                     limit,
                 })
             }
@@ -1839,7 +2374,7 @@ impl PhysicalPlanner {
                 if_not_exists,
                 source,
             } => {
-                let source_plan = Self::plan_node(*source, catalog, None)?;
+                let source_plan = Self::plan_node(*source, catalog, None, None)?;
                 Ok(PhysicalPlan::CreateTableAs {
                     name,
                     columns,
@@ -1865,7 +2400,7 @@ impl PhysicalPlanner {
             LogicalPlan::RenameTable { pairs } => Ok(PhysicalPlan::RenameTable { pairs }),
 
             LogicalPlan::DerivedTable { input, .. } => {
-                let inner = Self::plan_node(*input, catalog, needed)?;
+                let inner = Self::plan_node(*input, catalog, needed, None)?;
                 Ok(PhysicalPlan::Materialize {
                     input: Box::new(inner),
                 })
@@ -2017,7 +2552,7 @@ impl PhysicalPlanner {
             LogicalPlan::CheckTable { tables } => Ok(PhysicalPlan::CheckTable { tables }),
 
             LogicalPlan::Explain { inner, format } => {
-                let inner_plan = Self::plan_node(*inner, catalog, None)?;
+                let inner_plan = Self::plan_node(*inner, catalog, None, None)?;
                 Ok(PhysicalPlan::Explain {
                     inner: Box::new(inner_plan),
                     format,

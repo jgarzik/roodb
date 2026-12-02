@@ -44,6 +44,10 @@ pub const SHOW_INDEX_SENTINEL: &str = "__roodb_show_index__";
 /// Sentinel first table name used to carry `CHECK TABLE t1 [, t2 ...]` through
 /// `sqlparser` 0.61's `Statement::Drop { object_type: Table, names, .. }`.
 pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
+/// Sentinel aliases used to carry `UPDATE ... ORDER BY ...` through
+/// `sqlparser` 0.61's `Statement::Update { returning, .. }`.
+pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
+pub const UPDATE_ORDER_DESC_SENTINEL: &str = "__roodb_upd_ord_desc__";
 
 /// SQL parser
 pub struct Parser;
@@ -366,6 +370,7 @@ impl Parser {
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
             || (contains_ascii_ci(&cur, "CHECK") && contains_ascii_ci(&cur, "TABLE"))
+            || (contains_ascii_ci(&cur, "UPDATE") && contains_ascii_ci(&cur, "ORDER"))
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
                 cur = Cow::Owned(s);
@@ -558,6 +563,116 @@ impl Parser {
         let mut depth: i32 = 0;
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
+
+        // Top-level `[EXPLAIN [FORMAT [=] ...]] UPDATE ... SET ... ORDER BY ... [LIMIT ...]`
+        // `sqlparser` 0.61 omits `ORDER BY` on `Statement::Update` (supporting it
+        // only on `DELETE`), while accepting `RETURNING <items>` in the exact
+        // same syntactic position between `WHERE` and `LIMIT`.
+        {
+            let mut k = 0;
+            if word_eq(k, "EXPLAIN") || word_eq(k, "DESC") || word_eq(k, "DESCRIBE") {
+                k += 1;
+                if word_eq(k, "FORMAT") {
+                    k += 1;
+                    if toks
+                        .get(k)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == "=")
+                    {
+                        k += 1;
+                    }
+                    if k < toks.len() {
+                        k += 1;
+                    }
+                }
+            }
+            if word_eq(k, "UPDATE") {
+                let mut d = 0i32;
+                let mut saw_set = false;
+                let mut ord_idx: Option<usize> = None;
+                for (p, tok) in toks.iter().enumerate().skip(k + 1) {
+                    match tok.kind {
+                        TokKind::LParen => d += 1,
+                        TokKind::RParen => d -= 1,
+                        _ if d == 0 => {
+                            if !saw_set && word_eq(p, "SET") {
+                                saw_set = true;
+                            } else if saw_set && word_eq(p, "ORDER") && word_eq(p + 1, "BY") {
+                                ord_idx = Some(p);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(op) = ord_idx {
+                    let mut end_tok = toks.len();
+                    let mut d2 = 0i32;
+                    for (q, tok) in toks.iter().enumerate().skip(op + 2) {
+                        match tok.kind {
+                            TokKind::LParen => d2 += 1,
+                            TokKind::RParen => d2 -= 1,
+                            _ if d2 == 0
+                                && (word_eq(q, "LIMIT")
+                                    || (tok.kind == TokKind::Other
+                                        && &sql[tok.start..tok.end] == ";")) =>
+                            {
+                                end_tok = q;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Split items between `op + 2` and `end_tok` by top-level commas.
+                    let mut item_ranges: Vec<(usize, usize)> = Vec::new();
+                    let mut cur_start = op + 2;
+                    let mut d3 = 0i32;
+                    for (q, tok) in toks.iter().enumerate().take(end_tok).skip(op + 2) {
+                        match tok.kind {
+                            TokKind::LParen => d3 += 1,
+                            TokKind::RParen => d3 -= 1,
+                            TokKind::Comma if d3 == 0 => {
+                                item_ranges.push((cur_start, q));
+                                cur_start = q + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    item_ranges.push((cur_start, end_tok));
+
+                    let mut ret_items = Vec::with_capacity(item_ranges.len());
+                    let mut valid = !item_ranges.is_empty();
+                    for (s_idx, e_idx) in item_ranges {
+                        if s_idx >= e_idx {
+                            valid = false;
+                            break;
+                        }
+                        let (expr_end, sentinel) = if word_eq(e_idx - 1, "ASC") {
+                            (e_idx - 1, UPDATE_ORDER_ASC_SENTINEL)
+                        } else if word_eq(e_idx - 1, "DESC") {
+                            (e_idx - 1, UPDATE_ORDER_DESC_SENTINEL)
+                        } else {
+                            (e_idx, UPDATE_ORDER_ASC_SENTINEL)
+                        };
+                        if s_idx >= expr_end {
+                            valid = false;
+                            break;
+                        }
+                        let expr_sql = &sql[toks[s_idx].start..toks[expr_end - 1].end];
+                        ret_items.push(format!("{expr_sql} AS {sentinel}"));
+                    }
+                    if valid {
+                        let start_byte = toks[op].start;
+                        let end_byte = toks[end_tok - 1].end;
+                        let mut out = String::with_capacity(sql.len() + 32);
+                        out.push_str(&sql[..start_byte]);
+                        out.push_str("RETURNING ");
+                        out.push_str(&ret_items.join(", "));
+                        out.push_str(&sql[end_byte..]);
+                        return Cow::Owned(out);
+                    }
+                }
+            }
+        }
 
         // Top-level `CHECK TABLE [db.]t1 [, [db.]t2 ...] [FOR UPGRADE | QUICK | FAST | MEDIUM | EXTENDED | CHANGED]`
         if word_eq(0, "CHECK") && word_eq(1, "TABLE") && is_ident_tok(2) {

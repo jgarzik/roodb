@@ -93,6 +93,7 @@ impl ExplainOutput {
                 table,
                 columns,
                 index_name,
+                reverse,
                 start_key,
                 end_key,
                 inclusive_start,
@@ -103,12 +104,14 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 let start_bound = if *inclusive_start { "[" } else { "(" };
                 let end_bound = if *inclusive_end { "]" } else { ")" };
+                let dir = if *reverse { " reverse" } else { "" };
                 writeln!(
                     out,
-                    "{}RangeScan: {} ({}) [{}] {}{:?}, {:?}{}",
+                    "{}RangeScan: {} ({}{}) [{}] {}{:?}, {:?}{}",
                     prefix,
                     table,
                     index_name,
+                    dir,
                     col_names.join(", "),
                     start_bound,
                     start_key,
@@ -125,17 +128,20 @@ impl ExplainOutput {
                 table,
                 columns,
                 key_schema,
+                reverse,
                 range_source,
                 remaining_filter,
                 ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+                let dir = if *reverse { " reverse" } else { "" };
                 writeln!(
                     out,
-                    "{}MultiRange: {} ({}) [{}] ({} spans)",
+                    "{}MultiRange: {} ({}{}) [{}] ({} spans)",
                     prefix,
                     table,
                     key_schema.index_name,
+                    dir,
                     col_names.join(", "),
                     range_source.span_count_hint(),
                 )

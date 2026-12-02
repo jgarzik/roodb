@@ -54,6 +54,8 @@ pub struct RangeScan {
     pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
     /// Whether this secondary scan can be served index-only.
     covering: bool,
+    /// Scan keys in reverse (descending) order.
+    reverse: bool,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context
@@ -148,6 +150,7 @@ impl RangeScan {
             secondary_schema: None,
             pk_parts: Vec::new(),
             covering: false,
+            reverse: false,
             mvcc,
             txn_context,
             stream: None,
@@ -172,6 +175,13 @@ impl RangeScan {
         self.secondary_schema = schema;
         self.pk_parts = pk_parts;
         self.covering = covering;
+        self
+    }
+
+    /// Scan keys in reverse (descending) index order.
+    #[must_use]
+    pub fn with_reverse(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
         self
     }
 
@@ -284,21 +294,26 @@ impl Executor for RangeScan {
         }
 
         let stream = if let Some(ref ctx) = self.txn_context {
-            ctx.open_row_stream(
+            ctx.open_row_stream_ordered(
                 &self.table,
                 &self.mvcc,
-                start_key,
-                end_key,
-                &idx_low,
-                &idx_high,
+                (start_key, end_key),
+                (&idx_low, &idx_high),
+                self.reverse,
             )
             .await?
         } else {
-            let scan = self
-                .mvcc
-                .inner()
-                .open_scan(Some(start_key), Some(end_key))
-                .await?;
+            let scan = if self.reverse {
+                self.mvcc
+                    .inner()
+                    .open_reverse_scan(Some(start_key), Some(end_key))
+                    .await?
+            } else {
+                self.mvcc
+                    .inner()
+                    .open_scan(Some(start_key), Some(end_key))
+                    .await?
+            };
             RowStream::from_raw(scan)
         };
 

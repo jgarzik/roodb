@@ -874,6 +874,7 @@ impl ExecutorEngine {
                 index,
                 index_name,
                 covering,
+                reverse,
                 key_col_index,
                 start_key,
                 end_key,
@@ -922,7 +923,8 @@ impl ExecutorEngine {
                         self.txn_context.clone(),
                         self.user_variables.clone(),
                     )
-                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_reverse(*reverse),
                 ))
             }
 
@@ -931,6 +933,7 @@ impl ExecutorEngine {
                 columns: _,
                 index: _,
                 covering,
+                reverse,
                 range_source,
                 key_schema,
                 remaining_filter,
@@ -959,7 +962,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                         required_cols.clone(),
                     )
-                    .with_covering(pk_parts, *covering),
+                    .with_covering(pk_parts, *covering)
+                    .with_reverse(*reverse),
                 ))
             }
 
@@ -1283,6 +1287,7 @@ impl ExecutorEngine {
                             range_source: scan
                                 .range_source
                                 .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                            reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
@@ -1340,6 +1345,7 @@ impl ExecutorEngine {
                             range_source: scan
                                 .range_source
                                 .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                            reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {

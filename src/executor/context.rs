@@ -526,7 +526,7 @@ impl TransactionContext {
         keys
     }
 
-    /// Open a bounded streaming scan over `[start, end)` within table span
+    /// Open a bounded streaming scan over `[start, end)` within table range
     /// `[low, high)` (locking gaps/rows when `read_locks(table)` is true),
     /// merging `write_buffer` in ascending key order.
     pub async fn open_row_stream(
@@ -538,11 +538,29 @@ impl TransactionContext {
         low: &[u8],
         high: &[u8],
     ) -> ExecutorResult<RowStream> {
-        let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = self
+        self.open_row_stream_ordered(table, mvcc, (start, end), (low, high), false)
+            .await
+    }
+
+    /// Open a streaming scan over `[start, end)` in ascending (`reverse = false`)
+    /// or descending (`reverse = true`) key order.
+    pub async fn open_row_stream_ordered(
+        &self,
+        table: &crate::catalog::TableName,
+        mvcc: &Arc<MvccStorage>,
+        (start, end): (Vec<u8>, Vec<u8>),
+        (low, high): (&[u8], &[u8]),
+        reverse: bool,
+    ) -> ExecutorResult<RowStream> {
+        let mut buffered_vec: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
             .get_buffered_for_range(&start, &end)
             .into_iter()
             .map(|(k, v)| (k.clone(), v.cloned()))
             .collect();
+        if reverse {
+            buffered_vec.reverse();
+        }
+        let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = buffered_vec.into();
 
         if self.read_locks(table) {
             if self.locks_gaps() {
@@ -560,28 +578,44 @@ impl TransactionContext {
                 };
                 self.lock_gap(&before, &after);
             }
-            let others_locked: VecDeque<Vec<u8>> = self.keys_being_inserted_in(&start, &end).into();
-            let raw_scan = mvcc.inner().open_scan(Some(start), Some(end)).await?;
+            let mut others = self.keys_being_inserted_in(&start, &end);
+            if reverse {
+                others.reverse();
+            }
+            let raw_scan = if reverse {
+                mvcc.inner()
+                    .open_reverse_scan(Some(start), Some(end))
+                    .await?
+            } else {
+                mvcc.inner().open_scan(Some(start), Some(end)).await?
+            };
             Ok(RowStream {
                 source: RowStreamSource::Locking(LockingScanState {
                     mvcc: Arc::clone(mvcc),
                     ctx: self.clone(),
                     raw_scan,
-                    others_locked,
+                    others_locked: others.into(),
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
+                    reverse,
                 }),
                 buffered,
                 source_done: false,
+                reverse,
             })
         } else {
-            let scan = mvcc
-                .open_scan(Some(start), Some(end), self.read_view.clone())
-                .await?;
+            let scan = if reverse {
+                mvcc.open_reverse_scan(Some(start), Some(end), self.read_view.clone())
+                    .await?
+            } else {
+                mvcc.open_scan(Some(start), Some(end), self.read_view.clone())
+                    .await?
+            };
             Ok(RowStream {
                 source: RowStreamSource::Mvcc(scan),
                 buffered,
                 source_done: false,
+                reverse,
             })
         }
     }
@@ -996,6 +1030,21 @@ impl TransactionContext {
         low: &[u8],
         high: &[u8],
     ) -> ExecutorResult<RowStream> {
+        self.open_multi_range_stream_ordered(table, mvcc, ranges, low, high, false)
+            .await
+    }
+
+    /// Open a streaming multi-range scan in ascending (`reverse = false`) or
+    /// descending (`reverse = true`) key order.
+    pub async fn open_multi_range_stream_ordered(
+        &self,
+        table: &crate::catalog::TableName,
+        mvcc: &Arc<MvccStorage>,
+        ranges: Vec<KeyRange>,
+        low: &[u8],
+        high: &[u8],
+        reverse: bool,
+    ) -> ExecutorResult<RowStream> {
         let merged = merge_key_ranges(ranges);
         if merged.is_empty() {
             return Ok(RowStream::from_raw(Box::new(
@@ -1013,6 +1062,9 @@ impl TransactionContext {
         }
         buffered_vec.sort_by(|a, b| a.0.cmp(&b.0));
         buffered_vec.dedup_by(|a, b| a.0 == b.0);
+        if reverse {
+            buffered_vec.reverse();
+        }
         let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = buffered_vec.into();
 
         if self.read_locks(table) {
@@ -1039,7 +1091,14 @@ impl TransactionContext {
             }
             others.sort_unstable();
             others.dedup();
-            let raw_scan = mvcc.inner().open_multi_range(merged).await?;
+            if reverse {
+                others.reverse();
+            }
+            let raw_scan = if reverse {
+                mvcc.inner().open_reverse_multi_range(merged).await?
+            } else {
+                mvcc.inner().open_multi_range(merged).await?
+            };
             Ok(RowStream {
                 source: RowStreamSource::Locking(LockingScanState {
                     mvcc: Arc::clone(mvcc),
@@ -1048,29 +1107,38 @@ impl TransactionContext {
                     others_locked: others.into(),
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
+                    reverse,
                 }),
                 buffered,
                 source_done: false,
+                reverse,
             })
         } else {
-            let scan = mvcc
-                .open_multi_range(merged, self.read_view.clone())
-                .await?;
+            let scan = if reverse {
+                mvcc.open_reverse_multi_range(merged, self.read_view.clone())
+                    .await?
+            } else {
+                mvcc.open_multi_range(merged, self.read_view.clone())
+                    .await?
+            };
             Ok(RowStream {
                 source: RowStreamSource::Mvcc(scan),
                 buffered,
                 source_done: false,
+                reverse,
             })
         }
     }
 }
 
 /// Bounded streaming row source that yields live `(key, value)` pairs in
-/// ascending key order, merging uncommitted transaction `write_buffer` entries.
+/// ascending or descending key order, merging uncommitted transaction
+/// `write_buffer` entries.
 pub struct RowStream {
     source: RowStreamSource,
     buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)>,
     source_done: bool,
+    reverse: bool,
 }
 
 enum RowStreamSource {
@@ -1089,6 +1157,7 @@ struct LockingScanState {
     /// over-locking a whole 64 KiB chunk ahead of a `LIMIT`).
     pending_candidates: VecDeque<Vec<u8>>,
     raw_done: bool,
+    reverse: bool,
 }
 
 impl LockingScanState {
@@ -1112,10 +1181,15 @@ impl LockingScanState {
                     return Ok(Vec::new());
                 }
 
-                // Merge raw storage keys with `others_locked` in ascending key order.
+                // Merge raw storage keys with `others_locked` in scan order.
                 for (sk, _) in raw {
                     while let Some(ok) = self.others_locked.front() {
-                        match ok.cmp(&sk) {
+                        let ord = if self.reverse {
+                            sk.cmp(ok)
+                        } else {
+                            ok.cmp(&sk)
+                        };
+                        match ord {
                             std::cmp::Ordering::Less => {
                                 self.pending_candidates
                                     .push_back(self.others_locked.pop_front().unwrap());
@@ -1178,6 +1252,7 @@ impl RowStream {
             source: RowStreamSource::Raw(scan),
             buffered: VecDeque::new(),
             source_done: false,
+            reverse: false,
         }
     }
 
@@ -1231,7 +1306,12 @@ impl RowStream {
             for (sk, sv, new_lock) in chunk {
                 let mut overridden = false;
                 while let Some((bk, _)) = self.buffered.front() {
-                    match bk.cmp(&sk) {
+                    let ord = if self.reverse {
+                        sk.cmp(bk)
+                    } else {
+                        bk.cmp(&sk)
+                    };
+                    match ord {
                         std::cmp::Ordering::Less => {
                             let (k, v_opt) = self.buffered.pop_front().unwrap();
                             if let Some(v) = v_opt {
@@ -1298,6 +1378,7 @@ mod tests {
             source: RowStreamSource::Raw(Box::new(VecScan::new(storage))),
             buffered,
             source_done: false,
+            reverse: false,
         };
 
         let mut out = Vec::new();
@@ -1318,6 +1399,50 @@ mod tests {
                 (b"k4".to_vec(), b"b4".to_vec()),
                 (b"k6".to_vec(), b"s6".to_vec()),
                 (b"k7".to_vec(), b"b7".to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn row_stream_merges_buffered_writes_in_reverse_key_order() {
+        let storage = vec![
+            (b"k6".to_vec(), b"s6".to_vec()),
+            (b"k4".to_vec(), b"s4".to_vec()),
+            (b"k2".to_vec(), b"s2".to_vec()),
+            (b"k1".to_vec(), b"s1".to_vec()),
+        ];
+        let mut buffered = VecDeque::new();
+        buffered.push_back((b"k7".to_vec(), Some(b"b7".to_vec())));
+        buffered.push_back((b"k4".to_vec(), Some(b"b4".to_vec())));
+        buffered.push_back((b"k3".to_vec(), Some(b"b3".to_vec())));
+        buffered.push_back((b"k2".to_vec(), None));
+        buffered.push_back((b"k0".to_vec(), Some(b"b0".to_vec())));
+
+        let mut stream = RowStream {
+            source: RowStreamSource::Raw(Box::new(VecScan::new(storage))),
+            buffered,
+            source_done: false,
+            reverse: true,
+        };
+
+        let mut out = Vec::new();
+        loop {
+            let chunk = stream.next_chunk(4).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                (b"k7".to_vec(), b"b7".to_vec()),
+                (b"k6".to_vec(), b"s6".to_vec()),
+                (b"k4".to_vec(), b"b4".to_vec()),
+                (b"k3".to_vec(), b"b3".to_vec()),
+                (b"k1".to_vec(), b"s1".to_vec()),
+                (b"k0".to_vec(), b"b0".to_vec()),
             ]
         );
     }

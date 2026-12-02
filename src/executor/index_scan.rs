@@ -570,6 +570,7 @@ impl SecondaryIndexScanner {
 pub struct CompiledDmlIndexScan {
     pub schema: KeySchema,
     pub range_source: CompiledRangeSource,
+    pub reverse: bool,
 }
 
 /// Split a secondary index key `[b't'][tid][idx_id][parts...][clustered_suffix]`
@@ -693,13 +694,21 @@ pub async fn scan_index_for_dml(
         }
         extra_vec.sort();
         extra_vec.dedup();
+        if scan.reverse {
+            extra_vec.reverse();
+        }
     }
     let mut extra_keys: VecDeque<Vec<u8>> = extra_vec.into();
 
     let mut raw_scan = match txn_context {
         Some(ctx) if !locks_rows => {
             // Non-locking MVCC read (e.g. session temp tables / unit tests)
-            let mut s = mvcc.open_multi_range(ranges, ctx.read_view.clone()).await?;
+            let mut s = if scan.reverse {
+                mvcc.open_reverse_multi_range(ranges, ctx.read_view.clone())
+                    .await?
+            } else {
+                mvcc.open_multi_range(ranges, ctx.read_view.clone()).await?
+            };
             let mut all = Vec::new();
             loop {
                 let chunk = s.next_chunk(DEFAULT_SCAN_CHUNK_BYTES).await?;
@@ -710,7 +719,13 @@ pub async fn scan_index_for_dml(
             }
             Box::new(crate::storage::traits::VecScan::new(all))
         }
-        _ => mvcc.inner().open_multi_range(ranges).await?,
+        _ => {
+            if scan.reverse {
+                mvcc.inner().open_reverse_multi_range(ranges).await?
+            } else {
+                mvcc.inner().open_multi_range(ranges).await?
+            }
+        }
     };
     let mut raw_done = false;
 
@@ -736,12 +751,17 @@ pub async fn scan_index_for_dml(
             break;
         }
 
-        // Merge raw storage keys with extra_keys in ascending key order.
+        // Merge raw storage keys with extra_keys in scan order.
         let mut candidate_keys: Vec<(Vec<u8>, Option<Vec<u8>>)> =
             Vec::with_capacity(raw_chunk.len());
         for (sk, sv) in raw_chunk {
             while let Some(ok) = extra_keys.front() {
-                match ok.cmp(&sk) {
+                let ord = if scan.reverse {
+                    sk.cmp(ok)
+                } else {
+                    ok.cmp(&sk)
+                };
+                match ord {
                     std::cmp::Ordering::Less => {
                         candidate_keys.push((extra_keys.pop_front().unwrap(), None));
                     }

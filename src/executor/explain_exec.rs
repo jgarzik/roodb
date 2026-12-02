@@ -511,12 +511,16 @@ fn collect_explain_rows(
             index,
             index_name,
             covering,
+            reverse,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
             if *covering {
                 push_extra(&mut e, "Using index");
+            }
+            if *reverse {
+                push_extra(&mut e, "Backward index scan");
             }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
@@ -562,6 +566,7 @@ fn collect_explain_rows(
             table,
             key_schema,
             covering,
+            reverse,
             range_source,
             remaining_filter,
             ..
@@ -569,6 +574,9 @@ fn collect_explain_rows(
             let mut e = extra.clone();
             if *covering {
                 push_extra(&mut e, "Using index");
+            }
+            if *reverse {
+                push_extra(&mut e, "Backward index scan");
             }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
@@ -726,6 +734,7 @@ fn collect_explain_rows(
             key_value,
             multi_keys,
             index_scan,
+            order_by,
             ..
         }
         | PhysicalPlan::Delete {
@@ -734,6 +743,7 @@ fn collect_explain_rows(
             key_value,
             multi_keys,
             index_scan,
+            order_by,
             ..
         } => {
             let dml_type = if matches!(plan, PhysicalPlan::Update { .. }) {
@@ -785,6 +795,9 @@ fn collect_explain_rows(
                 let est =
                     estimate_range_rows(table, &scan.schema, &scan.range_source, false, ctx.view)
                         .to_string();
+                if scan.reverse {
+                    push_extra(&mut e, "Backward index scan");
+                }
                 (ty, Some(scan.schema.index_name.as_str()), kl, rstr, est)
             } else {
                 (
@@ -798,6 +811,9 @@ fn collect_explain_rows(
             let possible = compute_possible_keys(table, key_opt, filter.as_ref(), ctx.view);
             if filter.is_some() {
                 push_extra(&mut e, "Using where");
+            }
+            if !order_by.is_empty() {
+                push_extra(&mut e, "Using filesort");
             }
             let filtered = filtered_pct(filter.as_ref());
             rows.push(make_explain_row([
@@ -955,10 +971,12 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             table,
             index_name,
             covering,
+            reverse,
             remaining_filter,
             ..
         } => {
             let cov = if *covering { "Covering " } else { "" };
+            let rev = if *reverse { " (reverse)" } else { "" };
             let rows = ((table_row_estimate(table, view) as f64 * 0.25).round() as u64).max(1);
             let child_indent = if remaining_filter.is_some() {
                 let _ = writeln!(out, "{pad}-> Filter (cost={:.2} rows={rows})", cost.total());
@@ -969,7 +987,7 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             let cpad = "    ".repeat(child_indent);
             let _ = writeln!(
                 out,
-                "{cpad}-> {cov}index range scan on {} using {index_name} (cost={:.2} rows={rows})",
+                "{cpad}-> {cov}index range scan on {} using {index_name}{rev} (cost={:.2} rows={rows})",
                 table.table,
                 cost.total()
             );
@@ -979,6 +997,7 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             table,
             key_schema,
             covering,
+            reverse,
             range_source,
             remaining_filter,
             ..
@@ -990,6 +1009,7 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
                 _ => "index range scan",
             };
             let cov = if *covering { "Covering " } else { "" };
+            let rev = if *reverse { " (reverse)" } else { "" };
             let rows = estimate_range_rows(table, key_schema, range_source, *covering, view);
             let child_indent = if remaining_filter.is_some() {
                 let _ = writeln!(out, "{pad}-> Filter (cost={:.2} rows={rows})", cost.total());
@@ -1000,7 +1020,7 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             let cpad = "    ".repeat(child_indent);
             let _ = writeln!(
                 out,
-                "{cpad}-> {cov}{op} on {} using {} (spans={}) (cost={:.2} rows={rows})",
+                "{cpad}-> {cov}{op} on {} using {}{rev} (spans={}) (cost={:.2} rows={rows})",
                 table.table,
                 key_schema.index_name,
                 range_source.span_count_hint().max(1),
@@ -1201,7 +1221,8 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
                 )
             } else if let Some(scan) = index_scan {
                 let est = estimate_range_rows(table, &scan.schema, &scan.range_source, false, view);
-                (format!("using {}", scan.schema.index_name), est)
+                let rev = if scan.reverse { " (reverse)" } else { "" };
+                (format!("using {}{rev}", scan.schema.index_name), est)
             } else {
                 (
                     "via table scan".to_string(),

@@ -260,13 +260,42 @@ impl<'a> Resolver<'a> {
             } => self.resolve_drop(&object_type, &names, if_exists, temporary),
             sp::Statement::CreateIndex(create_index) => self.resolve_create_index(&create_index),
             sp::Statement::Insert(insert) => self.resolve_insert(&insert),
-            sp::Statement::Update(update) => self.resolve_update(
-                &update.table,
-                &update.assignments,
-                &update.selection,
-                &[], // ORDER BY not in sqlparser Update (only Delete)
-                &update.limit,
-            ),
+            sp::Statement::Update(update) => {
+                let mut order_by = Vec::new();
+                if let Some(ref returning) = update.returning {
+                    for item in returning {
+                        if let sp::SelectItem::ExprWithAlias { expr, alias } = item {
+                            let asc = if alias.value
+                                == crate::sql::parser::UPDATE_ORDER_ASC_SENTINEL
+                            {
+                                Some(true)
+                            } else if alias.value == crate::sql::parser::UPDATE_ORDER_DESC_SENTINEL
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            if let Some(asc) = asc {
+                                order_by.push(sp::OrderByExpr {
+                                    expr: expr.clone(),
+                                    options: sp::OrderByOptions {
+                                        asc: Some(asc),
+                                        nulls_first: None,
+                                    },
+                                    with_fill: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                self.resolve_update(
+                    &update.table,
+                    &update.assignments,
+                    &update.selection,
+                    &order_by,
+                    &update.limit,
+                )
+            }
             sp::Statement::Delete(delete) => self.resolve_delete(&delete),
             sp::Statement::Query(query) => self.resolve_query(&query),
 
