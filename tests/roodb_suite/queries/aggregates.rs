@@ -403,3 +403,177 @@ async fn test_aggregate_inside_case_when() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_single_seek_min_max_from_index() {
+    let server = TestServer::start("min_max_idx").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE mm_idx (
+            id INT PRIMARY KEY,
+            grp INT,
+            val INT,
+            dval INT,
+            name VARCHAR(32),
+            KEY idx_gv (grp, val),
+            KEY idx_dval (dval DESC),
+            KEY idx_pfx (name(3))
+        )",
+    )
+    .await
+    .expect("CREATE TABLE failed");
+
+    // Empty table -> NULL for both MIN and MAX
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MIN(id) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(None,)]);
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MAX(id) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(None,)]);
+
+    conn.query_drop(
+        "INSERT INTO mm_idx VALUES
+            (10, 1, NULL, NULL, 'abcZ'),
+            (20, 1, 100, 50, 'abcA'),
+            (30, 1, 300, 10, 'abcM'),
+            (40, 1, 200, 90, 'def1'),
+            (50, 2, NULL, NULL, 'ghi1'),
+            (60, 2, NULL, 70, 'ghi2')",
+    )
+    .await
+    .expect("INSERT failed");
+
+    async fn explain_key_extra(
+        conn: &mut mysql_async::Conn,
+        sql: &str,
+    ) -> (Option<String>, String) {
+        let rows: Vec<mysql_async::Row> = conn
+            .query(format!("EXPLAIN {sql}"))
+            .await
+            .expect("EXPLAIN failed");
+        assert_eq!(rows.len(), 1);
+        let key: Option<String> = rows[0].get("key").unwrap();
+        let extra: Option<String> = rows[0].get("Extra").unwrap();
+        (key, extra.unwrap_or_default())
+    }
+
+    // 1. PRIMARY MIN / MAX
+    let (key, extra) = explain_key_extra(&mut conn, "SELECT MIN(id) FROM mm_idx").await;
+    assert_eq!(key.as_deref(), Some("PRIMARY"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MIN(id) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(Some(10),)]);
+
+    let (key, extra) = explain_key_extra(&mut conn, "SELECT MAX(id) FROM mm_idx").await;
+    assert_eq!(key.as_deref(), Some("PRIMARY"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    assert!(extra.contains("Backward index scan"), "extra={extra}");
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MAX(id) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(Some(60),)]);
+
+    // 2. Composite covering secondary index with equality prefix + NULL values
+    let (key, extra) =
+        explain_key_extra(&mut conn, "SELECT MIN(val) FROM mm_idx WHERE grp = 1").await;
+    assert_eq!(key.as_deref(), Some("idx_gv"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    assert!(extra.contains("Using index"), "extra={extra}");
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MIN(val) FROM mm_idx WHERE grp = 1")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(Some(100),)]);
+
+    let (key, extra) =
+        explain_key_extra(&mut conn, "SELECT MAX(val) FROM mm_idx WHERE grp = 1").await;
+    assert_eq!(key.as_deref(), Some("idx_gv"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    assert!(extra.contains("Using index"), "extra={extra}");
+    assert!(extra.contains("Backward index scan"), "extra={extra}");
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MAX(val) FROM mm_idx WHERE grp = 1")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(Some(300),)]);
+
+    // EXPLAIN FORMAT=TREE shows Limit: 1 row(s) over covering index
+    let tree: Vec<(String,)> = conn
+        .query("EXPLAIN FORMAT=TREE SELECT MAX(val) FROM mm_idx WHERE grp = 1")
+        .await
+        .unwrap();
+    assert!(tree[0].0.contains("Limit: 1 row(s)"), "tree={}", tree[0].0);
+    assert!(tree[0].0.contains("Covering"), "tree={}", tree[0].0);
+
+    // 3. All-NULL group returns NULL (skips NULL entries via IS NOT NULL bound)
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MIN(val) FROM mm_idx WHERE grp = 2")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(None,)]);
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MAX(val) FROM mm_idx WHERE grp = 2")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(None,)]);
+
+    // Non-matching group returns NULL
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MIN(val) FROM mm_idx WHERE grp = 999")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(None,)]);
+
+    // 4. DESC secondary index: MAX is forward scan, MIN is reverse scan, skips NULLs
+    let (key, extra) = explain_key_extra(&mut conn, "SELECT MAX(dval) FROM mm_idx").await;
+    assert_eq!(key.as_deref(), Some("idx_dval"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    assert!(!extra.contains("Backward index scan"), "extra={extra}");
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MAX(dval) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(Some(90),)]);
+
+    let (key, extra) = explain_key_extra(&mut conn, "SELECT MIN(dval) FROM mm_idx").await;
+    assert_eq!(key.as_deref(), Some("idx_dval"));
+    assert!(
+        extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    assert!(extra.contains("Backward index scan"), "extra={extra}");
+    let r: Vec<(Option<i32>,)> = conn.query("SELECT MIN(dval) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(Some(10),)]);
+
+    // 5. Prefix-truncated index must NOT use 1-seek and must return exact full MIN/MAX
+    let (_key, extra) = explain_key_extra(&mut conn, "SELECT MIN(name) FROM mm_idx").await;
+    assert!(
+        !extra.contains("Select tables optimized away"),
+        "extra={extra}"
+    );
+    let r: Vec<(Option<String>,)> = conn.query("SELECT MIN(name) FROM mm_idx").await.unwrap();
+    assert_eq!(r, vec![(Some("abcA".to_string()),)]);
+
+    // 6. Contradiction returns NULL with zero I/O
+    let r: Vec<(Option<i32>,)> = conn
+        .query("SELECT MIN(val) FROM mm_idx WHERE grp = 1 AND val IS NULL")
+        .await
+        .unwrap();
+    assert_eq!(r, vec![(None,)]);
+
+    conn.query_drop("DROP TABLE mm_idx")
+        .await
+        .expect("DROP TABLE failed");
+
+    drop(conn);
+    server.shutdown().await;
+}

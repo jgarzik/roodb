@@ -77,10 +77,6 @@ backfill + `LOCK=SHARED` table rebuilds, and live table stats + `ANALYZE TABLE`
 
 **Steps, in order** (each is deleted when done)
 
-- **J — `EXPLAIN`, reverse scans, `ORDER BY`/`LIMIT`, `MIN`/`MAX`**
-  - Traditional MySQL `EXPLAIN` columns + `EXPLAIN FORMAT=TREE`, LSM/MVCC
-    reverse streaming scans, index-ordered `ORDER BY`/`LIMIT` elimination,
-    bounded top-K heap (`BinaryHeap`), single-seek `MIN`/`MAX`.
 - **K — Temporary-table indexes and `CREATE TEMPORARY TABLE` extensions**
   - Indexes, `UNIQUE`, `ALTER`, and `RENAME` on temporary tables;
     `CREATE TEMPORARY TABLE ... AS SELECT` and `LIKE`.

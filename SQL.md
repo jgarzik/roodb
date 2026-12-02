@@ -480,8 +480,11 @@ enforced.
   `INTO OUTFILE` is not supported.
 - Queries can use the primary key and any `VISIBLE` secondary index for
   point lookups, `IN` lists, ranges (`=`, `<=>`, `<`, `<=`, `>`, `>=`,
-  `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, and covering
-  index-only scans (`Using index` in `EXPLAIN`).
+  `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, covering
+  index-only scans (`Using index` in `EXPLAIN`), forward and reverse
+  index-ordered `ORDER BY`/`LIMIT` elimination (`Backward index scan`), and
+  single-seek ungrouped `MIN(col)` / `MAX(col)` (`Select tables optimized
+  away`). Non-indexed `ORDER BY ... LIMIT` queries use a bounded top-K heap.
 
 ### INSERT
 
@@ -531,15 +534,16 @@ REPLACE [INTO] [db.]table [(column, ...)] SELECT ...
 ### UPDATE
 
 ```
-UPDATE table [index_hint ...] SET column = expr [, ...] [WHERE condition] [LIMIT count]
+UPDATE table [index_hint ...] SET column = expr [, ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
 ```
 
 One table, no alias. Expressions and the condition may use subqueries. The
 primary key may be updated. `UPDATE` uses the primary key and any `VISIBLE`
 secondary index (honouring `USE`/`FORCE`/`IGNORE INDEX` hints) for point,
-`IN`, range, prefix `LIKE`, and `IS [NOT] NULL` predicates, locking secondary
-index gaps and entries before clustered rows. `ORDER BY`, `UPDATE IGNORE`,
-`SET col = DEFAULT` and multi-table updates are not supported.
+`IN`, range, prefix `LIKE`, `IS [NOT] NULL`, and index-ordered `ORDER BY`
+scans (forward or reverse), locking secondary index gaps and entries before
+clustered rows. `UPDATE IGNORE`, `SET col = DEFAULT` and multi-table updates
+are not supported.
 
 ### DELETE
 
@@ -549,8 +553,9 @@ DELETE FROM table [index_hint ...] [WHERE condition] [ORDER BY ...] [LIMIT count
 
 One table, no alias. The condition may use subqueries. `DELETE` uses the
 primary key and any `VISIBLE` secondary index (honouring
-`USE`/`FORCE`/`IGNORE INDEX` hints) for narrowed predicates. `DELETE IGNORE`,
-`DELETE QUICK` and multi-table deletes are not supported.
+`USE`/`FORCE`/`IGNORE INDEX` hints) for narrowed predicates and index-ordered
+`ORDER BY` scans (forward or reverse). `DELETE IGNORE`, `DELETE QUICK` and
+multi-table deletes are not supported.
 
 ### LOAD DATA
 

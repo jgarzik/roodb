@@ -1533,6 +1533,200 @@ impl PhysicalPlanner {
         best.map(|(_, schema, ext, covering, reverse)| (schema, ext, covering, reverse))
     }
 
+    /// Optimize single-table ungrouped `SELECT MIN(col)` / `SELECT MAX(col)`
+    /// into a single-seek forward or reverse index scan wrapped in `Limit(1)`.
+    ///
+    /// Returns `Some(child_plan)` to place underneath `HashAggregate` (which
+    /// maps 0 rows to `[NULL]` and 1 row to `[min_or_max]`).
+    fn try_plan_min_max_from_index(
+        input: &LogicalPlan,
+        aggregates: &[(AggregateFunc, String)],
+        catalog: SchemaView<'_>,
+    ) -> Option<PhysicalPlan> {
+        use crate::planner::logical::IndexHintKind;
+
+        if aggregates.len() != 1 {
+            return None;
+        }
+        let (agg, _) = &aggregates[0];
+        let is_min = if agg.name.eq_ignore_ascii_case("MIN") {
+            true
+        } else if agg.name.eq_ignore_ascii_case("MAX") {
+            false
+        } else {
+            return None;
+        };
+        if agg.args.len() != 1 {
+            return None;
+        }
+        let ResolvedExpr::Column(rc) = &agg.args[0] else {
+            return None;
+        };
+        if rc.is_outer_ref {
+            return None;
+        }
+
+        let LogicalPlan::Scan {
+            table,
+            columns,
+            filter,
+            index_hints,
+        } = input
+        else {
+            return None;
+        };
+
+        if let Some(ref f) = filter {
+            if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
+                return Some(PhysicalPlan::Empty {
+                    columns: columns.clone(),
+                });
+            }
+        }
+
+        let table_def = catalog.get_table(table)?;
+        let col_nullable = table_def.columns.get(rc.index).is_some_and(|c| c.nullable);
+
+        // MIN/MAX ignore NULLs. For nullable indexed columns, add `col IS NOT NULL`
+        // so the storage range skips all leading/trailing NULL keys in 1 seek.
+        let effective_filter: Option<ResolvedExpr> = if col_nullable {
+            let not_null = ResolvedExpr::IsNull {
+                expr: Box::new(ResolvedExpr::Column(rc.clone())),
+                negated: true,
+            };
+            match filter {
+                Some(f) => Some(ResolvedExpr::BinaryOp {
+                    left: Box::new(f.clone()),
+                    op: BinaryOp::And,
+                    right: Box::new(not_null),
+                    result_type: DataType::Boolean,
+                }),
+                None => Some(not_null),
+            }
+        } else {
+            filter.clone()
+        };
+
+        let mut use_or_force: Option<Vec<IndexId>> = None;
+        let mut ignored: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
+        for hint in index_hints {
+            if !hint.applies_to_join() && !hint.applies_to_order_by() {
+                continue;
+            }
+            match hint.kind {
+                IndexHintKind::Use | IndexHintKind::Force => {
+                    use_or_force
+                        .get_or_insert_with(Vec::new)
+                        .extend(hint.indexes.iter().copied());
+                }
+                IndexHintKind::Ignore => {
+                    ignored.extend(hint.indexes.iter().copied());
+                }
+            }
+        }
+
+        let required_cols = if columns.len() > 1 {
+            Some(vec![rc.index])
+        } else {
+            None
+        };
+        let order_by = [(ResolvedExpr::Column(rc.clone()), is_min)];
+
+        // Score: (residual_len, !is_index_only_or_pk, !covering, !is_primary, reverse, index_id)
+        type Score = (usize, bool, bool, bool, bool, IndexId);
+        let mut best: Option<(Score, KeySchema, AccessExtraction, bool, bool)> = None;
+
+        for schema in Self::candidate_key_schemas(table, catalog) {
+            if use_or_force
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&schema.index_id))
+                || ignored.contains(&schema.index_id)
+            {
+                continue;
+            }
+
+            let ext = match effective_filter {
+                Some(ref f) => {
+                    let e = extract_access_path(f, &schema);
+                    if e.narrowed {
+                        e
+                    } else {
+                        AccessExtraction {
+                            source: RangeSource::Static(RangeSet::full()),
+                            residual: vec![f.clone()],
+                            narrowed: false,
+                        }
+                    }
+                }
+                None => AccessExtraction {
+                    source: RangeSource::Static(RangeSet::full()),
+                    residual: Vec::new(),
+                    narrowed: false,
+                },
+            };
+
+            if ext.as_static().is_some_and(|rs| rs.is_empty()) {
+                return Some(PhysicalPlan::Empty {
+                    columns: columns.clone(),
+                });
+            }
+
+            let (fixed_eq, unique_single) = Self::extract_fixed_eq_cols(&schema, &ext.source);
+            let Some(reverse) = Self::index_satisfies_order(
+                &schema,
+                table_def,
+                &order_by,
+                &fixed_eq,
+                unique_single,
+            ) else {
+                continue;
+            };
+
+            let covering = Self::is_index_covering(
+                table,
+                &schema,
+                &ext.residual,
+                required_cols.as_deref(),
+                catalog,
+            );
+            // Only rewrite when zero residual (true 1-key seek) or when the
+            // scan needs no extra clustered lookups (PRIMARY or covering).
+            if !ext.residual.is_empty() && !schema.is_primary() && !covering {
+                continue;
+            }
+
+            let score: Score = (
+                ext.residual.len(),
+                !(covering || schema.is_primary()),
+                !covering,
+                !schema.is_primary(),
+                reverse,
+                schema.index_id,
+            );
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _, _, _, _)| score < *best_score)
+            {
+                best = Some((score, schema, ext, covering, reverse));
+            }
+        }
+
+        let (_, schema, ext, covering, reverse) = best?;
+        let scan = Self::lower_access_path(
+            table.clone(),
+            columns.clone(),
+            schema,
+            ext,
+            (covering, reverse),
+            required_cols,
+        );
+        Some(PhysicalPlan::Limit {
+            input: Box::new(scan),
+            limit: Some(1),
+            offset: None,
+        })
+    }
+
     /// Lower a narrowed [`AccessExtraction`] over `schema` into a physical scan
     /// operator (`Empty`, `PointGet`, `MultiGet`, `RangeScan`, or `MultiRange`).
     fn lower_access_path(
@@ -2044,6 +2238,17 @@ impl PhysicalPlanner {
                 group_by,
                 aggregates,
             } => {
+                if group_by.is_empty() {
+                    if let Some(min_max_input) =
+                        Self::try_plan_min_max_from_index(&input, &aggregates, catalog)
+                    {
+                        return Ok(PhysicalPlan::HashAggregate {
+                            input: Box::new(min_max_input),
+                            group_by,
+                            aggregates,
+                        });
+                    }
+                }
                 let mut child_needed = BTreeSet::new();
                 for g in &group_by {
                     collect_resolved_expr_columns(g, &mut child_needed);

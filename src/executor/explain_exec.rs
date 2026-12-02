@@ -668,8 +668,17 @@ fn collect_explain_rows(
             }
         }
 
-        PhysicalPlan::HashAggregate { input, .. } => {
-            let pushed = push_extra(extra, "Using temporary");
+        PhysicalPlan::HashAggregate {
+            input, group_by, ..
+        } => {
+            let label = if group_by.is_empty()
+                && matches!(input.as_ref(), PhysicalPlan::Limit { limit: Some(1), .. })
+            {
+                "Select tables optimized away"
+            } else {
+                "Using temporary"
+            };
+            let pushed = push_extra(extra, label);
             collect_explain_rows(input, ctx, rows, extra);
             if pushed {
                 extra.pop();
