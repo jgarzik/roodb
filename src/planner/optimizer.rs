@@ -188,8 +188,9 @@ impl PredicatePushdown {
                 source: Box::new(self.transform(*source)),
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             // Leaf nodes and other DML/DDL pass through unchanged
@@ -342,8 +343,9 @@ impl FilterMerge {
                 source: Box::new(self.transform(*source)),
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             // Leaf nodes and other DML/DDL pass through unchanged
@@ -535,8 +537,9 @@ impl PredicateNormalize {
                 index_hints,
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             other => other,

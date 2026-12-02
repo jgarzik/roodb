@@ -453,7 +453,10 @@ pub enum PhysicalPlan {
     CheckTable { tables: Vec<TableName> },
 
     /// EXPLAIN — wraps the inner plan for MySQL-format EXPLAIN output
-    Explain { inner: Box<PhysicalPlan> },
+    Explain {
+        inner: Box<PhysicalPlan>,
+        format: crate::planner::logical::ExplainFormat,
+    },
 }
 
 impl PhysicalPlan {
@@ -671,33 +674,42 @@ impl PhysicalPlan {
                 ]
             }
 
-            // EXPLAIN returns MySQL-format 12-column result set
-            PhysicalPlan::Explain { .. } => {
-                let col_names = [
-                    "id",
-                    "select_type",
-                    "table",
-                    "partitions",
-                    "type",
-                    "possible_keys",
-                    "key",
-                    "key_len",
-                    "ref",
-                    "rows",
-                    "filtered",
-                    "Extra",
-                ];
-                col_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| OutputColumn {
-                        id: i,
-                        name: name.to_string(),
-                        data_type: DataType::Varchar(255),
-                        nullable: true,
-                    })
-                    .collect()
-            }
+            // EXPLAIN returns MySQL-format 12-column result set (TRADITIONAL)
+            // or single-column EXPLAIN text (FORMAT=TREE).
+            PhysicalPlan::Explain { format, .. } => match format {
+                crate::planner::logical::ExplainFormat::Tree => vec![OutputColumn {
+                    id: 0,
+                    name: "EXPLAIN".to_string(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                }],
+                crate::planner::logical::ExplainFormat::Traditional => {
+                    let col_names = [
+                        "id",
+                        "select_type",
+                        "table",
+                        "partitions",
+                        "type",
+                        "possible_keys",
+                        "key",
+                        "key_len",
+                        "ref",
+                        "rows",
+                        "filtered",
+                        "Extra",
+                    ];
+                    col_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| OutputColumn {
+                            id: i,
+                            name: name.to_string(),
+                            data_type: DataType::Varchar(255),
+                            nullable: true,
+                        })
+                        .collect()
+                }
+            },
 
             // ANALYZE TABLE / CHECK TABLE return a 4-column status result set
             PhysicalPlan::AnalyzeTable { .. } | PhysicalPlan::CheckTable { .. } => vec![
@@ -2004,10 +2016,11 @@ impl PhysicalPlanner {
             LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
             LogicalPlan::CheckTable { tables } => Ok(PhysicalPlan::CheckTable { tables }),
 
-            LogicalPlan::Explain { inner } => {
+            LogicalPlan::Explain { inner, format } => {
                 let inner_plan = Self::plan_node(*inner, catalog, None)?;
                 Ok(PhysicalPlan::Explain {
                     inner: Box::new(inner_plan),
+                    format,
                 })
             }
         }

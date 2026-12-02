@@ -1464,7 +1464,7 @@ impl QueryEngine {
                 privs
             }
             // EXPLAIN - same privileges as inner statement
-            ResolvedStatement::Explain { inner } => {
+            ResolvedStatement::Explain { inner, .. } => {
                 self.extract_required_privileges(inner, catalog)
             }
         }

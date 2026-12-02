@@ -489,3 +489,81 @@ async fn test_traditional_explain_columns() {
 
     conn.query_drop("DROP TABLE ex_j1").await.unwrap();
 }
+
+#[tokio::test]
+async fn test_explain_format_tree() {
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+        .await
+        .unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    conn.query_drop(
+        "CREATE TABLE ex_tree (
+            id INT NOT NULL PRIMARY KEY,
+            grp INT NOT NULL,
+            val INT,
+            KEY idx_grp (grp)
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO ex_tree VALUES (1, 10, 100), (2, 10, 200), (3, 20, 300)")
+        .await
+        .unwrap();
+    conn.query_drop("ANALYZE TABLE ex_tree").await.unwrap();
+
+    // 1. Point lookup in FORMAT=TREE
+    let rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN FORMAT=TREE SELECT * FROM ex_tree WHERE id = 2")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let tree: String = rows[0].get("EXPLAIN").unwrap();
+    assert!(
+        tree.contains("Single-row index lookup on ex_tree using PRIMARY"),
+        "unexpected tree:\n{tree}"
+    );
+
+    // 2. Covering secondary index + Sort + Limit + Aggregate
+    let rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN FORMAT=TREE SELECT grp, COUNT(*) FROM ex_tree GROUP BY grp ORDER BY grp LIMIT 5")
+        .await
+        .unwrap();
+    let tree: String = rows[0].get("EXPLAIN").unwrap();
+    assert!(tree.contains("-> Limit: 5 row(s)"), "got:\n{tree}");
+    assert!(tree.contains("-> Sort"), "got:\n{tree}");
+    assert!(tree.contains("-> Hash aggregate"), "got:\n{tree}");
+
+    // 3. UPDATE in FORMAT=TREE
+    let rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN FORMAT=TREE UPDATE ex_tree SET val = 9 WHERE id = 1")
+        .await
+        .unwrap();
+    let tree: String = rows[0].get("EXPLAIN").unwrap();
+    assert!(
+        tree.contains("-> Update on ex_tree using PRIMARY"),
+        "got:\n{tree}"
+    );
+
+    // 4. Explicit FORMAT=TRADITIONAL returns 12 columns
+    let trad: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN FORMAT=TRADITIONAL SELECT * FROM ex_tree WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(trad[0].columns_ref().len(), 12);
+
+    // 5. Unsupported FORMAT=JSON cleanly refused with 1235
+    let err = conn
+        .query_drop("EXPLAIN FORMAT=JSON SELECT * FROM ex_tree")
+        .await
+        .expect_err("FORMAT=JSON should return 1235");
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1235),
+        "got {err}"
+    );
+
+    conn.query_drop("DROP TABLE ex_tree").await.unwrap();
+}

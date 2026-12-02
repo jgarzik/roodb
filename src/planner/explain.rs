@@ -457,7 +457,7 @@ impl ExplainOutput {
                 Self::format_node(input, indent + 1, out);
             }
 
-            PhysicalPlan::Explain { inner } => {
+            PhysicalPlan::Explain { inner, .. } => {
                 writeln!(out, "{}Explain:", prefix).unwrap();
                 Self::format_node(inner, indent + 1, out);
             }

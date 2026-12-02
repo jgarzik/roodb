@@ -340,10 +340,30 @@ impl<'a> Resolver<'a> {
             }
 
             // EXPLAIN statement
-            sp::Statement::Explain { statement, .. } => {
+            sp::Statement::Explain {
+                statement, format, ..
+            } => {
+                use crate::planner::logical::ExplainFormat;
+                let explain_format = match format {
+                    None => ExplainFormat::Traditional,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TRADITIONAL)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TRADITIONAL),
+                    ) => ExplainFormat::Traditional,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TREE)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TREE),
+                    ) => ExplainFormat::Tree,
+                    Some(other) => {
+                        return Err(SqlError::NotSupportedYet(format!(
+                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE)"
+                        )));
+                    }
+                };
                 let inner = self.resolve(*statement)?;
                 Ok(ResolvedStatement::Explain {
                     inner: Box::new(inner),
+                    format: explain_format,
                 })
             }
 

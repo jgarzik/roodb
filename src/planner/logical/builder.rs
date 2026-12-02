@@ -282,10 +282,11 @@ impl LogicalPlanBuilder {
             ResolvedStatement::AnalyzeTable { table } => Ok(LogicalPlan::AnalyzeTable { table }),
             ResolvedStatement::CheckTable { tables } => Ok(LogicalPlan::CheckTable { tables }),
 
-            ResolvedStatement::Explain { inner } => {
+            ResolvedStatement::Explain { inner, format } => {
                 let inner_plan = Self::build(*inner)?;
                 Ok(LogicalPlan::Explain {
                     inner: Box::new(inner_plan),
+                    format,
                 })
             }
 

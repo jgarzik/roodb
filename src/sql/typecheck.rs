@@ -70,7 +70,7 @@ impl TypeChecker {
             }
 
             // EXPLAIN - type check the inner statement
-            ResolvedStatement::Explain { inner } => Self::check(inner),
+            ResolvedStatement::Explain { inner, .. } => Self::check(inner),
         }
     }
 

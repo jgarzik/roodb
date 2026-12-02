@@ -9,6 +9,14 @@ pub mod expr;
 pub use builder::LogicalPlanBuilder;
 pub use expr::{AggregateFunc, ColumnId, OutputColumn};
 
+/// Output format requested by `EXPLAIN [FORMAT=...]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExplainFormat {
+    #[default]
+    Traditional,
+    Tree,
+}
+
 use crate::catalog::TableName;
 use crate::catalog::{ColumnDef, Constraint, DataType};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -702,7 +710,10 @@ pub enum ResolvedStatement {
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
     /// EXPLAIN statement
-    Explain { inner: Box<ResolvedStatement> },
+    Explain {
+        inner: Box<ResolvedStatement>,
+        format: ExplainFormat,
+    },
     /// CREATE VIEW
     CreateView {
         name: TableName,
@@ -980,7 +991,10 @@ pub enum LogicalPlan {
     CheckTable { tables: Vec<TableName> },
 
     /// EXPLAIN — wraps the inner plan for EXPLAIN output
-    Explain { inner: Box<LogicalPlan> },
+    Explain {
+        inner: Box<LogicalPlan>,
+        format: ExplainFormat,
+    },
 }
 
 impl LogicalPlan {

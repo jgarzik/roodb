@@ -210,6 +210,10 @@ impl Parser {
         static RE_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bLONG\b").unwrap());
         static RE_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
+        static RE_EXPLAIN_TRADITIONAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(\s*(?:EXPLAIN|DESC|DESCRIBE)\s+)FORMAT\s*(?:=\s*|\s+)TRADITIONAL\b")
+                .unwrap()
+        });
 
         #[inline]
         fn apply_owned(cur: &mut Cow<'_, str>, next: Cow<'_, str>) {
@@ -220,6 +224,14 @@ impl Parser {
 
         // Process conditional comments first, before any other normalization
         let mut cur = Self::normalize_conditional_comments(sql);
+
+        // sqlparser 0.61 parses FORMAT=TREE / FORMAT=JSON but rejects FORMAT=TRADITIONAL.
+        if contains_ascii_ci(&cur, "TRADITIONAL") {
+            let next = RE_EXPLAIN_TRADITIONAL.replace(&cur, "$1").into_owned();
+            if next != *cur {
+                cur = Cow::Owned(next);
+            }
+        }
 
         // LOCK IN SHARE MODE is the older spelling of FOR SHARE.
         if contains_ascii_ci(&cur, "LOCK") {
