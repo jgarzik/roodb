@@ -221,3 +221,106 @@ async fn test_analyze_table_prefix_cardinality_show_index_and_restart() {
 
     conn.query_drop("DROP TABLE an_t").await.unwrap();
 }
+
+#[tokio::test]
+async fn test_cost_based_access_path_selection_for_select_and_dml() {
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+        .await
+        .unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    // Define low-cardinality index FIRST (smaller IndexId) and high-cardinality
+    // index SECOND so rule-based tie-breaking would have picked idx_low.
+    conn.query_drop(
+        "CREATE TABLE cost_t (
+            id INT PRIMARY KEY,
+            low_col INT NOT NULL,
+            high_col INT NOT NULL,
+            payload VARCHAR(64),
+            KEY idx_low (low_col),
+            KEY idx_high (high_col)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // 100 rows: low_col has 2 distinct values (50 rows each), high_col has 50 distinct values (2 rows each).
+    let mut vals = Vec::new();
+    for i in 1..=100 {
+        vals.push(format!("({i}, {}, {}, 'row_{i}')", i % 2, i % 50));
+    }
+    conn.query_drop(format!("INSERT INTO cost_t VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+    conn.query_drop("ANALYZE TABLE cost_t").await.unwrap();
+
+    let explain_key = |rows: &[mysql_async::Row]| -> (String, Option<String>) {
+        let r = rows.first().expect("EXPLAIN row");
+        (
+            r.get::<String, _>("type").unwrap(),
+            r.get::<Option<String>, _>("key").unwrap(),
+        )
+    };
+
+    // 1. Conjunction over both columns picks high-selectivity idx_high (2 rows)
+    //    over low-selectivity idx_low (50 rows).
+    let ex: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM cost_t WHERE low_col = 0 AND high_col = 7")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex).1.as_deref(), Some("idx_high"));
+
+    // 2. Non-covering 50%-selectivity predicate falls back to full TableScan (ALL),
+    //    while FORCE INDEX overrides cost and uses idx_low.
+    let ex_all: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM cost_t WHERE low_col = 0")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex_all), ("ALL".to_string(), None));
+
+    let ex_force: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM cost_t FORCE INDEX (idx_low) WHERE low_col = 0")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex_force).1.as_deref(), Some("idx_low"));
+
+    // 3. Covering query on low_col avoids random PK lookups and chooses idx_low.
+    let ex_cov: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT id, low_col FROM cost_t WHERE low_col = 0")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex_cov).1.as_deref(), Some("idx_low"));
+
+    // 4. UPDATE and DELETE also choose idx_high over idx_low.
+    let ex_upd: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN UPDATE cost_t SET payload = 'x' WHERE low_col = 1 AND high_col = 7")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex_upd).1.as_deref(), Some("idx_high"));
+
+    let ex_del: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN DELETE FROM cost_t WHERE low_col = 1 AND high_col = 7")
+        .await
+        .unwrap();
+    assert_eq!(explain_key(&ex_del).1.as_deref(), Some("idx_high"));
+
+    // Verify actual query and DML results are exact.
+    let got: Vec<(i32,)> = conn
+        .query("SELECT id FROM cost_t WHERE low_col = 1 AND high_col = 7 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(got, vec![(7,), (57,)]);
+    conn.query_drop("UPDATE cost_t SET payload = 'hit' WHERE low_col = 1 AND high_col = 7")
+        .await
+        .unwrap();
+    let updated: Vec<(String,)> = conn
+        .query("SELECT payload FROM cost_t WHERE id IN (7, 57)")
+        .await
+        .unwrap();
+    assert_eq!(updated, vec![("hit".to_string(),), ("hit".to_string(),)]);
+
+    conn.query_drop("DROP TABLE cost_t").await.unwrap();
+}

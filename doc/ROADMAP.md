@@ -23,10 +23,11 @@ multi-core machines.
 
 ## IDX — Indexes, table identity, ALTER TABLE, databases
 
-Remaining work to finish Phase IDX (Sub-phases A–H are complete: table/index
+Remaining work to finish Phase IDX (Sub-phases A–I are complete: table/index
 identity, `ForgetRange`, secondary index maintenance/UNIQUE/reading/hints,
-secondary index/DML locking, `REPLACE`/`ODKU`/`LOAD DATA INFILE`, and online
-index backfill + `LOCK=SHARED` table rebuilds are shipped).
+secondary index/DML locking, `REPLACE`/`ODKU`/`LOAD DATA INFILE`, online index
+backfill + `LOCK=SHARED` table rebuilds, and live table stats + `ANALYZE TABLE`
++ cost-based access-path selection are shipped).
 
 **Design**
 
@@ -76,10 +77,6 @@ index backfill + `LOCK=SHARED` table rebuilds are shipped).
 
 **Steps, in order** (each is deleted when done)
 
-- **I — Statistics and cost model**
-  - Live per-table row count and data size maintained at apply; `ANALYZE TABLE`
-    per-index distinct-prefix cardinality (`mysql.index_statistics`);
-    algorithm-aware `CostEstimator` for `SELECT` and DML.
 - **J — `EXPLAIN`, reverse scans, `ORDER BY`/`LIMIT`, `MIN`/`MAX`**
   - Traditional MySQL `EXPLAIN` columns + `EXPLAIN FORMAT=TREE`, LSM/MVCC
     reverse streaming scans, index-ordered `ORDER BY`/`LIMIT` elimination,

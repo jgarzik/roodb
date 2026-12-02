@@ -10,7 +10,7 @@ use crate::executor::encoding::IndexId;
 use crate::planner::error::PlannerResult;
 use crate::planner::key_span::{
     datum_to_key_expr, extract_access_path, AccessExtraction, BoundVal, KeyColumnSpec, KeySchema,
-    PartInterval, RangeSource,
+    RangeSource,
 };
 use crate::planner::logical::expr::{AggregateFunc, OutputColumn};
 use crate::planner::logical::{BinaryOp, JoinType, ResolvedColumn, ResolvedExpr};
@@ -836,11 +836,6 @@ fn collect_equi_keys(
     }
 }
 
-/// Rule-based ranking key for candidate index access paths (lower is better):
-/// `(tier, selectivity_key, bias, residual_len, non_covering, index_id)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CandidateRank(u8, usize, u8, usize, u8, IndexId);
-
 /// Physical planner - converts logical plans to physical plans
 pub struct PhysicalPlanner;
 
@@ -963,144 +958,19 @@ impl PhysicalPlanner {
         schemas
     }
 
-    /// True if `ext` only constrains a nullable leading column to `IS NOT NULL`
-    /// (`(NULL, +inf)`). On a non-covering secondary index, scanning all non-NULL
-    /// rows plus random PK lookups is typically slower than a sequential table scan.
-    fn is_not_null_only(ext: &AccessExtraction) -> bool {
-        let Some(rs) = ext.as_static() else {
-            return false;
-        };
-        rs.spans.len() == 1
-            && rs.spans[0].prefix_eq.is_empty()
-            && rs.spans[0].tail
-                == Some(PartInterval {
-                    low: BoundVal::Excluded(Datum::Null),
-                    high: BoundVal::Unbounded,
-                })
-    }
-
-    /// Rule-based ranking key for candidate index access paths (lower is better;
-    /// replaced by statistics-driven cost estimation in Sub-phase I).
-    ///
-    /// Tiers:
-    /// - 0: Single-point lookup on `PRIMARY`
-    /// - 1: Single-point lookup on a `UNIQUE` secondary index
-    /// - 2: Multi-point lookup on `PRIMARY`
-    /// - 3: Multi-point lookup on a `UNIQUE` secondary index
-    /// - 4: Non-unique equality prefix (`ref`, including `IS NULL`), more bound cols first
-    /// - 5: Range scan, more prefix-eq cols first, bounded both ends over half-open
-    fn rank_candidate(schema: &KeySchema, ext: &AccessExtraction, covering: bool) -> CandidateRank {
-        let primary_bias: u8 = u8::from(!schema.is_primary());
-        let non_covering: u8 = u8::from(!covering);
-        let residual_len = ext.residual.len();
-
-        match &ext.source {
-            RangeSource::Static(rs) => {
-                if let Some(points) = rs.all_full_points(schema) {
-                    let has_null = points.iter().flatten().any(Datum::is_null);
-                    if schema.unique && !has_null {
-                        if points.len() == 1 {
-                            return CandidateRank(
-                                primary_bias,
-                                1,
-                                0,
-                                residual_len,
-                                non_covering,
-                                schema.index_id,
-                            );
-                        }
-                        return CandidateRank(
-                            2 + primary_bias,
-                            points.len(),
-                            0,
-                            residual_len,
-                            non_covering,
-                            schema.index_id,
-                        );
-                    }
-                }
-                let all_eq_prefix = rs
-                    .spans
-                    .iter()
-                    .all(|s| !s.prefix_eq.is_empty() && s.tail.is_none());
-                if all_eq_prefix {
-                    let min_prefix = rs
-                        .spans
-                        .iter()
-                        .map(|s| s.prefix_eq.len())
-                        .min()
-                        .unwrap_or(0);
-                    return CandidateRank(
-                        4,
-                        usize::MAX - min_prefix,
-                        primary_bias,
-                        residual_len,
-                        non_covering,
-                        schema.index_id,
-                    );
-                }
-                let min_prefix = rs
-                    .spans
-                    .iter()
-                    .map(|s| s.prefix_eq.len())
-                    .min()
-                    .unwrap_or(0);
-                let both_bounded = rs.spans.iter().all(|s| {
-                    s.tail.as_ref().is_some_and(|t| {
-                        !matches!(t.low, BoundVal::Unbounded | BoundVal::Excluded(Datum::Null))
-                            && !matches!(t.high, BoundVal::Unbounded)
-                    })
-                });
-                let bound_rank: u8 = if both_bounded { 0 } else { 1 };
-                CandidateRank(
-                    5,
-                    usize::MAX - min_prefix,
-                    bound_rank * 2 + primary_bias,
-                    residual_len,
-                    non_covering,
-                    schema.index_id,
-                )
-            }
-            RangeSource::Dynamic(dyn_expr) => {
-                if dyn_expr.as_single_point(schema).is_some() {
-                    return CandidateRank(
-                        primary_bias,
-                        1,
-                        0,
-                        residual_len,
-                        non_covering,
-                        schema.index_id,
-                    );
-                }
-                if let Some(pts) = dyn_expr.as_multi_points(schema) {
-                    if schema.unique {
-                        return CandidateRank(
-                            2 + primary_bias,
-                            pts.len(),
-                            0,
-                            residual_len,
-                            non_covering,
-                            schema.index_id,
-                        );
-                    }
-                    return CandidateRank(
-                        4,
-                        usize::MAX - schema.len(),
-                        primary_bias,
-                        residual_len,
-                        non_covering,
-                        schema.index_id,
-                    );
-                }
-                CandidateRank(
-                    5,
-                    usize::MAX,
-                    primary_bias,
-                    residual_len,
-                    non_covering,
-                    schema.index_id,
-                )
-            }
+    /// Count top-level `AND` conjuncts in a filter expression for table-scan
+    /// CPU cost comparison.
+    fn count_conjuncts(expr: &ResolvedExpr) -> usize {
+        if let ResolvedExpr::BinaryOp {
+            op: crate::planner::logical::BinaryOp::And,
+            left,
+            right,
+            ..
+        } = expr
+        {
+            Self::count_conjuncts(left) + Self::count_conjuncts(right)
+        } else {
+            1
         }
     }
 
@@ -1159,10 +1029,13 @@ impl PhysicalPlanner {
         needed.is_subset(&covered)
     }
 
-    /// Select the best index access path across `PRIMARY` and all `Public`
-    /// visible secondary indexes using rule-based ranking, honouring any
-    /// `USE`/`FORCE`/`IGNORE INDEX` hints targeting access-path (`JOIN`) scope.
-    /// Returns `None` if no index narrows the scan, or `Some((schema, ext, covering))`.
+    /// Select the lowest-cost index access path across `PRIMARY` and all `Public`
+    /// visible secondary indexes using [`crate::planner::cost::CostEstimator`]
+    /// (live table row counts + `ANALYZE TABLE` prefix cardinalities), comparing
+    /// against full `TableScan` and honouring any `USE`/`FORCE`/`IGNORE INDEX`
+    /// hints targeting access-path (`JOIN`) scope.
+    /// Returns `None` if `TableScan` is cheaper or no index narrows the scan, or
+    /// `Some((schema, ext, covering))`.
     fn select_best_access(
         table: &TableName,
         filter: &ResolvedExpr,
@@ -1170,7 +1043,16 @@ impl PhysicalPlanner {
         index_hints: &[crate::planner::logical::ResolvedIndexHint],
         catalog: SchemaView<'_>,
     ) -> Option<(KeySchema, AccessExtraction, bool)> {
+        use crate::planner::cost::CostEstimator;
         use crate::planner::logical::IndexHintKind;
+
+        let table_id = catalog
+            .get_table(table)
+            .map(|d| d.id)
+            .unwrap_or(crate::executor::encoding::TableId(0));
+        let table_rows = CostEstimator::table_rows(table_id, catalog.catalog);
+        let full_scan_cost =
+            CostEstimator::table_scan_cost(table_rows, Self::count_conjuncts(filter));
 
         let mut use_or_force: Option<Vec<IndexId>> = None;
         let mut ignored: std::collections::HashSet<IndexId> = std::collections::HashSet::new();
@@ -1206,7 +1088,20 @@ impl PhysicalPlanner {
                     && !ignored.contains(&s.index_id)
             })
             .collect();
-        let mut best: Option<(CandidateRank, KeySchema, AccessExtraction, bool)> = None;
+
+        // Tuple for deterministic cost + tie-break comparison:
+        // (cost, !is_primary, !covering, residual_len, index_id)
+        type Score = (f64, bool, bool, usize, IndexId);
+        let score_lt = |a: &Score, b: &Score| -> bool {
+            let diff = a.0 - b.0;
+            if diff.abs() > 1e-9 {
+                diff < 0.0
+            } else {
+                (a.1, a.2, a.3, a.4) < (b.1, b.2, b.3, b.4)
+            }
+        };
+
+        let mut best: Option<(Score, KeySchema, AccessExtraction, bool)> = None;
 
         for schema in candidates {
             let ext = extract_access_path(filter, &schema);
@@ -1219,21 +1114,31 @@ impl PhysicalPlanner {
             }
             let covering =
                 Self::is_index_covering(table, &schema, &ext.residual, required_cols, catalog);
-            // Avoid full non-NULL scan over a non-covering secondary index
-            // unless the query explicitly forced this index.
-            if !schema.is_primary()
-                && !covering
-                && !forced.contains(&schema.index_id)
-                && Self::is_not_null_only(&ext)
-            {
+            let is_forced = forced.contains(&schema.index_id);
+            let access = CostEstimator::estimate_access_path(
+                table_id,
+                &schema,
+                &ext,
+                covering,
+                catalog.catalog,
+            );
+            // Unless FORCE INDEX is specified, fall back to full TableScan when
+            // scanning the table is cheaper than an index probe + row lookups.
+            if !is_forced && access.cost > full_scan_cost {
                 continue;
             }
-            let rank = Self::rank_candidate(&schema, &ext, covering);
+            let score: Score = (
+                access.cost,
+                !schema.is_primary(),
+                !covering,
+                ext.residual.len(),
+                schema.index_id,
+            );
             if best
                 .as_ref()
-                .is_none_or(|(best_rank, _, _, _)| rank < *best_rank)
+                .is_none_or(|(best_score, _, _, _)| score_lt(&score, best_score))
             {
-                best = Some((rank, schema, ext, covering));
+                best = Some((score, schema, ext, covering));
             }
         }
 
