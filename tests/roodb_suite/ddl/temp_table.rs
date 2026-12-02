@@ -717,3 +717,163 @@ async fn test_temporary_table_indexes_alter_rebuild_and_rename() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `CREATE TEMPORARY TABLE ... AS SELECT` copies rows with indexes/UNIQUE/PK,
+/// supports self-shadowing (`CREATE TEMPORARY TABLE t AS SELECT * FROM t`),
+/// and rolls back cleanly on duplicate errors; `CREATE [TEMPORARY] TABLE ... LIKE`
+/// copies columns, constraints, and all public indexes from permanent or temp tables.
+#[tokio::test]
+async fn test_create_temporary_table_as_select_and_like() {
+    let server = TestServer::start("temp_ctas_like").await;
+    let mut conn = server.connect().await;
+    let mut other = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE src_perm (
+            id INT PRIMARY KEY,
+            grp INT NOT NULL,
+            code VARCHAR(16),
+            note VARCHAR(32),
+            UNIQUE KEY uq_code (code),
+            KEY idx_grp_desc (grp DESC),
+            KEY idx_note_pfx (note(4)) INVISIBLE
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO src_perm VALUES
+            (1, 10, 'c1', 'alpha1'),
+            (2, 20, 'c2', 'beta2'),
+            (3, 10, 'c3', 'gamma3')",
+    )
+    .await
+    .unwrap();
+
+    // 1. CREATE TEMPORARY TABLE ... AS SELECT copies rows & stays session-local
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tmp_ctas (id INT PRIMARY KEY, grp INT, KEY idx_g (grp)) AS SELECT id, grp FROM src_perm WHERE id >= 2",
+    )
+    .await
+    .unwrap();
+    assert!(other.query_drop("SELECT * FROM tmp_ctas").await.is_err());
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, grp FROM tmp_ctas ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, 20), (3, 10)]);
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tmp_ctas").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // 2. Self-shadowing: CREATE TEMPORARY TABLE src_perm AS SELECT ... FROM src_perm
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE src_perm AS SELECT id, code FROM src_perm WHERE id = 1",
+    )
+    .await
+    .unwrap();
+    let shadowed: Vec<(i32, String)> = conn.query("SELECT id, code FROM src_perm").await.unwrap();
+    assert_eq!(shadowed, vec![(1, "c1".to_string())]);
+    // Other session still sees all 3 permanent rows
+    let perm_cnt: Vec<(i64,)> = other.query("SELECT COUNT(*) FROM src_perm").await.unwrap();
+    assert_eq!(perm_cnt[0].0, 3);
+    conn.query_drop("DROP TEMPORARY TABLE src_perm")
+        .await
+        .unwrap();
+
+    // 3. Duplicate UNIQUE error during CTAS rolls back temporary table creation
+    let err = conn
+        .query_drop(
+            "CREATE TEMPORARY TABLE tmp_dup (id INT, grp INT, UNIQUE KEY uq_g (grp)) AS SELECT id, grp FROM src_perm",
+        )
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+    assert!(conn.query_drop("SELECT * FROM tmp_dup").await.is_err());
+
+    // 4. CREATE TEMPORARY TABLE ... LIKE copies columns, PK, UNIQUE, secondary, DESC, prefix, visibility
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_like LIKE src_perm")
+        .await
+        .unwrap();
+    let like_cnt: Vec<(i64,)> = conn.query("SELECT COUNT(*) FROM tmp_like").await.unwrap();
+    assert_eq!(like_cnt[0].0, 0, "LIKE must not copy rows");
+
+    let show_idx: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM tmp_like").await.unwrap();
+    let idx_names: Vec<String> = show_idx
+        .iter()
+        .map(|r| r.get::<String, _>("Key_name").unwrap())
+        .collect();
+    assert!(idx_names.contains(&"PRIMARY".to_string()), "{idx_names:?}");
+    assert!(idx_names.contains(&"uq_code".to_string()), "{idx_names:?}");
+    assert!(
+        idx_names.contains(&"idx_grp_desc".to_string()),
+        "{idx_names:?}"
+    );
+    assert!(
+        idx_names.contains(&"idx_note_pfx".to_string()),
+        "{idx_names:?}"
+    );
+
+    // Copied UNIQUE constraint is enforced on tmp_like
+    conn.query_drop("INSERT INTO tmp_like VALUES (1, 5, 'k1', 'hello')")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("INSERT INTO tmp_like VALUES (2, 6, 'k1', 'world')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+
+    // 5. CREATE TEMPORARY TABLE ... LIKE another temporary table
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_like2 (LIKE tmp_like)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_like2 VALUES (10, 99, 'x', 'y')")
+        .await
+        .unwrap();
+    let rows2: Vec<(i32, i32)> = conn
+        .query("SELECT id, grp FROM tmp_like2 WHERE grp = 99")
+        .await
+        .unwrap();
+    assert_eq!(rows2, vec![(10, 99)]);
+
+    // 6. Permanent CREATE TABLE ... LIKE works too, and LIKE view fails with 1347
+    conn.query_drop("CREATE TABLE perm_like LIKE src_perm")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO perm_like VALUES (1, 1, 'z', 'zz')")
+        .await
+        .unwrap();
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE perm_like").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    conn.query_drop("CREATE VIEW v_src_perm AS SELECT id FROM src_perm")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("CREATE TEMPORARY TABLE tmp_bad LIKE v_src_perm")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1347, "{se:?}"),
+        other => panic!("expected 1347, got {other:?}"),
+    }
+
+    conn.query_drop("DROP VIEW v_src_perm").await.unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE tmp_ctas, tmp_like, tmp_like2")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE perm_like, src_perm")
+        .await
+        .unwrap();
+    drop(other);
+    drop(conn);
+    server.shutdown().await;
+}

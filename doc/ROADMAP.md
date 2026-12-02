@@ -77,9 +77,6 @@ backfill + `LOCK=SHARED` table rebuilds, and live table stats + `ANALYZE TABLE`
 
 **Steps, in order** (each is deleted when done)
 
-- **K — Temporary-table indexes and `CREATE TEMPORARY TABLE` extensions**
-  - Indexes, `UNIQUE`, `ALTER`, and `RENAME` on temporary tables;
-    `CREATE TEMPORARY TABLE ... AS SELECT` and `LIKE`.
 - **L — Virtual `information_schema` and close-out**
   - Virtual planner source for `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`,
     `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `ENGINES`, `VIEWS`, `ROUTINES`,
@@ -233,9 +230,7 @@ finds. Known already, from an audit of SQL.md against a running server:
   unsigned columns above `BIGINT`'s positive range.
 - `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
   insert; `INSERT ... SELECT` fires nothing.
-- `CREATE TEMPORARY TABLE ... AS SELECT` copies no rows.
-- `CREATE TABLE ... LIKE`, and a foreign key to a missing table, create a
-  table that cannot be used.
+- A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 

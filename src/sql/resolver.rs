@@ -405,6 +405,90 @@ impl<'a> Resolver<'a> {
         let name = self.canonical(&create.name)?;
         let if_not_exists = create.if_not_exists;
 
+        // `CREATE [TEMPORARY] TABLE [IF NOT EXISTS] dst LIKE src` (or `(LIKE src)`).
+        // Under `MySqlDialect`, `sqlparser` 0.61 parses parenthesized `(LIKE src)`
+        // as a single column definition named `LIKE` whose type is `Custom(src, [])`.
+        let like_target: Option<&sp::ObjectName> = if let Some(ref like_kind) = create.like {
+            let like_spec = match like_kind {
+                sp::CreateTableLikeKind::Plain(l) | sp::CreateTableLikeKind::Parenthesized(l) => l,
+            };
+            Some(&like_spec.name)
+        } else if create.columns.len() == 1
+            && create.constraints.is_empty()
+            && create.columns[0].options.is_empty()
+            && create.columns[0].name.value.eq_ignore_ascii_case("LIKE")
+        {
+            match &create.columns[0].data_type {
+                sp::DataType::Custom(obj, mods) if mods.is_empty() => Some(obj),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(like_obj) = like_target {
+            let src_name = self.canonical(like_obj)?;
+            let src_def = match self.table(&src_name) {
+                Some(def) => def,
+                None => {
+                    if self.catalog.get_view(&src_name).is_some() {
+                        return Err(SqlError::mysql(
+                            1347,
+                            "HY000",
+                            format!("'{}' is not BASE TABLE", src_name),
+                        ));
+                    }
+                    return Err(SqlError::TableNotFound(src_name.to_string()));
+                }
+            };
+            let mut columns = Vec::with_capacity(src_def.columns.len());
+            for col in &src_def.columns {
+                let mut c = col.clone();
+                c.id = 0;
+                c.missing = None;
+                columns.push(c);
+            }
+            let constraints = src_def.constraints.clone();
+            let mut indexes = Vec::new();
+            for idx in &src_def.indexes {
+                if !idx.is_public() {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(idx.parts.len());
+                for part in &idx.parts {
+                    if let Some(col) = src_def.get_column_by_id(part.column_id) {
+                        parts.push(crate::catalog::IndexPartSpec {
+                            column: col.name.clone(),
+                            descending: part.descending,
+                            prefix_len: part.prefix_len,
+                        });
+                    }
+                }
+                if !parts.is_empty() {
+                    indexes.push(crate::catalog::IndexSpec {
+                        is_primary: idx.is_primary(),
+                        name: if idx.is_primary() {
+                            None
+                        } else {
+                            Some(idx.name.clone())
+                        },
+                        parts,
+                        unique: idx.unique,
+                        visible: idx.visible,
+                        comment: idx.comment.clone(),
+                    });
+                }
+            }
+            return Ok(ResolvedStatement::CreateTable {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment: None,
+                if_not_exists,
+            });
+        }
+
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
         let mut raw_indexes: Vec<RawIndexSpec> = Vec::new();

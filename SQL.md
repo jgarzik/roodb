@@ -274,6 +274,8 @@ appear in `SHOW TABLES`.
 
 ```
 CREATE TEMPORARY TABLE [IF NOT EXISTS] name (...)
+CREATE TEMPORARY TABLE [IF NOT EXISTS] name [(col_defs...)] AS SELECT ...
+CREATE TEMPORARY TABLE [IF NOT EXISTS] name LIKE existing_table
 DROP [TEMPORARY] TABLE name
 ```
 
@@ -297,7 +299,11 @@ DROP [TEMPORARY] TABLE name
   naming another session's temporary table succeeds and does nothing.
 - Dropping a temporary table inside a transaction discards the
   transaction's uncommitted changes to it.
-- `CREATE TEMPORARY TABLE ... AS SELECT` creates the columns but copies no rows.
+- `CREATE [TEMPORARY] TABLE ... AS SELECT` copies rows from the query (with
+  primary key, `UNIQUE`, secondary indexes, and `AUTO_INCREMENT` enforced).
+- `CREATE [TEMPORARY] TABLE ... LIKE existing_table` copies columns,
+  constraints, and all `Public` indexes (from either permanent or temporary
+  tables; `LIKE` on a view returns error 1347).
 
 ### Triggers
 

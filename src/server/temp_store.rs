@@ -583,6 +583,193 @@ impl SessionStorage {
         Ok(max_auto_inc)
     }
 
+    /// Populate a newly created temporary table with rows from
+    /// `CREATE TEMPORARY TABLE ... AS SELECT ...`, enforcing column conversion,
+    /// `AUTO_INCREMENT`, `PRIMARY KEY` and `UNIQUE` constraints, secondary index
+    /// maintenance, and `TEMP_TABLE_LIMIT_BYTES` atomically.
+    ///
+    /// Returns `(rows_inserted, max_auto_inc)`.
+    pub fn populate_rows(
+        &self,
+        def: &TableDef,
+        source_rows: Vec<crate::executor::row::Row>,
+        start_auto_inc: u64,
+        strict: bool,
+    ) -> ExecutorResult<(u64, u64)> {
+        use crate::executor::datum::Datum;
+        use crate::executor::ddl::convert_datum_for_rebuild;
+        use crate::executor::encoding::{encode_pk_key, encode_row_key};
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
+        };
+        use crate::executor::row::Row;
+        use std::collections::HashSet;
+
+        if source_rows.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let layout = TableLayout::new(def.id, def.row_shape()?);
+        let pk_col_indices: Vec<usize> = def
+            .primary_index()
+            .map(|pk| def.index_column_indices(pk))
+            .unwrap_or_default();
+        let table_indexes = TableIndexes::from_table_def(def);
+
+        let mut next_row_id: u64 = 1;
+        let mut next_auto_inc: u64 = start_auto_inc.max(1);
+        let mut max_auto_inc: u64 = 0;
+
+        let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> = table_indexes
+            .indexes
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(source_rows.len() * (1 + table_indexes.indexes.len()));
+        let mut added_bytes: usize = 0;
+
+        for (i, src_row) in source_rows.into_iter().enumerate() {
+            let row_num = (i + 1) as u64;
+            let src_len = src_row.len();
+            let dst_len = def.columns.len();
+            // When explicit columns precede derived SELECT columns, the SELECT
+            // values align to the trailing `src_len` columns of `def`.
+            let src_offset = dst_len.saturating_sub(src_len);
+
+            let mut datums = Vec::with_capacity(dst_len);
+            for (col_idx, col) in def.columns.iter().enumerate() {
+                let raw_val = if col_idx >= src_offset {
+                    src_row
+                        .get(col_idx - src_offset)
+                        .cloned()
+                        .unwrap_or(Datum::Null)
+                } else if col.auto_increment {
+                    Datum::Null
+                } else if !col.nullable {
+                    Datum::default_for_type(&col.data_type)
+                } else {
+                    Datum::Null
+                };
+
+                let datum = if col.auto_increment
+                    && (raw_val.is_null()
+                        || matches!(raw_val, Datum::Int(0) | Datum::UnsignedInt(0)))
+                {
+                    let assigned = next_auto_inc;
+                    next_auto_inc = next_auto_inc.saturating_add(1);
+                    max_auto_inc = max_auto_inc.max(assigned);
+                    let raw_assigned = match col.data_type {
+                        crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(assigned),
+                        _ => Datum::Int(assigned as i64),
+                    };
+                    convert_datum_for_rebuild(raw_assigned, col, row_num, strict)?
+                } else {
+                    let converted = convert_datum_for_rebuild(raw_val, col, row_num, strict)?;
+                    if col.auto_increment {
+                        match converted {
+                            Datum::Int(v) if v > 0 => {
+                                let vu = v as u64;
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            Datum::UnsignedInt(vu) if vu > 0 => {
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                    converted
+                };
+                datums.push(datum);
+            }
+
+            let new_row = Row::new(datums);
+            let rk = if !pk_col_indices.is_empty() {
+                let mut pk_vals = Vec::with_capacity(pk_col_indices.len());
+                for &idx in &pk_col_indices {
+                    let v = new_row.get(idx).cloned().unwrap_or(Datum::Null);
+                    if v.is_null() {
+                        return Err(ExecutorError::mysql(
+                            1138,
+                            "22004",
+                            "Invalid use of NULL value",
+                        ));
+                    }
+                    pk_vals.push(v);
+                }
+                let rk = encode_pk_key(def.id, &pk_vals);
+                if !seen_pks.insert(rk.clone()) {
+                    let dup_val = pk_vals
+                        .iter()
+                        .map(|d| d.to_display_string())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    return Err(ExecutorError::mysql(
+                        1062,
+                        "23000",
+                        format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            dup_val, def.name.table
+                        ),
+                    ));
+                }
+                rk
+            } else {
+                let rid = next_row_id;
+                next_row_id += 1;
+                encode_row_key(def.id, rid)
+            };
+
+            let payload = layout.encode(&new_row)?;
+            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            added_bytes += rk.len() + mvcc_row.len();
+            entries.push((rk.clone(), mvcc_row));
+
+            for (pos, idx) in table_indexes.indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(def.id, idx, &new_row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &new_row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(def.id, idx, &new_row, &rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                added_bytes += idx_key.len() + idx_val.len();
+                entries.push((idx_key, idx_val));
+            }
+        }
+
+        let count = entries.len() as u64 / (1 + table_indexes.indexes.len() as u64);
+        let mut temp = self.temp.write();
+        if temp.bytes + added_bytes > TEMP_TABLE_LIMIT_BYTES && added_bytes > 0 {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+        for (k, v) in entries {
+            temp.insert(k, v);
+        }
+        Ok((count, max_auto_inc))
+    }
+
     /// Remove all rows of one of this session's temporary tables while keeping
     /// the table definition registered. Returns its `TableId` if it existed.
     pub fn truncate_table(&self, table: &TableName) -> Option<TableId> {

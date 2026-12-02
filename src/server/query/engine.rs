@@ -4363,50 +4363,53 @@ impl QueryEngine {
             }
         };
 
-        // Extract table name, columns, constraints, and indexes from resolved statement
-        let (name, columns, constraints, indexes, auto_increment, if_not_exists) = match resolved {
-            crate::planner::logical::ResolvedStatement::CreateTable {
-                name,
-                columns,
-                constraints,
-                indexes,
-                auto_increment,
-                if_not_exists,
-            } => (
-                name,
-                columns,
-                constraints,
-                indexes,
-                auto_increment,
-                if_not_exists,
-            ),
-            crate::planner::logical::ResolvedStatement::CreateTableAs {
-                name,
-                columns,
-                constraints,
-                indexes,
-                auto_increment,
-                if_not_exists,
-                ..
-            } => (
-                name,
-                columns,
-                constraints,
-                indexes,
-                auto_increment,
-                if_not_exists,
-            ),
-            _ => {
-                return self
-                    .send_error(
-                        1064,
-                        "42000",
-                        "Unexpected resolved statement for TEMPORARY TABLE",
-                    )
-                    .await
-                    .map(|_| Some(()));
-            }
-        };
+        // Extract table name, columns, constraints, indexes, and optional AS SELECT source
+        let (name, columns, constraints, indexes, auto_increment, if_not_exists, source_opt) =
+            match resolved {
+                crate::planner::logical::ResolvedStatement::CreateTable {
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                } => (
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    None,
+                ),
+                crate::planner::logical::ResolvedStatement::CreateTableAs {
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    source,
+                } => (
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    Some(*source),
+                ),
+                _ => {
+                    return self
+                        .send_error(
+                            1064,
+                            "42000",
+                            "Unexpected resolved statement for TEMPORARY TABLE",
+                        )
+                        .await
+                        .map(|_| Some(()));
+                }
+            };
 
         if crate::catalog::system_tables::is_system_table(&name) {
             return self
@@ -4455,18 +4458,126 @@ impl QueryEngine {
             .validate_table(&table_def)
             .map_err(|e| ProtocolError::Internal(e.to_string()))?;
 
+        // For `CREATE TEMPORARY TABLE tmp AS SELECT ...`, evaluate the SELECT
+        // BEFORE registering `tmp` in `self.temp` so `CREATE TEMPORARY TABLE t
+        // AS SELECT * FROM t` reads from the existing permanent table `t` and a
+        // failing SELECT leaves no temporary table behind.
+        let source_rows = if let Some(source_stmt) = source_opt {
+            let logical = match LogicalPlanBuilder::build(source_stmt) {
+                Ok(lp) => lp,
+                Err(e) => {
+                    return self
+                        .send_error(1064, "42000", &format!("Planning error: {e}"))
+                        .await
+                        .map(|_| Some(()));
+                }
+            };
+            let optimized = Optimizer::new().optimize(logical);
+            let physical_res = {
+                let temp_map = self.temp.table_defs_snapshot();
+                let catalog = self.catalog.read();
+                PhysicalPlanner::plan_with_temp(optimized, &catalog, temp_map.as_ref())
+            };
+            let physical = match physical_res {
+                Ok(p) => p,
+                Err(e) => {
+                    return self
+                        .send_error(1064, "42000", &format!("Planning error: {e}"))
+                        .await
+                        .map(|_| Some(()));
+                }
+            };
+
+            let compiled = crate::executor::exec_expr::CompiledPlan::compile(physical);
+            let txn_ctx = if let Some(txn_id) = self.session.current_txn {
+                let read_view = self.txn_manager.create_read_view(txn_id)?;
+                let pending = self.session.get_pending_changes();
+                TransactionContext::with_pending_changes(txn_id, read_view, pending)
+            } else {
+                let read_view = self.txn_manager.create_read_view(0)?;
+                TransactionContext::new(0, read_view)
+            };
+            let engine = ExecutorEngine::with_raft(
+                self.mvcc.clone(),
+                self.catalog.clone(),
+                Some(txn_ctx),
+                self.raft_node.clone(),
+                self.session.user_variables(),
+            )
+            .with_temp_storage(self.temp.clone());
+
+            let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
+                let mut exec = engine
+                    .build_compiled_async(&compiled, Arc::from([] as [Datum; 0]))
+                    .await?;
+                exec.open().await?;
+                let mut rows = Vec::new();
+                let mut batch = Vec::with_capacity(crate::executor::DEFAULT_BATCH_SIZE);
+                loop {
+                    batch.clear();
+                    exec.next_batch(&mut batch).await?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    rows.append(&mut batch);
+                }
+                exec.close().await?;
+                Ok(rows)
+            }
+            .await;
+
+            match run_res {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let has_auto_inc = table_def.columns.iter().any(|c| c.auto_increment);
         // Store both definition and row range exclusively in this session.
         self.temp
-            .add_table(table_def)
+            .add_table(table_def.clone())
             .map_err(ProtocolError::Executor)?;
-        if let Some(n) = auto_increment {
-            if has_auto_inc {
-                self.txn_manager.auto_increment().set(table_id, n.max(1));
+
+        let mut affected = 0u64;
+        let mut next_auto_inc = auto_increment.unwrap_or(1).max(1);
+        if !source_rows.is_empty() {
+            let strict =
+                crate::executor::eval::StrictFlags::from_vars(&self.session.user_variables())
+                    .strict_trans_tables;
+            match self
+                .temp
+                .populate_rows(&table_def, source_rows, next_auto_inc, strict)
+            {
+                Ok((count, max_ai)) => {
+                    affected = count;
+                    next_auto_inc = next_auto_inc.max(max_ai.saturating_add(1));
+                }
+                Err(err) => {
+                    self.temp.remove_table(&name);
+                    self.txn_manager.auto_increment().forget(table_id);
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                }
             }
         }
+        if has_auto_inc && (auto_increment.is_some() || next_auto_inc > 1) {
+            self.txn_manager
+                .auto_increment()
+                .set(table_id, next_auto_inc);
+        }
 
-        self.send_ok().await.map(|_| Some(()))
+        if affected > 0 {
+            self.send_row_count(OkCommand::Insert, affected, 0)
+                .await
+                .map(|_| Some(()))
+        } else {
+            self.send_ok().await.map(|_| Some(()))
+        }
     }
 
     /// Handle SQL-level PREPARE/EXECUTE/DEALLOCATE for text protocol prepared statements.
