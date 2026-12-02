@@ -1779,9 +1779,11 @@ impl ExecutorEngine {
                 self.mvcc.clone(),
             ))),
 
-            PhysicalPlan::Explain { inner } => {
-                Ok(Box::new(ExplainExecutor::new((**inner).clone())))
-            }
+            PhysicalPlan::Explain { inner } => Ok(Box::new(ExplainExecutor::new(
+                (**inner).clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+            ))),
         }
     }
 }

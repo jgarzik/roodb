@@ -324,3 +324,168 @@ async fn test_cost_based_access_path_selection_for_select_and_dml() {
 
     conn.query_drop("DROP TABLE cost_t").await.unwrap();
 }
+
+#[tokio::test]
+async fn test_traditional_explain_columns() {
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+        .await
+        .unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    conn.query_drop(
+        "CREATE TABLE ex_j1 (
+            id INT NOT NULL PRIMARY KEY,
+            a INT NOT NULL,
+            b INT,
+            c INT NOT NULL,
+            KEY idx_ab (a, b),
+            KEY idx_c (c)
+        )",
+    )
+    .await
+    .unwrap();
+
+    let mut vals = Vec::new();
+    for i in 1..=50 {
+        vals.push(format!("({i}, {}, {}, {})", i % 2, i % 5, i % 25));
+    }
+    conn.query_drop(format!("INSERT INTO ex_j1 VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+    conn.query_drop("ANALYZE TABLE ex_j1").await.unwrap();
+
+    // 1. Primary PointGet: key=PRIMARY, key_len=4, ref=const, rows=1, filtered=100.00
+    let r: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM ex_j1 WHERE id = 10")
+        .await
+        .unwrap();
+    assert_eq!(r[0].get::<String, _>("type").unwrap(), "const");
+    assert_eq!(
+        r[0].get::<Option<String>, _>("possible_keys")
+            .unwrap()
+            .as_deref(),
+        Some("PRIMARY")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key").unwrap().as_deref(),
+        Some("PRIMARY")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key_len").unwrap().as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("ref").unwrap().as_deref(),
+        Some("const")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("rows").unwrap().as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("filtered")
+            .unwrap()
+            .as_deref(),
+        Some("100.00")
+    );
+
+    // 2. Composite ref (a=1 AND b=2): key=idx_ab, key_len=4+(4+1)=9, ref=const,const
+    let r: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM ex_j1 WHERE a = 1 AND b = 2")
+        .await
+        .unwrap();
+    assert_eq!(r[0].get::<String, _>("type").unwrap(), "ref");
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key").unwrap().as_deref(),
+        Some("idx_ab")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key_len").unwrap().as_deref(),
+        Some("9")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("ref").unwrap().as_deref(),
+        Some("const,const")
+    );
+
+    // 3. Conjunction (a=1 AND c=3): chooses idx_c, possible_keys lists both idx_ab and idx_c!
+    let r: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM ex_j1 WHERE a = 1 AND c = 3")
+        .await
+        .unwrap();
+    let pk_str = r[0]
+        .get::<Option<String>, _>("possible_keys")
+        .unwrap()
+        .unwrap();
+    assert!(
+        pk_str.contains("idx_ab") && pk_str.contains("idx_c"),
+        "got {pk_str}"
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key").unwrap().as_deref(),
+        Some("idx_c")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key_len").unwrap().as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("rows").unwrap().as_deref(),
+        Some("2")
+    );
+
+    // 4. Low-selectivity TableScan still reports possible_keys = idx_ab and real rows = 50!
+    let r: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM ex_j1 WHERE a = 1")
+        .await
+        .unwrap();
+    assert_eq!(r[0].get::<String, _>("type").unwrap(), "ALL");
+    assert_eq!(
+        r[0].get::<Option<String>, _>("possible_keys")
+            .unwrap()
+            .as_deref(),
+        Some("idx_ab")
+    );
+    assert_eq!(r[0].get::<Option<String>, _>("key").unwrap(), None);
+    assert_eq!(
+        r[0].get::<Option<String>, _>("rows").unwrap().as_deref(),
+        Some("50")
+    );
+
+    // 5. UNION increments id and labels PRIMARY / UNION
+    let r: Vec<mysql_async::Row> = conn
+        .query(
+            "EXPLAIN SELECT id FROM ex_j1 WHERE id = 1 UNION ALL SELECT id FROM ex_j1 WHERE id = 2",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].get::<String, _>("id").unwrap(), "1");
+    assert_eq!(r[0].get::<String, _>("select_type").unwrap(), "PRIMARY");
+    assert_eq!(r[1].get::<String, _>("id").unwrap(), "2");
+    assert_eq!(r[1].get::<String, _>("select_type").unwrap(), "UNION");
+
+    // 6. UPDATE reports select_type=UPDATE, real key_len, and real rows
+    let r: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN UPDATE ex_j1 SET b = 9 WHERE c = 3")
+        .await
+        .unwrap();
+    assert_eq!(r[0].get::<String, _>("select_type").unwrap(), "UPDATE");
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key").unwrap().as_deref(),
+        Some("idx_c")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("key_len").unwrap().as_deref(),
+        Some("4")
+    );
+    assert_eq!(
+        r[0].get::<Option<String>, _>("rows").unwrap().as_deref(),
+        Some("2")
+    );
+
+    conn.query_drop("DROP TABLE ex_j1").await.unwrap();
+}
