@@ -91,7 +91,11 @@ pub async fn execute_load_data(
             match t {
                 LoadDataTarget::Column(name) => {
                     let idx = table_def.get_column_index(name).ok_or_else(|| {
-                        ExecutorError::Internal(format!("Unknown column '{name}' in 'field list'"))
+                        ExecutorError::mysql(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{name}' in 'field list'"),
+                        )
                     })?;
                     out.push(ResolvedTarget::Column(idx));
                 }
@@ -272,17 +276,27 @@ pub async fn execute_load_data(
                 if idx >= datums.len() {
                     continue;
                 }
-                if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
+                if datums[idx].is_null()
+                    || matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0))
+                {
                     let value = mvcc.take_auto_increment(layout.id).await?;
-                    datums[idx] = Datum::Int(value as i64);
+                    datums[idx] = match table_def.columns[idx].data_type {
+                        DataType::BigIntUnsigned => Datum::UnsignedInt(value),
+                        _ => Datum::Int(value as i64),
+                    };
                     if generated_auto_id.is_none() {
                         generated_auto_id = Some(value);
                     }
-                    auto_next = Some(value + 1);
-                } else if let Datum::Int(given) = datums[idx] {
-                    if given > 0 {
-                        mvcc.observe_auto_increment(layout.id, given as u64).await?;
-                        auto_next = Some(given as u64 + 1);
+                    auto_next = Some(value.saturating_add(1));
+                } else {
+                    let given = match datums[idx] {
+                        Datum::Int(g) if g > 0 => Some(g as u64),
+                        Datum::UnsignedInt(g) if g > 0 => Some(g),
+                        _ => None,
+                    };
+                    if let Some(given) = given {
+                        mvcc.observe_auto_increment(layout.id, given).await?;
+                        auto_next = Some(given.saturating_add(1));
                     }
                 }
             }

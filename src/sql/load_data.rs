@@ -139,6 +139,12 @@ pub fn resolve_secure_file_path(
         return Err(SecureFileError::PreventedByOption);
     }
 
+    if !canon_file.is_file() {
+        return Err(SecureFileError::Io(std::io::Error::other(
+            "Not a regular file",
+        )));
+    }
+
     Ok(canon_file)
 }
 
@@ -896,14 +902,14 @@ impl<R: BufRead> LoadDataReader<R> {
                         self.ensure_bytes(1)?;
                         if let Some(&next) = self.available().first() {
                             self.pos += 1;
-                            if first_token
-                                && out.is_empty()
-                                && b == b'\\'
-                                && next == b'N'
-                                && self.available().first() == Some(&quote)
-                            {
-                                // "\N" -> SQL NULL
-                                is_escaped_null = true;
+                            if first_token && out.is_empty() && next == b'N' {
+                                self.ensure_bytes(1)?;
+                                if self.available().first() == Some(&quote) {
+                                    // "<esc>N" -> SQL NULL
+                                    is_escaped_null = true;
+                                } else {
+                                    out.push(decode_data_escape(next));
+                                }
                             } else {
                                 out.push(decode_data_escape(next));
                             }
@@ -1139,6 +1145,12 @@ mod tests {
             Err(SecureFileError::PreventedByOption)
         ));
 
+        // Directory inside allowed dir -> Io (error 29)
+        assert!(matches!(
+            resolve_secure_file_path(Some(allow_str), "."),
+            Err(SecureFileError::Io(_))
+        ));
+
         // Symlink inside allowed dir pointing outside -> 1290
         #[cfg(unix)]
         {
@@ -1149,5 +1161,38 @@ mod tests {
                 Err(SecureFileError::PreventedByOption)
             ));
         }
+    }
+
+    #[test]
+    fn enclosed_escaped_null_across_buffer_boundary_and_custom_escape() {
+        // Force a 3-byte BufReader so the closing quote of "\N" straddles a refill boundary.
+        let stmt = parse_load_data(
+            "LOAD DATA INFILE 'x.csv' INTO TABLE t FIELDS TERMINATED BY ',' ENCLOSED BY '\"'",
+        )
+        .unwrap();
+        let data = b"\"\\N\",\"ok\"\n";
+        let mut reader =
+            LoadDataReader::new(std::io::BufReader::with_capacity(3, &data[..]), &stmt);
+        let rows = reader.next_chunk(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            vec![LoadField::Null, LoadField::Value(b"ok".to_vec())]
+        );
+
+        // Custom ESCAPED BY '!' recognizes "!N" inside enclosed field as SQL NULL.
+        let stmt2 = parse_load_data(
+            "LOAD DATA INFILE 'x.csv' INTO TABLE t FIELDS TERMINATED BY ',' ENCLOSED BY '\"' ESCAPED BY '!'",
+        )
+        .unwrap();
+        let data2 = b"\"!N\",\"v\"\n";
+        let mut reader2 =
+            LoadDataReader::new(std::io::BufReader::with_capacity(3, &data2[..]), &stmt2);
+        let rows2 = reader2.next_chunk(10).unwrap();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(
+            rows2[0],
+            vec![LoadField::Null, LoadField::Value(b"v".to_vec())]
+        );
     }
 }

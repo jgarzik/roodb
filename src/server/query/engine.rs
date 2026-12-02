@@ -6470,6 +6470,11 @@ impl QueryEngine {
             .ok_or_else(|| {
                 ProtocolError::Sql(crate::sql::SqlError::TableNotFound(table.to_string()))
             })?;
+            if !is_temp && crate::catalog::system_tables::is_system_table_id(table_def.id) {
+                return Err(ProtocolError::Executor(
+                    crate::executor::ExecutorError::NoSystemTableAccess(table.to_string()),
+                ));
+            }
 
             let shape = table_def.row_shape().map_err(|e| {
                 ProtocolError::Executor(crate::executor::ExecutorError::Internal(e.to_string()))

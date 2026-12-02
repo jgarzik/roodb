@@ -210,23 +210,36 @@ impl InsertSelect {
             if idx >= datums.len() {
                 continue;
             }
-            if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0)) {
+            if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0))
+            {
                 let value = match &self.mvcc {
                     Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
                     None => row_id & 0x0000_FFFF_FFFF_FFFF,
                 };
-                datums[idx] = Datum::Int(value as i64);
+                let is_u64 = self
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| c.data_type == crate::catalog::DataType::BigIntUnsigned);
+                datums[idx] = if is_u64 {
+                    Datum::UnsignedInt(value)
+                } else {
+                    Datum::Int(value as i64)
+                };
                 if generated_auto_id.is_none() {
                     generated_auto_id = Some(value);
                 }
-                auto_next = Some(value + 1);
-            } else if let Datum::Int(given) = datums[idx] {
-                if given > 0 {
+                auto_next = Some(value.saturating_add(1));
+            } else {
+                let given = match datums[idx] {
+                    Datum::Int(g) if g > 0 => Some(g as u64),
+                    Datum::UnsignedInt(g) if g > 0 => Some(g),
+                    _ => None,
+                };
+                if let Some(given) = given {
                     if let Some(mvcc) = &self.mvcc {
-                        mvcc.observe_auto_increment(self.layout.id, given as u64)
-                            .await?;
+                        mvcc.observe_auto_increment(self.layout.id, given).await?;
                     }
-                    auto_next = Some(given as u64 + 1);
+                    auto_next = Some(given.saturating_add(1));
                 }
             }
         }
