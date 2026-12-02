@@ -1064,14 +1064,22 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             format_tree_node(input, view, indent + 1, out);
         }
 
-        PhysicalPlan::Sort { input, order_by } => {
+        PhysicalPlan::Sort {
+            input,
+            order_by,
+            limit,
+        } => {
             let dirs: Vec<&str> = order_by
                 .iter()
                 .map(|(_, asc)| if *asc { "ASC" } else { "DESC" })
                 .collect();
+            let top_k = match limit {
+                Some(k) => format!(" (top-k={k})"),
+                None => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "{pad}-> Sort [{}] (cost={:.2} rows={:.0})",
+                "{pad}-> Sort{top_k} [{}] (cost={:.2} rows={:.0})",
                 dirs.join(", "),
                 cost.total(),
                 cost.rows.max(1.0)

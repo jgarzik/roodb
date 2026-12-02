@@ -306,12 +306,19 @@ impl CostEstimator {
                 }
             }
 
-            PhysicalPlan::Sort { input, .. } => {
+            PhysicalPlan::Sort { input, limit, .. } => {
                 let input_cost = Self::estimate_node(input, catalog);
                 let n = input_cost.rows;
+                let (out_rows, log_factor) = match limit {
+                    Some(k) => {
+                        let kf = (*k as f64).min(n);
+                        (kf, (kf.max(2.0)).ln())
+                    }
+                    None => (n, n.ln().max(1.0)),
+                };
                 Cost {
-                    rows: n,
-                    cpu: input_cost.cpu + n * (n.ln().max(1.0)),
+                    rows: out_rows,
+                    cpu: input_cost.cpu + n * log_factor,
                     io: input_cost.io,
                 }
             }

@@ -339,6 +339,7 @@ async fn test_sort_descending() {
             }),
             false, // descending
         )],
+        limit: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -732,6 +733,7 @@ async fn test_full_query_pipeline() {
             }),
             false, // descending
         )],
+        limit: None,
     };
 
     let plan = PhysicalPlan::Limit {

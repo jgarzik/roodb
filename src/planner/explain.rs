@@ -228,12 +228,20 @@ impl ExplainOutput {
                 Self::format_node(input, indent + 1, out);
             }
 
-            PhysicalPlan::Sort { input, order_by } => {
+            PhysicalPlan::Sort {
+                input,
+                order_by,
+                limit,
+            } => {
                 let dirs: Vec<_> = order_by
                     .iter()
                     .map(|(_, asc)| if *asc { "ASC" } else { "DESC" })
                     .collect();
-                writeln!(out, "{}Sort: [{}]", prefix, dirs.join(", ")).unwrap();
+                if let Some(k) = limit {
+                    writeln!(out, "{}Sort (top-k={}): [{}]", prefix, k, dirs.join(", ")).unwrap();
+                } else {
+                    writeln!(out, "{}Sort: [{}]", prefix, dirs.join(", ")).unwrap();
+                }
                 Self::format_node(input, indent + 1, out);
             }
 

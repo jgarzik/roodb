@@ -1,7 +1,12 @@
 //! Sort executor
 //!
-//! Implements ORDER BY by collecting all rows, sorting them, then emitting.
+//! Implements `ORDER BY`. When a `LIMIT` (+ `OFFSET`) is pushed down from the
+//! planner (`top_k`), maintains a bounded top-K max-heap in `O(K)` memory and
+//! `O(N log K)` time (fast-pathing rejected rows with a single comparison
+//! against the heap root); otherwise materializes and sorts all input rows.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,12 +22,64 @@ use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
+/// Maximum `K` for which the bounded top-K binary heap is preferred over full
+/// vector sort (also guards against `LIMIT 18446744073709551615 OFFSET N`).
+const MAX_TOP_K_HEAP: usize = 65_536;
+
+/// Compare two sort-key tuples according to `dirs` (`true` = ASC, `false` = DESC).
+#[inline]
+fn cmp_sort_keys(keys_a: &[Datum], keys_b: &[Datum], dirs: &[bool]) -> Ordering {
+    for (i, (key_a, key_b)) in keys_a.iter().zip(keys_b.iter()).enumerate() {
+        let ascending = dirs.get(i).copied().unwrap_or(true);
+        let cmp = key_a.cmp(key_b);
+        let cmp = if ascending { cmp } else { cmp.reverse() };
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Entry stored inside the bounded top-K max-heap.
+///
+/// Ordered so the *worst* retained row (largest key under `dirs`, breaking ties
+/// by later arrival `seq` for stability parity with `slice::sort_by`) sits at
+/// the root of `BinaryHeap` and is evicted first.
+struct HeapEntry {
+    keys: Vec<Datum>,
+    seq: usize,
+    row: Row,
+    dirs: Arc<[bool]>,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapEntry {}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_sort_keys(&self.keys, &other.keys, &self.dirs).then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
 /// Sort executor
 pub struct Sort {
     /// Input executor
     input: Box<dyn Executor>,
     /// Compiled order by expressions with ascending flag
     order_by: Vec<(Arc<ExecExpr>, bool)>,
+    /// Optional bounded top-K limit (`limit + offset`) pushed from `Limit`
+    top_k: Option<usize>,
     /// Bound prepared-statement parameters
     params: Arc<[Datum]>,
     /// Collected and sorted rows
@@ -57,21 +114,95 @@ impl Sort {
         Sort {
             input,
             order_by,
+            top_k: None,
             params,
             rows: Vec::new(),
             position: 0,
             user_variables,
         }
     }
+
+    /// Restrict this sort to retain at most the best `limit` rows using a
+    /// bounded top-K heap.
+    #[must_use]
+    pub fn with_limit(mut self, limit: Option<usize>) -> Self {
+        self.top_k = limit;
+        self
+    }
+
+    /// Stream input batches through a bounded max-heap retaining at most `k` rows.
+    async fn open_top_k(&mut self, k: usize, strict: StrictFlags) -> ExecutorResult<()> {
+        let dirs: Arc<[bool]> = self.order_by.iter().map(|(_, asc)| *asc).collect();
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k.min(4096));
+        let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        let mut batches = 0usize;
+        let mut seq = 0usize;
+
+        loop {
+            if batches > 0 {
+                super::cancel::yield_checkpoint().await?;
+            }
+            buf.clear();
+            self.input.next_batch(&mut buf).await?;
+            if buf.is_empty() {
+                break;
+            }
+            for row in buf.drain(..) {
+                let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
+                let mut keys = Vec::with_capacity(self.order_by.len());
+                for (expr, _) in &self.order_by {
+                    keys.push(evaluate(expr, &ctx)?);
+                }
+                let row_seq = seq;
+                seq += 1;
+
+                if heap.len() < k {
+                    heap.push(HeapEntry {
+                        keys,
+                        seq: row_seq,
+                        row,
+                        dirs: Arc::clone(&dirs),
+                    });
+                } else if let Some(mut worst) = heap.peek_mut() {
+                    if cmp_sort_keys(&keys, &worst.keys, &dirs) == Ordering::Less {
+                        *worst = HeapEntry {
+                            keys,
+                            seq: row_seq,
+                            row,
+                            dirs: Arc::clone(&dirs),
+                        };
+                    }
+                }
+            }
+            batches += 1;
+        }
+
+        self.rows = heap.into_sorted_vec().into_iter().map(|e| e.row).collect();
+        self.position = 0;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Executor for Sort {
     async fn open(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        self.position = 0;
+
+        if self.top_k == Some(0) {
+            return Ok(());
+        }
+
         self.input.open().await?;
+        let strict = StrictFlags::from_vars(&self.user_variables);
+
+        if let Some(k) = self.top_k {
+            if k <= MAX_TOP_K_HEAP {
+                return self.open_top_k(k, strict).await;
+            }
+        }
 
         // Collect all rows in batches with cooperative yielding
-        self.rows.clear();
         let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
         loop {
@@ -91,7 +222,7 @@ impl Executor for Sort {
         // Note: We need to handle errors during sort, but Rust's sort_by
         // doesn't support fallible comparisons. We evaluate sort keys upfront.
         let order_by = &self.order_by;
-        let strict = StrictFlags::from_vars(&self.user_variables);
+        let dirs: Vec<bool> = order_by.iter().map(|(_, asc)| *asc).collect();
 
         // Precompute sort keys for each row, yielding periodically on large inputs
         let mut keyed_rows: Vec<(Vec<super::datum::Datum>, Row)> =
@@ -113,17 +244,7 @@ impl Executor for Sort {
         }
 
         // Sort by keys
-        keyed_rows.sort_by(|(keys_a, _), (keys_b, _)| {
-            for (i, (key_a, key_b)) in keys_a.iter().zip(keys_b.iter()).enumerate() {
-                let ascending = order_by.get(i).map(|(_, asc)| *asc).unwrap_or(true);
-                let cmp = key_a.cmp(key_b);
-                let cmp = if ascending { cmp } else { cmp.reverse() };
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+        keyed_rows.sort_by(|(keys_a, _), (keys_b, _)| cmp_sort_keys(keys_a, keys_b, &dirs));
 
         // Extract sorted rows
         self.rows = keyed_rows.into_iter().map(|(_, row)| row).collect();
@@ -286,5 +407,64 @@ mod tests {
         let mut sort = Sort::new(input, order_by, empty_vars());
         let err = scope(interrupt, sort.open()).await.unwrap_err();
         assert!(matches!(err, ExecutorError::QueryInterrupted));
+    }
+
+    #[tokio::test]
+    async fn test_sort_top_k_heap_parity_with_full_sort() {
+        let rows = vec![
+            Row::new(vec![Datum::Int(30), Datum::String("a".into())]),
+            Row::new(vec![Datum::Null, Datum::String("null1".into())]),
+            Row::new(vec![Datum::Int(10), Datum::String("b".into())]),
+            Row::new(vec![Datum::Int(20), Datum::String("c".into())]),
+            Row::new(vec![Datum::Int(10), Datum::String("d".into())]),
+            Row::new(vec![Datum::Null, Datum::String("null2".into())]),
+            Row::new(vec![Datum::Int(50), Datum::String("e".into())]),
+            Row::new(vec![Datum::Int(20), Datum::String("f".into())]),
+        ];
+
+        let col0 = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "k".to_string(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: true,
+            default_value: None,
+            is_outer_ref: false,
+        });
+
+        for asc in [true, false] {
+            let order_by = vec![(col0.clone(), asc)];
+            let mut full = Sort::new(
+                Box::new(MockExecutor {
+                    rows: rows.clone(),
+                    position: 0,
+                }),
+                order_by.clone(),
+                empty_vars(),
+            );
+            full.open().await.unwrap();
+            let expected = crate::executor::collect_rows(&mut full).await.unwrap();
+            full.close().await.unwrap();
+
+            for k in [0usize, 1, 2, 3, 5, 8, 12] {
+                let mut bounded = Sort::new(
+                    Box::new(MockExecutor {
+                        rows: rows.clone(),
+                        position: 0,
+                    }),
+                    order_by.clone(),
+                    empty_vars(),
+                )
+                .with_limit(Some(k));
+                bounded.open().await.unwrap();
+                let actual = crate::executor::collect_rows(&mut bounded).await.unwrap();
+                bounded.close().await.unwrap();
+                assert_eq!(
+                    actual,
+                    expected[..k.min(expected.len())].to_vec(),
+                    "parity mismatch for asc={asc}, k={k}"
+                );
+            }
+        }
     }
 }

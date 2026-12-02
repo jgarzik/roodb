@@ -1777,7 +1777,9 @@ fn compile_plan_exprs(
                 }
             }
         }
-        PhysicalPlan::Sort { input, order_by } => {
+        PhysicalPlan::Sort {
+            input, order_by, ..
+        } => {
             compile_plan_exprs(input, out, has_subqueries, has_param_in);
             for (expr, _) in order_by {
                 push_compiled(expr, out, has_subqueries, has_param_in);

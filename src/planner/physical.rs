@@ -216,11 +216,13 @@ pub enum PhysicalPlan {
         aggregates: Vec<(AggregateFunc, String)>,
     },
 
-    /// In-memory sort
+    /// In-memory sort (optionally bounded to a top-K heap when `limit` is pushed down)
     Sort {
         input: Box<PhysicalPlan>,
         /// (expression, ascending)
         order_by: Vec<(ResolvedExpr, bool)>,
+        /// Optional bounded top-K limit (`limit + offset`) pushed from an enclosing `Limit`
+        limit: Option<usize>,
     },
 
     /// Limit rows returned
@@ -2130,6 +2132,7 @@ impl PhysicalPlanner {
                     return Ok(PhysicalPlan::Sort {
                         input: Box::new(child_plan),
                         order_by,
+                        limit: limit_hint,
                     });
                 }
 
@@ -2149,6 +2152,7 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::Sort {
                     input: Box::new(child_plan),
                     order_by,
+                    limit: limit_hint,
                 })
             }
 

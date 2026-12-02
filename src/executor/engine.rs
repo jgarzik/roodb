@@ -1103,18 +1103,25 @@ impl ExecutorEngine {
                 )))
             }
 
-            PhysicalPlan::Sort { input, order_by } => {
+            PhysicalPlan::Sort {
+                input,
+                order_by,
+                limit,
+            } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Sort::from_compiled(
-                    input_exec,
-                    compiled,
-                    Arc::clone(params),
-                    self.user_variables.clone(),
-                )))
+                Ok(Box::new(
+                    Sort::from_compiled(
+                        input_exec,
+                        compiled,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
+                    .with_limit(*limit),
+                ))
             }
 
             PhysicalPlan::Limit {

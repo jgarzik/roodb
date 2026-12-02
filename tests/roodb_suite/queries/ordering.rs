@@ -743,3 +743,82 @@ async fn test_dml_order_by_limit_uses_index_order() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_top_k_heap_sort_on_unindexed_order_by_limit() {
+    let server = TestServer::start("top_k_sort").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE topk_t (id INT PRIMARY KEY, score INT, label VARCHAR(16))")
+        .await
+        .expect("CREATE TABLE failed");
+
+    conn.query_drop(
+        "INSERT INTO topk_t VALUES
+            (1, 40, 'r1'),
+            (2, NULL, 'r2'),
+            (3, 10, 'r3'),
+            (4, 30, 'r4'),
+            (5, 10, 'r5'),
+            (6, 50, 'r6'),
+            (7, 20, 'r7'),
+            (8, NULL, 'r8')",
+    )
+    .await
+    .expect("INSERT failed");
+
+    // EXPLAIN FORMAT=TREE reports bounded top-k sort (limit + offset = 5)
+    let tree: Vec<(String,)> = conn
+        .query("EXPLAIN FORMAT=TREE SELECT id, score FROM topk_t ORDER BY score DESC, id ASC LIMIT 3 OFFSET 2")
+        .await
+        .unwrap();
+    assert!(
+        tree[0].0.contains("Sort (top-k=5)"),
+        "expected top-k=5 in tree: {}",
+        tree[0].0
+    );
+
+    // DESC with OFFSET + LIMIT matches full sort slice
+    let rows: Vec<(i32, Option<i32>)> = conn
+        .query("SELECT id, score FROM topk_t ORDER BY score DESC, id ASC LIMIT 3 OFFSET 2")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4, Some(30)), (7, Some(20)), (3, Some(10))]);
+
+    // ASC puts NULLs first
+    let rows_asc: Vec<(i32, Option<i32>)> = conn
+        .query("SELECT id, score FROM topk_t ORDER BY score ASC, id ASC LIMIT 4")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_asc,
+        vec![(2, None), (8, None), (3, Some(10)), (5, Some(10))]
+    );
+
+    // LIMIT 0 returns 0 rows
+    let rows_zero: Vec<(i32, Option<i32>)> = conn
+        .query("SELECT id, score FROM topk_t ORDER BY score DESC LIMIT 0")
+        .await
+        .unwrap();
+    assert!(rows_zero.is_empty());
+
+    // Aggregate ORDER BY ... LIMIT also pushes top-k into Sort
+    let agg_tree: Vec<(String,)> = conn
+        .query(
+            "EXPLAIN FORMAT=TREE SELECT score, COUNT(*) AS c FROM topk_t GROUP BY score ORDER BY c DESC LIMIT 2",
+        )
+        .await
+        .unwrap();
+    assert!(
+        agg_tree[0].0.contains("Sort (top-k=2)"),
+        "expected top-k=2 in aggregate tree: {}",
+        agg_tree[0].0
+    );
+
+    conn.query_drop("DROP TABLE topk_t")
+        .await
+        .expect("DROP TABLE failed");
+
+    drop(conn);
+    server.shutdown().await;
+}
