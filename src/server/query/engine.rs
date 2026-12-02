@@ -2446,6 +2446,279 @@ impl QueryEngine {
         self.send_ok().await
     }
 
+    async fn execute_show_table_status(&mut self, sql: &str) -> ProtocolResult<()> {
+        let rest = sql
+            .trim()
+            .trim_end_matches(';')
+            .get("SHOW TABLE STATUS".len()..)
+            .unwrap_or("")
+            .trim();
+        let rest_upper = rest.to_uppercase();
+
+        let (db_override, after_db) = if let Some(after_kw) = rest_upper
+            .strip_prefix("FROM ")
+            .or_else(|| rest_upper.strip_prefix("IN "))
+        {
+            let kw_len = rest.len() - after_kw.len();
+            let tail = rest[kw_len..].trim_start();
+            let (raw_db, remaining) = if let Some(stripped) = tail.strip_prefix('`') {
+                if let Some(end) = stripped.find('`') {
+                    (&stripped[..end], stripped[end + 1..].trim_start())
+                } else {
+                    (tail, "")
+                }
+            } else {
+                match tail.find(char::is_whitespace) {
+                    Some(pos) => (&tail[..pos], tail[pos..].trim_start()),
+                    None => (tail, ""),
+                }
+            };
+            (Some(raw_db.to_string()), remaining)
+        } else {
+            (None, rest)
+        };
+
+        let like_pattern = {
+            let up = after_db.to_uppercase();
+            if let Some(idx) = up.find("LIKE ") {
+                let pat = after_db[idx + 5..]
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+                Some(pat)
+            } else {
+                None
+            }
+        };
+
+        let db = match db_override {
+            Some(d) => {
+                if !self.catalog.read().database_exists(&d) {
+                    self.send_error(
+                        codes::ER_BAD_DB_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Unknown database '{d}'"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                d
+            }
+            None => match self.session.database.clone() {
+                Some(d) => d,
+                None => {
+                    self.send_error(1046, "3D000", "No database selected")
+                        .await?;
+                    return Ok(());
+                }
+            },
+        };
+
+        let (tables_snapshot, views_snapshot) = {
+            let catalog = self.catalog.read();
+            let mut tables: Vec<(String, crate::catalog::TableDef, crate::catalog::TableStats)> =
+                catalog
+                    .list_tables()
+                    .into_iter()
+                    .filter(|name| name.is_in(&db))
+                    .filter_map(|name| {
+                        let def = catalog.get_table(name)?;
+                        let st = catalog.table_stats(def.id);
+                        Some((name.table.clone(), def.clone(), st))
+                    })
+                    .collect();
+            tables.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut views: Vec<String> = catalog
+                .get_view_names()
+                .into_iter()
+                .filter(|v| v.is_in(&db))
+                .map(|v| v.table)
+                .collect();
+            views.sort();
+            (tables, views)
+        };
+
+        let matches_like = |name: &str| {
+            like_pattern.as_deref().is_none_or(|pat| {
+                crate::executor::datum::like_match(&name.to_lowercase(), &pat.to_lowercase())
+            })
+        };
+
+        let mut rows = Vec::new();
+        for (name, def, stats) in tables_snapshot {
+            if !matches_like(&name) {
+                continue;
+            }
+            let auto_inc = if def.columns.iter().any(|c| c.auto_increment) {
+                match self.mvcc.peek_auto_increment(def.id).await {
+                    Ok(Some(next)) => Datum::Int(next as i64),
+                    _ => Datum::Int(1),
+                }
+            } else {
+                Datum::Null
+            };
+            rows.push(crate::executor::row::Row::new(vec![
+                Datum::String(name),
+                Datum::String("RooDB".to_string()),
+                Datum::Int(10),
+                Datum::String("Dynamic".to_string()),
+                Datum::Int(stats.row_count as i64),
+                Datum::Int(stats.avg_row_length() as i64),
+                Datum::Int(stats.data_bytes as i64),
+                Datum::Int(0),
+                Datum::Int(stats.index_bytes as i64),
+                Datum::Int(0),
+                auto_inc,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::String("utf8mb4_bin".to_string()),
+                Datum::Null,
+                Datum::String(String::new()),
+                Datum::String(String::new()),
+            ]));
+        }
+        for vname in views_snapshot {
+            if !matches_like(&vname) {
+                continue;
+            }
+            rows.push(crate::executor::row::Row::new(vec![
+                Datum::String(vname),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::String("VIEW".to_string()),
+            ]));
+        }
+
+        let columns = vec![
+            crate::planner::logical::OutputColumn {
+                id: 0,
+                name: "Name".to_string(),
+                data_type: crate::catalog::DataType::Varchar(64),
+                nullable: false,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 1,
+                name: "Engine".to_string(),
+                data_type: crate::catalog::DataType::Varchar(64),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 2,
+                name: "Version".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 3,
+                name: "Row_format".to_string(),
+                data_type: crate::catalog::DataType::Varchar(10),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 4,
+                name: "Rows".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 5,
+                name: "Avg_row_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 6,
+                name: "Data_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 7,
+                name: "Max_data_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 8,
+                name: "Index_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 9,
+                name: "Data_free".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 10,
+                name: "Auto_increment".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 11,
+                name: "Create_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 12,
+                name: "Update_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 13,
+                name: "Check_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 14,
+                name: "Collation".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 15,
+                name: "Checksum".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 16,
+                name: "Create_options".to_string(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 17,
+                name: "Comment".to_string(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            },
+        ];
+        self.send_collected_result_set(&columns, rows).await
+    }
+
     /// Open an executor and send its rows to the client
     async fn send_result_set(
         &mut self,
@@ -4466,6 +4739,13 @@ impl QueryEngine {
             )
             .await
             .map(Some)
+        }
+        // SHOW TABLE STATUS [{FROM | IN} db_name] [LIKE 'pattern']
+        else if sql_upper == "SHOW TABLE STATUS"
+            || sql_upper.starts_with("SHOW TABLE STATUS ")
+            || sql_upper.starts_with("SHOW TABLE STATUS;")
+        {
+            self.execute_show_table_status(sql_trimmed).await.map(Some)
         }
         // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST - return empty for compatibility
         else if sql_upper.starts_with("SHOW VARIABLES")

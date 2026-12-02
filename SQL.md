@@ -952,6 +952,7 @@ checked.
 | `SHOW CLUSTER MEMBERS` | The nodes of the cluster: `Node_id`, `Address` (of its Raft port), `Role` (`PRIMARY`, `SECONDARY`, or `LEARNER` for a node still being brought up to date). Works on any node |
 | `SHOW TABLES`, `SHOW FULL TABLES` | All tables and views (one column) |
 | `SHOW TABLES {FROM \| IN} db` | All tables |
+| `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
 | `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, live `AUTO_INCREMENT=n`), or the view definition |
 | `DESCRIBE t`, `DESC t`, `SHOW [FULL] {COLUMNS \| FIELDS} FROM t` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra`; a `LIKE` clause is ignored |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
@@ -962,7 +963,7 @@ checked.
 | `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | Always empty |
 | `EXPLAIN statement` | A MySQL-style plan table. `type` is `const` for a primary-key lookup, `range` for a primary-key range, `ALL` for a scan. `ANALYZE` and `FORMAT=` are ignored |
 
-Not supported: `SHOW TABLES LIKE`, `SHOW TABLE STATUS`, `SHOW TRIGGERS`,
+Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
 `SHOW CREATE VIEW`, `SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
 `SHOW GRANTS`, `SHOW PRIVILEGES`, `SHOW PLUGINS`, `EXPLAIN table`.
 

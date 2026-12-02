@@ -8,9 +8,11 @@
 //! indexes), and the Catalog is a cache rebuilt from those tables on startup.
 
 pub mod name;
+pub mod stats;
 pub mod store;
 
 pub use name::TableName;
+pub use stats::TableStats;
 
 use crate::executor::rowcodec::TableLayout;
 pub mod system_tables;
@@ -1285,6 +1287,8 @@ pub struct Catalog {
     views: HashMap<TableName, ViewDef>,
     /// Triggers by name
     triggers: HashMap<(String, String), TriggerDef>,
+    /// Live per-table row count and storage byte counts, keyed by TableId.
+    table_stats: HashMap<crate::executor::encoding::TableId, TableStats>,
 }
 
 impl Catalog {
@@ -1305,7 +1309,35 @@ impl Catalog {
             procedures: HashMap::new(),
             views: HashMap::new(),
             triggers: HashMap::new(),
+            table_stats: HashMap::new(),
         }
+    }
+
+    /// Return the live per-table statistics for `table_id` (zeros if absent).
+    pub fn table_stats(&self, table_id: crate::executor::encoding::TableId) -> TableStats {
+        self.table_stats.get(&table_id).copied().unwrap_or_default()
+    }
+
+    /// Update the live per-table statistics for `table_id`.
+    pub fn set_table_stats(
+        &mut self,
+        table_id: crate::executor::encoding::TableId,
+        stats: TableStats,
+    ) {
+        self.table_stats.insert(table_id, stats);
+    }
+
+    /// Remove cached statistics for a dropped or forgotten `table_id`.
+    pub fn remove_table_stats(&mut self, table_id: crate::executor::encoding::TableId) {
+        self.table_stats.remove(&table_id);
+    }
+
+    /// Replace all cached table statistics (used on startup / snapshot install).
+    pub fn replace_table_stats(
+        &mut self,
+        stats: HashMap<crate::executor::encoding::TableId, TableStats>,
+    ) {
+        self.table_stats = stats;
     }
 
     /// Get the current schema version (incremented on DDL changes)
