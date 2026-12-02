@@ -36,6 +36,9 @@ pub const SYSTEM_TRIGGERS: &str = "triggers";
 // Replicated online DDL / schema-change jobs
 pub const SYSTEM_SCHEMA_JOBS: &str = "schema_jobs";
 
+// Per-index distinct-prefix cardinality statistics (ANALYZE TABLE)
+pub const SYSTEM_INDEX_STATISTICS: &str = "index_statistics";
+
 /// Check if a table ID belongs to one of the system's own tables (`1..FIRST_USER_TABLE_ID`).
 pub fn is_system_table_id(id: TableId) -> bool {
     id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
@@ -250,6 +253,61 @@ pub fn schema_jobs_table_def() -> TableDef {
         .constraint(Constraint::PrimaryKey(vec!["job_id".to_string()]))
 }
 
+/// Create the TableDef for mysql.index_statistics (per-index prefix cardinality)
+pub fn index_statistics_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_INDEX_STATISTICS))
+        .column(ColumnDef::new("table_id", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("index_id", DataType::Int).nullable(false))
+        .column(ColumnDef::new("prefix_len", DataType::Int).nullable(false))
+        .column(ColumnDef::new("n_diff", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("sample_rows", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("updated_at", DataType::BigInt).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec![
+            "table_id".to_string(),
+            "index_id".to_string(),
+            "prefix_len".to_string(),
+        ]))
+}
+
+/// Build a row for `mysql.index_statistics`.
+pub fn index_stats_to_row(
+    table_id: TableId,
+    index_id: crate::executor::encoding::IndexId,
+    prefix_len: usize,
+    n_diff: u64,
+    sample_rows: u64,
+    updated_at: i64,
+) -> Row {
+    Row::new(vec![
+        Datum::Int(table_id.0 as i64),
+        Datum::Int(i64::from(index_id)),
+        Datum::Int(prefix_len as i64),
+        Datum::Int(n_diff as i64),
+        Datum::Int(sample_rows as i64),
+        Datum::Int(updated_at),
+    ])
+}
+
+/// Decode a `mysql.index_statistics` row into `(table_id, index_id, prefix_len, n_diff)`.
+pub fn row_to_index_stats(
+    row: &Row,
+) -> Option<(TableId, crate::executor::encoding::IndexId, usize, u64)> {
+    let [Datum::Int(tid), Datum::Int(idx_id), Datum::Int(prefix_len), Datum::Int(n_diff), ..] =
+        row.values()
+    else {
+        return None;
+    };
+    if *tid < 0 || *idx_id < 0 || *prefix_len <= 0 || *n_diff < 0 {
+        return None;
+    }
+    Some((
+        TableId(*tid as u64),
+        *idx_id as crate::executor::encoding::IndexId,
+        *prefix_len as usize,
+        *n_diff as u64,
+    ))
+}
+
 pub fn bootstrap_system_tables() -> Vec<TableDef> {
     // Each has a fixed table ID, by its place here: new tables go at the
     // end, and none is ever removed from the middle.
@@ -265,6 +323,7 @@ pub fn bootstrap_system_tables() -> Vec<TableDef> {
         views_table_def(),
         triggers_table_def(),
         schema_jobs_table_def(),
+        index_statistics_table_def(),
     ]
     .into_iter()
     .zip(1..)
@@ -388,7 +447,7 @@ mod tests {
     #[test]
     fn test_bootstrap_system_tables() {
         let tables = bootstrap_system_tables();
-        assert_eq!(tables.len(), 11);
+        assert_eq!(tables.len(), 12);
 
         let names: Vec<&str> = tables.iter().map(|t| t.name.table.as_str()).collect();
         assert!(names.contains(&SYSTEM_TABLES));
@@ -402,5 +461,6 @@ mod tests {
         assert!(names.contains(&SYSTEM_PROCEDURES));
         assert!(names.contains(&SYSTEM_TRIGGERS));
         assert!(names.contains(&SYSTEM_SCHEMA_JOBS));
+        assert!(names.contains(&SYSTEM_INDEX_STATISTICS));
     }
 }

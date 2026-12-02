@@ -1289,6 +1289,15 @@ pub struct Catalog {
     triggers: HashMap<(String, String), TriggerDef>,
     /// Live per-table row count and storage byte counts, keyed by TableId.
     table_stats: HashMap<crate::executor::encoding::TableId, TableStats>,
+    /// Per-index distinct-prefix cardinality (`ANALYZE TABLE`), keyed by
+    /// `(TableId, IndexId)`, where `vec[p - 1]` is `n_diff` for the `p`-column prefix.
+    index_stats: HashMap<
+        (
+            crate::executor::encoding::TableId,
+            crate::executor::encoding::IndexId,
+        ),
+        Vec<u64>,
+    >,
 }
 
 impl Catalog {
@@ -1310,6 +1319,7 @@ impl Catalog {
             views: HashMap::new(),
             triggers: HashMap::new(),
             table_stats: HashMap::new(),
+            index_stats: HashMap::new(),
         }
     }
 
@@ -1330,6 +1340,7 @@ impl Catalog {
     /// Remove cached statistics for a dropped or forgotten `table_id`.
     pub fn remove_table_stats(&mut self, table_id: crate::executor::encoding::TableId) {
         self.table_stats.remove(&table_id);
+        self.index_stats.retain(|&(tid, _), _| tid != table_id);
     }
 
     /// Replace all cached table statistics (used on startup / snapshot install).
@@ -1338,6 +1349,66 @@ impl Catalog {
         stats: HashMap<crate::executor::encoding::TableId, TableStats>,
     ) {
         self.table_stats = stats;
+    }
+
+    /// Return the analyzed distinct-prefix cardinalities for `(table_id, index_id)`
+    /// (`slice[p - 1]` = `n_diff` for the `p`-column prefix), if analyzed.
+    pub fn index_stats(
+        &self,
+        table_id: crate::executor::encoding::TableId,
+        index_id: crate::executor::encoding::IndexId,
+    ) -> Option<&[u64]> {
+        self.index_stats
+            .get(&(table_id, index_id))
+            .map(Vec::as_slice)
+    }
+
+    /// Return the analyzed distinct cardinality for the `prefix_len`-column
+    /// (1-based) prefix of `(table_id, index_id)`, if present.
+    pub fn index_prefix_cardinality(
+        &self,
+        table_id: crate::executor::encoding::TableId,
+        index_id: crate::executor::encoding::IndexId,
+        prefix_len: usize,
+    ) -> Option<u64> {
+        if prefix_len == 0 {
+            return None;
+        }
+        self.index_stats
+            .get(&(table_id, index_id))
+            .and_then(|v| v.get(prefix_len - 1).copied())
+    }
+
+    /// Record an analyzed distinct-prefix cardinality for `(table_id, index_id, prefix_len)`.
+    pub fn set_index_prefix_stat(
+        &mut self,
+        table_id: crate::executor::encoding::TableId,
+        index_id: crate::executor::encoding::IndexId,
+        prefix_len: usize,
+        n_diff: u64,
+    ) {
+        if prefix_len == 0 {
+            return;
+        }
+        let entry = self.index_stats.entry((table_id, index_id)).or_default();
+        if entry.len() < prefix_len {
+            entry.resize(prefix_len, 0);
+        }
+        entry[prefix_len - 1] = n_diff;
+    }
+
+    /// Replace all cached per-index prefix statistics (used on startup / snapshot install).
+    pub fn replace_index_stats(
+        &mut self,
+        stats: HashMap<
+            (
+                crate::executor::encoding::TableId,
+                crate::executor::encoding::IndexId,
+            ),
+            Vec<u64>,
+        >,
+    ) {
+        self.index_stats = stats;
     }
 
     /// Get the current schema version (incremented on DDL changes)

@@ -128,3 +128,96 @@ async fn test_live_table_stats_and_show_table_status_across_dml_ddl_and_restart(
 
     conn.query_drop("DROP TABLE st_t").await.unwrap();
 }
+
+#[tokio::test]
+async fn test_analyze_table_prefix_cardinality_show_index_and_restart() {
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+        .await
+        .unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    conn.query_drop(
+        "CREATE TABLE an_t (
+            a INT NOT NULL,
+            b INT NOT NULL,
+            c INT,
+            s VARCHAR(32),
+            PRIMARY KEY (a, b),
+            KEY idx_ab (a, b DESC),
+            KEY idx_c (c),
+            KEY idx_sp (s(3))
+        )",
+    )
+    .await
+    .unwrap();
+
+    // 6 rows:
+    // - (a) has 2 distinct values (1, 2)
+    // - (a, b) has 6 distinct values
+    // - (c) has 3 distinct values (NULL, 10, 20) — nulls_equal counts NULL as 1 group
+    // - s(3) has 2 distinct 3-byte prefixes ('aaa', 'bbb')
+    conn.query_drop(
+        "INSERT INTO an_t VALUES
+            (1, 1, 10, 'aaa1'),
+            (1, 2, 10, 'aaa2'),
+            (1, 3, 20, 'aaa3'),
+            (2, 1, NULL, 'bbb1'),
+            (2, 2, NULL, 'bbb2'),
+            (2, 3, 20, 'bbb3')",
+    )
+    .await
+    .unwrap();
+
+    let res: Vec<(String, String, String, String)> =
+        conn.query("ANALYZE TABLE an_t").await.unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].1, "analyze");
+    assert_eq!(res[0].2, "status");
+    assert_eq!(res[0].3, "OK");
+
+    let read_card = |rows: &[mysql_async::Row], key_name: &str, seq: i64| -> i64 {
+        rows.iter()
+            .find(|r| {
+                r.get::<String, _>("Key_name").unwrap() == key_name
+                    && r.get::<i64, _>("Seq_in_index").unwrap() == seq
+            })
+            .expect("index column present in SHOW INDEX")
+            .get::<i64, _>("Cardinality")
+            .unwrap()
+    };
+
+    let idx_rows: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM an_t").await.unwrap();
+    assert_eq!(read_card(&idx_rows, "PRIMARY", 1), 2);
+    assert_eq!(read_card(&idx_rows, "PRIMARY", 2), 6);
+    assert_eq!(read_card(&idx_rows, "idx_ab", 1), 2);
+    assert_eq!(read_card(&idx_rows, "idx_ab", 2), 6);
+    assert_eq!(read_card(&idx_rows, "idx_c", 1), 3);
+    assert_eq!(read_card(&idx_rows, "idx_sp", 1), 2);
+
+    // Persisted in mysql.index_statistics and survives server restart.
+    drop(conn);
+    server.stop();
+    server.start();
+    let mut conn = mysql_async::Conn::new(server.opts()).await.unwrap();
+    conn.query_drop("USE test").await.unwrap();
+
+    let idx_rows_after: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM an_t").await.unwrap();
+    assert_eq!(read_card(&idx_rows_after, "PRIMARY", 1), 2);
+    assert_eq!(read_card(&idx_rows_after, "PRIMARY", 2), 6);
+    assert_eq!(read_card(&idx_rows_after, "idx_ab", 1), 2);
+    assert_eq!(read_card(&idx_rows_after, "idx_ab", 2), 6);
+    assert_eq!(read_card(&idx_rows_after, "idx_c", 1), 3);
+    assert_eq!(read_card(&idx_rows_after, "idx_sp", 1), 2);
+
+    let stat_count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.index_statistics")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stat_count >= 6);
+
+    conn.query_drop("DROP TABLE an_t").await.unwrap();
+}

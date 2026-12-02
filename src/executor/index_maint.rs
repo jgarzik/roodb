@@ -266,6 +266,34 @@ pub fn split_index_prefix(
     Some((pos, has_null))
 }
 
+/// Fill `out` with the cumulative end byte offsets in `key` for each prefix
+/// `1..=index.parts.len()` of `index` (works for both `PRIMARY` clustered keys
+/// and secondary index keys). Returns `false` if `key` is shorter/malformed.
+pub fn index_part_boundaries(
+    table_def: &TableDef,
+    index: &IndexDef,
+    key: &[u8],
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    if key.len() < INDEX_KEY_PREFIX_LEN {
+        return false;
+    }
+    let mut pos = INDEX_KEY_PREFIX_LEN;
+    for part in &index.parts {
+        let Some(col) = table_def.get_column_by_id(part.column_id) else {
+            return false;
+        };
+        let Some((consumed, _)) = key::skip_part(&key[pos..], &col.data_type, part.descending)
+        else {
+            return false;
+        };
+        pos += consumed;
+        out.push(pos);
+    }
+    true
+}
+
 /// Outcome of checking secondary `UNIQUE` constraints for one row write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UniqueCheckOutcome {

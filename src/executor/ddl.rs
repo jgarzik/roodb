@@ -2552,18 +2552,43 @@ impl Executor for ShowIndex {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows.clear();
         self.emitted = false;
-        let td = self
-            .temp
-            .as_ref()
-            .and_then(|t| t.get_table(&self.table))
-            .or_else(|| self.catalog.read().get_table(&self.table).cloned())
-            .ok_or_else(|| {
-                ExecutorError::mysql(
-                    1146,
-                    "42S02",
-                    format!("Table '{}' doesn't exist", self.table),
-                )
-            })?;
+        let (td, is_temp) = match self.temp.as_ref().and_then(|t| t.get_table(&self.table)) {
+            Some(td) => (td, true),
+            None => (
+                self.catalog
+                    .read()
+                    .get_table(&self.table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ExecutorError::mysql(
+                            1146,
+                            "42S02",
+                            format!("Table '{}' doesn't exist", self.table),
+                        )
+                    })?,
+                false,
+            ),
+        };
+
+        let (table_row_count, analyzed_cards): (
+            u64,
+            std::collections::HashMap<super::encoding::IndexId, Vec<u64>>,
+        ) = if is_temp {
+            (0, std::collections::HashMap::new())
+        } else {
+            let catalog = self.catalog.read();
+            let rc = catalog.table_stats(td.id).row_count;
+            let cards = td
+                .indexes
+                .iter()
+                .filter_map(|idx| {
+                    catalog
+                        .index_stats(td.id, idx.id)
+                        .map(|s| (idx.id, s.to_vec()))
+                })
+                .collect();
+            (rc, cards)
+        };
 
         let shown_table = td.name.table.clone();
         let ordered_indexes = td
@@ -2581,6 +2606,16 @@ impl Executor for ShowIndex {
                 let Some(col) = td.get_column_by_id(part.column_id) else {
                     continue;
                 };
+                let cardinality = analyzed_cards
+                    .get(&idx.id)
+                    .and_then(|v| v.get(seq).copied())
+                    .unwrap_or_else(|| {
+                        if idx.is_primary() && seq + 1 == idx.parts.len() {
+                            table_row_count
+                        } else {
+                            0
+                        }
+                    });
                 self.rows.push(Row::new(vec![
                     Datum::String(shown_table.clone()),
                     Datum::Int(if idx.unique { 0 } else { 1 }),
@@ -2588,7 +2623,7 @@ impl Executor for ShowIndex {
                     Datum::Int((seq + 1) as i64),
                     Datum::String(col.name.clone()),
                     Datum::String(if part.descending { "D" } else { "A" }.to_string()),
-                    Datum::Int(0),
+                    Datum::Int(cardinality as i64),
                     part.prefix_len
                         .map(|n| Datum::Int(i64::from(n)))
                         .unwrap_or(Datum::Null),

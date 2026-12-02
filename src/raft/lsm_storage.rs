@@ -407,6 +407,15 @@ impl LsmRaftStorage {
                 .iter()
                 .filter_map(|stored| row_to_trigger_def(&stored.row))
                 .collect();
+        let index_stat_rows: Vec<_> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_index_stats(&stored.row))
+        .collect();
 
         // Load persisted per-table live statistics (`stats:<tid>`) before acquiring
         // the catalog write lock so no lock guard crosses an `.await` point.
@@ -495,6 +504,20 @@ impl LsmRaftStorage {
 
         // Apply loaded per-table live statistics (`stats:<tid>`)
         catalog.replace_table_stats(loaded_stats);
+
+        // Apply loaded per-index distinct-prefix cardinality (`mysql.index_statistics`)
+        let mut loaded_index_stats: std::collections::HashMap<
+            (TableId, crate::executor::encoding::IndexId),
+            Vec<u64>,
+        > = std::collections::HashMap::new();
+        for (tid, idx_id, prefix_len, n_diff) in index_stat_rows {
+            let entry = loaded_index_stats.entry((tid, idx_id)).or_default();
+            if entry.len() < prefix_len {
+                entry.resize(prefix_len, 0);
+            }
+            entry[prefix_len - 1] = n_diff;
+        }
+        catalog.replace_index_stats(loaded_index_stats);
 
         tracing::info!("Rebuilt catalog from system tables");
         Ok(())
@@ -1364,6 +1387,17 @@ impl LsmRaftStorage {
                         let _ = catalog.drop_view(&view_def.name, true);
                     } else {
                         catalog.replace_view(view_def);
+                    }
+                }
+            }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if let Some((tid, idx_id, prefix_len, n_diff)) =
+                    crate::catalog::system_tables::row_to_index_stats(&row)
+                {
+                    let mut catalog = self.catalog.write();
+                    if !is_delete {
+                        catalog.set_index_prefix_stat(tid, idx_id, prefix_len, n_diff);
                     }
                 }
             }

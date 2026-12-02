@@ -589,7 +589,7 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | Statement | Behaviour |
 |-----------|-----------|
 | `DO expr` | Evaluates and discards |
-| `ANALYZE TABLE t` | Collects row statistics; returns a status row |
+| `ANALYZE TABLE t` | Computes table row/data size and per-index distinct-prefix cardinalities in `mysql.table_statistics` and `mysql.index_statistics` (used by `SHOW INDEX` and cost-based planning); returns a status row |
 | `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
 | `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
 | `FLUSH ...` | Accepted, no effect |
@@ -1071,6 +1071,7 @@ with `SELECT`:
 | `mysql.procedures` | `database_name`, `procedure_name`, `params_json`, `body_sql`, `returns_type` (set for functions) |
 | `mysql.databases` | `database_name` (the databases that were created; the system's own are not listed) |
 | `mysql.table_statistics` | `database_name`, `table_name`, `row_count`, `data_size`, `last_analyzed` |
+| `mysql.index_statistics` | `table_id`, `index_id`, `prefix_len`, `n_diff`, `sample_rows`, `updated_at` |
 | `mysql.users` | `username`, `host`, `password_hash`, `auth_plugin`, `ssl_subject`, `ssl_issuer`, `account_locked`, `password_expired`, `created_at`, `updated_at` |
 | `mysql.grants` | `grantee`, `grantee_host`, `grantee_type`, `privilege`, `object_type`, `database_name`, `table_name`, `with_grant_option`, `granted_by`, `granted_at` |
 | `mysql.roles` | `role_name`, `created_at` |
