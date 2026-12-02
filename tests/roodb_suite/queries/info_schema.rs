@@ -375,3 +375,108 @@ async fn test_information_schema_table_constraints_and_key_column_usage() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_information_schema_engines_views_routines_triggers_plugins() {
+    let server = TestServer::start("info_schema_misc").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS is_misc_db")
+        .await
+        .unwrap();
+    conn.query_drop("USE is_misc_db").await.unwrap();
+    conn.query_drop("CREATE TABLE is_t (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE is_log (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE VIEW is_v AS SELECT id, v FROM is_t")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PROCEDURE is_p() SELECT 1")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE FUNCTION is_fn(x BIGINT) RETURNS BIGINT BEGIN RETURN x + 1; END")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE TRIGGER is_trg AFTER INSERT ON is_t FOR EACH ROW INSERT INTO is_log VALUES (NEW.id)",
+    )
+    .await
+    .unwrap();
+
+    // ENGINES (through the real planner: custom projection + WHERE)
+    let eng: Vec<(String, String)> = conn
+        .query("SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE TRANSACTIONS = 'YES'")
+        .await
+        .unwrap();
+    assert_eq!(eng, vec![("RooDB".to_string(), "DEFAULT".to_string())]);
+
+    // VIEWS
+    let views: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT TABLE_NAME, IS_UPDATABLE, VIEW_DEFINITION
+             FROM information_schema.VIEWS
+             WHERE TABLE_SCHEMA = 'is_misc_db'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].0, "is_v");
+    assert_eq!(views[0].1, "NO");
+    assert!(views[0].2.contains("is_t"), "def={}", views[0].2);
+
+    // ROUTINES (both PROCEDURE and FUNCTION)
+    let routines: Vec<(String, String)> = conn
+        .query(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE
+             FROM information_schema.ROUTINES
+             WHERE ROUTINE_SCHEMA = 'is_misc_db'
+             ORDER BY ROUTINE_NAME",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        routines,
+        vec![
+            ("is_fn".to_string(), "FUNCTION".to_string()),
+            ("is_p".to_string(), "PROCEDURE".to_string()),
+        ]
+    );
+
+    // TRIGGERS
+    let triggers: Vec<(String, String, String, String)> = conn
+        .query(
+            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE
+             FROM information_schema.TRIGGERS
+             WHERE TRIGGER_SCHEMA = 'is_misc_db'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        triggers,
+        vec![(
+            "is_trg".to_string(),
+            "AFTER".to_string(),
+            "INSERT".to_string(),
+            "is_t".to_string(),
+        )]
+    );
+
+    // PLUGINS (empty, planned query)
+    let plugins: Vec<(i64,)> = conn
+        .query("SELECT COUNT(*) FROM information_schema.PLUGINS")
+        .await
+        .unwrap();
+    assert_eq!(plugins, vec![(0,)]);
+
+    conn.query_drop("DROP TRIGGER is_trg").await.unwrap();
+    conn.query_drop("DROP FUNCTION is_fn").await.unwrap();
+    conn.query_drop("DROP PROCEDURE is_p").await.unwrap();
+    conn.query_drop("DROP VIEW is_v").await.unwrap();
+    conn.query_drop("DROP TABLE is_log, is_t").await.unwrap();
+    conn.query_drop("DROP DATABASE is_misc_db").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

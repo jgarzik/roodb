@@ -2014,6 +2014,11 @@ impl Catalog {
             .collect()
     }
 
+    /// List all triggers across all databases
+    pub fn list_triggers(&self) -> Vec<&TriggerDef> {
+        self.triggers.values().collect()
+    }
+
     /// Return all triggers attached to `table_name` (regardless of timing or event).
     pub fn triggers_on_table(&self, table_name: &TableName) -> Vec<TriggerDef> {
         self.triggers

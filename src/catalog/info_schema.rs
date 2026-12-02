@@ -5,7 +5,9 @@
 //! `LIMIT`, projections, joins, aggregates, expressions, and subqueries all
 //! work uniformly).
 
-use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, TableDef};
+use crate::catalog::{
+    Catalog, ColumnDef, Constraint, DataType, TableDef, TriggerEvent, TriggerTiming,
+};
 use crate::executor::datum::Datum;
 use crate::executor::row::Row;
 
@@ -27,6 +29,12 @@ pub enum InfoSchemaTable {
     Statistics,
     TableConstraints,
     KeyColumnUsage,
+    ReferentialConstraints,
+    Engines,
+    Views,
+    Routines,
+    Triggers,
+    Plugins,
 }
 
 impl InfoSchemaTable {
@@ -39,6 +47,12 @@ impl InfoSchemaTable {
             "STATISTICS" => Some(Self::Statistics),
             "TABLE_CONSTRAINTS" => Some(Self::TableConstraints),
             "KEY_COLUMN_USAGE" => Some(Self::KeyColumnUsage),
+            "REFERENTIAL_CONSTRAINTS" => Some(Self::ReferentialConstraints),
+            "ENGINES" => Some(Self::Engines),
+            "VIEWS" => Some(Self::Views),
+            "ROUTINES" => Some(Self::Routines),
+            "TRIGGERS" => Some(Self::Triggers),
+            "PLUGINS" => Some(Self::Plugins),
             _ => None,
         }
     }
@@ -52,6 +66,12 @@ impl InfoSchemaTable {
             Self::Statistics => "STATISTICS",
             Self::TableConstraints => "TABLE_CONSTRAINTS",
             Self::KeyColumnUsage => "KEY_COLUMN_USAGE",
+            Self::ReferentialConstraints => "REFERENTIAL_CONSTRAINTS",
+            Self::Engines => "ENGINES",
+            Self::Views => "VIEWS",
+            Self::Routines => "ROUTINES",
+            Self::Triggers => "TRIGGERS",
+            Self::Plugins => "PLUGINS",
         }
     }
 
@@ -64,6 +84,12 @@ impl InfoSchemaTable {
             Self::Statistics,
             Self::TableConstraints,
             Self::KeyColumnUsage,
+            Self::ReferentialConstraints,
+            Self::Engines,
+            Self::Views,
+            Self::Routines,
+            Self::Triggers,
+            Self::Plugins,
         ]
     }
 
@@ -174,6 +200,109 @@ impl InfoSchemaTable {
                 s("REFERENCED_TABLE_NAME", 64, true),
                 s("REFERENCED_COLUMN_NAME", 64, true),
             ],
+            Self::ReferentialConstraints => vec![
+                s("CONSTRAINT_CATALOG", 64, false),
+                s("CONSTRAINT_SCHEMA", 64, false),
+                s("CONSTRAINT_NAME", 64, false),
+                s("UNIQUE_CONSTRAINT_CATALOG", 64, false),
+                s("UNIQUE_CONSTRAINT_SCHEMA", 64, false),
+                s("UNIQUE_CONSTRAINT_NAME", 64, true),
+                s("MATCH_OPTION", 64, false),
+                s("UPDATE_RULE", 64, false),
+                s("DELETE_RULE", 64, false),
+                s("TABLE_NAME", 64, false),
+                s("REFERENCED_TABLE_NAME", 64, false),
+            ],
+            Self::Engines => vec![
+                s("ENGINE", 64, false),
+                s("SUPPORT", 8, false),
+                s("COMMENT", 80, false),
+                s("TRANSACTIONS", 3, true),
+                s("XA", 3, true),
+                s("SAVEPOINTS", 3, true),
+            ],
+            Self::Views => vec![
+                s("TABLE_CATALOG", 64, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+                t("VIEW_DEFINITION", false),
+                s("CHECK_OPTION", 8, false),
+                s("IS_UPDATABLE", 3, false),
+                s("DEFINER", 288, false),
+                s("SECURITY_TYPE", 7, false),
+                s("CHARACTER_SET_CLIENT", 64, false),
+                s("COLLATION_CONNECTION", 64, false),
+            ],
+            Self::Routines => vec![
+                s("SPECIFIC_NAME", 64, false),
+                s("ROUTINE_CATALOG", 64, false),
+                s("ROUTINE_SCHEMA", 64, false),
+                s("ROUTINE_NAME", 64, false),
+                s("ROUTINE_TYPE", 13, false),
+                s("DATA_TYPE", 64, true),
+                i("CHARACTER_MAXIMUM_LENGTH", true),
+                i("CHARACTER_OCTET_LENGTH", true),
+                i("NUMERIC_PRECISION", true),
+                i("NUMERIC_SCALE", true),
+                i("DATETIME_PRECISION", true),
+                s("CHARACTER_SET_NAME", 64, true),
+                s("COLLATION_NAME", 64, true),
+                t("DTD_IDENTIFIER", true),
+                s("ROUTINE_BODY", 3, false),
+                t("ROUTINE_DEFINITION", true),
+                s("EXTERNAL_NAME", 64, true),
+                s("EXTERNAL_LANGUAGE", 64, false),
+                s("PARAMETER_STYLE", 3, false),
+                s("IS_DETERMINISTIC", 3, false),
+                s("SQL_DATA_ACCESS", 64, false),
+                s("SQL_PATH", 1000, true),
+                s("SECURITY_TYPE", 7, false),
+                s("CREATED", 32, true),
+                s("LAST_ALTERED", 32, true),
+                t("SQL_MODE", false),
+                t("ROUTINE_COMMENT", false),
+                s("DEFINER", 288, false),
+                s("CHARACTER_SET_CLIENT", 64, false),
+                s("COLLATION_CONNECTION", 64, false),
+                s("DATABASE_COLLATION", 64, false),
+            ],
+            Self::Triggers => vec![
+                s("TRIGGER_CATALOG", 64, false),
+                s("TRIGGER_SCHEMA", 64, false),
+                s("TRIGGER_NAME", 64, false),
+                s("EVENT_MANIPULATION", 6, false),
+                s("EVENT_OBJECT_CATALOG", 64, false),
+                s("EVENT_OBJECT_SCHEMA", 64, false),
+                s("EVENT_OBJECT_TABLE", 64, false),
+                i("ACTION_ORDER", false),
+                t("ACTION_CONDITION", true),
+                t("ACTION_STATEMENT", false),
+                s("ACTION_ORIENTATION", 3, false),
+                s("ACTION_TIMING", 6, false),
+                s("ACTION_REFERENCE_OLD_TABLE", 64, true),
+                s("ACTION_REFERENCE_NEW_TABLE", 64, true),
+                s("ACTION_REFERENCE_OLD_ROW", 3, false),
+                s("ACTION_REFERENCE_NEW_ROW", 3, false),
+                s("CREATED", 32, true),
+                t("SQL_MODE", false),
+                s("DEFINER", 288, false),
+                s("CHARACTER_SET_CLIENT", 64, false),
+                s("COLLATION_CONNECTION", 64, false),
+                s("DATABASE_COLLATION", 64, false),
+            ],
+            Self::Plugins => vec![
+                s("PLUGIN_NAME", 64, false),
+                s("PLUGIN_VERSION", 20, false),
+                s("PLUGIN_STATUS", 10, false),
+                s("PLUGIN_TYPE", 80, false),
+                s("PLUGIN_TYPE_VERSION", 20, false),
+                s("PLUGIN_LIBRARY", 64, true),
+                s("PLUGIN_LIBRARY_VERSION", 20, true),
+                s("PLUGIN_AUTHOR", 64, true),
+                t("PLUGIN_DESCRIPTION", true),
+                s("PLUGIN_LICENSE", 80, true),
+                s("LOAD_OPTION", 64, false),
+            ],
         }
     }
 
@@ -186,6 +315,12 @@ impl InfoSchemaTable {
             Self::Statistics => materialize_statistics(catalog),
             Self::TableConstraints => materialize_table_constraints(catalog),
             Self::KeyColumnUsage => materialize_key_column_usage(catalog),
+            Self::ReferentialConstraints => materialize_referential_constraints(catalog),
+            Self::Engines => materialize_engines(),
+            Self::Views => materialize_views(catalog),
+            Self::Routines => materialize_routines(catalog),
+            Self::Triggers => materialize_triggers(catalog),
+            Self::Plugins => Vec::new(),
         }
     }
 }
@@ -823,4 +958,181 @@ fn materialize_key_column_usage(catalog: &Catalog) -> Vec<Row> {
         }
     }
     rows
+}
+
+fn materialize_referential_constraints(catalog: &Catalog) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for def in sorted_tables(catalog) {
+        let mut fk_ord = 0usize;
+        for c in &def.constraints {
+            if let Constraint::ForeignKey {
+                name, ref_table, ..
+            } = c
+            {
+                fk_ord += 1;
+                let cname = name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
+                rows.push(Row::new(vec![
+                    s("def"),
+                    s(&def.name.database),
+                    s(cname),
+                    s("def"),
+                    s(&ref_table.database),
+                    s("PRIMARY"),
+                    s("NONE"),
+                    s("NO ACTION"),
+                    s("NO ACTION"),
+                    s(&def.name.table),
+                    s(&ref_table.table),
+                ]));
+            }
+        }
+    }
+    rows
+}
+
+fn materialize_engines() -> Vec<Row> {
+    vec![Row::new(vec![
+        s("RooDB"),
+        s("DEFAULT"),
+        s("RooDB distributed LSM storage engine"),
+        s("YES"),
+        s("YES"),
+        s("NO"),
+    ])]
+}
+
+fn materialize_views(catalog: &Catalog) -> Vec<Row> {
+    let mut view_names = catalog.get_view_names();
+    view_names.sort_by(|a, b| {
+        a.database
+            .cmp(&b.database)
+            .then_with(|| a.table.cmp(&b.table))
+    });
+    view_names
+        .into_iter()
+        .filter_map(|vname| catalog.get_view(&vname))
+        .map(|v| {
+            Row::new(vec![
+                s("def"),
+                s(&v.name.database),
+                s(&v.name.table),
+                s(&v.query_sql),
+                s("NONE"),
+                s("NO"),
+                s("root@%"),
+                s("DEFINER"),
+                s("utf8mb4"),
+                s("utf8mb4_bin"),
+            ])
+        })
+        .collect()
+}
+
+fn materialize_routines(catalog: &Catalog) -> Vec<Row> {
+    let mut procs = catalog.list_procedures();
+    procs.sort_by(|a, b| {
+        a.database
+            .cmp(&b.database)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    procs
+        .into_iter()
+        .map(|p| {
+            let is_fn = p.returns_type.is_some();
+            let rtype = if is_fn { "FUNCTION" } else { "PROCEDURE" };
+            let dtype = p
+                .returns_type
+                .as_deref()
+                .map(|t| s(t.to_ascii_lowercase()))
+                .unwrap_or_else(|| s(""));
+            let dtd = p
+                .returns_type
+                .as_deref()
+                .map(|t| s(t.to_ascii_lowercase()))
+                .unwrap_or(Datum::Null);
+            Row::new(vec![
+                s(&p.name),
+                s("def"),
+                s(&p.database),
+                s(&p.name),
+                s(rtype),
+                dtype,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                dtd,
+                s("SQL"),
+                s(&p.body_sql),
+                Datum::Null,
+                s("SQL"),
+                s("SQL"),
+                s("NO"),
+                s("CONTAINS SQL"),
+                Datum::Null,
+                s("DEFINER"),
+                Datum::Null,
+                Datum::Null,
+                s(""),
+                s(""),
+                s("root@%"),
+                s("utf8mb4"),
+                s("utf8mb4_bin"),
+                s("utf8mb4_bin"),
+            ])
+        })
+        .collect()
+}
+
+fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
+    let mut trgs = catalog.list_triggers();
+    trgs.sort_by(|a, b| {
+        a.table_name
+            .database
+            .cmp(&b.table_name.database)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    trgs.into_iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let event = match t.event {
+                TriggerEvent::Insert => "INSERT",
+                TriggerEvent::Update => "UPDATE",
+                TriggerEvent::Delete => "DELETE",
+            };
+            let timing = match t.timing {
+                TriggerTiming::Before => "BEFORE",
+                TriggerTiming::After => "AFTER",
+            };
+            Row::new(vec![
+                s("def"),
+                s(&t.table_name.database),
+                s(&t.name),
+                s(event),
+                s("def"),
+                s(&t.table_name.database),
+                s(&t.table_name.table),
+                Datum::Int((idx + 1) as i64),
+                Datum::Null,
+                s(&t.create_sql),
+                s("ROW"),
+                s(timing),
+                Datum::Null,
+                Datum::Null,
+                s("OLD"),
+                s("NEW"),
+                Datum::Null,
+                s(""),
+                s("root@%"),
+                s("utf8mb4"),
+                s("utf8mb4_bin"),
+                s("utf8mb4_bin"),
+            ])
+        })
+        .collect()
 }

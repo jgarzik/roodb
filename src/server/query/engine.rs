@@ -922,8 +922,9 @@ impl QueryEngine {
             return self.handle_drop_trigger_sql(sql).await;
         }
 
-        // Handle INFORMATION_SCHEMA and performance_schema queries
-        if let Some(()) = self.try_handle_information_schema(sql).await? {
+        // Handle performance_schema compatibility probes (information_schema is
+        // planned and executed through the real SQL pipeline).
+        if let Some(()) = self.try_handle_performance_schema(sql).await? {
             return Ok(());
         }
 
@@ -5262,77 +5263,23 @@ impl QueryEngine {
     ///
     /// Returns Some(()) if handled, None if not a system variable query.
     /// Try to handle SELECT DATABASE() query
-    /// Handle queries against INFORMATION_SCHEMA and performance_schema virtual tables
-    async fn try_handle_information_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let has_schema = sql.as_bytes().windows(18).any(|w| {
-            w.eq_ignore_ascii_case(b"INFORMATION_SCHEMA")
-                || w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA")
-        });
-        if !has_schema {
+    /// Handle `performance_schema.*` driver compatibility probes with empty result sets.
+    /// (`information_schema.*` is served by the real SQL planner via `InfoSchemaScan`.)
+    async fn try_handle_performance_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        let has_perf = sql
+            .as_bytes()
+            .windows(18)
+            .any(|w| w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA"));
+        if !has_perf {
             return Ok(None);
         }
         let upper = sql.trim().to_uppercase();
-
-        // INFORMATION_SCHEMA.ENGINES
-        if upper.contains("INFORMATION_SCHEMA.ENGINES")
-            || upper.contains("INFORMATION_SCHEMA.`ENGINES`")
-        {
-            let rows = vec![vec![
-                "RooDB".to_string(),
-                "DEFAULT".to_string(),
-                "RooDB distributed LSM storage engine".to_string(),
-                "YES".to_string(),
-                "YES".to_string(),
-                "NO".to_string(),
-            ]];
-            return self
-                .send_custom_result_set(
-                    &[
-                        "ENGINE",
-                        "SUPPORT",
-                        "COMMENT",
-                        "TRANSACTIONS",
-                        "XA",
-                        "SAVEPOINTS",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.PLUGINS
-        if upper.contains("INFORMATION_SCHEMA.PLUGINS") {
-            let rows: Vec<Vec<String>> = Vec::new();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "PLUGIN_NAME",
-                        "PLUGIN_VERSION",
-                        "PLUGIN_STATUS",
-                        "PLUGIN_TYPE",
-                        "PLUGIN_TYPE_VERSION",
-                        "PLUGIN_LIBRARY",
-                        "PLUGIN_LIBRARY_VERSION",
-                        "PLUGIN_AUTHOR",
-                        "PLUGIN_DESCRIPTION",
-                        "PLUGIN_LICENSE",
-                        "LOAD_OPTION",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // PERFORMANCE_SCHEMA.* — return empty result sets
         if upper.contains("PERFORMANCE_SCHEMA.") {
             return self
                 .send_custom_result_set(&["VARIABLE_NAME", "VARIABLE_VALUE"], &[])
                 .await
                 .map(Some);
         }
-
         Ok(None)
     }
 
