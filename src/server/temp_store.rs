@@ -423,7 +423,11 @@ impl SessionStorage {
             out
         };
 
-        let mut next_row_id: u64 = 1;
+        let mut next_row_id: u64 = if pk_col_indices.is_empty() && !live_rows.is_empty() {
+            crate::storage::row_id::allocate_row_id_batch(live_rows.len() as u64)
+        } else {
+            0
+        };
         let mut next_auto_inc: u64 = 1;
         let mut max_auto_inc: u64 = 0;
 
@@ -617,9 +621,29 @@ impl SessionStorage {
             .unwrap_or_default();
         let table_indexes = TableIndexes::from_table_def(def);
 
-        let mut next_row_id: u64 = 1;
+        let mut next_row_id: u64 = if pk_col_indices.is_empty() {
+            crate::storage::row_id::allocate_row_id_batch(source_rows.len() as u64)
+        } else {
+            0
+        };
         let mut next_auto_inc: u64 = start_auto_inc.max(1);
         let mut max_auto_inc: u64 = 0;
+
+        // Pre-parse explicit column DEFAULT expressions for columns preceding the
+        // SELECT output (e.g. `CREATE TEMPORARY TABLE t (tag VARCHAR(16) DEFAULT 'init', id INT) AS SELECT id ...`).
+        let col_defaults: Vec<Datum> = def
+            .columns
+            .iter()
+            .map(|col| {
+                if let Some(ref def_str) = col.default {
+                    Datum::from_literal(&crate::sql::resolver::parse_default_value(def_str))
+                } else if !col.nullable {
+                    Datum::default_for_type(&col.data_type)
+                } else {
+                    Datum::Null
+                }
+            })
+            .collect();
 
         let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
         let mut seen_unique: Vec<HashSet<Vec<u8>>> = table_indexes
@@ -648,10 +672,8 @@ impl SessionStorage {
                         .unwrap_or(Datum::Null)
                 } else if col.auto_increment {
                     Datum::Null
-                } else if !col.nullable {
-                    Datum::default_for_type(&col.data_type)
                 } else {
-                    Datum::Null
+                    col_defaults[col_idx].clone()
                 };
 
                 let datum = if col.auto_increment

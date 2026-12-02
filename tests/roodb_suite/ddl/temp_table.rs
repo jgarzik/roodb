@@ -877,3 +877,80 @@ async fn test_create_temporary_table_as_select_and_like() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Verify PK-less temporary tables populated via `AS SELECT` or rebuilt via
+/// `DROP PRIMARY KEY` allocate unique row IDs that never collide with
+/// subsequent `INSERT`s, honor explicit column `DEFAULT` values in CTAS, and
+/// reject unknown databases with 1049.
+#[tokio::test]
+async fn test_temp_table_pkless_row_ids_defaults_and_bad_db() {
+    let server = TestServer::start("temp_pkless_defaults").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE pkless_src (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO pkless_src VALUES (1, 10), (2, 20), (3, 30)")
+        .await
+        .unwrap();
+
+    // 1. PK-less CTAS + explicit DEFAULT on leading column + subsequent INSERTs
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tmp_def (tag VARCHAR(16) DEFAULT 'init', v INT) \
+         AS SELECT v FROM pkless_src ORDER BY id",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO tmp_def VALUES ('added', 40)")
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = conn
+        .query("SELECT tag, v FROM tmp_def ORDER BY v")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("init".to_string(), 10),
+            ("init".to_string(), 20),
+            ("init".to_string(), 30),
+            ("added".to_string(), 40),
+        ]
+    );
+
+    // 2. Temp table with PK -> DROP PRIMARY KEY rebuild -> subsequent INSERTs
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_drop_pk (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_drop_pk VALUES (1, 100), (2, 200)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE tmp_drop_pk DROP PRIMARY KEY")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_drop_pk VALUES (1, 300), (3, 400)")
+        .await
+        .unwrap();
+    let rows2: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM tmp_drop_pk ORDER BY v")
+        .await
+        .unwrap();
+    assert_eq!(rows2, vec![(1, 100), (2, 200), (1, 300), (3, 400)]);
+
+    // 3. Unknown database in CREATE TEMPORARY TABLE returns 1049
+    let err = conn
+        .query_drop("CREATE TEMPORARY TABLE no_such_temp_db.t (id INT)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1049, "{se:?}"),
+        other => panic!("expected 1049, got {other:?}"),
+    }
+
+    conn.query_drop("DROP TEMPORARY TABLE tmp_def, tmp_drop_pk")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE pkless_src").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

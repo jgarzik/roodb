@@ -4347,20 +4347,33 @@ impl QueryEngine {
             }
         };
 
-        // Resolve the CREATE TABLE (drop catalog guard before await)
-        let resolved = {
+        // Resolve, type-check, and gather MDL/privilege requirements (drop catalog guard before await)
+        let resolved_res = (|| {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(temp_map.as_ref(), self.session.database.clone());
-            resolver.resolve(stmt)
-        };
-        let resolved = match resolved {
+            let resolved = resolver.resolve(stmt)?;
+            let plan_use = PlanUse::of(&resolver, &catalog);
+            let required_privileges = self.extract_required_privileges(&resolved, &catalog);
+            crate::sql::TypeChecker::check(&resolved)?;
+            Ok::<_, crate::sql::SqlError>((resolved, plan_use, required_privileges))
+        })();
+        let (resolved, plan_use, required_privileges) = match resolved_res {
             Ok(r) => r,
             Err(e) => {
                 return self.send_sql_error(&e).await.map(|_| Some(()));
             }
         };
+
+        if !required_privileges.is_empty() {
+            if let Err(e) = self.check_authorization(&required_privileges).await {
+                return self
+                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
+                    .await
+                    .map(|_| Some(()));
+            }
+        }
 
         // Extract table name, columns, constraints, indexes, and optional AS SELECT source
         let (name, columns, constraints, indexes, auto_increment, if_not_exists, source_opt) =
@@ -4421,6 +4434,17 @@ impl QueryEngine {
                 .map(|_| Some(()));
         }
 
+        if !self.catalog.read().database_exists(&name.database) {
+            return self
+                .send_error(
+                    codes::ER_BAD_DB_ERROR,
+                    states::SYNTAX_ERROR,
+                    &format!("Unknown database '{}'", name.database),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+
         // Duplicate check is scoped strictly to this session's temporary tables:
         // a temporary table may shadow a permanent table or match another
         // session's temporary table name.
@@ -4457,11 +4481,13 @@ impl QueryEngine {
             .validate_table(&table_def)
             .map_err(|e| ProtocolError::Internal(e.to_string()))?;
 
-        // For `CREATE TEMPORARY TABLE tmp AS SELECT ...`, evaluate the SELECT
-        // BEFORE registering `tmp` in `self.temp` so `CREATE TEMPORARY TABLE t
-        // AS SELECT * FROM t` reads from the existing permanent table `t` and a
-        // failing SELECT leaves no temporary table behind.
+        // For `CREATE TEMPORARY TABLE tmp AS SELECT ...`, acquire Shared MDL
+        // on source tables and evaluate the SELECT BEFORE registering `tmp` in
+        // `self.temp` so `CREATE TEMPORARY TABLE t AS SELECT * FROM t` reads
+        // from the existing permanent table `t` and a failing SELECT leaves no
+        // temporary table behind.
         let source_rows = if let Some(source_stmt) = source_opt {
+            self.lock_used_now(&plan_use, None).await?;
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
                 Err(e) => {
@@ -4513,6 +4539,7 @@ impl QueryEngine {
                 let mut rows = Vec::new();
                 let mut batch = Vec::with_capacity(crate::executor::DEFAULT_BATCH_SIZE);
                 loop {
+                    crate::executor::cancel::yield_checkpoint().await?;
                     batch.clear();
                     exec.next_batch(&mut batch).await?;
                     if batch.is_empty() {
