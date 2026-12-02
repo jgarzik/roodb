@@ -1918,10 +1918,28 @@ impl TruncateTable {
             );
             let mut new_def = old_def;
             new_def.id = new_id;
+            // Strip any in-flight WriteOnly indexes from concurrent online
+            // CREATE INDEX / ALTER TABLE jobs and delete their job rows so the
+            // truncated table never inherits orphaned WriteOnly indexes.
+            let mut canceled_jobs: Vec<u64> = Vec::new();
+            new_def.indexes.retain(|idx| match idx.state {
+                crate::catalog::IndexState::Public => true,
+                crate::catalog::IndexState::WriteOnly { job_id } => {
+                    if !canceled_jobs.contains(&job_id) {
+                        canceled_jobs.push(job_id);
+                    }
+                    false
+                }
+            });
             let record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::switch_table(old_id, &record));
             changeset.forget_table(old_id);
+            for job_id in canceled_jobs {
+                changeset.push(crate::raft::RowChange::delete(
+                    crate::server::ddl_jobs::job_storage_key(job_id),
+                ));
+            }
             raft_node
                 .propose_changes(changeset)
                 .await
@@ -1930,6 +1948,7 @@ impl TruncateTable {
             let new_id = super::encoding::local_table_id();
             let mut new_def = old_def;
             new_def.id = new_id;
+            new_def.indexes.retain(|idx| idx.is_public());
             new_def.version += 1;
             if let Some(ref mvcc) = self.mvcc {
                 let (start, end) = super::encoding::table_range(old_id);

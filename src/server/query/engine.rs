@@ -3661,12 +3661,16 @@ impl QueryEngine {
     /// transaction, or for the session. An error if the catalog changed
     /// between the planning and the locking; the statement can be run
     /// again.
-    async fn lock_used_now(&mut self, plan_use: &PlanUse) -> ProtocolResult<()> {
+    async fn lock_used_now(
+        &mut self,
+        plan_use: &PlanUse,
+        write_target: Option<&TableName>,
+    ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use, None).await?;
+        self.lock_used(owner, plan_use, write_target).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -4115,7 +4119,7 @@ impl QueryEngine {
                     .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use).await?;
+        self.lock_used_now(&plan_use, None).await?;
 
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
@@ -4180,7 +4184,7 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use).await?;
+                    self.lock_used_now(&plan_use, None).await?;
                     plan
                 }
                 Err(e) => return self.send_sql_error(&e).await.map(|_| Some(())),
@@ -7655,7 +7659,7 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use)
+        self.lock_used_now(&plan_use, None)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -7758,13 +7762,25 @@ impl QueryEngine {
         // A schema change commits the open transaction and takes the names
         // it changes; anything else takes what it uses shared.
         if is_ddl {
-            let names = self.schema_change_names(&plan);
+            let mut names = self.schema_change_names(&plan);
+            for (_, mode) in &mut names {
+                if *mode == crate::txn::MdlMode::SharedNoWrite {
+                    *mode = crate::txn::MdlMode::Exclusive;
+                }
+            }
             self.commit_open_transaction().await?;
             self.lock_schema_change(&names)
                 .await
                 .map_err(|e| e.to_string())?;
         } else {
-            self.lock_used_now(&plan_use)
+            let write_target = match &plan {
+                PhysicalPlan::Insert { table, .. }
+                | PhysicalPlan::InsertSelect { table, .. }
+                | PhysicalPlan::Update { table, .. }
+                | PhysicalPlan::Delete { table, .. } => Some(table),
+                _ => None,
+            };
+            self.lock_used_now(&plan_use, write_target)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -8207,6 +8223,7 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
         DdlJobError::DuplicateKey(msg) => ExecutorError::DuplicateKey(msg),
         DdlJobError::Interrupted => ExecutorError::QueryInterrupted,
         DdlJobError::LockTimeout => ExecutorError::LockWaitTimeout,
+        DdlJobError::Deadlock => ExecutorError::LockDeadlock,
         DdlJobError::NotPrimary => ExecutorError::mysql(1290, "HY000", NOT_PRIMARY),
         DdlJobError::TableChanged(msg) => ExecutorError::mysql(1412, "HY000", msg),
         DdlJobError::Executor(err) => err,

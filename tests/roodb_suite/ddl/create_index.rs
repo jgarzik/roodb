@@ -1298,3 +1298,118 @@ async fn test_online_index_build_resumes_after_server_restart() {
     let _ = child2.wait();
     res.unwrap();
 }
+
+/// Verify that:
+/// 1. A `LOCK=SHARED` table rebuild MDL upgrade deadlock reports MySQL error
+///    1213 (Deadlock), never 1205 (Lock wait timeout).
+/// 2. Stored-procedure DML acquires `SharedWrite` MDL so committed procedure
+///    writes cannot race against a `LOCK=SHARED` table rebuild and be lost.
+#[tokio::test]
+async fn test_rebuild_deadlock_1213_and_stored_proc_shared_write_mdl() {
+    let server = TestServer::start("rebuild_mdl_harden").await;
+    let mut conn_a = server.connect().await;
+    let mut conn_b = server.connect().await;
+
+    conn_a
+        .query_drop("CREATE TABLE rmdl_t (id INT PRIMARY KEY, v INT NOT NULL)")
+        .await
+        .unwrap();
+    let vals: Vec<String> = (1..=300).map(|i| format!("({i}, {i})")).collect();
+    conn_a
+        .query_drop(format!("INSERT INTO rmdl_t VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+
+    // 1. Deadlock during LOCK=SHARED rebuild upgrade:
+    //    conn_a holds Shared MDL via open transaction; conn_b runs a rebuild
+    //    (takes SharedNoWrite, copies rows, waits to upgrade to Exclusive behind conn_a);
+    //    conn_a then attempts UPDATE (requests SharedWrite behind conn_b's SharedNoWrite).
+    conn_a.query_drop("BEGIN").await.unwrap();
+    let cnt: Option<(i64,)> = conn_a
+        .query_first("SELECT COUNT(*) FROM rmdl_t")
+        .await
+        .unwrap();
+    assert_eq!(cnt, Some((300,)));
+
+    let rebuild_task = tokio::spawn(async move {
+        let res = conn_b
+            .query_drop("ALTER TABLE rmdl_t MODIFY COLUMN v BIGINT NOT NULL")
+            .await;
+        (conn_b, res)
+    });
+
+    // Give rebuild time to acquire SharedNoWrite and block on Exclusive upgrade.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let upd_res = conn_a
+        .query_drop("UPDATE rmdl_t SET v = v + 1 WHERE id = 1")
+        .await;
+    let _ = conn_a.query_drop("COMMIT").await;
+    let (mut conn_b, rebuild_res) = rebuild_task.await.unwrap();
+
+    // Exactly one of the two statements should have seen deadlock (1213), never 1205.
+    match (&upd_res, &rebuild_res) {
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => {
+            let err_code = server_error_code(mysql_async::Error::from(match e {
+                mysql_async::Error::Server(se) => se.clone(),
+                other => panic!("expected server error 1213, got {other:?}"),
+            }));
+            assert_eq!(err_code, 1213, "expected MySQL 1213 Deadlock, got {e:?}");
+        }
+        (Ok(()), Ok(())) => {
+            // If UPDATE ran after rebuild already upgraded (fast machine), both
+            // succeeded cleanly — acceptable, just verify table consistency below.
+        }
+        (Err(e1), Err(e2)) => panic!("both sessions failed: upd={e1:?}, rebuild={e2:?}"),
+    }
+
+    // 2. Stored procedure INSERT racing with LOCK=SHARED rebuild must never lose writes.
+    conn_a
+        .query_drop(
+            "CREATE PROCEDURE sp_ins_rmdl(IN p_id INT) BEGIN \
+             INSERT INTO rmdl_t VALUES (p_id, p_id * 10); END",
+        )
+        .await
+        .unwrap();
+
+    let mut sp_conn = server.connect().await;
+    let sp_task = tokio::spawn(async move {
+        for id in 1001..=1025 {
+            sp_conn
+                .query_drop(format!("CALL sp_ins_rmdl({id})"))
+                .await
+                .unwrap();
+        }
+        sp_conn
+    });
+
+    // Run a rebuild concurrently with the stored procedure inserts.
+    conn_b
+        .query_drop("ALTER TABLE rmdl_t ADD INDEX idx_v (v), ALGORITHM=COPY")
+        .await
+        .unwrap();
+    let _sp_conn = sp_task.await.unwrap();
+
+    let sp_count: Option<(i64,)> = conn_a
+        .query_first("SELECT COUNT(*) FROM rmdl_t WHERE id BETWEEN 1001 AND 1025")
+        .await
+        .unwrap();
+    assert_eq!(
+        sp_count,
+        Some((25,)),
+        "stored procedure writes must not be lost across LOCK=SHARED rebuild"
+    );
+
+    let check: Vec<(String, String, String, String)> =
+        conn_a.query("CHECK TABLE rmdl_t").await.unwrap();
+    assert!(
+        check.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
+        "CHECK TABLE failed: {check:?}"
+    );
+
+    conn_a
+        .query_drop("DROP PROCEDURE sp_ins_rmdl")
+        .await
+        .unwrap();
+    conn_a.query_drop("DROP TABLE rmdl_t").await.unwrap();
+    server.shutdown().await;
+}

@@ -119,6 +119,8 @@ pub enum DdlJobError {
     Interrupted,
     /// Metadata lock wait timeout (MySQL 1205).
     LockTimeout,
+    /// Metadata lock deadlock detected (MySQL 1213).
+    Deadlock,
     /// Node is no longer the Raft primary (MySQL 1290).
     NotPrimary,
     /// Table was dropped or altered concurrently while job ran.
@@ -136,6 +138,9 @@ impl std::fmt::Display for DdlJobError {
             Self::Interrupted => f.write_str("Query execution was interrupted"),
             Self::LockTimeout => {
                 f.write_str("Lock wait timeout exceeded; try restarting transaction")
+            }
+            Self::Deadlock => {
+                f.write_str("Deadlock found when trying to get lock; try restarting transaction")
             }
             Self::NotPrimary => f.write_str(NOT_PRIMARY),
             Self::TableChanged(msg) => f.write_str(msg),
@@ -551,6 +556,48 @@ impl DdlJobRunner {
             .await
     }
 
+    /// Acquire an exclusive metadata lock on the current name of `table_id`,
+    /// retrying if a concurrent `RENAME TABLE` moved the table while we waited.
+    /// Returns `Ok(None)` if `table_id` no longer exists in the catalog.
+    async fn lock_table_by_id_exclusive(
+        &self,
+        job_id: u64,
+        table_id: TableId,
+    ) -> Result<Option<(Arc<MdlSession>, u64)>, DdlJobError> {
+        let owner = job_mdl_owner(job_id);
+        let wait = self.txn_manager.metadata_locks().default_wait();
+        loop {
+            let current_name = {
+                let catalog = self.catalog.read();
+                catalog.table_by_id(table_id).map(|t| t.name.clone())
+            };
+            let Some(name) = current_name else {
+                return Ok(None);
+            };
+            let m = self.txn_manager.metadata_locks().session();
+            m.lock_all(owner, &[(name.clone(), MdlMode::Exclusive)], wait)
+                .await
+                .map_err(|e| match e {
+                    crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
+                    crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                })?;
+            let still_same = {
+                let catalog = self.catalog.read();
+                catalog.table_by_id(table_id).map(|t| t.name == name)
+            };
+            match still_same {
+                Some(true) => return Ok(Some((m, owner))),
+                Some(false) => {
+                    m.release(owner);
+                }
+                None => {
+                    m.release(owner);
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     async fn commit_add_indexes_job(
         &self,
         job: &SchemaJob,
@@ -560,17 +607,7 @@ impl DdlJobRunner {
         held_exclusive_mdl: bool,
     ) -> Result<(), DdlJobError> {
         let mdl = if !held_exclusive_mdl {
-            let m = self.txn_manager.metadata_locks().session();
-            let owner = job_mdl_owner(job.id);
-            let wait = self.txn_manager.metadata_locks().default_wait();
-            m.lock_all(
-                owner,
-                &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
-                wait,
-            )
-            .await
-            .map_err(|_| DdlJobError::LockTimeout)?;
-            Some((m, owner))
+            self.lock_table_by_id_exclusive(job.id, table_id).await?
         } else {
             None
         };
@@ -662,17 +699,7 @@ impl DdlJobRunner {
             return Ok(());
         };
         let mdl = if !held_exclusive_mdl {
-            let m = self.txn_manager.metadata_locks().session();
-            let owner = job_mdl_owner(job.id);
-            let wait = self.txn_manager.metadata_locks().default_wait();
-            m.lock_all(
-                owner,
-                &[(job.table.clone(), crate::txn::MdlMode::Exclusive)],
-                wait,
-            )
-            .await
-            .map_err(|_| DdlJobError::LockTimeout)?;
-            Some((m, owner))
+            self.lock_table_by_id_exclusive(job.id, table_id).await?
         } else {
             None
         };
@@ -808,13 +835,22 @@ impl DdlJobRunner {
             }
         }
 
-        // Rebuilt rows store every current column explicitly.
+        // Rebuilt rows store every current column explicitly. Strip any
+        // unrelated WriteOnly indexes belonging to concurrent AddIndexes jobs
+        // rather than silently promoting unverified indexes to Public.
         for col in &mut new_def.columns {
             col.missing = None;
         }
-        for idx in &mut new_def.indexes {
-            idx.state = IndexState::Public;
-        }
+        let mut canceled_write_only_jobs: Vec<u64> = Vec::new();
+        new_def.indexes.retain(|idx| match idx.state {
+            IndexState::Public => true,
+            IndexState::WriteOnly { job_id } => {
+                if !canceled_write_only_jobs.contains(&job_id) {
+                    canceled_write_only_jobs.push(job_id);
+                }
+                false
+            }
+        });
 
         let old_layout = TableLayout::new(
             old_table_id,
@@ -1027,7 +1063,10 @@ impl DdlJobRunner {
                     mdl_wait,
                 )
                 .await
-                .map_err(|_| DdlJobError::LockTimeout)?;
+                .map_err(|e| match e {
+                    crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
+                    crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                })?;
         }
 
         if interrupt.is_some_and(Interrupt::is_raised) {
@@ -1065,6 +1104,9 @@ impl DdlJobRunner {
         }
         cs.forget_table(old_table_id);
         cs.push(RowChange::delete(job_storage_key(job.id)));
+        for wo_job_id in canceled_write_only_jobs {
+            cs.push(RowChange::delete(job_storage_key(wo_job_id)));
+        }
 
         self.propose(cs).await.map_err(|msg| {
             if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
