@@ -7,38 +7,50 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::planner::key_span::KeySchema;
 use crate::planner::logical::ResolvedExpr;
+use crate::storage::KeyRange;
 use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::TransactionContext;
+use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::encode_pk_key;
+use super::encoding::{encode_pk_key, index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::index_maint::prefix_end;
+use super::index_scan::SecondaryIndexScanner;
 use super::row::Row;
 use super::Executor;
 
-/// Point get executor - single-row lookup by primary key
+/// Point get executor - single-row lookup by primary or unique secondary key
 pub struct PointGet {
     /// Table name
     table: crate::catalog::TableName,
     /// The table's ID: what its keys begin with
     layout: TableLayout,
-    /// Compiled primary key value expression
+    /// Compiled key value expression
     key_expr: Arc<ExecExpr>,
     /// Bound prepared-statement parameters
     params: Arc<[Datum]>,
     /// The key column's type, if known.
     key_type: Option<crate::catalog::DataType>,
+    /// Secondary index schema when `index != ROWS` (`None` for PRIMARY key).
+    secondary_schema: Option<KeySchema>,
+    /// Primary key column specs for covering index-only decoding.
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    /// Whether this secondary lookup can be served index-only.
+    covering: bool,
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
     /// Transaction context
     txn_context: Option<TransactionContext>,
-    /// The fetched row (if any)
+    /// The fetched row (if any, primary key path)
     result: Option<Row>,
+    /// Secondary index scanner (when `secondary_schema.is_some()`)
+    secondary_scanner: Option<SecondaryIndexScanner>,
     /// Whether we've already returned the result
     returned: bool,
     /// User variables
@@ -92,14 +104,32 @@ impl PointGet {
             key_expr,
             params,
             key_type,
+            secondary_schema: None,
+            pk_parts: Vec::new(),
+            covering: false,
             mvcc,
             txn_context,
             result: None,
+            secondary_scanner: None,
             returned: false,
             user_variables,
             remaining_filter,
             required_cols,
         }
+    }
+
+    /// Execute this point lookup against a unique secondary index instead of `PRIMARY`.
+    #[must_use]
+    pub fn with_secondary_schema(
+        mut self,
+        schema: Option<KeySchema>,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
+        self.secondary_schema = schema;
+        self.pk_parts = pk_parts;
+        self.covering = covering;
+        self
     }
 
     fn decode_and_filter(&self, data: &[u8]) -> ExecutorResult<Option<Row>> {
@@ -180,12 +210,46 @@ impl Executor for PointGet {
                 evaluate(&self.key_expr, &ctx)?
             }
         };
+        self.result = None;
+        self.secondary_scanner = None;
+        self.returned = false;
+
         // In the key column's type. A value the column cannot hold (2.5 in
         // an integer column) is the key of no row.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
-            self.result = None;
             return Ok(());
         };
+
+        if let Some(ref sec_schema) = self.secondary_schema {
+            let idx_low = index_key_prefix(self.layout.id, sec_schema.index_id);
+            let idx_high = index_key_end(self.layout.id, sec_schema.index_id);
+            let mut prefix = idx_low.clone();
+            super::key::encode_part(&mut prefix, &key_datum, &sec_schema.parts[0].to_key_part());
+            let end = prefix_end(&prefix);
+            let ranges = vec![KeyRange::bounded(prefix, end)];
+            let stream = if let Some(ref ctx) = self.txn_context {
+                ctx.open_multi_range_stream(&self.table, &self.mvcc, ranges, &idx_low, &idx_high)
+                    .await?
+            } else {
+                let scan = self.mvcc.inner().open_multi_range(ranges).await?;
+                RowStream::from_raw(scan)
+            };
+            self.secondary_scanner = Some(SecondaryIndexScanner::new(
+                self.table.clone(),
+                self.layout.clone(),
+                sec_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
+                self.remaining_filter.clone(),
+                Arc::clone(&self.params),
+                Arc::clone(&self.mvcc),
+                self.txn_context.clone(),
+                self.user_variables.clone(),
+                self.required_cols.as_deref(),
+                stream,
+            )?);
+            return Ok(());
+        }
 
         // Encode the storage key using PK-based encoding
         let storage_key = encode_pk_key(self.layout.id, &[key_datum]);
@@ -198,8 +262,11 @@ impl Executor for PointGet {
                 // would be in (REPEATABLE READ), so that it stays missing.
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
-                    LockedRow::Row(data) => {
+                    LockedRow::Row { data, new_lock } => {
                         self.result = self.decode_and_filter(&data)?;
+                        if self.result.is_none() && new_lock && !ctx.locks_gaps() {
+                            ctx.unlock_record(&storage_key);
+                        }
                     }
                     LockedRow::Skipped => {}
                     LockedRow::Missing { new_lock } => {
@@ -243,6 +310,9 @@ impl Executor for PointGet {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(ref mut scanner) = self.secondary_scanner {
+            return scanner.next_batch(out).await;
+        }
         if self.returned {
             return Ok(());
         }
@@ -255,6 +325,7 @@ impl Executor for PointGet {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.result = None;
+        self.secondary_scanner = None;
         self.returned = false;
         Ok(())
     }

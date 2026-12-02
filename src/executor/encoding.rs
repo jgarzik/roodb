@@ -81,6 +81,17 @@ pub fn table_of_row_key(key: &[u8]) -> Option<TableId> {
     }
 }
 
+/// The `(table_id, index_id)` pair a storage key belongs to, if it has the
+/// 13-byte `[b't'][table_id: 8B][index_id: 4B]` header prefix.
+pub fn parse_table_index_key(key: &[u8]) -> Option<(TableId, IndexId)> {
+    if key.len() < 13 || key[0] != TABLE_KEYS {
+        return None;
+    }
+    let table_id = TableId(u64::from_be_bytes(key[1..9].try_into().expect("8 bytes")));
+    let index_id = u32::from_be_bytes(key[9..13].try_into().expect("4 bytes"));
+    Some((table_id, index_id))
+}
+
 /// The key of a row: the table's row prefix and the primary key values as
 /// key parts (see `key`): bytes that sort as the values do. The values
 /// must be in the key columns' types (a stored row's are; a looked-up value

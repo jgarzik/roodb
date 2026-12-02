@@ -44,6 +44,7 @@ impl ExplainOutput {
             PhysicalPlan::PointGet {
                 table,
                 columns,
+                index_name,
                 key_value,
                 remaining_filter,
                 ..
@@ -51,9 +52,10 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
                     out,
-                    "{}PointGet: {} [{}] key={:?}",
+                    "{}PointGet: {} ({}) [{}] key={:?}",
                     prefix,
                     table,
+                    index_name,
                     col_names.join(", "),
                     key_value,
                 )
@@ -66,6 +68,7 @@ impl ExplainOutput {
             PhysicalPlan::MultiGet {
                 table,
                 columns,
+                index_name,
                 keys,
                 remaining_filter,
                 ..
@@ -73,9 +76,10 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 writeln!(
                     out,
-                    "{}MultiGet: {} [{}] ({} keys)",
+                    "{}MultiGet: {} ({}) [{}] ({} keys)",
                     prefix,
                     table,
+                    index_name,
                     col_names.join(", "),
                     keys.len(),
                 )
@@ -88,6 +92,8 @@ impl ExplainOutput {
             PhysicalPlan::RangeScan {
                 table,
                 columns,
+                index_name,
+                reverse,
                 start_key,
                 end_key,
                 inclusive_start,
@@ -98,11 +104,14 @@ impl ExplainOutput {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
                 let start_bound = if *inclusive_start { "[" } else { "(" };
                 let end_bound = if *inclusive_end { "]" } else { ")" };
+                let dir = if *reverse { " reverse" } else { "" };
                 writeln!(
                     out,
-                    "{}RangeScan: {} [{}] {}{:?}, {:?}{}",
+                    "{}RangeScan: {} ({}{}) [{}] {}{:?}, {:?}{}",
                     prefix,
                     table,
+                    index_name,
+                    dir,
                     col_names.join(", "),
                     start_bound,
                     start_key,
@@ -118,18 +127,23 @@ impl ExplainOutput {
             PhysicalPlan::MultiRange {
                 table,
                 columns,
-                range_set,
+                key_schema,
+                reverse,
+                range_source,
                 remaining_filter,
                 ..
             } => {
                 let col_names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+                let dir = if *reverse { " reverse" } else { "" };
                 writeln!(
                     out,
-                    "{}MultiRange: {} [{}] ({} spans)",
+                    "{}MultiRange: {} ({}{}) [{}] ({} spans)",
                     prefix,
                     table,
+                    key_schema.index_name,
+                    dir,
                     col_names.join(", "),
-                    range_set.spans.len(),
+                    range_source.span_count_hint(),
                 )
                 .unwrap();
                 if let Some(f) = remaining_filter {
@@ -214,12 +228,20 @@ impl ExplainOutput {
                 Self::format_node(input, indent + 1, out);
             }
 
-            PhysicalPlan::Sort { input, order_by } => {
+            PhysicalPlan::Sort {
+                input,
+                order_by,
+                limit,
+            } => {
                 let dirs: Vec<_> = order_by
                     .iter()
                     .map(|(_, asc)| if *asc { "ASC" } else { "DESC" })
                     .collect();
-                writeln!(out, "{}Sort: [{}]", prefix, dirs.join(", ")).unwrap();
+                if let Some(k) = limit {
+                    writeln!(out, "{}Sort (top-k={}): [{}]", prefix, k, dirs.join(", ")).unwrap();
+                } else {
+                    writeln!(out, "{}Sort: [{}]", prefix, dirs.join(", ")).unwrap();
+                }
                 Self::format_node(input, indent + 1, out);
             }
 
@@ -266,15 +288,31 @@ impl ExplainOutput {
                 Self::format_node(source, indent + 1, out);
             }
 
-            PhysicalPlan::Update { table, filter, .. } => {
+            PhysicalPlan::Update {
+                table,
+                filter,
+                index_scan,
+                ..
+            } => {
                 writeln!(out, "{}Update: {}", prefix, table).unwrap();
+                if let Some(scan) = index_scan {
+                    writeln!(out, "{}  index: {}", prefix, scan.schema.index_name).unwrap();
+                }
                 if let Some(f) = filter {
                     writeln!(out, "{}  filter: {:?}", prefix, f).unwrap();
                 }
             }
 
-            PhysicalPlan::Delete { table, filter, .. } => {
+            PhysicalPlan::Delete {
+                table,
+                filter,
+                index_scan,
+                ..
+            } => {
                 writeln!(out, "{}Delete: {}", prefix, table).unwrap();
+                if let Some(scan) = index_scan {
+                    writeln!(out, "{}  index: {}", prefix, scan.schema.index_name).unwrap();
+                }
                 if let Some(f) = filter {
                     writeln!(out, "{}  filter: {:?}", prefix, f).unwrap();
                 }
@@ -287,6 +325,17 @@ impl ExplainOutput {
                 writeln!(out, "{}CreateTableAs: {}", prefix, name).unwrap();
                 Self::format_node(source, indent + 1, out);
             }
+            PhysicalPlan::AlterTable { table, .. } => {
+                writeln!(out, "{}AlterTable: {}", prefix, table).unwrap();
+            }
+            PhysicalPlan::RenameTable { pairs } => {
+                let desc = pairs
+                    .iter()
+                    .map(|(old, new)| format!("{old} TO {new}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(out, "{}RenameTable: {}", prefix, desc).unwrap();
+            }
 
             PhysicalPlan::DropTable { name, .. } => {
                 writeln!(out, "{}DropTable: {}", prefix, name).unwrap();
@@ -297,12 +346,21 @@ impl ExplainOutput {
                 writeln!(out, "{}DropMultipleTables: {}", prefix, names.join(", ")).unwrap();
             }
 
-            PhysicalPlan::CreateIndex { name, table, .. } => {
-                writeln!(out, "{}CreateIndex: {} on {}", prefix, name, table).unwrap();
+            PhysicalPlan::TruncateTable { table } => {
+                writeln!(out, "{}TruncateTable: {}", prefix, table).unwrap();
             }
 
-            PhysicalPlan::DropIndex { name } => {
-                writeln!(out, "{}DropIndex: {}", prefix, name).unwrap();
+            PhysicalPlan::CreateIndex { table, spec, .. } => {
+                let idx_name = spec.name.as_deref().unwrap_or("");
+                writeln!(out, "{}CreateIndex: {} on {}", prefix, idx_name, table).unwrap();
+            }
+
+            PhysicalPlan::DropIndex { name, table, .. } => {
+                if let Some(table) = table {
+                    writeln!(out, "{}DropIndex: {} on {}", prefix, name, table).unwrap();
+                } else {
+                    writeln!(out, "{}DropIndex: {}", prefix, name).unwrap();
+                }
             }
             PhysicalPlan::Materialize { input } => {
                 writeln!(out, "{}Materialize", prefix).unwrap();
@@ -368,6 +426,12 @@ impl ExplainOutput {
                     writeln!(out, "{}ShowGrants: for current user", prefix).unwrap();
                 }
             }
+            PhysicalPlan::ShowIndex { table } => {
+                writeln!(out, "{}ShowIndex: {}", prefix, table).unwrap();
+            }
+            PhysicalPlan::ShowCreateTable { table, .. } => {
+                writeln!(out, "{}ShowCreateTable: {}", prefix, table).unwrap();
+            }
 
             PhysicalPlan::CreateDatabase {
                 name,
@@ -393,13 +457,21 @@ impl ExplainOutput {
             PhysicalPlan::AnalyzeTable { table } => {
                 writeln!(out, "{}AnalyzeTable: {}", prefix, table).unwrap();
             }
+            PhysicalPlan::CheckTable { tables } => {
+                let list = tables
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(out, "{}CheckTable: {}", prefix, list).unwrap();
+            }
 
             PhysicalPlan::Window { input, .. } => {
                 writeln!(out, "{}Window", prefix).unwrap();
                 Self::format_node(input, indent + 1, out);
             }
 
-            PhysicalPlan::Explain { inner } => {
+            PhysicalPlan::Explain { inner, .. } => {
                 writeln!(out, "{}Explain:", prefix).unwrap();
                 Self::format_node(inner, indent + 1, out);
             }

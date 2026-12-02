@@ -9,27 +9,31 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::planner::key_span::{KeySchema, RangeSet};
+use crate::planner::key_span::{CompiledRangeSource, KeySchema};
 use crate::server::session::UserVariables;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
 use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::{table_key_end, table_key_prefix};
+use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::index_scan::SecondaryIndexScanner;
 use super::row::Row;
 use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
 use super::Executor;
 
-/// Streaming multi-range scan executor.
+/// Streaming multi-range scan executor (primary or secondary index).
 pub struct MultiRange {
     table: crate::catalog::TableName,
     layout: TableLayout,
-    range_set: RangeSet,
+    range_source: CompiledRangeSource,
     key_schema: KeySchema,
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    covering: bool,
+    reverse: bool,
     remaining_filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
@@ -37,6 +41,7 @@ pub struct MultiRange {
     user_variables: UserVariables,
     required_cols: Option<Vec<usize>>,
     stream: Option<RowStream>,
+    secondary_scanner: Option<SecondaryIndexScanner>,
     raw_pairs: Vec<Vec<u8>>,
     position: usize,
     decoder: Option<SelectiveDecoder>,
@@ -48,7 +53,7 @@ impl MultiRange {
     pub fn from_compiled(
         table: crate::catalog::TableName,
         layout: TableLayout,
-        range_set: RangeSet,
+        range_source: CompiledRangeSource,
         key_schema: KeySchema,
         remaining_filter: Option<Arc<ExecExpr>>,
         params: Arc<[Datum]>,
@@ -60,8 +65,11 @@ impl MultiRange {
         Self {
             table,
             layout,
-            range_set,
+            range_source,
             key_schema,
+            pk_parts: Vec::new(),
+            covering: false,
+            reverse: false,
             remaining_filter,
             params,
             mvcc,
@@ -69,11 +77,31 @@ impl MultiRange {
             user_variables,
             required_cols,
             stream: None,
+            secondary_scanner: None,
             raw_pairs: Vec::new(),
             position: 0,
             decoder: None,
             scratch: Row::empty(),
         }
+    }
+
+    /// Configure covering index-only decoding metadata for secondary index scans.
+    #[must_use]
+    pub fn with_covering(
+        mut self,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
+        self.pk_parts = pk_parts;
+        self.covering = covering;
+        self
+    }
+
+    /// Scan spans and entries in reverse (descending) index order.
+    #[must_use]
+    pub fn with_reverse(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
+        self
     }
 }
 
@@ -82,25 +110,64 @@ impl Executor for MultiRange {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.raw_pairs.clear();
         self.position = 0;
+        self.stream = None;
+        self.secondary_scanner = None;
 
-        let prefix = table_key_prefix(self.layout.id);
-        let end = table_key_end(self.layout.id);
-        let storage_ranges = self
-            .range_set
-            .to_storage_ranges(&prefix, &end, &self.key_schema);
+        let empty_row = Row::empty();
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let eval_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+        let range_set = self.range_source.resolve(&self.key_schema, &eval_ctx)?;
+        if range_set.is_empty() {
+            return Ok(());
+        }
+
+        let prefix = index_key_prefix(self.layout.id, self.key_schema.index_id);
+        let end = index_key_end(self.layout.id, self.key_schema.index_id);
+        let storage_ranges = range_set.to_storage_ranges(&prefix, &end, &self.key_schema);
 
         if storage_ranges.is_empty() {
-            self.stream = None;
             return Ok(());
         }
 
         let stream = if let Some(ref ctx) = self.txn_context {
-            ctx.open_multi_range_stream(&self.table, &self.mvcc, storage_ranges, &prefix, &end)
-                .await?
+            ctx.open_multi_range_stream_ordered(
+                &self.table,
+                &self.mvcc,
+                storage_ranges,
+                &prefix,
+                &end,
+                self.reverse,
+            )
+            .await?
         } else {
-            let scan = self.mvcc.inner().open_multi_range(storage_ranges).await?;
+            let scan = if self.reverse {
+                self.mvcc
+                    .inner()
+                    .open_reverse_multi_range(storage_ranges)
+                    .await?
+            } else {
+                self.mvcc.inner().open_multi_range(storage_ranges).await?
+            };
             RowStream::from_raw(scan)
         };
+
+        if !self.key_schema.is_primary() {
+            self.secondary_scanner = Some(SecondaryIndexScanner::new(
+                self.table.clone(),
+                self.layout.clone(),
+                self.key_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
+                self.remaining_filter.clone(),
+                Arc::clone(&self.params),
+                Arc::clone(&self.mvcc),
+                self.txn_context.clone(),
+                self.user_variables.clone(),
+                self.required_cols.as_deref(),
+                stream,
+            )?);
+            return Ok(());
+        }
 
         let filter_cols: Option<Vec<usize>> = self.remaining_filter.as_ref().map(|f| {
             let mut cols = std::collections::BTreeSet::new();
@@ -122,6 +189,9 @@ impl Executor for MultiRange {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(ref mut scanner) = self.secondary_scanner {
+            return scanner.next_batch(out).await;
+        }
         let strict = if self.remaining_filter.is_some() {
             StrictFlags::from_vars(&self.user_variables)
         } else {
@@ -226,6 +296,7 @@ impl Executor for MultiRange {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.stream = None;
+        self.secondary_scanner = None;
         self.raw_pairs.clear();
         self.position = 0;
         Ok(())

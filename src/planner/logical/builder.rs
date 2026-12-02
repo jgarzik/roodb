@@ -42,12 +42,14 @@ impl LogicalPlanBuilder {
                 columns,
                 values,
                 ignore,
+                replace,
                 on_duplicate,
             } => Ok(LogicalPlan::Insert {
                 table,
                 columns,
                 values,
                 ignore,
+                replace,
                 on_duplicate,
             }),
             ResolvedStatement::InsertSelect {
@@ -56,6 +58,8 @@ impl LogicalPlanBuilder {
                 source,
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             } => {
                 let source_plan = Self::build(*source)?;
                 Ok(LogicalPlan::InsertSelect {
@@ -64,6 +68,8 @@ impl LogicalPlanBuilder {
                     source: Box::new(source_plan),
                     column_map,
                     ignore,
+                    replace,
+                    on_duplicate,
                 })
             }
             ResolvedStatement::Update {
@@ -72,6 +78,7 @@ impl LogicalPlanBuilder {
                 filter,
                 order_by,
                 limit,
+                index_hints,
                 ..
             } => {
                 let assigns = assignments
@@ -84,6 +91,7 @@ impl LogicalPlanBuilder {
                     filter,
                     order_by,
                     limit,
+                    index_hints,
                 })
             }
             ResolvedStatement::Delete {
@@ -91,28 +99,36 @@ impl LogicalPlanBuilder {
                 filter,
                 order_by,
                 limit,
+                index_hints,
                 ..
             } => Ok(LogicalPlan::Delete {
                 table,
                 filter,
                 order_by,
                 limit,
+                index_hints,
             }),
             ResolvedStatement::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
             }),
             ResolvedStatement::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => {
@@ -121,13 +137,34 @@ impl LogicalPlanBuilder {
                     name,
                     columns,
                     constraints,
+                    indexes,
+                    auto_increment,
                     if_not_exists,
                     source: Box::new(source_plan),
                 })
             }
-            ResolvedStatement::DropTable { name, if_exists } => {
-                Ok(LogicalPlan::DropTable { name, if_exists })
-            }
+            ResolvedStatement::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => Ok(LogicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            }),
+            ResolvedStatement::RenameTable { pairs } => Ok(LogicalPlan::RenameTable { pairs }),
+            ResolvedStatement::DropTable {
+                name,
+                if_exists,
+                temporary,
+            } => Ok(LogicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            }),
+            ResolvedStatement::TruncateTable { table } => Ok(LogicalPlan::TruncateTable { table }),
             ResolvedStatement::CreateView {
                 name,
                 query_sql,
@@ -141,22 +178,37 @@ impl LogicalPlanBuilder {
                 Ok(LogicalPlan::DropView { name, if_exists })
             }
             // Multi-table DROP: plan as first table, remaining handled by executor
-            ResolvedStatement::DropMultipleTables { names, if_exists } => {
-                // Build first drop; executor will handle all of them
-                Ok(LogicalPlan::DropMultipleTables { names, if_exists })
-            }
-            ResolvedStatement::CreateIndex {
-                name,
-                table,
-                columns,
-                unique,
-            } => Ok(LogicalPlan::CreateIndex {
-                name,
-                table,
-                columns,
-                unique,
+            ResolvedStatement::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            } => Ok(LogicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
             }),
-            ResolvedStatement::DropIndex { name } => Ok(LogicalPlan::DropIndex { name }),
+            ResolvedStatement::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } => Ok(LogicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            }),
+            ResolvedStatement::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => Ok(LogicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            }),
 
             // Auth statements - passthrough to logical plan
             ResolvedStatement::CreateUser {
@@ -222,13 +274,19 @@ impl LogicalPlanBuilder {
                 grantee_host,
             }),
             ResolvedStatement::ShowGrants { for_user } => Ok(LogicalPlan::ShowGrants { for_user }),
+            ResolvedStatement::ShowIndex { table } => Ok(LogicalPlan::ShowIndex { table }),
+            ResolvedStatement::ShowCreateTable { table, is_view } => {
+                Ok(LogicalPlan::ShowCreateTable { table, is_view })
+            }
 
             ResolvedStatement::AnalyzeTable { table } => Ok(LogicalPlan::AnalyzeTable { table }),
+            ResolvedStatement::CheckTable { tables } => Ok(LogicalPlan::CheckTable { tables }),
 
-            ResolvedStatement::Explain { inner } => {
+            ResolvedStatement::Explain { inner, format } => {
                 let inner_plan = Self::build(*inner)?;
                 Ok(LogicalPlan::Explain {
                     inner: Box::new(inner_plan),
+                    format,
                 })
             }
 
@@ -507,6 +565,7 @@ impl LogicalPlanBuilder {
                 .unwrap_or_else(|| crate::catalog::TableName::bare(table.name.clone())),
             columns,
             filter: None,
+            index_hints: table.index_hints.clone(),
         }
     }
 

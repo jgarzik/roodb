@@ -12,16 +12,1510 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::system_tables::{is_system_table, SYSTEM_TRIGGERS};
-use crate::catalog::{Catalog, ColumnDef, Constraint, IndexDef, TableDef};
+use crate::catalog::system_tables::{
+    is_system_database, is_system_table, is_system_table_id, trigger_def_to_row, view_def_to_row,
+    SYSTEM_TRIGGERS, SYSTEM_VIEWS,
+};
+use crate::catalog::{
+    AlterError, Catalog, CatalogError, ColumnDef, Constraint, IndexSpec, TableDef, TableName,
+    TriggerDef, ViewDef,
+};
+use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
 use crate::storage::row_id::allocate_row_id_batch;
+use crate::storage::StorageEngine;
 
 use super::datum::Datum;
-use super::encoding::encode_row_key;
+use super::encoding::{encode_row_key, table_key_end, table_key_prefix};
 use super::error::{ExecutorError, ExecutorResult};
 use super::row::Row;
 use super::Executor;
+
+pub(crate) const MAX_INDEXES_PER_TABLE: usize = 64;
+
+pub(crate) fn needs_rebuild(change: impl std::fmt::Display) -> ExecutorError {
+    ExecutorError::mysql(
+        1235,
+        "42000",
+        format!("This version of RooDB doesn't yet support '{change}'"),
+    )
+}
+
+pub(crate) fn sql_to_exec_error(e: crate::sql::SqlError) -> ExecutorError {
+    match e {
+        crate::sql::SqlError::Mysql {
+            code,
+            state,
+            message,
+        } => ExecutorError::Mysql {
+            code,
+            state,
+            message,
+        },
+        crate::sql::SqlError::NotSupportedYet(change) => needs_rebuild(change),
+        other => ExecutorError::Internal(other.to_string()),
+    }
+}
+
+pub(crate) fn catalog_index_error(e: CatalogError) -> ExecutorError {
+    match e {
+        CatalogError::IndexExists(name) => ExecutorError::DuplicateKeyName(name),
+        CatalogError::IndexNotFound(name) => ExecutorError::CantDropKey(name),
+        CatalogError::ColumnNotFound(table, column) => {
+            ExecutorError::ColumnNotFound { table, column }
+        }
+        CatalogError::InvalidName(msg) => ExecutorError::mysql(1280, "42000", msg),
+        other => ExecutorError::Internal(other.to_string()),
+    }
+}
+
+fn alter_error(
+    e: AlterError,
+    table_name: &crate::catalog::TableName,
+    is_drop: bool,
+) -> ExecutorError {
+    match e {
+        AlterError::NeedsRebuild(change) => needs_rebuild(change),
+        AlterError::DuplicateColumn(name) => {
+            ExecutorError::mysql(1060, "42S21", format!("Duplicate column name '{name}'"))
+        }
+        AlterError::NoSuchColumn(name) if is_drop => ExecutorError::mysql(
+            1091,
+            "42000",
+            format!("Can't DROP '{name}'; check that column/key exists"),
+        ),
+        AlterError::NoSuchColumn(name) => ExecutorError::mysql(
+            1054,
+            "42S22",
+            format!("Unknown column '{name}' in '{table_name}'"),
+        ),
+        AlterError::LastColumn => ExecutorError::mysql(
+            1090,
+            "42000",
+            "You can't delete all columns with ALTER TABLE; use DROP TABLE instead",
+        ),
+    }
+}
+
+/// Validate `ALGORITHM` and `LOCK` clauses for `ALTER TABLE`, `CREATE INDEX`,
+/// and `DROP INDEX` with MySQL error codes 1845, 1846, and 1235.
+pub fn validate_algorithm_lock(
+    algorithm: AlterAlgorithm,
+    lock: AlterLock,
+    supports_instant: bool,
+    supports_inplace: bool,
+    allows_non_exclusive_lock: bool,
+) -> ExecutorResult<()> {
+    match algorithm {
+        AlterAlgorithm::Copy => {
+            return Err(needs_rebuild("ALGORITHM=COPY"));
+        }
+        AlterAlgorithm::Instant => {
+            if !supports_instant {
+                return Err(ExecutorError::mysql(
+                    1845,
+                    "0A000",
+                    "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.",
+                ));
+            }
+            if lock != AlterLock::Default {
+                return Err(ExecutorError::mysql(
+                    1846,
+                    "0A000",
+                    format!(
+                        "LOCK={} is not supported. Reason: ALGORITHM=INSTANT is not supported with LOCK={}. Try LOCK=DEFAULT.",
+                        lock.as_str(),
+                        lock.as_str()
+                    ),
+                ));
+            }
+        }
+        AlterAlgorithm::Inplace if !supports_inplace => {
+            return Err(ExecutorError::mysql(
+                1845,
+                "0A000",
+                "ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.",
+            ));
+        }
+        AlterAlgorithm::Default | AlterAlgorithm::Inplace => {}
+    }
+
+    if !allows_non_exclusive_lock && matches!(lock, AlterLock::None | AlterLock::Shared) {
+        return Err(ExecutorError::mysql(
+            1846,
+            "0A000",
+            format!(
+                "LOCK={} is not supported for this operation. Try LOCK=EXCLUSIVE.",
+                lock.as_str()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Apply a sequence of resolved `ALTER TABLE` operations to a cloned `TableDef`.
+/// Returns any explicit `AUTO_INCREMENT = n` value requested by the statement.
+pub fn apply_alter_table_ops(
+    def: &mut TableDef,
+    ops: &[AlterTableOp],
+    algorithm: AlterAlgorithm,
+    lock: AlterLock,
+) -> ExecutorResult<Option<u64>> {
+    let mut supports_instant = true;
+    let supports_inplace = true;
+    let mut allows_non_exclusive_lock = true;
+    for op in ops {
+        match op {
+            AlterTableOp::AddIndex(_) | AlterTableOp::DropIndex { .. } => {
+                supports_instant = false;
+            }
+            AlterTableOp::AddColumn {
+                inline_unique: true,
+                ..
+            }
+            | AlterTableOp::ModifyColumn {
+                inline_unique: true,
+                ..
+            }
+            | AlterTableOp::ChangeColumn {
+                inline_unique: true,
+                ..
+            } => {
+                supports_instant = false;
+            }
+            AlterTableOp::RenameTable { .. } => {
+                allows_non_exclusive_lock = false;
+            }
+            _ => {}
+        }
+    }
+    validate_algorithm_lock(
+        algorithm,
+        lock,
+        supports_instant,
+        supports_inplace,
+        allows_non_exclusive_lock,
+    )?;
+
+    let mut requested_auto_inc: Option<u64> = None;
+
+    for op in ops {
+        match op {
+            AlterTableOp::AddColumn {
+                column,
+                place,
+                inline_primary_key,
+                inline_unique,
+            } => {
+                if *inline_primary_key {
+                    return Err(needs_rebuild(format!(
+                        "adding the primary key column '{}'",
+                        column.name
+                    )));
+                }
+                let table_name = def.name.clone();
+                def.alter_add_column(column.clone(), place)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: column.name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::DropColumn { name } => {
+                let table_name = def.name.clone();
+                def.alter_drop_column(name)
+                    .map_err(|e| alter_error(e, &table_name, true))?;
+            }
+
+            AlterTableOp::ModifyColumn {
+                name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                if *auto_increment && !col.auto_increment {
+                    return Err(needs_rebuild(format!(
+                        "making column '{}' AUTO_INCREMENT",
+                        col.name
+                    )));
+                }
+                let col_id = col.id;
+                let col_name = col.name.clone();
+                col.nullable = *nullable;
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        return Err(needs_rebuild(format!(
+                            "adding the primary key column '{col_name}'"
+                        )));
+                    }
+                }
+                if let Some(p) = place {
+                    def.alter_move_column(&col_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: col_name,
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::ChangeColumn {
+                old_name,
+                new_name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type(old_name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                    .ok_or_else(|| {
+                        alter_error(
+                            AlterError::NoSuchColumn(old_name.clone()),
+                            &table_name,
+                            false,
+                        )
+                    })?;
+                if *auto_increment && !col.auto_increment {
+                    return Err(needs_rebuild(format!(
+                        "making column '{}' AUTO_INCREMENT",
+                        col.name
+                    )));
+                }
+                let col_id = col.id;
+                col.nullable = *nullable;
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        return Err(needs_rebuild(format!(
+                            "adding the primary key column '{new_name}'"
+                        )));
+                    }
+                }
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if let Some(p) = place {
+                    def.alter_move_column(new_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: new_name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::RenameColumn { old_name, new_name } => {
+                let table_name = def.name.clone();
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AlterColumnSetDefault { name, default } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = Some(default.clone());
+            }
+
+            AlterTableOp::AlterColumnDropDefault { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = None;
+            }
+
+            AlterTableOp::AlterColumnSetNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = false;
+            }
+
+            AlterTableOp::AlterColumnDropNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = true;
+            }
+
+            AlterTableOp::AlterColumnSetDataType { name, data_type } => {
+                let table_name = def.name.clone();
+                def.alter_column_type(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AddIndex(spec) => {
+                if spec.is_primary {
+                    return Err(needs_rebuild("adding a primary key"));
+                }
+                if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                    return Err(ExecutorError::mysql(
+                        1069,
+                        "42000",
+                        format!(
+                            "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                        ),
+                    ));
+                }
+                crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+                    .map_err(sql_to_exec_error)?;
+                def.apply_index_spec(spec).map_err(catalog_index_error)?;
+            }
+
+            AlterTableOp::DropIndex { name } => {
+                def.drop_index(name)
+                    .map_err(|_| ExecutorError::CantDropKey(name.clone()))?;
+            }
+
+            AlterTableOp::RenameIndex { old_name, new_name } => {
+                if old_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        "Incorrect index name 'PRIMARY'",
+                    ));
+                }
+                if new_name.is_empty() || new_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        format!("Incorrect index name '{new_name}'"),
+                    ));
+                }
+                let table_name = def.name.clone();
+                def.rename_index(old_name, new_name).map_err(|e| match e {
+                    CatalogError::IndexNotFound(_) => ExecutorError::mysql(
+                        1176,
+                        "42000",
+                        format!("Key '{old_name}' doesn't exist in table '{table_name}'"),
+                    ),
+                    CatalogError::IndexExists(n) => ExecutorError::DuplicateKeyName(n),
+                    CatalogError::InvalidName(m) => ExecutorError::mysql(1280, "42000", m),
+                    other => ExecutorError::Internal(other.to_string()),
+                })?;
+            }
+
+            AlterTableOp::AlterIndexVisibility { name, visible } => {
+                if name.eq_ignore_ascii_case("PRIMARY") {
+                    if !*visible {
+                        return Err(ExecutorError::mysql(
+                            3522,
+                            "HY000",
+                            "A primary key index cannot be invisible",
+                        ));
+                    }
+                    if def.primary_index().is_none() {
+                        return Err(ExecutorError::mysql(
+                            1176,
+                            "42000",
+                            format!("Key 'PRIMARY' doesn't exist in table '{}'", def.name),
+                        ));
+                    }
+                } else {
+                    let table_name = def.name.clone();
+                    let idx = def
+                        .indexes
+                        .iter_mut()
+                        .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            ExecutorError::mysql(
+                                1176,
+                                "42000",
+                                format!("Key '{name}' doesn't exist in table '{table_name}'"),
+                            )
+                        })?;
+                    idx.visible = *visible;
+                }
+            }
+
+            AlterTableOp::AddConstraint(constraint) => {
+                if matches!(constraint, Constraint::PrimaryKey(_)) {
+                    return Err(needs_rebuild("adding a primary key"));
+                }
+                def.add_constraint(constraint.clone());
+            }
+
+            AlterTableOp::DropPrimaryKey => {
+                return Err(needs_rebuild("dropping the primary key"));
+            }
+
+            AlterTableOp::DropForeignKey { name } => {
+                def.constraints.retain(|c| {
+                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
+                        !n.eq_ignore_ascii_case(name)
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            AlterTableOp::DropConstraint { name } => {
+                let _ = def.drop_index(name);
+            }
+
+            AlterTableOp::RenameTable { new_name } => {
+                def.name = new_name.clone();
+            }
+
+            AlterTableOp::AutoIncrement(n) => {
+                requested_auto_inc = Some(*n);
+            }
+        }
+    }
+
+    Ok(requested_auto_inc)
+}
+
+/// Returns `true` if applying `ops` with `algorithm` to `def` requires a full
+/// table rebuild under a new `TableId` (rather than metadata-only or online
+/// `AddIndexes` backfill).
+pub(crate) fn alter_ops_need_rebuild(
+    def: &TableDef,
+    ops: &[AlterTableOp],
+    algorithm: AlterAlgorithm,
+) -> bool {
+    if algorithm == AlterAlgorithm::Copy {
+        return true;
+    }
+    let mut probe = def.clone();
+    match apply_alter_table_ops(&mut probe, ops, AlterAlgorithm::Default, AlterLock::Default) {
+        Err(ExecutorError::Mysql { code: 1235, .. }) => true,
+        Ok(_) => {
+            // Shrinking a composite secondary index via DROP COLUMN also needs
+            // a rebuild so stored `[a][b][pk]` keys match `[a][pk]`.
+            def.indexes.iter().any(|old_idx| {
+                !old_idx.is_primary()
+                    && probe.indexes.iter().any(|new_idx| {
+                        new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                    })
+            })
+        }
+        Err(_) => false,
+    }
+}
+
+/// Apply `ops` to a cloned `TableDef` in table-rebuild mode, supporting all
+/// schema changes that rewrite rows under a new `TableId` (`ADD/DROP PRIMARY
+/// KEY`, dropping PK or composite-index columns, arbitrary column type changes,
+/// adding `AUTO_INCREMENT`, and explicit `ALGORITHM=COPY`).
+pub(crate) fn apply_alter_table_ops_for_rebuild(
+    def: &mut TableDef,
+    ops: &[AlterTableOp],
+    algorithm: AlterAlgorithm,
+    lock: AlterLock,
+) -> ExecutorResult<Option<u64>> {
+    match algorithm {
+        AlterAlgorithm::Instant => {
+            return Err(ExecutorError::mysql(
+                1845,
+                "0A000",
+                "ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.",
+            ));
+        }
+        AlterAlgorithm::Inplace => {
+            return Err(ExecutorError::mysql(
+                1845,
+                "0A000",
+                "ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.",
+            ));
+        }
+        AlterAlgorithm::Default | AlterAlgorithm::Copy => {}
+    }
+    if lock == AlterLock::None {
+        return Err(ExecutorError::mysql(
+            1846,
+            "0A000",
+            "LOCK=NONE is not supported for this operation. Try LOCK=SHARED or LOCK=EXCLUSIVE.",
+        ));
+    }
+    let renames_table = ops
+        .iter()
+        .any(|op| matches!(op, AlterTableOp::RenameTable { .. }));
+    if renames_table && lock == AlterLock::Shared {
+        return Err(ExecutorError::mysql(
+            1846,
+            "0A000",
+            "LOCK=SHARED is not supported for this operation. Try LOCK=EXCLUSIVE.",
+        ));
+    }
+
+    let add_pk_spec = |def: &mut TableDef, spec: &IndexSpec| -> ExecutorResult<()> {
+        if def.primary_index().is_some() {
+            return Err(ExecutorError::mysql(
+                1068,
+                "42000",
+                "Multiple primary key defined",
+            ));
+        }
+        if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+            return Err(ExecutorError::mysql(
+                1069,
+                "42000",
+                format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+            ));
+        }
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+            .map_err(sql_to_exec_error)?;
+        // MySQL automatically forces PRIMARY KEY columns to NOT NULL.
+        for part in &spec.parts {
+            if let Some(col) = def
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+            {
+                col.nullable = false;
+            }
+        }
+        def.apply_index_spec(spec).map_err(catalog_index_error)?;
+        Ok(())
+    };
+
+    let mut requested_auto_inc: Option<u64> = None;
+
+    for op in ops {
+        match op {
+            AlterTableOp::AddColumn {
+                column,
+                place,
+                inline_primary_key,
+                inline_unique,
+            } => {
+                let table_name = def.name.clone();
+                let mut col = column.clone();
+                if *inline_primary_key {
+                    col.nullable = false;
+                }
+                def.alter_add_column_rebuild(col, place)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if *inline_primary_key {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: column.name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: true,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    add_pk_spec(def, &spec)?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: column.name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::DropColumn { name } => {
+                let table_name = def.name.clone();
+                def.alter_drop_column_rebuild(name)
+                    .map_err(|e| alter_error(e, &table_name, true))?;
+            }
+
+            AlterTableOp::ModifyColumn {
+                name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                let col_id = col.id;
+                let col_name = col.name.clone();
+                let is_part_of_pk = def
+                    .primary_index()
+                    .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.id == col_id)
+                    .expect("column just looked up");
+                col.nullable = if *inline_primary_key || is_part_of_pk {
+                    false
+                } else {
+                    *nullable
+                };
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        let spec = IndexSpec {
+                            name: None,
+                            parts: vec![crate::catalog::IndexPartSpec {
+                                column: col_name.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            }],
+                            unique: true,
+                            is_primary: true,
+                            visible: true,
+                            comment: String::new(),
+                        };
+                        add_pk_spec(def, &spec)?;
+                    }
+                }
+                if let Some(p) = place {
+                    def.alter_move_column(&col_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: col_name,
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::ChangeColumn {
+                old_name,
+                new_name,
+                data_type,
+                nullable,
+                default,
+                auto_increment,
+                inline_primary_key,
+                inline_unique,
+                place,
+            } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(old_name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                let col_id = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                    .map(|c| c.id)
+                    .ok_or_else(|| {
+                        alter_error(
+                            AlterError::NoSuchColumn(old_name.clone()),
+                            &table_name,
+                            false,
+                        )
+                    })?;
+                let is_part_of_pk = def
+                    .primary_index()
+                    .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.id == col_id)
+                    .expect("column just looked up");
+                col.nullable = if *inline_primary_key || is_part_of_pk {
+                    false
+                } else {
+                    *nullable
+                };
+                col.default = default.clone();
+                col.auto_increment = *auto_increment;
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+                if *inline_primary_key {
+                    let already_sole_pk = def
+                        .primary_index()
+                        .is_some_and(|pk| pk.parts.len() == 1 && pk.parts[0].column_id == col_id);
+                    if !already_sole_pk {
+                        let spec = IndexSpec {
+                            name: None,
+                            parts: vec![crate::catalog::IndexPartSpec {
+                                column: new_name.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            }],
+                            unique: true,
+                            is_primary: true,
+                            visible: true,
+                            comment: String::new(),
+                        };
+                        add_pk_spec(def, &spec)?;
+                    }
+                }
+                if let Some(p) = place {
+                    def.alter_move_column(new_name, p)
+                        .map_err(|e| alter_error(e, &table_name, false))?;
+                }
+                if *inline_unique {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: vec![crate::catalog::IndexPartSpec {
+                            column: new_name.clone(),
+                            descending: false,
+                            prefix_len: None,
+                        }],
+                        unique: true,
+                        is_primary: false,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(&spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::RenameColumn { old_name, new_name } => {
+                let table_name = def.name.clone();
+                def.alter_rename_column(old_name, new_name)
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AlterColumnSetDefault { name, default } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = Some(default.clone());
+            }
+
+            AlterTableOp::AlterColumnDropDefault { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.default = None;
+            }
+
+            AlterTableOp::AlterColumnSetNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = false;
+            }
+
+            AlterTableOp::AlterColumnDropNotNull { name } => {
+                let table_name = def.name.clone();
+                let col = def
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                    })?;
+                col.nullable = true;
+            }
+
+            AlterTableOp::AlterColumnSetDataType { name, data_type } => {
+                let table_name = def.name.clone();
+                def.alter_column_type_rebuild(name, data_type.clone())
+                    .map_err(|e| alter_error(e, &table_name, false))?;
+            }
+
+            AlterTableOp::AddIndex(spec) => {
+                if spec.is_primary {
+                    add_pk_spec(def, spec)?;
+                } else {
+                    if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+                        return Err(ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            format!(
+                                "Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"
+                            ),
+                        ));
+                    }
+                    crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+                        .map_err(sql_to_exec_error)?;
+                    def.apply_index_spec(spec).map_err(catalog_index_error)?;
+                }
+            }
+
+            AlterTableOp::DropIndex { name } => {
+                def.drop_index(name)
+                    .map_err(|_| ExecutorError::CantDropKey(name.clone()))?;
+            }
+
+            AlterTableOp::RenameIndex { old_name, new_name } => {
+                if old_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        "Incorrect index name 'PRIMARY'",
+                    ));
+                }
+                if new_name.is_empty() || new_name.eq_ignore_ascii_case("PRIMARY") {
+                    return Err(ExecutorError::mysql(
+                        1280,
+                        "42000",
+                        format!("Incorrect index name '{new_name}'"),
+                    ));
+                }
+                let table_name = def.name.clone();
+                def.rename_index(old_name, new_name).map_err(|e| match e {
+                    CatalogError::IndexNotFound(_) => ExecutorError::mysql(
+                        1176,
+                        "42000",
+                        format!("Key '{old_name}' doesn't exist in table '{table_name}'"),
+                    ),
+                    CatalogError::IndexExists(n) => ExecutorError::DuplicateKeyName(n),
+                    CatalogError::InvalidName(m) => ExecutorError::mysql(1280, "42000", m),
+                    other => ExecutorError::Internal(other.to_string()),
+                })?;
+            }
+
+            AlterTableOp::AlterIndexVisibility { name, visible } => {
+                if name.eq_ignore_ascii_case("PRIMARY") {
+                    if !*visible {
+                        return Err(ExecutorError::mysql(
+                            3522,
+                            "HY000",
+                            "A primary key index cannot be invisible",
+                        ));
+                    }
+                    if def.primary_index().is_none() {
+                        return Err(ExecutorError::mysql(
+                            1176,
+                            "42000",
+                            format!("Key 'PRIMARY' doesn't exist in table '{}'", def.name),
+                        ));
+                    }
+                } else {
+                    let table_name = def.name.clone();
+                    let idx = def
+                        .indexes
+                        .iter_mut()
+                        .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            ExecutorError::mysql(
+                                1176,
+                                "42000",
+                                format!("Key '{name}' doesn't exist in table '{table_name}'"),
+                            )
+                        })?;
+                    idx.visible = *visible;
+                }
+            }
+
+            AlterTableOp::AddConstraint(constraint) => match constraint {
+                Constraint::PrimaryKey(cols) => {
+                    let spec = IndexSpec {
+                        name: None,
+                        parts: cols
+                            .iter()
+                            .map(|c| crate::catalog::IndexPartSpec {
+                                column: c.clone(),
+                                descending: false,
+                                prefix_len: None,
+                            })
+                            .collect(),
+                        unique: true,
+                        is_primary: true,
+                        visible: true,
+                        comment: String::new(),
+                    };
+                    add_pk_spec(def, &spec)?;
+                }
+                _ => def.add_constraint(constraint.clone()),
+            },
+
+            AlterTableOp::DropPrimaryKey => {
+                def.drop_primary_key()
+                    .map_err(|_| ExecutorError::CantDropKey("PRIMARY".to_string()))?;
+            }
+
+            AlterTableOp::DropForeignKey { name } => {
+                def.constraints.retain(|c| {
+                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
+                        !n.eq_ignore_ascii_case(name)
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            AlterTableOp::DropConstraint { name } => {
+                let _ = def.drop_index(name);
+            }
+
+            AlterTableOp::RenameTable { new_name } => {
+                def.name = new_name.clone();
+            }
+
+            AlterTableOp::AutoIncrement(n) => {
+                requested_auto_inc = Some(*n);
+            }
+        }
+    }
+
+    // Re-validate all remaining indexes against any changed column types
+    // (e.g. changing an indexed VARCHAR to TEXT without a prefix length -> 1170).
+    for idx in &def.indexes {
+        let parts = idx
+            .parts
+            .iter()
+            .filter_map(|p| {
+                def.get_column_by_id(p.column_id)
+                    .map(|col| crate::catalog::IndexPartSpec {
+                        column: col.name.clone(),
+                        descending: p.descending,
+                        prefix_len: p.prefix_len,
+                    })
+            })
+            .collect();
+        let spec = IndexSpec {
+            name: if idx.is_primary() {
+                None
+            } else {
+                Some(idx.name.clone())
+            },
+            parts,
+            unique: idx.unique,
+            is_primary: idx.is_primary(),
+            visible: idx.visible,
+            comment: idx.comment.clone(),
+        };
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
+            .map_err(sql_to_exec_error)?;
+    }
+
+    Ok(requested_auto_inc)
+}
+
+/// Strictly convert a datum into `col`'s target type during a table rebuild,
+/// enforcing NOT NULL (1138), integer bounds (1264), string parse (1366), and
+/// VARCHAR length (1406) when `strict` is enabled.
+pub(crate) fn convert_datum_for_rebuild(
+    val: Datum,
+    col: &crate::catalog::ColumnDef,
+    row_num: u64,
+    strict: bool,
+) -> ExecutorResult<Datum> {
+    use crate::catalog::DataType;
+
+    if val.is_null() {
+        if !col.nullable {
+            return Err(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            ));
+        }
+        return Ok(Datum::Null);
+    }
+
+    let range_err = || {
+        ExecutorError::DataOutOfRange(format!(
+            "Out of range value for column '{}' at row {row_num}",
+            col.name
+        ))
+    };
+
+    match &col.data_type {
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
+            let (min, max) = match col.data_type {
+                DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64),
+                DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64),
+                DataType::Int => (i32::MIN as i64, i32::MAX as i64),
+                DataType::BigInt => (i64::MIN, i64::MAX),
+                _ => unreachable!(),
+            };
+            let parsed: i64 = match &val {
+                Datum::Int(i) => *i,
+                Datum::UnsignedInt(u) => {
+                    if *u > max as u64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(max))
+                        };
+                    }
+                    *u as i64
+                }
+                Datum::Float(f) => {
+                    let r = f.round();
+                    if !r.is_finite() || r < min as f64 || r > max as f64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
+                        };
+                    }
+                    r as i64
+                }
+                Datum::Bool(b) => i64::from(*b),
+                Datum::Decimal { value, scale } => {
+                    let factor = 10i128.pow(*scale as u32);
+                    let rounded =
+                        (*value + if *value >= 0 { factor / 2 } else { -factor / 2 }) / factor;
+                    if rounded < i128::from(min) || rounded > i128::from(max) {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::Int(if rounded < 0 { min } else { max }))
+                        };
+                    }
+                    rounded as i64
+                }
+                Datum::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        i
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        let r = f.round();
+                        if !r.is_finite() || r < min as f64 || r > max as f64 {
+                            return if strict {
+                                Err(range_err())
+                            } else {
+                                Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
+                            };
+                        }
+                        r as i64
+                    } else if strict {
+                        return Err(ExecutorError::mysql(
+                            1366,
+                            "HY000",
+                            format!(
+                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
+                                trimmed, col.name
+                            ),
+                        ));
+                    } else {
+                        0
+                    }
+                }
+                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
+                    Datum::Int(i) => i,
+                    _ => 0,
+                },
+            };
+            if parsed < min || parsed > max {
+                if strict {
+                    return Err(range_err());
+                }
+                return Ok(Datum::Int(parsed.clamp(min, max)));
+            }
+            Ok(Datum::Int(parsed))
+        }
+        DataType::BigIntUnsigned => {
+            let parsed: u64 = match &val {
+                Datum::UnsignedInt(u) => *u,
+                Datum::Int(i) => {
+                    if *i < 0 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(0))
+                        };
+                    }
+                    *i as u64
+                }
+                Datum::Float(f) => {
+                    let r = f.round();
+                    if !r.is_finite() || r < 0.0 || r > u64::MAX as f64 {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(if r < 0.0 { 0 } else { u64::MAX }))
+                        };
+                    }
+                    r as u64
+                }
+                Datum::Bool(b) => u64::from(*b),
+                Datum::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(u) = trimmed.parse::<u64>() {
+                        u
+                    } else if trimmed.parse::<i64>().is_ok() {
+                        return if strict {
+                            Err(range_err())
+                        } else {
+                            Ok(Datum::UnsignedInt(0))
+                        };
+                    } else if strict {
+                        return Err(ExecutorError::mysql(
+                            1366,
+                            "HY000",
+                            format!(
+                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
+                                trimmed, col.name
+                            ),
+                        ));
+                    } else {
+                        0
+                    }
+                }
+                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
+                    Datum::UnsignedInt(u) => u,
+                    _ => 0,
+                },
+            };
+            Ok(Datum::UnsignedInt(parsed))
+        }
+        DataType::Varchar(max_len) => {
+            let s = match val {
+                Datum::String(s) => s,
+                Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                other => other.to_display_string(),
+            };
+            if s.chars().count() > *max_len as usize {
+                if strict {
+                    return Err(ExecutorError::mysql(
+                        1406,
+                        "22001",
+                        format!("Data too long for column '{}' at row {row_num}", col.name),
+                    ));
+                }
+                let truncated: String = s.chars().take(*max_len as usize).collect();
+                return Ok(Datum::String(truncated));
+            }
+            Ok(Datum::String(s))
+        }
+        DataType::Text => Ok(match val {
+            Datum::String(s) => Datum::String(s),
+            Datum::Bytes(b) => Datum::String(String::from_utf8_lossy(&b).into_owned()),
+            other => Datum::String(other.to_display_string()),
+        }),
+        DataType::Blob => Ok(match val {
+            Datum::Bytes(b) => Datum::Bytes(b),
+            Datum::String(s) => Datum::Bytes(s.into_bytes()),
+            other => Datum::Bytes(other.to_display_string().into_bytes()),
+        }),
+        other => super::eval::coerce_to_column_type(val, other),
+    }
+}
+
+/// Check whether any live committed row in `old_def` contains `NULL` in any
+/// column whose ID is in `col_ids`. Used when `ALTER TABLE` tightens a column
+/// from `NULL` to `NOT NULL` to enforce MySQL error 1138.
+pub(crate) async fn table_columns_have_null(
+    old_def: &TableDef,
+    col_ids: &[u32],
+    storage: &dyn StorageEngine,
+) -> ExecutorResult<bool> {
+    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+    if col_ids.is_empty() {
+        return Ok(false);
+    }
+    let layout = TableLayout::new(old_def.id, old_def.row_shape()?);
+    let check_positions: Vec<usize> = col_ids
+        .iter()
+        .filter_map(|&cid| old_def.get_column_index_by_id(cid))
+        .collect();
+    if check_positions.is_empty() {
+        return Ok(false);
+    }
+    let mut scan = storage
+        .open_scan(
+            Some(table_key_prefix(old_def.id)),
+            Some(table_key_end(old_def.id)),
+        )
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    loop {
+        let chunk = scan
+            .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        for (_, value) in chunk {
+            let payload = if value.len() >= MVCC_HEADER_SIZE {
+                if is_mvcc_tombstone(&value) {
+                    continue;
+                }
+                &value[MVCC_HEADER_SIZE..]
+            } else {
+                &value[..]
+            };
+            let row = layout.decode(payload)?;
+            for &pos in &check_positions {
+                if row.get(pos).ok().is_none_or(|d| d.is_null()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` if `table_id` currently has at least one live committed row
+/// in `storage`. Used to refuse adding a secondary index to a populated table
+/// (MySQL error 1235) until online backfill lands in Sub-phase H.
+pub async fn table_has_live_rows(
+    table_id: super::encoding::TableId,
+    storage: &dyn StorageEngine,
+) -> ExecutorResult<bool> {
+    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+    let mut scan = storage
+        .open_scan(
+            Some(table_key_prefix(table_id)),
+            Some(table_key_end(table_id)),
+        )
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    loop {
+        let chunk = scan
+            .next_chunk(4096)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        for (_, value) in chunk {
+            if value.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&value) {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Returns `true` if `ops` adds any secondary index to the table.
+pub fn alter_ops_add_index(ops: &[AlterTableOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            AlterTableOp::AddIndex(_)
+                | AlterTableOp::AddColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::ModifyColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::ChangeColumn {
+                    inline_unique: true,
+                    ..
+                }
+                | AlterTableOp::AddConstraint(Constraint::Unique(_))
+        )
+    })
+}
+
+/// Compute the effective next `AUTO_INCREMENT` value for `ALTER TABLE ... AUTO_INCREMENT = n`:
+/// `max(n, max_existing_value + 1, 1)`. Returns `None` if the table has no `AUTO_INCREMENT` column.
+pub async fn compute_effective_auto_increment(
+    def: &TableDef,
+    requested: u64,
+    storage: &dyn StorageEngine,
+) -> ExecutorResult<Option<u64>> {
+    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+
+    let Some(ai_idx) = def.columns.iter().position(|c| c.auto_increment) else {
+        return Ok(None);
+    };
+    let layout = TableLayout::new(def.id, def.row_shape()?);
+    let stored = storage
+        .scan(
+            Some(&table_key_prefix(def.id)),
+            Some(&table_key_end(def.id)),
+        )
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    let mut max_val: u64 = 0;
+    for (_, value) in stored {
+        if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
+            continue;
+        }
+        let row = layout.decode(&value[MVCC_HEADER_SIZE..])?;
+        if let Ok(datum) = row.get(ai_idx) {
+            match datum {
+                Datum::Int(v) if *v > 0 => max_val = max_val.max(*v as u64),
+                Datum::UnsignedInt(v) => max_val = max_val.max(*v),
+                _ => {}
+            }
+        }
+    }
+    Ok(Some(requested.max(max_val.saturating_add(1)).max(1)))
+}
 
 /// CREATE TABLE executor
 pub struct CreateTable {
@@ -31,6 +1525,10 @@ pub struct CreateTable {
     columns: Vec<ColumnDef>,
     /// Constraints
     constraints: Vec<Constraint>,
+    /// Index specifications (PRIMARY KEY and secondary KEY/INDEX/UNIQUE)
+    indexes: Vec<IndexSpec>,
+    /// Optional explicit initial AUTO_INCREMENT value
+    auto_increment: Option<u64>,
     /// IF NOT EXISTS flag
     if_not_exists: bool,
     /// Catalog reference
@@ -54,6 +1552,8 @@ impl CreateTable {
             name,
             columns,
             constraints,
+            indexes: Vec::new(),
+            auto_increment: None,
             if_not_exists,
             catalog,
             raft_node: None,
@@ -74,11 +1574,27 @@ impl CreateTable {
             name,
             columns,
             constraints,
+            indexes: Vec::new(),
+            auto_increment: None,
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
             done: false,
         }
+    }
+
+    /// Attach index definitions (PRIMARY KEY and secondary indexes).
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: Vec<IndexSpec>) -> Self {
+        self.indexes = indexes;
+        self
+    }
+
+    /// Set the explicit initial `AUTO_INCREMENT` value.
+    #[must_use]
+    pub fn with_auto_increment(mut self, auto_increment: Option<u64>) -> Self {
+        self.auto_increment = auto_increment;
+        self
     }
 }
 
@@ -113,10 +1629,7 @@ impl CreateTable {
 
         // Prevent creating tables with system. prefix
         if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot create system table '{}'",
-                self.name
-            )));
+            return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
         // Check if table exists (catalog read)
@@ -142,6 +1655,11 @@ impl CreateTable {
         for constraint in &self.constraints {
             table_def = table_def.constraint(constraint.clone());
         }
+        for spec in &self.indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        }
 
         if let Some(ref raft_node) = self.raft_node {
             // The table's ID, from the cluster's counter: every key of the
@@ -158,13 +1676,16 @@ impl CreateTable {
                 .read()
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            // The table is one record: its definition, and no indexes yet.
-            let record = crate::catalog::store::TableRecord {
-                def: table_def,
-                indexes: Vec::new(),
-            };
+            // The table is one record: its definition, including any PK/UNIQUE indexes.
+            let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new(0);
-            changeset.push(crate::catalog::store::create_table(&record));
+            let mut change = crate::catalog::store::create_table(&record);
+            if let Some(n) = self.auto_increment {
+                if record.def.columns.iter().any(|c| c.auto_increment) {
+                    change = change.with_auto_inc(Some(n.max(1)));
+                }
+            }
+            changeset.push(change);
             raft_node
                 .propose_changes(changeset)
                 .await
@@ -188,15 +1709,15 @@ impl CreateTable {
 impl_one_shot_ddl!(CreateTable);
 
 /// The changes that drop a table: its record (and with it its definition
-/// and its indexes), its triggers, and its rows. `triggers` is what
-/// `system.triggers` holds.
-async fn drop_table_changes(
-    mvcc: &crate::txn::MvccStorage,
+/// and its indexes), its triggers, and forgetting its entire key range
+/// (`table_range(id)` — rows and all secondary indexes) in one Raft entry.
+/// `triggers` is what `system.triggers` holds.
+fn drop_table_changes(
     name: &crate::catalog::TableName,
     id: super::encoding::TableId,
     triggers: &[crate::catalog::store::StoredRow],
     changeset: &mut ChangeSet,
-) -> ExecutorResult<()> {
+) {
     changeset.push(crate::catalog::store::drop_table(name, id));
 
     // Left behind, its triggers would come back with the next table of
@@ -212,17 +1733,9 @@ async fn drop_table_changes(
         }
     }
 
-    // Everything stored under the table's ID.
-    let prefix = super::encoding::table_key_prefix(id);
-    let end = super::encoding::table_key_end(id);
-    let data_rows = mvcc
-        .scan_raw(&prefix, &end)
-        .await
-        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-    for (key, _value) in data_rows {
-        changeset.push(RowChange::delete(key));
-    }
-    Ok(())
+    // Forget every key under the table's ID (rows and all indexes) in O(1)
+    // Raft log space instead of emitting a delete tombstone per row.
+    changeset.forget_table(id);
 }
 
 /// DROP TABLE executor
@@ -283,19 +1796,16 @@ impl DropTable {
             return Ok(None);
         }
 
-        // Prevent dropping system tables
-        if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot drop system table '{}'",
-                self.name
-            )));
-        }
-
         // The table, if it exists (catalog read)
         let table_id = {
             let catalog = self.catalog.read();
             match catalog.get_table(&self.name) {
-                Some(def) => def.id,
+                Some(def) => {
+                    if is_system_table_id(def.id) {
+                        return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
+                    }
+                    def.id
+                }
                 None => {
                     if self.if_exists {
                         self.done = true;
@@ -311,7 +1821,7 @@ impl DropTable {
             let triggers = crate::catalog::store::scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            drop_table_changes(mvcc, &self.name, table_id, &triggers, &mut changeset).await?;
+            drop_table_changes(&self.name, table_id, &triggers, &mut changeset);
 
             // Propose to Raft - catalog is updated synchronously in apply()
             raft_node
@@ -334,18 +1844,1143 @@ impl DropTable {
 
 impl_one_shot_ddl!(DropTable);
 
-/// CREATE INDEX executor
-pub struct CreateIndex {
-    /// Index name
-    name: String,
+/// TRUNCATE TABLE executor — schema change that switches the table to a fresh
+/// `TableId`, forgets the old table's entire key range, and drops the old
+/// `AUTO_INCREMENT` counter in one Raft log entry.
+pub struct TruncateTable {
     /// Table name
     table: crate::catalog::TableName,
-    /// Column names and indices
-    columns: Vec<(String, usize)>,
-    /// Whether index is unique
-    unique: bool,
     /// Catalog reference
     catalog: Arc<RwLock<Catalog>>,
+    /// Optional Raft node for replication
+    raft_node: Option<Arc<RaftNode>>,
+    /// Optional MVCC storage (for non-Raft test mode)
+    mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    /// Whether execution is complete
+    done: bool,
+}
+
+impl TruncateTable {
+    /// Create a new TRUNCATE TABLE executor (non-Raft mode)
+    pub fn new(
+        table: crate::catalog::TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            raft_node: None,
+            mvcc: Some(mvcc),
+            done: false,
+        }
+    }
+
+    /// Create a new TRUNCATE TABLE executor with Raft replication
+    pub fn with_raft(
+        table: crate::catalog::TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        raft_node: Arc<RaftNode>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            raft_node: Some(raft_node),
+            mvcc: None,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        let old_def = {
+            let catalog = self.catalog.read();
+            let def = catalog
+                .get_table(&self.table)
+                .ok_or_else(|| ExecutorError::TableNotFound(self.table.to_string()))?
+                .clone();
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
+            }
+            def
+        };
+        let old_id = old_def.id;
+
+        if let Some(ref raft_node) = self.raft_node {
+            let new_id = super::encoding::TableId(
+                raft_node
+                    .alloc_ids(1)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?,
+            );
+            let mut new_def = old_def;
+            new_def.id = new_id;
+            // Strip any in-flight WriteOnly indexes from concurrent online
+            // CREATE INDEX / ALTER TABLE jobs and delete their job rows so the
+            // truncated table never inherits orphaned WriteOnly indexes.
+            let mut canceled_jobs: Vec<u64> = Vec::new();
+            new_def.indexes.retain(|idx| match idx.state {
+                crate::catalog::IndexState::Public => true,
+                crate::catalog::IndexState::WriteOnly { job_id } => {
+                    if !canceled_jobs.contains(&job_id) {
+                        canceled_jobs.push(job_id);
+                    }
+                    false
+                }
+            });
+            let record = crate::catalog::store::TableRecord { def: new_def };
+            let mut changeset = ChangeSet::new(0);
+            changeset.push(crate::catalog::store::switch_table(old_id, &record));
+            changeset.forget_table(old_id);
+            for job_id in canceled_jobs {
+                changeset.push(crate::raft::RowChange::delete(
+                    crate::server::ddl_jobs::job_storage_key(job_id),
+                ));
+            }
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+        } else {
+            let new_id = super::encoding::local_table_id();
+            let mut new_def = old_def;
+            new_def.id = new_id;
+            new_def.indexes.retain(|idx| idx.is_public());
+            new_def.version += 1;
+            if let Some(ref mvcc) = self.mvcc {
+                let (start, end) = super::encoding::table_range(old_id);
+                mvcc.inner()
+                    .write_batch(vec![crate::storage::traits::WriteOp::ForgetRange {
+                        start,
+                        end,
+                    }])
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            }
+            let mut catalog = self.catalog.write();
+            catalog.set_table(new_def);
+        }
+
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(TruncateTable);
+
+/// ALTER TABLE executor
+pub struct AlterTable {
+    table: crate::catalog::TableName,
+    ops: Vec<AlterTableOp>,
+    algorithm: AlterAlgorithm,
+    lock: AlterLock,
+    catalog: Arc<RwLock<Catalog>>,
+    mvcc: Arc<crate::txn::MvccStorage>,
+    raft_node: Option<Arc<RaftNode>>,
+    done: bool,
+}
+
+/// Parameters for creating an [`AlterTable`] executor.
+pub struct AlterTableParams {
+    pub table: crate::catalog::TableName,
+    pub ops: Vec<AlterTableOp>,
+    pub algorithm: AlterAlgorithm,
+    pub lock: AlterLock,
+    pub catalog: Arc<RwLock<Catalog>>,
+    pub mvcc: Arc<crate::txn::MvccStorage>,
+    pub raft_node: Option<Arc<RaftNode>>,
+}
+
+impl AlterTable {
+    pub fn new(params: AlterTableParams) -> Self {
+        Self {
+            table: params.table,
+            ops: params.ops,
+            algorithm: params.algorithm,
+            lock: params.lock,
+            catalog: params.catalog,
+            mvcc: params.mvcc,
+            raft_node: params.raft_node,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        let old_name = self.table.clone();
+        let mut new_def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(&self.table) else {
+                return Err(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{}' doesn't exist", self.table),
+                ));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
+            }
+            def.clone()
+        };
+
+        let old_def = new_def.clone();
+        let requested_auto_inc =
+            apply_alter_table_ops(&mut new_def, &self.ops, self.algorithm, self.lock)?;
+
+        // Dropping a column that removes part of a multi-column secondary index
+        // would leave existing `[a][b][pk]` keys in storage under an `[a][pk]`
+        // catalog definition. Refuse on non-empty tables until H3 rebuilds it.
+        let shrinks_composite_secondary_index = old_def.indexes.iter().any(|old_idx| {
+            !old_idx.is_primary()
+                && new_def.indexes.iter().any(|new_idx| {
+                    new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                })
+        });
+        if shrinks_composite_secondary_index
+            && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
+        {
+            return Err(needs_rebuild(
+                "dropping a column from a composite secondary index on a non-empty table",
+            ));
+        }
+
+        if alter_ops_add_index(&self.ops)
+            && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
+        {
+            return Err(needs_rebuild("adding an index to a non-empty table"));
+        }
+
+        // Tightening a column from NULL to NOT NULL must verify existing rows
+        // contain no NULL values (MySQL error 1138); otherwise planners assuming
+        // non-nullable columns would mis-evaluate `IS NULL` and `<` bounds.
+        let tightened_not_null: Vec<u32> = new_def
+            .columns
+            .iter()
+            .filter_map(|new_col| {
+                if !new_col.nullable
+                    && old_def
+                        .get_column_by_id(new_col.id)
+                        .is_some_and(|old_col| old_col.nullable)
+                {
+                    Some(new_col.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tightened_not_null.is_empty()
+            && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
+                .await?
+        {
+            return Err(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            ));
+        }
+
+        let moved_triggers: Vec<TriggerDef> = {
+            let catalog = self.catalog.read();
+            catalog
+                .validate_table(&new_def)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            if new_def.name != old_name {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
+                    return Err(ExecutorError::NoSystemTableAccess(new_def.name.to_string()));
+                }
+                if !catalog.database_exists(&new_def.name.database) {
+                    return Err(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_def.name.database),
+                    ));
+                }
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
+                    return Err(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_def.name),
+                    ));
+                }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    ));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let effective_auto_inc = if let Some(req) = requested_auto_inc {
+            compute_effective_auto_increment(&new_def, req, self.mvcc.inner().as_ref()).await?
+        } else {
+            None
+        };
+
+        if let Some(ref raft_node) = self.raft_node {
+            let mut record = crate::catalog::store::TableRecord { def: new_def };
+            let mut changeset = ChangeSet::new(0);
+            if old_name == record.def.name {
+                let mut change = crate::catalog::store::replace_table(&record);
+                if let Some(next) = effective_auto_inc {
+                    change = change.with_auto_inc(Some(next));
+                }
+                changeset.push(change);
+            } else {
+                // Bump version on rename + create_table so in-flight DML
+                // changesets carrying the old table version fail with 1412.
+                record.def.version = record.def.version.saturating_add(1);
+                changeset.push(crate::catalog::store::drop_table(&old_name, record.def.id));
+                let mut change = crate::catalog::store::create_table(&record);
+                if let Some(next) = effective_auto_inc {
+                    change = change.with_auto_inc(Some(next));
+                }
+                changeset.push(change);
+                for trigger in &moved_triggers {
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_TRIGGERS,
+                        &trigger_def_to_row(trigger),
+                    ));
+                }
+            }
+            for old_idx in &old_def.indexes {
+                if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
+                    changeset.forget_index(old_def.id, old_idx.id);
+                }
+            }
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+        } else {
+            let mut catalog = self.catalog.write();
+            if old_name != new_def.name {
+                let _ = catalog.drop_table(&old_name);
+                for trigger in moved_triggers {
+                    catalog.create_trigger(trigger);
+                }
+            }
+            catalog.set_table(new_def);
+        }
+
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(AlterTable);
+
+/// Atomic multi-pair `RENAME TABLE old1 TO new1 [, old2 TO new2, ...]` executor.
+///
+/// Pairs are evaluated left-to-right against a working snapshot of permanent
+/// tables and views so swap chains (`a TO tmp, b TO a, tmp TO b`) work
+/// atomically. All resulting table, view, and trigger metadata updates are
+/// proposed in a single Raft `ChangeSet`.
+pub struct RenameTable {
+    pairs: Vec<(TableName, TableName)>,
+    catalog: Arc<RwLock<Catalog>>,
+    raft_node: Option<Arc<RaftNode>>,
+    done: bool,
+}
+
+impl RenameTable {
+    pub fn new(
+        pairs: Vec<(TableName, TableName)>,
+        catalog: Arc<RwLock<Catalog>>,
+        raft_node: Option<Arc<RaftNode>>,
+    ) -> Self {
+        Self {
+            pairs,
+            catalog,
+            raft_node,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        use std::collections::{HashMap, HashSet};
+
+        if self.done {
+            return Ok(None);
+        }
+
+        if self.pairs.is_empty() {
+            return Err(ExecutorError::InvalidOperation(
+                "RENAME TABLE requires at least one table pair".to_string(),
+            ));
+        }
+
+        // Evaluate all pairs left-to-right against the current catalog.
+        let (table_drops, table_creates, view_drops, view_creates, moved_triggers) = {
+            let catalog = self.catalog.read();
+            let mut working_tables: HashMap<TableName, (TableName, TableDef)> = HashMap::new();
+            let mut working_views: HashMap<TableName, (TableName, ViewDef)> = HashMap::new();
+            let mut freed: HashSet<TableName> = HashSet::new();
+
+            for (old_name, new_name) in &self.pairs {
+                if is_system_table(old_name) || is_system_database(&old_name.database) {
+                    return Err(ExecutorError::NoSystemTableAccess(old_name.to_string()));
+                }
+                if is_system_table(new_name) || is_system_database(&new_name.database) {
+                    return Err(ExecutorError::NoSystemTableAccess(new_name.to_string()));
+                }
+                if !catalog.database_exists(&new_name.database) {
+                    return Err(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_name.database),
+                    ));
+                }
+
+                let old_exists = working_tables.contains_key(old_name)
+                    || working_views.contains_key(old_name)
+                    || (!freed.contains(old_name)
+                        && (catalog.table_exists(old_name) || catalog.view_exists(old_name)));
+                if !old_exists {
+                    return Err(ExecutorError::mysql(
+                        1146,
+                        "42S02",
+                        format!("Table '{old_name}' doesn't exist"),
+                    ));
+                }
+
+                let new_exists = working_tables.contains_key(new_name)
+                    || working_views.contains_key(new_name)
+                    || (!freed.contains(new_name)
+                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
+                if new_exists {
+                    return Err(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{new_name}' already exists"),
+                    ));
+                }
+
+                if let Some((orig, mut def)) = working_tables.remove(old_name) {
+                    def.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_tables.insert(new_name.clone(), (orig, def));
+                } else if let Some((orig, mut def)) = working_views.remove(old_name) {
+                    def.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_views.insert(new_name.clone(), (orig, def));
+                } else if let Some(def) = catalog.get_table(old_name) {
+                    if is_system_table_id(def.id) {
+                        return Err(ExecutorError::NoSystemTableAccess(old_name.to_string()));
+                    }
+                    freed.insert(old_name.clone());
+                    let mut moved = def.clone();
+                    moved.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_tables.insert(new_name.clone(), (old_name.clone(), moved));
+                } else if let Some(def) = catalog.get_view(old_name) {
+                    freed.insert(old_name.clone());
+                    let mut moved = def.clone();
+                    moved.name = new_name.clone();
+                    freed.remove(new_name);
+                    working_views.insert(new_name.clone(), (old_name.clone(), moved));
+                } else {
+                    return Err(ExecutorError::mysql(
+                        1146,
+                        "42S02",
+                        format!("Table '{old_name}' doesn't exist"),
+                    ));
+                }
+            }
+
+            let mut table_drops: Vec<(TableName, super::encoding::TableId)> = Vec::new();
+            let mut table_creates: Vec<TableDef> = Vec::new();
+            let mut moved_triggers: Vec<TriggerDef> = Vec::new();
+            for (final_name, (orig_name, def)) in working_tables {
+                if final_name == orig_name {
+                    continue;
+                }
+                let triggers = catalog.triggers_on_table(&orig_name);
+                if !triggers.is_empty() && orig_name.database != final_name.database {
+                    return Err(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    ));
+                }
+                for mut trigger in triggers {
+                    trigger.table_name = final_name.clone();
+                    moved_triggers.push(trigger);
+                }
+                table_drops.push((orig_name, def.id));
+                table_creates.push(def);
+            }
+
+            let mut view_drops: Vec<ViewDef> = Vec::new();
+            let mut view_creates: Vec<ViewDef> = Vec::new();
+            for (final_name, (orig_name, def)) in working_views {
+                if final_name == orig_name {
+                    continue;
+                }
+                let orig_view = ViewDef {
+                    name: orig_name,
+                    query_sql: def.query_sql.clone(),
+                };
+                view_drops.push(orig_view);
+                view_creates.push(def);
+            }
+
+            (
+                table_drops,
+                table_creates,
+                view_drops,
+                view_creates,
+                moved_triggers,
+            )
+        };
+
+        if !table_drops.is_empty()
+            || !table_creates.is_empty()
+            || !view_drops.is_empty()
+            || !view_creates.is_empty()
+            || !moved_triggers.is_empty()
+        {
+            if let Some(ref raft_node) = self.raft_node {
+                let mut changeset = ChangeSet::new(0);
+                // Drop every original table name first so swap chains free keys
+                // before re-inserting under the final names in the same entry.
+                for (orig_name, id) in &table_drops {
+                    changeset.push(crate::catalog::store::drop_table(orig_name, *id));
+                }
+                for mut def in table_creates {
+                    def.version = def.version.saturating_add(1);
+                    let record = crate::catalog::store::TableRecord { def };
+                    changeset.push(crate::catalog::store::create_table(&record));
+                }
+                for orig_view in &view_drops {
+                    changeset.push(crate::catalog::store::delete_keyed(
+                        SYSTEM_VIEWS,
+                        &view_def_to_row(orig_view),
+                    ));
+                }
+                for view in &view_creates {
+                    changeset.push(crate::catalog::store::insert_row(
+                        SYSTEM_VIEWS,
+                        &view_def_to_row(view),
+                    ));
+                }
+                for trigger in &moved_triggers {
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_TRIGGERS,
+                        &trigger_def_to_row(trigger),
+                    ));
+                }
+                raft_node
+                    .propose_changes(changeset)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+            } else {
+                let mut catalog = self.catalog.write();
+                for (orig_name, _) in &table_drops {
+                    let _ = catalog.drop_table(orig_name);
+                }
+                for def in table_creates {
+                    catalog.set_table(def);
+                }
+                for orig_view in &view_drops {
+                    let _ = catalog.drop_view(&orig_view.name, true);
+                }
+                for view in view_creates {
+                    catalog.replace_view(view);
+                }
+                for trigger in moved_triggers {
+                    catalog.create_trigger(trigger);
+                }
+            }
+        }
+
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(RenameTable);
+
+/// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
+/// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
+pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>) -> String {
+    use crate::catalog::system_tables::data_type_to_string;
+
+    let mut parts = Vec::new();
+
+    for col in &td.columns {
+        let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
+        if !col.nullable {
+            col_str.push_str(" NOT NULL");
+        }
+        if let Some(ref default) = col.default {
+            col_str.push_str(&format!(" DEFAULT {}", default));
+        }
+        if col.auto_increment {
+            col_str.push_str(" AUTO_INCREMENT");
+        }
+        parts.push(col_str);
+    }
+
+    // Emit PRIMARY first, then public secondary indexes in definition order.
+    let ordered_indexes = td
+        .indexes
+        .iter()
+        .filter(|idx| idx.is_public() && idx.is_primary())
+        .chain(
+            td.indexes
+                .iter()
+                .filter(|idx| idx.is_public() && !idx.is_primary()),
+        );
+    for index in ordered_indexes {
+        let col_list: Vec<String> = index
+            .parts
+            .iter()
+            .filter_map(|p| {
+                let col = td.get_column_by_id(p.column_id)?;
+                let mut part = format!("`{}`", col.name);
+                if let Some(len) = p.prefix_len {
+                    part.push_str(&format!("({len})"));
+                }
+                if p.descending {
+                    part.push_str(" DESC");
+                }
+                Some(part)
+            })
+            .collect();
+        let mut line = if index.is_primary() {
+            format!("PRIMARY KEY ({})", col_list.join(", "))
+        } else if index.unique {
+            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(", "))
+        } else {
+            format!("KEY `{}` ({})", index.name, col_list.join(", "))
+        };
+        if !index.comment.is_empty() {
+            let escaped = index.comment.replace('\'', "''");
+            line.push_str(&format!(" COMMENT '{escaped}'"));
+        }
+        if !index.visible {
+            line.push_str(" /*!80000 INVISIBLE */");
+        }
+        parts.push(line);
+    }
+
+    for constraint in &td.constraints {
+        match constraint {
+            Constraint::PrimaryKey(cols) => {
+                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
+                parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
+            }
+            Constraint::Unique(cols) => {
+                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
+                parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
+            }
+            Constraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+            } => {
+                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
+                let ref_list: Vec<String> =
+                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
+                if let Some(fk_name) = name {
+                    parts.push(format!(
+                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
+                        fk_name,
+                        col_list.join(", "),
+                        ref_table,
+                        ref_list.join(", ")
+                    ));
+                } else {
+                    parts.push(format!(
+                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
+                        col_list.join(", "),
+                        ref_table,
+                        ref_list.join(", ")
+                    ));
+                }
+            }
+            Constraint::Check(expr) => {
+                parts.push(format!("CHECK ({})", expr));
+            }
+        }
+    }
+
+    let create_kw = if td.is_temporary {
+        "CREATE TEMPORARY TABLE"
+    } else {
+        "CREATE TABLE"
+    };
+    let auto_inc_opt = match next_auto_increment {
+        Some(n) if n > 1 => format!(" AUTO_INCREMENT={n}"),
+        _ => String::new(),
+    };
+    format!(
+        "{create_kw} `{}` (\n  {}\n) ENGINE=RooDB{auto_inc_opt} DEFAULT CHARSET=utf8mb4",
+        td.name.table,
+        parts.join(",\n  ")
+    )
+}
+
+/// `SHOW {INDEX | INDEXES | KEYS}` executor returning MySQL 8.0's 15-column
+/// index metadata result set (`PRIMARY` first, then public secondary indexes).
+pub struct ShowIndex {
+    table: TableName,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    rows: Vec<Row>,
+    emitted: bool,
+}
+
+impl ShowIndex {
+    pub fn new(
+        table: TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            temp,
+            rows: Vec::new(),
+            emitted: false,
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for ShowIndex {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        self.emitted = false;
+        let (td, is_temp) = match self.temp.as_ref().and_then(|t| t.get_table(&self.table)) {
+            Some(td) => (td, true),
+            None => (
+                self.catalog
+                    .read()
+                    .get_table(&self.table)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ExecutorError::mysql(
+                            1146,
+                            "42S02",
+                            format!("Table '{}' doesn't exist", self.table),
+                        )
+                    })?,
+                false,
+            ),
+        };
+
+        let (table_row_count, analyzed_cards): (
+            u64,
+            std::collections::HashMap<super::encoding::IndexId, Vec<u64>>,
+        ) = if is_temp {
+            (0, std::collections::HashMap::new())
+        } else {
+            let catalog = self.catalog.read();
+            let rc = catalog.table_stats(td.id).row_count;
+            let cards = td
+                .indexes
+                .iter()
+                .filter_map(|idx| {
+                    catalog
+                        .index_stats(td.id, idx.id)
+                        .map(|s| (idx.id, s.to_vec()))
+                })
+                .collect();
+            (rc, cards)
+        };
+
+        let shown_table = td.name.table.clone();
+        let ordered_indexes = td
+            .indexes
+            .iter()
+            .filter(|idx| idx.is_public() && idx.is_primary())
+            .chain(
+                td.indexes
+                    .iter()
+                    .filter(|idx| idx.is_public() && !idx.is_primary()),
+            );
+
+        for idx in ordered_indexes {
+            for (seq, part) in idx.parts.iter().enumerate() {
+                let Some(col) = td.get_column_by_id(part.column_id) else {
+                    continue;
+                };
+                let cardinality = analyzed_cards
+                    .get(&idx.id)
+                    .and_then(|v| v.get(seq).copied())
+                    .unwrap_or_else(|| {
+                        if idx.is_primary() && seq + 1 == idx.parts.len() {
+                            table_row_count
+                        } else {
+                            0
+                        }
+                    });
+                self.rows.push(Row::new(vec![
+                    Datum::String(shown_table.clone()),
+                    Datum::Int(if idx.unique { 0 } else { 1 }),
+                    Datum::String(idx.name.clone()),
+                    Datum::Int((seq + 1) as i64),
+                    Datum::String(col.name.clone()),
+                    Datum::String(if part.descending { "D" } else { "A" }.to_string()),
+                    Datum::Int(cardinality as i64),
+                    part.prefix_len
+                        .map(|n| Datum::Int(i64::from(n)))
+                        .unwrap_or(Datum::Null),
+                    Datum::Null,
+                    Datum::String(if col.nullable { "YES" } else { "" }.to_string()),
+                    Datum::String("BTREE".to_string()),
+                    Datum::String(String::new()),
+                    Datum::String(idx.comment.clone()),
+                    Datum::String(if idx.visible { "YES" } else { "NO" }.to_string()),
+                    Datum::Null,
+                ]));
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if !self.emitted {
+            self.emitted = true;
+            out.append(&mut self.rows);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        Ok(())
+    }
+}
+
+/// `SHOW CREATE TABLE` executor reading live table/view metadata and
+/// `AUTO_INCREMENT` state from the catalog and storage.
+pub struct ShowCreateTable {
+    table: TableName,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    mvcc: Arc<crate::txn::MvccStorage>,
+    done: bool,
+}
+
+impl ShowCreateTable {
+    pub fn new(
+        table: TableName,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            table,
+            catalog,
+            temp,
+            mvcc,
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+
+        let td = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(&self.table))
+            .or_else(|| self.catalog.read().get_table(&self.table).cloned());
+
+        let row = if let Some(td) = td {
+            let next_auto_inc = if td.columns.iter().any(|c| c.auto_increment) {
+                self.mvcc
+                    .peek_auto_increment(td.id)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?
+                    .filter(|&n| n > 1)
+            } else {
+                None
+            };
+            let ddl = reconstruct_create_table(&td, next_auto_inc);
+            Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
+        } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
+            let ddl = format!(
+                "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
+                vd.name.table, vd.query_sql
+            );
+            Row::new(vec![Datum::String(vd.name.table), Datum::String(ddl)])
+        } else {
+            return Err(ExecutorError::mysql(
+                1146,
+                "42S02",
+                format!("Table '{}' doesn't exist", self.table),
+            ));
+        };
+
+        self.done = true;
+        Ok(Some(row))
+    }
+}
+
+impl_one_shot_ddl!(ShowCreateTable);
+
+/// `CHECK TABLE` executor verifying secondary indexes against table rows in
+/// both directions:
+/// - **Rows → Indexes**: every live row has an exact live entry in every public
+///   secondary index (and non-NULL `UNIQUE` prefixes appear at most once).
+/// - **Indexes → Rows**: every live entry in every public secondary index
+///   corresponds to a live row (no orphans) and carries an empty payload.
+pub struct CheckTable {
+    tables: Vec<TableName>,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    mvcc: Arc<crate::txn::MvccStorage>,
+    rows: Vec<Row>,
+    emitted: bool,
+}
+
+impl CheckTable {
+    pub fn new(
+        tables: Vec<TableName>,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
+    ) -> Self {
+        Self {
+            tables,
+            catalog,
+            temp,
+            mvcc,
+            rows: Vec::new(),
+            emitted: false,
+        }
+    }
+
+    async fn check_one(&self, table: &TableName) -> ExecutorResult<Vec<Row>> {
+        use std::collections::{HashMap, HashSet};
+
+        use super::encoding::{index_key_end, index_key_prefix};
+        use super::index_maint::{encode_index_key, encode_index_prefix, TableIndexes};
+        use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
+
+        let qualified = format!("{}.{}", table.database, table.table);
+        let row_msg = |msg_type: &str, msg_text: String| {
+            Row::new(vec![
+                Datum::String(qualified.clone()),
+                Datum::String("check".to_string()),
+                Datum::String(msg_type.to_string()),
+                Datum::String(msg_text),
+            ])
+        };
+
+        let (td, storage): (TableDef, &dyn StorageEngine) =
+            if let Some(td) = self.temp.as_ref().and_then(|t| t.get_table(table)) {
+                (td, self.temp.as_ref().unwrap().as_ref())
+            } else if let Some(td) = self.catalog.read().get_table(table).cloned() {
+                (td, self.mvcc.inner().as_ref())
+            } else {
+                return Ok(vec![
+                    row_msg("Error", format!("Table '{}' doesn't exist", table)),
+                    row_msg("status", "Operation failed".to_string()),
+                ]);
+            };
+
+        let layout = TableLayout::new(td.id, td.row_shape()?);
+        let all_indexes = TableIndexes::from_table_def(&td);
+        let public_indexes: Vec<_> = all_indexes
+            .indexes
+            .into_iter()
+            .filter(|idx| idx.is_public)
+            .collect();
+
+        let mut errors: Vec<Row> = Vec::new();
+        let mut expected_keys: HashMap<super::encoding::IndexId, HashSet<Vec<u8>>> = public_indexes
+            .iter()
+            .map(|idx| (idx.id, HashSet::new()))
+            .collect();
+        let mut unique_prefixes: HashMap<super::encoding::IndexId, HashSet<Vec<u8>>> =
+            public_indexes
+                .iter()
+                .filter(|idx| idx.unique)
+                .map(|idx| (idx.id, HashSet::new()))
+                .collect();
+
+        // Pass 1: Scan all live rows and build the expected secondary index keys.
+        let mut row_scan = storage
+            .open_scan(Some(table_key_prefix(td.id)), Some(table_key_end(td.id)))
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        loop {
+            let chunk = row_scan
+                .next_chunk(64 * 1024)
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (row_key, value) in chunk {
+                if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
+                    continue;
+                }
+                let row = match layout.decode(&value[MVCC_HEADER_SIZE..]) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors.push(row_msg("error", format!("Corrupt row payload: {e}")));
+                        continue;
+                    }
+                };
+                for idx in &public_indexes {
+                    let expected = encode_index_key(td.id, idx, &row, &row_key);
+                    if let Some(set) = expected_keys.get_mut(&idx.id) {
+                        set.insert(expected);
+                    }
+                    if idx.unique {
+                        let (prefix, has_null) = encode_index_prefix(td.id, idx, &row);
+                        if !has_null {
+                            if let Some(seen) = unique_prefixes.get_mut(&idx.id) {
+                                if !seen.insert(prefix) {
+                                    errors.push(row_msg(
+                                        "error",
+                                        format!("Duplicate entry in UNIQUE index '{}'", idx.name),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Scan each public secondary index and match against expected keys.
+        for idx in &public_indexes {
+            let expected = expected_keys.get_mut(&idx.id).unwrap();
+            let mut idx_scan = storage
+                .open_scan(
+                    Some(index_key_prefix(td.id, idx.id)),
+                    Some(index_key_end(td.id, idx.id)),
+                )
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            let mut orphan_count = 0usize;
+            let mut bad_payload_count = 0usize;
+            loop {
+                let chunk = idx_scan
+                    .next_chunk(64 * 1024)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (idx_key, value) in chunk {
+                    if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
+                        continue;
+                    }
+                    if value.len() != MVCC_HEADER_SIZE {
+                        bad_payload_count += 1;
+                    }
+                    if !expected.remove(&idx_key) {
+                        orphan_count += 1;
+                    }
+                }
+            }
+            if bad_payload_count > 0 {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Non-empty payload on {bad_payload_count} entry/entries in index '{}'",
+                        idx.name
+                    ),
+                ));
+            }
+            if orphan_count > 0 {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Orphan entry in index '{}' ({orphan_count} unexpected entries)",
+                        idx.name
+                    ),
+                ));
+            }
+            if !expected.is_empty() {
+                errors.push(row_msg(
+                    "error",
+                    format!(
+                        "Missing entry in index '{}' ({} missing entries)",
+                        idx.name,
+                        expected.len()
+                    ),
+                ));
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(vec![row_msg("status", "OK".to_string())])
+        } else {
+            errors.push(row_msg("status", "Corrupt".to_string()));
+            Ok(errors)
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for CheckTable {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        self.emitted = false;
+        for table in &self.tables {
+            let mut out = self.check_one(table).await?;
+            self.rows.append(&mut out);
+        }
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if !self.emitted {
+            self.emitted = true;
+            out.append(&mut self.rows);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        self.rows.clear();
+        Ok(())
+    }
+}
+
+/// CREATE INDEX executor
+pub struct CreateIndex {
+    /// Table name
+    table: crate::catalog::TableName,
+    /// Index specification
+    spec: IndexSpec,
+    /// ALGORITHM option
+    algorithm: AlterAlgorithm,
+    /// LOCK option
+    lock: AlterLock,
+    /// Catalog reference
+    catalog: Arc<RwLock<Catalog>>,
+    /// MVCC storage (to check whether the table is empty until H2 online backfill)
+    mvcc: Arc<crate::txn::MvccStorage>,
     /// Optional Raft node for replication
     raft_node: Option<Arc<RaftNode>>,
     /// Whether execution is complete
@@ -355,18 +2990,20 @@ pub struct CreateIndex {
 impl CreateIndex {
     /// Create a new CREATE INDEX executor
     pub fn new(
-        name: String,
         table: crate::catalog::TableName,
-        columns: Vec<(String, usize)>,
-        unique: bool,
+        spec: IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
         catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
     ) -> Self {
         CreateIndex {
-            name,
             table,
-            columns,
-            unique,
+            spec,
+            algorithm,
+            lock,
             catalog,
+            mvcc,
             raft_node: None,
             done: false,
         }
@@ -374,19 +3011,21 @@ impl CreateIndex {
 
     /// Create a new CREATE INDEX executor with Raft replication
     pub fn with_raft(
-        name: String,
         table: crate::catalog::TableName,
-        columns: Vec<(String, usize)>,
-        unique: bool,
+        spec: IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
         catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<crate::txn::MvccStorage>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         CreateIndex {
-            name,
             table,
-            columns,
-            unique,
+            spec,
+            algorithm,
+            lock,
             catalog,
+            mvcc,
             raft_node: Some(raft_node),
             done: false,
         }
@@ -399,35 +3038,44 @@ impl CreateIndex {
             return Ok(None);
         }
 
-        // The table as it is now, with its indexes. Everything is checked
-        // here, before anything is proposed.
-        let (def, mut indexes) = {
+        validate_algorithm_lock(self.algorithm, self.lock, false, true, true)?;
+
+        // The table as it is now. Everything is checked here, before anything
+        // is proposed.
+        let mut def = {
             let catalog = self.catalog.read();
             let Some(def) = catalog.get_table(&self.table) else {
-                return Err(ExecutorError::TableNotFound(self.table.to_string()));
+                return Err(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{}' doesn't exist", self.table),
+                ));
             };
-            if catalog.get_index(&self.name).is_some() {
-                return Err(ExecutorError::DuplicateKeyName(self.name.clone()));
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
             }
-            (def.clone(), catalog.table_indexes(&self.table))
+            def.clone()
         };
 
-        let column_names: Vec<String> = self.columns.iter().map(|(n, _)| n.clone()).collect();
+        if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+            return Err(ExecutorError::mysql(
+                1069,
+                "42000",
+                format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+            ));
+        }
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &self.spec)
+            .map_err(sql_to_exec_error)?;
+        def.apply_index_spec(&self.spec)
+            .map_err(catalog_index_error)?;
 
-        let mut index_def = IndexDef::new(&self.name, &self.table, column_names);
-        if self.unique {
-            index_def = index_def.unique();
+        if table_has_live_rows(def.id, self.mvcc.inner().as_ref()).await? {
+            return Err(needs_rebuild("creating an index on a non-empty table"));
         }
 
-        if def.is_temporary {
-            // A temporary table is known to its session and nowhere else:
-            // its index goes to the catalog, never to the log.
-            indexes.push(index_def);
-            self.catalog.write().set_table(def, indexes);
-        } else if let Some(ref raft_node) = self.raft_node {
+        if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
-            indexes.push(index_def);
-            let record = crate::catalog::store::TableRecord { def, indexes };
+            let record = crate::catalog::store::TableRecord { def };
             let mut changeset = ChangeSet::new(0);
             changeset.push(crate::catalog::store::replace_table(&record));
             raft_node
@@ -436,10 +3084,7 @@ impl CreateIndex {
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
         } else {
             // No Raft - update catalog directly (for tests without Raft)
-            let mut catalog = self.catalog.write();
-            catalog
-                .create_index(index_def)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            self.catalog.write().set_table(def);
         }
 
         self.done = true;
@@ -453,6 +3098,12 @@ impl_one_shot_ddl!(CreateIndex);
 pub struct DropIndex {
     /// Index name
     name: String,
+    /// Optional target table (`DROP INDEX name ON table`)
+    table: Option<crate::catalog::TableName>,
+    /// ALGORITHM option
+    algorithm: AlterAlgorithm,
+    /// LOCK option
+    lock: AlterLock,
     /// Catalog reference
     catalog: Arc<RwLock<Catalog>>,
     /// Optional Raft node for replication
@@ -463,9 +3114,18 @@ pub struct DropIndex {
 
 impl DropIndex {
     /// Create a new DROP INDEX executor
-    pub fn new(name: String, catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub fn new(
+        name: String,
+        table: Option<crate::catalog::TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+        catalog: Arc<RwLock<Catalog>>,
+    ) -> Self {
         DropIndex {
             name,
+            table,
+            algorithm,
+            lock,
             catalog,
             raft_node: None,
             done: false,
@@ -475,11 +3135,17 @@ impl DropIndex {
     /// Create a new DROP INDEX executor with Raft replication
     pub fn with_raft(
         name: String,
+        table: Option<crate::catalog::TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
         catalog: Arc<RwLock<Catalog>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         DropIndex {
             name,
+            table,
+            algorithm,
+            lock,
             catalog,
             raft_node: Some(raft_node),
             done: false,
@@ -493,41 +3159,60 @@ impl DropIndex {
             return Ok(None);
         }
 
-        if let Some(ref raft_node) = self.raft_node {
-            // The index is part of its table's record.
-            let record = {
-                let catalog = self.catalog.read();
-                let Some(index) = catalog.get_index(&self.name) else {
-                    return Err(ExecutorError::CantDropKey(self.name.clone()));
-                };
-                let table = index.table.clone();
-                let Some(def) = catalog.get_table(&table) else {
-                    return Err(ExecutorError::TableNotFound(table.to_string()));
-                };
-                let mut indexes = catalog.table_indexes(&table);
-                indexes.retain(|index| index.name != self.name);
-                crate::catalog::store::TableRecord {
-                    def: def.clone(),
-                    indexes,
+        validate_algorithm_lock(self.algorithm, self.lock, false, true, true)?;
+
+        let def = {
+            let catalog = self.catalog.read();
+            let mut def = match &self.table {
+                Some(table) => catalog
+                    .get_table(table)
+                    .ok_or_else(|| {
+                        ExecutorError::mysql(
+                            1146,
+                            "42S02",
+                            format!("Table '{table}' doesn't exist"),
+                        )
+                    })?
+                    .clone(),
+                None => {
+                    let Some((table, _)) = catalog.find_index_by_name(&self.name) else {
+                        return Err(ExecutorError::CantDropKey(self.name.clone()));
+                    };
+                    catalog
+                        .get_table(table)
+                        .ok_or_else(|| {
+                            ExecutorError::mysql(
+                                1146,
+                                "42S02",
+                                format!("Table '{table}' doesn't exist"),
+                            )
+                        })?
+                        .clone()
                 }
             };
-            if record.def.is_temporary {
-                // A temporary table's indexes live in the catalog only.
-                self.catalog.write().set_table(record.def, record.indexes);
-            } else {
-                let mut changeset = ChangeSet::new(0);
-                changeset.push(crate::catalog::store::replace_table(&record));
-                raft_node
-                    .propose_changes(changeset)
-                    .await
-                    .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+            if is_system_table_id(def.id) {
+                return Err(ExecutorError::NoSystemTableAccess(def.name.to_string()));
             }
-        } else {
-            // No Raft - update catalog directly (for tests without Raft)
-            let mut catalog = self.catalog.write();
-            catalog
+            let dropped = def
                 .drop_index(&self.name)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                .map_err(|_| ExecutorError::CantDropKey(self.name.clone()))?;
+            (def, dropped.id)
+        };
+        let (def, dropped_id) = def;
+
+        if let Some(ref raft_node) = self.raft_node {
+            let record = crate::catalog::store::TableRecord { def };
+            let mut changeset = ChangeSet::new(0);
+            changeset.push(crate::catalog::store::replace_table(&record));
+            if dropped_id != super::encoding::ROWS {
+                changeset.forget_index(record.def.id, dropped_id);
+            }
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+        } else {
+            self.catalog.write().set_table(def);
         }
 
         self.done = true;
@@ -688,7 +3373,6 @@ impl DropDatabase {
                 .into_iter()
                 .filter(|name| name.is_in(&self.name))
                 .filter_map(|name| catalog.get_table(name))
-                .filter(|def| !def.is_temporary)
                 .map(|def| (def.name.clone(), def.id))
                 .collect()
         };
@@ -707,7 +3391,7 @@ impl DropDatabase {
                 .await
                 .map_err(internal)?;
             for (name, id) in &tables {
-                drop_table_changes(mvcc, name, *id, &triggers, &mut changeset).await?;
+                drop_table_changes(name, *id, &triggers, &mut changeset);
             }
             // Its views: their rows begin with the database's name.
             for view in scan_rows(mvcc.inner().as_ref(), SYSTEM_VIEWS)
@@ -775,6 +3459,8 @@ pub struct CreateTableAs {
     name: crate::catalog::TableName,
     columns: Vec<ColumnDef>,
     constraints: Vec<Constraint>,
+    indexes: Vec<IndexSpec>,
+    auto_increment: Option<u64>,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
@@ -789,6 +3475,8 @@ pub struct CreateTableAsParams {
     pub name: crate::catalog::TableName,
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<Constraint>,
+    pub indexes: Vec<IndexSpec>,
+    pub auto_increment: Option<u64>,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub raft_node: Option<Arc<RaftNode>>,
@@ -802,6 +3490,8 @@ impl CreateTableAs {
             name: params.name,
             columns: params.columns,
             constraints: params.constraints,
+            indexes: params.indexes,
+            auto_increment: params.auto_increment,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
             raft_node: params.raft_node,
@@ -817,12 +3507,11 @@ impl CreateTableAs {
     /// row storage, or `None` if the table was there already and the
     /// statement says `IF NOT EXISTS`: then there is nothing to do, and
     /// nowhere to put rows.
-    async fn create_table_ddl(&mut self) -> ExecutorResult<Option<(TableLayout, Vec<usize>)>> {
+    async fn create_table_ddl(
+        &mut self,
+    ) -> ExecutorResult<Option<(TableLayout, Vec<usize>, super::index_maint::TableIndexes)>> {
         if is_system_table(&self.name) {
-            return Err(ExecutorError::Internal(format!(
-                "cannot create system table '{}'",
-                self.name
-            )));
+            return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
         // Check if table exists
@@ -847,6 +3536,11 @@ impl CreateTableAs {
         for constraint in &self.constraints {
             table_def = table_def.constraint(constraint.clone());
         }
+        for spec in &self.indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        }
 
         // Determine PK column indices for row storage
         let pk_indices: Vec<usize> = if let Some(pk_cols) = table_def.primary_key() {
@@ -867,31 +3561,36 @@ impl CreateTableAs {
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
             let table_def = table_def.with_id(id);
             let layout = TableLayout::new(id, table_def.row_shape()?);
+            let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             self.catalog
                 .read()
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            let record = crate::catalog::store::TableRecord {
-                def: table_def,
-                indexes: Vec::new(),
-            };
+            let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new(0);
-            changeset.push(crate::catalog::store::create_table(&record));
+            let mut change = crate::catalog::store::create_table(&record);
+            if let Some(n) = self.auto_increment {
+                if record.def.columns.iter().any(|c| c.auto_increment) {
+                    change = change.with_auto_inc(Some(n.max(1)));
+                }
+            }
+            changeset.push(change);
 
             raft_node
                 .propose_changes(changeset)
                 .await
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-            Ok(Some((layout, pk_indices)))
+            Ok(Some((layout, pk_indices, indexes)))
         } else {
             // No Raft: update catalog directly
             let table_def = table_def.with_id(super::encoding::local_table_id());
             let layout = TableLayout::new(table_def.id, table_def.row_shape()?);
+            let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             let mut catalog = self.catalog.write();
             catalog
                 .create_table(table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            Ok(Some((layout, pk_indices)))
+            Ok(Some((layout, pk_indices, indexes)))
         }
     }
 }
@@ -911,16 +3610,18 @@ impl Executor for CreateTableAs {
 
         // Phase 1: Create the table (DDL)
         // If the table already existed (IF NOT EXISTS): 0 rows affected.
-        let Some((layout, pk_indices)) = self.create_table_ddl().await? else {
+        let Some((layout, pk_indices, indexes)) = self.create_table_ddl().await? else {
             self.done = true;
             out.push(Row::new(vec![Datum::Int(0)]));
             return Ok(());
         };
 
-        // Phase 2: Stream rows from source SELECT into the new table in batches
+        // Phase 2: Stream rows from source SELECT into the new table in batches.
+        // Only allocate generated row IDs when the new table has no primary key.
+        let needs_row_ids = pk_indices.is_empty();
         let batch_size = 1000u64;
-        let mut next_local = allocate_row_id_batch(batch_size);
-        let mut batch_remaining = batch_size;
+        let mut next_local = 0u64;
+        let mut batch_remaining = 0u64;
 
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
@@ -935,30 +3636,48 @@ impl Executor for CreateTableAs {
             }
             batches += 1;
             for row in src_batch.drain(..) {
-                if batch_remaining == 0 {
-                    next_local = allocate_row_id_batch(batch_size);
-                    batch_remaining = batch_size;
-                }
-
-                let row_id = next_local;
-                next_local += 1;
-                batch_remaining -= 1;
-
                 // Encode storage key (PK-based or row-ID-based)
-                let key = if !pk_indices.is_empty() {
+                let key = if !needs_row_ids {
                     let pk_values: Vec<_> = pk_indices
                         .iter()
                         .filter_map(|&idx| row.get(idx).ok().cloned())
                         .collect();
                     encode_pk_key(layout.id, &pk_values)
                 } else {
+                    if batch_remaining == 0 {
+                        next_local = allocate_row_id_batch(batch_size);
+                        batch_remaining = batch_size;
+                    }
+                    let row_id = next_local;
+                    next_local += 1;
+                    batch_remaining -= 1;
                     encode_row_key(layout.id, row_id)
                 };
                 let value = layout.encode(&row)?;
 
-                // Buffer the row change for Raft replication
+                // Buffer the row change and secondary index entries for Raft replication
                 if let Some(ref mut ctx) = self.txn_context {
+                    if !pk_indices.is_empty() && ctx.has_buffered_key(&key) {
+                        return Err(ExecutorError::DuplicateKey(format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            super::index_maint::format_pk_duplicate_values(&pk_indices, &row),
+                            self.name.table
+                        )));
+                    }
+                    if let super::index_maint::UniqueCheckOutcome::Duplicate(msg) =
+                        super::index_maint::lock_and_check_indexes(
+                            &indexes,
+                            None,
+                            (&key, &row),
+                            None,
+                            ctx,
+                        )
+                        .await?
+                    {
+                        return Err(ExecutorError::DuplicateKey(msg));
+                    }
                     ctx.add_change(RowChange::insert(key.clone(), value.clone()));
+                    super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
                     ctx.buffer_write(key, value);
                 }
                 self.rows_inserted += 1;
@@ -1137,5 +3856,165 @@ mod tests {
         drop.open().await.unwrap();
         let result = crate::executor::collect_rows(&mut drop).await.unwrap();
         assert!(!result.is_empty()); // Should succeed silently
+    }
+
+    #[tokio::test]
+    async fn test_check_table_detects_missing_orphan_and_duplicate_index_entries() {
+        use crate::catalog::{IndexPartSpec, IndexSpec};
+        use crate::executor::encoding::{encode_pk_key, TableId};
+        use crate::executor::index_maint::{encode_index_key, TableIndexes};
+        use crate::raft::encode_mvcc_row;
+        use crate::storage::{LsmEngine, StorageEngine};
+        use crate::txn::{MvccStorage, TransactionManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = crate::io::IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let lsm = Arc::new(
+            LsmEngine::open(
+                io,
+                crate::storage::LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let txn_mgr = Arc::new(TransactionManager::new());
+        let mvcc = Arc::new(MvccStorage::new(lsm.clone(), txn_mgr));
+        let catalog = Arc::new(RwLock::new(Catalog::new()));
+
+        let mut td = TableDef::new(TableName::new("test", "chk"))
+            .with_id(TableId(2100))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("k", DataType::Int));
+        td.apply_index_spec(&IndexSpec {
+            name: Some("PRIMARY".to_string()),
+            parts: vec![IndexPartSpec {
+                column: "id".to_string(),
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            is_primary: true,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        td.apply_index_spec(&IndexSpec {
+            name: Some("uq_k".to_string()),
+            parts: vec![IndexPartSpec {
+                column: "k".to_string(),
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            is_primary: false,
+            visible: true,
+            comment: String::new(),
+        })
+        .unwrap();
+        let layout = TableLayout::new(td.id, td.row_shape().unwrap());
+        let indexes = TableIndexes::from_table_def(&td);
+        let idx = &indexes.indexes[0];
+        catalog.write().create_table(td.clone()).unwrap();
+
+        let row1 = Row::new(vec![Datum::Int(1), Datum::Int(10)]);
+        let rk1 = encode_pk_key(td.id, &[Datum::Int(1)]);
+        let ik1 = encode_index_key(td.id, idx, &row1, &rk1);
+
+        // Write consistent row + index entry -> OK.
+        lsm.put(
+            &rk1,
+            &encode_mvcc_row(1, false, &layout.encode(&row1).unwrap()),
+        )
+        .await
+        .unwrap();
+        lsm.put(&ik1, &encode_mvcc_row(1, false, &[]))
+            .await
+            .unwrap();
+
+        let run_check = || async {
+            let mut exec = CheckTable::new(
+                vec![TableName::new("test", "chk")],
+                catalog.clone(),
+                None,
+                mvcc.clone(),
+            );
+            exec.open().await.unwrap();
+            let rows = crate::executor::collect_rows(&mut exec).await.unwrap();
+            exec.close().await.unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    (
+                        r.get(2).unwrap().to_display_string(),
+                        r.get(3).unwrap().to_display_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(run_check().await, vec![("status".into(), "OK".into())]);
+
+        // 1. Delete index entry -> Missing entry + Corrupt.
+        lsm.put(&ik1, &encode_mvcc_row(2, true, &[])).await.unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Missing entry")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
+
+        // Restore index entry, then inject an orphan entry -> Orphan entry + Corrupt.
+        lsm.put(&ik1, &encode_mvcc_row(3, false, &[]))
+            .await
+            .unwrap();
+        let ghost_row = Row::new(vec![Datum::Int(999), Datum::Int(999)]);
+        let ghost_rk = encode_pk_key(td.id, &[Datum::Int(999)]);
+        let ghost_ik = encode_index_key(td.id, idx, &ghost_row, &ghost_rk);
+        lsm.put(&ghost_ik, &encode_mvcc_row(3, false, &[]))
+            .await
+            .unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Orphan entry")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
+
+        // Remove orphan, then inject two rows with same UNIQUE key value -> Duplicate + Corrupt.
+        lsm.put(&ghost_ik, &encode_mvcc_row(4, true, &[]))
+            .await
+            .unwrap();
+        let row2 = Row::new(vec![Datum::Int(2), Datum::Int(10)]);
+        let rk2 = encode_pk_key(td.id, &[Datum::Int(2)]);
+        let ik2 = encode_index_key(td.id, idx, &row2, &rk2);
+        lsm.put(
+            &rk2,
+            &encode_mvcc_row(4, false, &layout.encode(&row2).unwrap()),
+        )
+        .await
+        .unwrap();
+        lsm.put(&ik2, &encode_mvcc_row(4, false, &[]))
+            .await
+            .unwrap();
+        let res = run_check().await;
+        assert!(
+            res.iter()
+                .any(|(t, m)| t == "error" && m.contains("Duplicate entry in UNIQUE index")),
+            "{res:?}"
+        );
+        assert!(
+            res.iter().any(|(t, m)| t == "status" && m == "Corrupt"),
+            "{res:?}"
+        );
     }
 }

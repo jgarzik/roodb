@@ -8,4 +8,7 @@ mod create_table;
 mod databases;
 mod drop_index;
 mod drop_table;
+mod rename_table;
+mod stats;
 mod temp_table;
+mod unique;

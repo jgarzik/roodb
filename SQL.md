@@ -102,19 +102,32 @@ missing one 1008. `CREATE SCHEMA` is not accepted (`DROP SCHEMA` is).
 
 ```
 CREATE TABLE [IF NOT EXISTS] name (
-    column_name type [NOT NULL | NULL] [DEFAULT value] [AUTO_INCREMENT] [PRIMARY KEY],
+    column_name type [NOT NULL | NULL] [DEFAULT value] [AUTO_INCREMENT]
+        [PRIMARY KEY | KEY | UNIQUE [KEY]],
     ...
-    [PRIMARY KEY (column, ...)]
-    [UNIQUE (column, ...)]
+    [[CONSTRAINT name] PRIMARY KEY (key_part, ...) [index_option ...]]
+    [{INDEX | KEY} [index_name] (key_part, ...) [index_option ...]]
+    [[CONSTRAINT name] UNIQUE [INDEX | KEY] [index_name] (key_part, ...) [index_option ...]]
     [[CONSTRAINT name] FOREIGN KEY (column, ...) REFERENCES table (column, ...)]
     [[CONSTRAINT name] CHECK (expression)]
 )
 
+key_part: column_name [(prefix_len)] [ASC | DESC]
+index_option: VISIBLE | INVISIBLE | COMMENT 'string' | USING {BTREE | HASH}
+
 CREATE TABLE name [(column definitions)] AS SELECT ...
 ```
 
-Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`,
-`AUTO_INCREMENT=`) and column `COMMENT` are accepted and ignored.
+Unnamed secondary indexes take MySQL's default name (`col`, `col_2`, `col_3`, …).
+Naming a secondary index `PRIMARY` is refused (error 1280), as are duplicate
+column names (1060), duplicate index names on a table (1061), multiple primary
+keys (1068), more than 64 keys per table (1069), more than 16 parts per key
+(1070), keys exceeding 3072 bytes (1071), missing key columns (1072), invalid
+prefix lengths (1089), unprefixed `TEXT`/`BLOB` keys (1170), invisible primary
+keys (3522), and `FULLTEXT`, `SPATIAL`, or functional indexes (1235).
+Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`) and column
+`COMMENT` are accepted and ignored; `AUTO_INCREMENT=n` sets the table's initial
+`AUTO_INCREMENT` counter (persisted and replicated).
 `CREATE TABLE ... AS SELECT` creates the table from the query's columns and
 copies the rows. With `IF NOT EXISTS` and a table that is already there, nothing
 is done: the query's rows are not stored.
@@ -127,11 +140,11 @@ is done: the query's rows are not stored.
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
-| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. Not yet: `TRUNCATE` does not reset the counter, and the `AUTO_INCREMENT=` table option is ignored. |
-| `UNIQUE` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `UNIQUE` is ignored entirely. |
+| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option). `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
+| `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
 | `FOREIGN KEY` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**: no check on insert, update, delete or `DROP TABLE` of the referenced table. Naming a referenced table or column that does not exist is refused. A column-level `REFERENCES` clause is ignored. |
 | `CHECK` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `CHECK` is ignored. |
-| `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Accepted and ignored (no index entry is recorded). |
+| `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
 | Generated columns (`GENERATED ALWAYS AS`) | Accepted; the expression is not evaluated (the column reads `NULL`). |
 | `ON UPDATE CURRENT_TIMESTAMP` | Accepted and ignored. |
 
@@ -147,15 +160,18 @@ ALTER TABLE name operation [, operation ...]
 | Operation | |
 |-----------|---|
 | `ADD [COLUMN] column_definition [FIRST \| AFTER column]` | Rows already there read the column as its `DEFAULT`; as the type's own default (`0`, empty) if it has none and is `NOT NULL`; otherwise as `NULL` |
-| `DROP [COLUMN] name` | A unique constraint loses the column; a foreign key naming it is removed |
-| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | The type may change only as described below |
-| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | |
+| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); dropping a primary key or composite secondary index column on a populated table triggers a table rebuild; a foreign key naming it is removed |
+| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
+| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
 | `RENAME COLUMN old TO new` | Constraints and indexes follow |
 | `ALTER [COLUMN] name SET DEFAULT value` / `DROP DEFAULT` | |
-| `ADD [CONSTRAINT name] {UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} ...` | Recorded only, as in `CREATE TABLE` |
-| `DROP FOREIGN KEY name`, `DROP INDEX name`, `DROP CONSTRAINT name` | |
-| `RENAME TO new_name` | |
-| `ALGORITHM=...`, `LOCK=...` | Accepted, no effect |
+| `ADD [CONSTRAINT name] {PRIMARY KEY \| UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table (`ADD PRIMARY KEY` rebuilds the table; secondary indexes on populated permanent tables backfill online) |
+| `DROP PRIMARY KEY`, `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | `DROP PRIMARY KEY` rebuilds the table |
+| `RENAME {INDEX \| KEY} old TO new` | Renames a secondary index (1176 if missing, 1061 if duplicate, 1280 for `PRIMARY`) |
+| `ALTER INDEX name {VISIBLE \| INVISIBLE}` | Toggles secondary index visibility (3522 for `PRIMARY INVISIBLE`, 1176 if missing) |
+| `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
+| `RENAME TO new_name` | Requires `ALTER` + `DROP` on the old table and `CREATE` + `INSERT` on the new table |
+| `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; `ALGORITHM=COPY` rebuilds the table under `LOCK=SHARED` by default) |
 
 Adding, dropping, moving and renaming columns change the table's definition
 and no stored row, whatever the table's size: each column has a number, and
@@ -165,21 +181,39 @@ the same name is a new column that has none of them. The table keeps its
 rows, its indexes and its `AUTO_INCREMENT` counter through every form here,
 `RENAME TO` included.
 
-A column's type may be changed to one that every stored value already fits,
-stored the same way: a wider integer (`INT` to `BIGINT`), a longer string
-(`VARCHAR(10)` to `VARCHAR(20)` or `TEXT`), `FLOAT` to `DOUBLE`, or a
-`DECIMAL` with more digits before the point.
+Changing a column's type to one that every stored value already fits (a wider
+integer such as `INT` to `BIGINT`, a longer string such as `VARCHAR(10)` to
+`VARCHAR(20)` or `TEXT`, `FLOAT` to `DOUBLE`, or a `DECIMAL` with more digits
+before the point) is metadata-only.
 
-**Refused with error 1235 for now**, since they need every row rewritten or
-stored under another key (the online rebuild of a table will do them): a
-change of type other than the above; `ADD PRIMARY KEY`, `DROP PRIMARY KEY`
-and dropping a primary key column; adding an `AUTO_INCREMENT` column, or
-making an existing column `AUTO_INCREMENT`.
+Schema changes that require rewriting rows or re-keying the clustered table
+(`ADD PRIMARY KEY`, `DROP PRIMARY KEY`, dropping a primary key or composite
+secondary index column on a populated table, non-fitting column type changes,
+adding `AUTO_INCREMENT` to a column, or explicit `ALGORITHM=COPY`) run as a
+table rebuild under a fresh internal `TableId` with `LOCK=SHARED` (concurrent
+reads continue while DML writers wait). Every row is converted (enforcing strict
+range/length/NULL checks when strict `sql_mode` is enabled), all indexes and
+`UNIQUE` constraints are rebuilt and verified, and the table switches atomically
+via Raft while forgetting the old range. On any error, duplicate key (1062), or
+`KILL`, the staged table is forgotten and the original table stays untouched.
 
 Other forms (`ENGINE=`, `COMMENT=`, `CONVERT TO`, `ORDER BY`,
 partitioning) are refused.
 
-`RENAME TABLE a TO b` is not supported.
+### RENAME TABLE
+
+```
+RENAME TABLE old1 TO new1 [, old2 TO new2 ...]
+```
+
+Pairs are evaluated left-to-right and committed atomically in a single Raft
+entry under exclusive metadata locks on all source and target names, supporting
+atomic swaps (`RENAME TABLE a TO tmp, b TO a, tmp TO b`), cross-database
+renames, and views. Triggers on a table move with it on same-database renames;
+cross-database renames of tables with triggers are refused with error 1435.
+Requires `ALTER` and `DROP` on each source table and `CREATE` and `INSERT` on
+each target table. Errors: 1146 (missing source), 1050 (target exists), 1049
+(unknown target database), 3554 (system table or system database).
 
 ### DROP TABLE, TRUNCATE
 
@@ -189,24 +223,35 @@ TRUNCATE [TABLE] name
 ```
 
 `DROP TABLE` removes the table, its rows, its index entries and its
-triggers. `TRUNCATE` deletes all rows (it is executed as an unfiltered
-`DELETE`).
+triggers. `TRUNCATE` is a schema change (requires `DROP` privilege, commits
+an open transaction, takes an exclusive metadata lock, switches the table
+to a fresh internal ID, forgets the old range in one log entry, and resets
+`AUTO_INCREMENT` without firing triggers; on a view it returns error 1146).
 
 ### Indexes
 
 ```
-CREATE [UNIQUE] INDEX name ON table (column, ...)
-DROP INDEX name [ON table]
+CREATE [UNIQUE] INDEX name ON table (column[(len)] [ASC | DESC], ...) [VISIBLE | INVISIBLE] [COMMENT '...'] [ALGORITHM=...] [LOCK=...]
+DROP INDEX name [ON table] [ALGORITHM=...] [LOCK=...]
 ```
 
-Secondary indexes are **metadata only**. `CREATE INDEX` records the index
-with its table (shown by `SHOW INDEX`); it does not build an index
-structure, is not used by queries, and `UNIQUE` is not enforced. Only the
-primary key speeds up lookups. Index names are global. Prefix lengths
-(`col(10)`) and `FULLTEXT` / `SPATIAL` indexes are refused. Creating an
-index whose name exists fails with error 1061; dropping one that does not
-exist fails with error 1091. A table's indexes stay with it through
-`ALTER TABLE`, including `RENAME TO`.
+Secondary indexes are scoped per table and stored with the table definition
+(shown by `SHOW INDEX` and `SHOW CREATE TABLE`), and are maintained on every
+row insert, update, and delete (`INSERT`, `INSERT ... SELECT`, `REPLACE`,
+`LOAD DATA INFILE`, `CREATE TABLE ... SELECT`, `UPDATE`,
+`ON DUPLICATE KEY UPDATE`, `DELETE`, and triggers). Prefix lengths (`col(10)`),
+`ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, and `ALGORITHM`/`LOCK` are
+parsed and validated (`PRIMARY KEY` prefix lengths and `DESC`, `FULLTEXT`, and
+`SPATIAL` indexes are refused with error 1235). Creating or adding indexes on
+populated permanent tables runs online (`LOCK=NONE`): new indexes enter
+`WriteOnly` so concurrent DML double-writes them while a replicated backfill
+job populates existing rows in batches before promoting to `Public` (or rolling
+back and forgetting the index range on duplicate key / cancellation).
+Creating a duplicate index name on the same table fails with error 1061;
+dropping an index that does not exist fails with error 1091 (or 1146 if the
+target table in `ON table` does not exist) and forgets the index's key range
+atomically. A table's indexes stay with it through `ALTER TABLE`, including
+`RENAME TO`.
 
 ### Views
 
@@ -221,38 +266,44 @@ other views. They are read-only: `INSERT`, `UPDATE` and `DELETE` on a view
 fail. The query is only checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
 temporary table (error 1352). A column list
-(`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE TABLE view` shows
-the definition; `DESCRIBE view` and `SHOW CREATE VIEW` do not work. Views
-appear in `SHOW TABLES`.
+(`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE VIEW [db.]view`
+and `SHOW CREATE TABLE [db.]view` show the definition; `DESCRIBE view` does
+not work. Views appear in `SHOW [FULL] TABLES`.
 
 ### Temporary tables
 
 ```
 CREATE TEMPORARY TABLE [IF NOT EXISTS] name (...)
+CREATE TEMPORARY TABLE [IF NOT EXISTS] name [(col_defs...)] AS SELECT ...
+CREATE TEMPORARY TABLE [IF NOT EXISTS] name LIKE existing_table
 DROP [TEMPORARY] TABLE name
 ```
 
-- Rows live only in the memory of the session that created the table. They
-  are never written to disk or replicated, and are gone when the session
-  disconnects (or resets its connection).
+- Definitions and rows live only in the memory of the session that created
+  the table. They are never written to disk, entered in the shared catalog,
+  or replicated, and are gone when the session disconnects (or resets its
+  connection).
 - A session may hold at most 256 MiB of temporary-table rows.
-- To every other session the table does not exist: any statement naming
-  it, in any position (a join, a subquery, a `UNION` branch,
-  `INSERT ... SELECT`, `CREATE INDEX`, `ALTER TABLE`, `CREATE TRIGGER`,
-  `DROP TABLE`), fails with error 1146 (`Table 'name' doesn't exist`).
-- The name is nevertheless reserved server-wide while the table exists: a
-  temporary table cannot have the name of an existing table (it does not
-  shadow it), and no other session can create a table, temporary or not,
-  with that name.
+- Temporary tables are completely isolated per session: two sessions may
+  create temporary tables with the same name simultaneously, a temporary
+  table may shadow a permanent table of the same name for its session
+  (unshadowing it when dropped), and `SHOW TABLES` never lists temporary
+  tables. To every other session the temporary table does not exist.
 - Temporary tables take part in transactions like other tables (`ROLLBACK`
-  discards uncommitted changes to them), and the primary key is enforced.
+  discards uncommitted changes to them), and primary keys, secondary indexes,
+  and `UNIQUE` constraints are enforced and maintained locally in memory.
 - Triggers and views cannot be created on temporary tables.
-- `ALTER TABLE` on a temporary table changes it for its session only
-  (renaming one is not supported). `DROP TABLE IF EXISTS` naming another
-  session's temporary table succeeds and does nothing.
+- `CREATE INDEX`, `DROP INDEX`, `CHECK TABLE`, and `ALTER TABLE` (including
+  index builds/drops, table rebuilds, and `ALTER TABLE tmp RENAME TO tmp2`)
+  work on temporary tables for the owning session only. `DROP TABLE IF EXISTS`
+  naming another session's temporary table succeeds and does nothing.
 - Dropping a temporary table inside a transaction discards the
   transaction's uncommitted changes to it.
-- `CREATE TEMPORARY TABLE ... AS SELECT` creates the columns but copies no rows.
+- `CREATE [TEMPORARY] TABLE ... AS SELECT` copies rows from the query (with
+  primary key, `UNIQUE`, secondary indexes, and `AUTO_INCREMENT` enforced).
+- `CREATE [TEMPORARY] TABLE ... LIKE existing_table` copies columns,
+  constraints, and all `Public` indexes (from either permanent or temporary
+  tables; `LIKE` on a view returns error 1347).
 
 ### Triggers
 
@@ -425,80 +476,135 @@ enforced.
   (its alias, if it has one); a name the query does not have is error
   3568. Several names may be given (`OF a, b`). `NOWAIT` and
   `SKIP LOCKED` are supported.
-- `SQL_CALC_FOUND_ROWS` and index hints (`USE INDEX`, `FORCE INDEX`) are
-  accepted and ignored. `FOUND_ROWS()` returns the number of rows the
-  previous `SELECT` returned.
+- `SQL_CALC_FOUND_ROWS` is accepted and ignored. `FOUND_ROWS()` returns the
+  number of rows the previous `SELECT` returned.
+- Table index hints (`{USE | FORCE | IGNORE} {INDEX | KEY} [FOR {JOIN | ORDER BY | GROUP BY}] (index_list)`)
+  are supported on `SELECT` table references (`PRIMARY` names the primary key;
+  `USE INDEX ()` disables index access and forces a table scan; unknown or
+  `INVISIBLE` index names fail with error 1176; empty `FORCE INDEX ()` or
+  `IGNORE INDEX ()` fails with error 1064). Optimizer comment hints
+  (`/*+ ... */`) are not yet supported.
 - `SELECT ... INTO @var` is supported only inside stored procedures;
   `INTO OUTFILE` is not supported.
-- Lookups by primary key (`WHERE pk = value`, all columns of a composite
-  key) and primary-key ranges (`BETWEEN`, `<`, `>`) read only the matching
-  rows; every other predicate scans the table.
+- Queries can use the primary key and any `VISIBLE` secondary index for
+  point lookups, `IN` lists, ranges (`=`, `<=>`, `<`, `<=`, `>`, `>=`,
+  `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, covering
+  index-only scans (`Using index` in `EXPLAIN`), forward and reverse
+  index-ordered `ORDER BY`/`LIMIT` elimination (`Backward index scan`), and
+  single-seek ungrouped `MIN(col)` / `MAX(col)` (`Select tables optimized
+  away`). Non-indexed `ORDER BY ... LIMIT` queries use a bounded top-K heap.
 
 ### INSERT
 
 ```
 INSERT [IGNORE] [INTO] table [(column, ...)] VALUES (expr | DEFAULT, ...) [, (...)]
+    [AS row_alias [(col_alias, ...)]]
     [ON DUPLICATE KEY UPDATE column = expr, ...]
-INSERT [INTO] table SET column = expr, ...
+INSERT [IGNORE] [INTO] table SET column = expr, ...
+    [ON DUPLICATE KEY UPDATE column = expr, ...]
 INSERT [IGNORE] [INTO] table [(column, ...)] SELECT ...
+    [ON DUPLICATE KEY UPDATE column = expr, ...]
 ```
 
 - A multi-row `INSERT` is all-or-nothing.
-- `INSERT IGNORE` skips rows whose primary key already exists.
-- `ON DUPLICATE KEY UPDATE` applies to primary-key conflicts on
-  `INSERT ... VALUES`. The update expressions may refer to the existing
-  row's columns; the `VALUES(col)` function is not supported. It is not
-  honoured on `INSERT ... SELECT`.
+- `INSERT IGNORE` skips rows that conflict on the primary key or any `UNIQUE`
+  secondary index.
+- `ON DUPLICATE KEY UPDATE` applies to conflicts on the `PRIMARY KEY` and every
+  `UNIQUE` secondary index (checked in index order: `PRIMARY` first, then
+  secondary `UNIQUE` indexes by creation order) across `INSERT ... VALUES`,
+  `INSERT ... SET`, and `INSERT ... SELECT`. Update expressions may reference
+  existing columns, proposed values via `VALUES(col)` or MySQL 8.0 row/column
+  aliases (`AS new` / `AS new(c1, ...)`), and update primary-key or indexed
+  columns. Affected-row counts follow MySQL (`1` per inserted row, `2` per
+  changed row, `0` per matched unchanged row); `LAST_INSERT_ID()` is preserved
+  on updates and honours `LAST_INSERT_ID(expr)`.
 - Omitted columns take their default, or `NULL`.
 
 ### REPLACE
 
 ```
-REPLACE INTO table [(column, ...)] VALUES (...) [, (...)]
+REPLACE [INTO] [db.]table [(column, ...)] VALUES (expr | DEFAULT, ...) [, (...)]
+REPLACE [INTO] [db.]table SET column = expr [, ...]
+REPLACE [INTO] [db.]table [(column, ...)] SELECT ...
 ```
 
-Accepted, but incomplete: rows whose primary key does not yet exist are
-inserted; rows whose primary key already exists are currently **left
-unchanged**, without an error. Use `INSERT ... ON DUPLICATE KEY UPDATE`.
-`REPLACE ... SET` and `REPLACE ... SELECT` behave as plain `INSERT`.
+- Planned and executed through the normal DML pipeline with full primary-key and
+  secondary-index maintenance.
+- If a new row conflicts with one or more existing rows on the `PRIMARY KEY` or
+  any `UNIQUE` secondary index, every conflicting row (and all of its secondary
+  index entries) is locked and deleted before inserting the new row.
+- Affected-row count follows MySQL (`1` for a pure insert; `1 + deleted` when
+  existing rows are replaced).
+- `AUTO_INCREMENT` draws from the table's counter and updates `LAST_INSERT_ID()`.
+- Requires both `INSERT` and `DELETE` privileges on the target table (plus
+  `SELECT` on source tables for `REPLACE ... SELECT`).
 
 ### UPDATE
 
 ```
-UPDATE table SET column = expr [, ...] [WHERE condition] [LIMIT count]
+UPDATE table [index_hint ...] SET column = expr [, ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
 ```
 
 One table, no alias. Expressions and the condition may use subqueries. The
-primary key may be updated. `ORDER BY`, `UPDATE IGNORE`, `SET col = DEFAULT`
-and multi-table updates are not supported.
+primary key may be updated. `UPDATE` uses the primary key and any `VISIBLE`
+secondary index (honouring `USE`/`FORCE`/`IGNORE INDEX` hints) for point,
+`IN`, range, prefix `LIKE`, `IS [NOT] NULL`, and index-ordered `ORDER BY`
+scans (forward or reverse), locking secondary index gaps and entries before
+clustered rows. `UPDATE IGNORE`, `SET col = DEFAULT` and multi-table updates
+are not supported.
 
 ### DELETE
 
 ```
-DELETE FROM table [WHERE condition] [ORDER BY ...] [LIMIT count]
+DELETE FROM table [index_hint ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
 ```
 
-One table, no alias. The condition may use subqueries. `DELETE IGNORE`,
-`DELETE QUICK` and multi-table deletes are not supported.
+One table, no alias. The condition may use subqueries. `DELETE` uses the
+primary key and any `VISIBLE` secondary index (honouring
+`USE`/`FORCE`/`IGNORE INDEX` hints) for narrowed predicates and index-ordered
+`ORDER BY` scans (forward or reverse). `DELETE IGNORE`, `DELETE QUICK` and
+multi-table deletes are not supported.
 
 ### LOAD DATA
 
 ```
-LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table
+LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
+    [REPLACE | IGNORE]
+    INTO TABLE [db.]table
+    [CHARACTER SET charset_name]
+    [{FIELDS | COLUMNS}
+        [TERMINATED BY 'string']
+        [[OPTIONALLY] ENCLOSED BY 'char']
+        [ESCAPED BY 'char']]
+    [LINES
+        [STARTING BY 'string']
+        [TERMINATED BY 'string']]
+    [IGNORE n {LINES | ROWS}]
+    [(col_name_or_@var, ...)]
+    [SET col_name = {expr | DEFAULT}, ...]
 ```
 
-Minimal. The file is read **on the server** (also with `LOCAL`), and each
-line is inserted as one row with a single value: the target must be a
-one-column table. `FIELDS`, `LINES`, `IGNORE` and column-list clauses are
-not interpreted; lines that cannot be inserted are skipped.
+- Server-side `LOAD DATA INFILE` is governed by `--secure-file-priv`
+  (`ROODB_SECURE_FILE_PRIV` / `secure_file_priv` in `roodb.toml`; inspectable
+  via `SELECT @@secure_file_priv`). By default it is `NULL`, which refuses
+  `LOAD DATA INFILE` with error 1290. Setting it to a directory confines loads
+  to canonical paths inside that directory; setting it to `""` allows any path.
+- Streams records in bounded chunks, maintains all secondary indexes and
+  `UNIQUE` constraints (`ERROR` / `REPLACE` / `IGNORE`), draws `AUTO_INCREMENT`
+  from the table counter, emits MySQL warnings (`1261`, `1262`, `1263`, `1264`,
+  `1366`) and OK info (`Records: N  Deleted: M  Skipped: S  Warnings: W`), and
+  requires `INSERT` (plus `DELETE` for `REPLACE`) privileges.
+- `LOAD DATA LOCAL INFILE` (`0xFB` client file transfer) is not yet supported
+  (refused with error 1235).
 
 ### Other statements
 
 | Statement | Behaviour |
 |-----------|-----------|
 | `DO expr` | Evaluates and discards |
-| `ANALYZE TABLE t` | Collects row statistics; returns a status row |
-| `CHECK TABLE t`, `CHECKSUM TABLE t` | Return a fixed `OK` status row; nothing is checked |
+| `ANALYZE TABLE t` | Computes table row/data size and per-index distinct-prefix cardinalities in `mysql.table_statistics` and `mysql.index_statistics` (used by `SHOW INDEX` and cost-based planning); returns a status row |
+| `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
+| `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
 | `FLUSH ...` | Accepted, no effect |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary, as `root`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary, as `root`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
@@ -797,8 +903,8 @@ supported.
 - **A schema change commits.** A statement that changes the schema
   (the above, and `CREATE`/`DROP` of a procedure or function) first commits
   the session's open transaction, as in MySQL, and is not itself part of a
-  transaction: it cannot be rolled back. `TRUNCATE` does not commit yet;
-  nor does anything done to a temporary table.
+  transaction: it cannot be rolled back. Changes to a temporary table do
+  not commit the open transaction.
 - **A conflict can still be found at `COMMIT`** when a transaction changes
   a row it did not lock at the time, which today means a row it inserted
   itself (see the next point). The commit then fails with error 1213 and
@@ -845,10 +951,11 @@ and bypasses all privilege checks.
 
 In practice, `root` is the only account that can be used. For a non-root
 session the server checks `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX` against
-`mysql.grants`, with the host pattern matched against the client address;
-other statements (views, procedures, functions, triggers, `ALTER TABLE`,
-`CREATE/DROP DATABASE`, `GRANT` itself, `LOAD DATA`) are not checked.
+`CREATE TABLE`, `ALTER TABLE`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
+`DROP INDEX`, `CREATE DATABASE` and `DROP DATABASE` against `mysql.grants`,
+with the host pattern matched against the client address; other statements
+(views, procedures, functions, triggers, `GRANT` itself, `LOAD DATA`) are not
+checked.
 
 ## SHOW, DESCRIBE, EXPLAIN
 
@@ -856,28 +963,38 @@ other statements (views, procedures, functions, triggers, `ALTER TABLE`,
 |-----------|--------|
 | `SHOW DATABASES`, `SHOW SCHEMAS` | Database names |
 | `SHOW CLUSTER MEMBERS` | The nodes of the cluster: `Node_id`, `Address` (of its Raft port), `Role` (`PRIMARY`, `SECONDARY`, or `LEARNER` for a node still being brought up to date). Works on any node |
-| `SHOW TABLES`, `SHOW FULL TABLES` | All tables and views (one column) |
-| `SHOW TABLES {FROM \| IN} db` | All tables |
-| `SHOW CREATE TABLE name` | Reconstructed `CREATE TABLE` (stored types, primary key), or the view definition |
-| `DESCRIBE t`, `DESC t`, `SHOW [FULL] {COLUMNS \| FIELDS} FROM t` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra`; a `LIKE` clause is ignored |
-| `SHOW {INDEX \| INDEXES \| KEYS} FROM t` | Recorded indexes and the primary key |
+| `SHOW [FULL] TABLES [{FROM \| IN} db]` | All tables and views in the current or named database (and virtual tables for `information_schema`); `SHOW FULL TABLES` adds `Table_type` (`BASE TABLE`, `VIEW`, or `SYSTEM VIEW`) |
+| `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
+| `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, live `AUTO_INCREMENT=n`), or the view definition |
+| `SHOW CREATE VIEW [db.]name` | Reconstructed `CREATE ALGORITHM=UNDEFINED VIEW` definition (error 1347 if `name` is a base table) |
+| `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra` (also supports `information_schema` virtual tables); a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
+| `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
-| `SHOW CREATE PROCEDURE name`, `SHOW CREATE FUNCTION name` | |
-| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; the list is normally empty |
+| `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
+| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; populated by statements such as `LOAD DATA INFILE` and otherwise empty |
 | `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
-| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | Always empty |
-| `EXPLAIN statement` | A MySQL-style plan table. `type` is `const` for a primary-key lookup, `range` for a primary-key range, `ALL` for a scan. `ANALYZE` and `FORMAT=` are ignored |
+| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | `VARIABLES` and `PROCESSLIST` are empty; `STATUS` reports live lock counts |
+| `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
 
-Not supported: `SHOW TABLES LIKE`, `SHOW TABLE STATUS`, `SHOW TRIGGERS`,
-`SHOW CREATE VIEW`, `SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
+Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
+`SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
 `SHOW GRANTS`, `SHOW PRIVILEGES`, `SHOW PLUGINS`, `EXPLAIN table`.
 
-A query mentioning `INFORMATION_SCHEMA` or `PERFORMANCE_SCHEMA` is answered
-with a fixed result, for client compatibility: `INFORMATION_SCHEMA.TABLES`
-(all tables; the query's own column list and `WHERE` are ignored),
-`SCHEMATA`, `ENGINES`, empty `COLUMNS` and `PLUGINS`, and an empty result
-for anything in `PERFORMANCE_SCHEMA`. Use the [system tables](#system-tables)
-for real metadata.
+### `information_schema` and `performance_schema`
+
+`information_schema` is served through the real SQL planner and executor
+from live catalog and statistics state (supporting arbitrary `SELECT`
+projections, `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `USE
+information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
+`DESCRIBE information_schema.<table>`). Available virtual tables:
+
+- `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
+- `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
+- `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
+
+Creating tables in `information_schema` is refused (error 1044). Queries
+targeting `performance_schema.*` return an empty result set for client
+compatibility.
 
 ## Variables
 
@@ -948,7 +1065,7 @@ fixed compatibility values; setting them changes nothing.
 `SELECT`, `INSERT`, `UPDATE` and `DELETE` can be prepared with parameters,
 as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` without parameters (a `SET`
 with parameters is error 1295). Statements that the server handles outside
-its planner (`SHOW`, `USE`, `CALL`, `ALTER TABLE`, and the like) should be
+its planner (`SHOW`, `USE`, `CALL`, and the like) should be
 sent as plain queries. The plan is cached per statement and rebuilt when
 the schema changes.
 
@@ -976,6 +1093,7 @@ with `SELECT`:
 | `mysql.procedures` | `database_name`, `procedure_name`, `params_json`, `body_sql`, `returns_type` (set for functions) |
 | `mysql.databases` | `database_name` (the databases that were created; the system's own are not listed) |
 | `mysql.table_statistics` | `database_name`, `table_name`, `row_count`, `data_size`, `last_analyzed` |
+| `mysql.index_statistics` | `table_id`, `index_id`, `prefix_len`, `n_diff`, `sample_rows`, `updated_at` |
 | `mysql.users` | `username`, `host`, `password_hash`, `auth_plugin`, `ssl_subject`, `ssl_issuer`, `account_locked`, `password_expired`, `created_at`, `updated_at` |
 | `mysql.grants` | `grantee`, `grantee_host`, `grantee_type`, `privilege`, `object_type`, `database_name`, `table_name`, `with_grant_option`, `granted_by`, `granted_at` |
 | `mysql.roles` | `role_name`, `created_at` |
@@ -1069,17 +1187,17 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Data integrity**
 
-- Only `PRIMARY KEY` is enforced. `UNIQUE`, `FOREIGN KEY` and `CHECK` are
+- `PRIMARY KEY` and `UNIQUE` constraints are enforced. `FOREIGN KEY` and `CHECK` are
   recorded but not checked.
 - `NOT NULL` is not enforced by `UPDATE`, multi-row `INSERT` or
   `INSERT IGNORE` (the value becomes the default or zero).
 - Declared type sizes are not enforced (integer ranges, `VARCHAR` length,
   `DECIMAL` scale); `ENUM` and `SET` are plain text; `sql_mode` strictness
   does not change this.
-- Secondary indexes are metadata: not used by queries, uniqueness not
-  enforced.
-- `ALTER TABLE` cannot yet change the primary key, or a column's type to one its values do not already fit (see [ALTER TABLE](#alter-table)).
-- `REPLACE` does not replace existing rows.
+- Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
+  enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
+  point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and
+  `IS [NOT] NULL` predicates (including covering index-only `SELECT` scans).
 - A row whose encoded primary key is larger than 65,535 bytes is refused
   (MySQL limits key length per index instead).
 
@@ -1087,28 +1205,26 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 - Reads are READ COMMITTED in effect (a snapshot per statement) although
   `REPEATABLE-READ` is reported; `SERIALIZABLE` is refused.
-- Row and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`
-  (and so by `REPLACE` and `LOAD DATA`, which insert that way) and by
-  locking reads. `LOCK TABLES` and `GET_LOCK` lock nothing, and
-  `INSERT ... SELECT` neither takes locks nor waits for them (a conflict
-  is found at `COMMIT`).
-- `UPDATE` and `DELETE` do not find rows the same transaction inserted.
+- Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
+  `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
+  way) and by locking reads. `LOCK TABLES` and `GET_LOCK` lock nothing.
 - No savepoints, no `XA`, no `COMMIT WORK` / `AND CHAIN`.
-- DDL is not transactional (as in MySQL, it commits the open transaction).
-  `TRUNCATE` is run as a `DELETE` and does not commit.
+- DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
+  the open transaction).
 
 **Queries**
 
 - String comparison is case-sensitive and byte-wise; there are no
   collations.
-- Numbers and strings are not converted when compared (`1 = '1'` is false).
 - `JOIN ... USING` and `NATURAL JOIN` lose their join condition.
 - No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
   `ANY` / `ALL`, row constructors, window frames or named windows.
-- `GROUP_CONCAT(... ORDER BY ...)`, `NULLS FIRST/LAST` and index hints are
-  parsed and ignored. `ONLY_FULL_GROUP_BY` is not enforced.
-- `UPDATE` and `DELETE` are single-table, without aliases; `UPDATE` has no
-  `ORDER BY`.
+- `GROUP_CONCAT(... ORDER BY ...)` and `NULLS FIRST/LAST` are parsed and
+  ignored. `ONLY_FULL_GROUP_BY` is not enforced. Optimizer comment hints
+  (`/*+ ... */`) are not yet supported; table index hints
+  (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
+- `UPDATE` and `DELETE` are single-table, without aliases (`ORDER BY` and
+  `LIMIT` are supported on both).
 - `/` is floating-point; division by zero gives `NULL`.
 - One statement per request.
 
@@ -1122,11 +1238,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
 - Views are read-only and are not validated when created.
-- No `RENAME TABLE`, `CREATE TABLE ... LIKE`, generated columns,
-  `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`, partitioning, `FULLTEXT` or
-  `SPATIAL` indexes, events.
-- `TRUNCATE` does not reset a table's `AUTO_INCREMENT` counter, and the
-  counter cannot be set (`AUTO_INCREMENT=` is ignored).
+- No generated columns, `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`,
+  partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes, or events.
 
 **Administration through SQL**
 
@@ -1137,6 +1250,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
   only those variables.
 - `SHOW VARIABLES` and `SHOW PROCESSLIST` are empty; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
-  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`);
-  `INFORMATION_SCHEMA` is a small fixed emulation.
-- `LOAD DATA` reads server-side files into single-column tables only.
+  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`).
+- `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
+  requires `--secure-file-priv` to be configured (default `NULL` refuses loads
+  with error 1290).

@@ -20,7 +20,13 @@ impl TypeChecker {
     pub fn check(stmt: &ResolvedStatement) -> SqlResult<()> {
         match stmt {
             ResolvedStatement::CreateTable { .. } => Ok(()),
+            ResolvedStatement::AlterTable { .. }
+            | ResolvedStatement::RenameTable { .. }
+            | ResolvedStatement::ShowIndex { .. }
+            | ResolvedStatement::ShowCreateTable { .. }
+            | ResolvedStatement::CheckTable { .. } => Ok(()),
             ResolvedStatement::DropTable { .. } => Ok(()),
+            ResolvedStatement::TruncateTable { .. } => Ok(()),
             ResolvedStatement::CreateIndex { .. } => Ok(()),
             ResolvedStatement::DropIndex { .. } => Ok(()),
             ResolvedStatement::Insert {
@@ -64,7 +70,7 @@ impl TypeChecker {
             }
 
             // EXPLAIN - type check the inner statement
-            ResolvedStatement::Explain { inner } => Self::check(inner),
+            ResolvedStatement::Explain { inner, .. } => Self::check(inner),
         }
     }
 

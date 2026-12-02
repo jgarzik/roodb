@@ -1,8 +1,14 @@
-//! In-memory sorted buffer using a lock-free concurrent skip list
+//! In-memory sorted buffer backed by a `RwLock<BTreeMap>`
 //!
 //! The memtable accumulates writes before flushing to disk as an SSTable.
-//! Uses `crossbeam_skiplist::SkipMap` for O(log n) lock-free concurrent
-//! inserts and reads, eliminating the previous RwLock serialization.
+//! Entries and forgotten ranges share a single `parking_lot::RwLock`, so:
+//! - Overwriting an existing key mutates in place and never creates a window
+//!   where concurrent point reads or scans miss the key.
+//! - Multi-key batches (`apply_batch`) are applied atomically with respect to
+//!   concurrent readers, preventing torn reads across clustered rows and
+//!   secondary index entries.
+//! - Entry size accounting is exact and cannot underflow under concurrent
+//!   updates to the same key.
 //!
 //! A memtable also holds the key ranges forgotten by the batches written to
 //! it (`WriteOp::ForgetRange`). Forgetting a range removes the memtable's
@@ -16,8 +22,9 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crossbeam_skiplist::SkipMap;
 use parking_lot::RwLock;
+
+use crate::storage::traits::WriteOp;
 
 /// A key range `[start, end)`.
 pub type KeyRange = (Vec<u8>, Vec<u8>);
@@ -28,24 +35,25 @@ pub type Entry = (Vec<u8>, Option<Vec<u8>>);
 /// Tombstone marker for deleted keys
 pub const TOMBSTONE: Option<Vec<u8>> = None;
 
-/// In-memory sorted buffer backed by a lock-free skip list.
+struct MemtableState {
+    /// Sorted map of key -> value (`None` = tombstone).
+    data: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Disjoint ranges forgotten by batches written to this memtable,
+    /// start -> end. Overlapping or touching ranges are merged.
+    forgotten: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Exact tracked byte size of entries and forgotten ranges.
+    size: usize,
+}
+
+/// In-memory sorted buffer backed by a `RwLock<BTreeMap>`.
 ///
 /// Values are `Option<Vec<u8>>` where `None` represents a tombstone (deleted key).
-/// All operations (get, put, delete, scan) are lock-free — multiple threads
-/// can insert and read concurrently without any mutex or RwLock contention.
 pub struct Memtable {
-    /// Lock-free sorted map of key -> value (None = tombstone)
-    data: SkipMap<Vec<u8>, Option<Vec<u8>>>,
-    /// Approximate size in bytes (relaxed atomic — exact accuracy not required)
+    state: RwLock<MemtableState>,
+    /// Mirror of `state.size` for lock-free size checks.
     size: AtomicUsize,
-    /// The ranges forgotten by batches written to this memtable, start to
-    /// end, kept disjoint: ranges that overlap or touch are joined (they
-    /// all hide the same things, and are listed by the same flush).
-    /// Forgetting a range holds this lock exclusively while it removes the
-    /// range's entries, so a reader that holds it shared sees a range either
-    /// not yet forgotten or forgotten and its entries gone.
-    forgotten: RwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
-    /// Whether `forgotten` holds anything: saves point reads the lock.
+    /// Whether `state.forgotten` is non-empty: saves point reads from locking
+    /// in the common case when no ranges have been forgotten.
     has_forgotten: AtomicBool,
 }
 
@@ -53,11 +61,71 @@ impl Memtable {
     /// Create a new empty memtable
     pub fn new() -> Self {
         Self {
-            data: SkipMap::new(),
+            state: RwLock::new(MemtableState {
+                data: BTreeMap::new(),
+                forgotten: BTreeMap::new(),
+                size: 0,
+            }),
             size: AtomicUsize::new(0),
-            forgotten: RwLock::new(BTreeMap::new()),
             has_forgotten: AtomicBool::new(false),
         }
+    }
+
+    fn insert_locked(state: &mut MemtableState, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let entry_size = key.len() + value.as_ref().map_or(0, Vec::len) + 16;
+        let old_size = state
+            .data
+            .get(&key)
+            .map_or(0, |old| key.len() + old.as_ref().map_or(0, Vec::len) + 16);
+        state.data.insert(key, value);
+        state.size = state
+            .size
+            .saturating_sub(old_size)
+            .saturating_add(entry_size);
+    }
+
+    fn forget_range_locked(
+        state: &mut MemtableState,
+        has_forgotten: &AtomicBool,
+        start: &[u8],
+        end: &[u8],
+    ) {
+        if start >= end {
+            return;
+        }
+        if add_range(&mut state.forgotten, start, end) {
+            state.size = state.size.saturating_add(start.len() + end.len() + 16);
+        }
+        has_forgotten.store(true, Ordering::SeqCst);
+        let doomed: Vec<Vec<u8>> = state
+            .data
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in doomed {
+            if let Some(val) = state.data.remove(&k) {
+                let entry_size = k.len() + val.as_ref().map_or(0, Vec::len) + 16;
+                state.size = state.size.saturating_sub(entry_size);
+            }
+        }
+    }
+
+    /// Apply a batch of writes atomically with respect to concurrent readers,
+    /// returning the updated memtable byte size.
+    pub fn apply_batch(&self, ops: Vec<WriteOp>) -> usize {
+        let mut state = self.state.write();
+        for op in ops {
+            match op {
+                WriteOp::Put(key, value) => Self::insert_locked(&mut state, key, Some(value)),
+                WriteOp::Delete(key) => Self::insert_locked(&mut state, key, None),
+                WriteOp::ForgetRange { start, end } => {
+                    Self::forget_range_locked(&mut state, &self.has_forgotten, &start, &end);
+                }
+            }
+        }
+        let sz = state.size;
+        self.size.store(sz, Ordering::Relaxed);
+        sz
     }
 
     /// Get a value by key
@@ -67,20 +135,14 @@ impl Memtable {
     /// - `Some(None)` if key exists but was deleted (tombstone)
     /// - `None` if key does not exist in memtable
     pub fn get(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.data.get(key).map(|entry| entry.value().clone())
+        self.state.read().data.get(key).cloned()
     }
 
     /// Insert or replace an entry. `None` is a tombstone.
     pub fn insert(&self, key: Vec<u8>, value: Option<Vec<u8>>) {
-        // Size is an estimate used for the flush threshold; concurrent writes
-        // to one key can skew it slightly.
-        let entry_size = key.len() + value.as_ref().map_or(0, Vec::len) + 16;
-        if let Some(old) = self.data.get(&key) {
-            let old_size = key.len() + old.value().as_ref().map_or(0, Vec::len) + 16;
-            self.size.fetch_sub(old_size, Ordering::Relaxed);
-        }
-        self.size.fetch_add(entry_size, Ordering::Relaxed);
-        self.data.insert(key, value);
+        let mut state = self.state.write();
+        Self::insert_locked(&mut state, key, value);
+        self.size.store(state.size, Ordering::Relaxed);
     }
 
     /// Insert or update a key-value pair
@@ -101,35 +163,56 @@ impl Memtable {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        let lower = start.map_or(Bound::Unbounded, |s| Bound::Included(s.to_vec()));
-        let upper = end.map_or(Bound::Unbounded, |e| Bound::Excluded(e.to_vec()));
+        let state = self.state.read();
+        Self::scan_locked(&state.data, start, end)
+    }
 
-        self.data
-            .range((lower, upper))
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
+    fn scan_locked(
+        data: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        if let (Some(s), Some(e)) = (start, end) {
+            if s >= e {
+                return Vec::new();
+            }
+        }
+        let lower = start.map_or(Bound::Unbounded, Bound::Included);
+        let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
+        data.range::<[u8], _>((lower, upper))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     /// The first entry after `key`: its key, and whether it is a tombstone.
     pub fn next_after(&self, key: &[u8]) -> Option<(Vec<u8>, bool)> {
-        self.data
-            .lower_bound(Bound::Excluded(key))
-            .map(|entry| (entry.key().clone(), entry.value().is_none()))
+        self.state
+            .read()
+            .data
+            .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
+            .next()
+            .map(|(k, v)| (k.clone(), v.is_none()))
     }
 
     /// The last entry before `key`: its key, and whether it is a tombstone.
     pub fn prev_before(&self, key: &[u8]) -> Option<(Vec<u8>, bool)> {
-        self.data
-            .upper_bound(Bound::Excluded(key))
-            .map(|entry| (entry.key().clone(), entry.value().is_none()))
+        self.state
+            .read()
+            .data
+            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+            .next_back()
+            .map(|(k, v)| (k.clone(), v.is_none()))
     }
 
     /// The first entry at or after `key`: its key, and whether it is a
     /// tombstone.
     pub fn first_from(&self, key: &[u8]) -> Option<(Vec<u8>, bool)> {
-        self.data
-            .lower_bound(Bound::Included(key))
-            .map(|entry| (entry.key().clone(), entry.value().is_none()))
+        self.state
+            .read()
+            .data
+            .range::<[u8], _>((Bound::Included(key), Bound::Unbounded))
+            .next()
+            .map(|(k, v)| (k.clone(), v.is_none()))
     }
 
     /// Forget every key in `[start, end)`: remove the entries this memtable
@@ -140,13 +223,9 @@ impl Memtable {
         if start >= end {
             return;
         }
-        let mut forgotten = self.forgotten.write();
-        if add_range(&mut forgotten, start, end) {
-            self.size
-                .fetch_add(start.len() + end.len() + 16, Ordering::Relaxed);
-        }
-        self.has_forgotten.store(true, Ordering::SeqCst);
-        self.remove_range(start, end);
+        let mut state = self.state.write();
+        Self::forget_range_locked(&mut state, &self.has_forgotten, start, end);
+        self.size.store(state.size, Ordering::Relaxed);
     }
 
     /// Whether a range forgotten in this memtable holds `key`: if so, and
@@ -159,8 +238,9 @@ impl Memtable {
     pub fn forgets(&self, key: &[u8]) -> bool {
         self.has_forgotten.load(Ordering::SeqCst)
             && self
-                .forgotten
+                .state
                 .read()
+                .forgotten
                 .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
                 .next_back()
                 .is_some_and(|(_, end)| key < end.as_slice())
@@ -178,7 +258,7 @@ impl Memtable {
         if !self.has_forgotten.load(Ordering::SeqCst) {
             return Vec::new();
         }
-        ranges_within(&self.forgotten.read(), start, end)
+        ranges_within(&self.state.read().forgotten, start, end)
     }
 
     /// [`Self::scan`] together with [`Self::forgotten_within`], as of one
@@ -188,13 +268,16 @@ impl Memtable {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> (Vec<Entry>, Vec<KeyRange>) {
-        let forgotten = self.forgotten.read();
-        (self.scan(start, end), ranges_within(&forgotten, start, end))
+        let state = self.state.read();
+        (
+            Self::scan_locked(&state.data, start, end),
+            ranges_within(&state.forgotten, start, end),
+        )
     }
 
     /// Bounded chunked scan of this memtable starting at `start` (`inclusive_start`)
     /// up to exclusive `end`, collecting roughly `max_bytes` of keys and values
-    /// while holding `forgotten.read()` so entries and forgotten ranges reflect
+    /// while holding the read lock so entries and forgotten ranges reflect
     /// one consistent instant.
     ///
     /// Returns `(entries, ended, forgotten_ranges)`.
@@ -205,68 +288,97 @@ impl Memtable {
         end: Option<&[u8]>,
         max_bytes: usize,
     ) -> (Vec<Entry>, bool, Vec<KeyRange>) {
-        let forgotten = self.forgotten.read();
+        let state = self.state.read();
         let budget = max_bytes.max(1);
         let mut entries = Vec::new();
         let mut bytes = 0usize;
         let mut ended = true;
 
-        let mut next = match start {
-            Some(s) if inclusive_start => self.data.lower_bound(Bound::Included(s)),
-            Some(s) => self.data.lower_bound(Bound::Excluded(s)),
-            None => self.data.front(),
+        let empty_bounds = match (start, end) {
+            (Some(s), Some(e)) => s >= e,
+            _ => false,
         };
+        if !empty_bounds {
+            let lower = match start {
+                Some(s) if inclusive_start => Bound::Included(s),
+                Some(s) => Bound::Excluded(s),
+                None => Bound::Unbounded,
+            };
+            let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
 
-        while let Some(entry) = next {
-            if let Some(e) = end {
-                if entry.key().as_slice() >= e {
+            for (k, v) in state.data.range::<[u8], _>((lower, upper)) {
+                if bytes >= budget && !entries.is_empty() {
+                    ended = false;
                     break;
                 }
+                bytes += k.len() + v.as_ref().map_or(0, Vec::len);
+                entries.push((k.clone(), v.clone()));
             }
-            if bytes >= budget && !entries.is_empty() {
-                ended = false;
-                break;
-            }
-            let k = entry.key().clone();
-            let v = entry.value().clone();
-            bytes += k.len() + v.as_ref().map_or(0, Vec::len);
-            entries.push((k, v));
-            next = entry.next();
         }
 
         let forgotten_ranges = if self.has_forgotten.load(Ordering::SeqCst) {
-            ranges_within(&forgotten, start, end)
+            ranges_within(&state.forgotten, start, end)
         } else {
             Vec::new()
         };
         (entries, ended, forgotten_ranges)
     }
 
-    /// Remove every entry, tombstones included, with a key in
-    /// `[start, end)`. Unlike a delete this leaves nothing behind.
-    fn remove_range(&self, start: &[u8], end: &[u8]) {
-        let mut next = self.data.lower_bound(Bound::Included(start));
-        while let Some(entry) = next {
-            if entry.key().as_slice() >= end {
-                break;
+    /// Bounded reverse chunked scan of this memtable over `[start, end)` (exclusive
+    /// `end`), collecting roughly `max_bytes` from the high end down. Returned
+    /// `entries` are ordered ascending so callers can feed them directly into
+    /// [`crate::storage::lsm::MergeIterator`]; when `!ended`, `entries[0].0` is the
+    /// inclusive lower bound covered by this chunk.
+    pub fn scan_chunk_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> (Vec<Entry>, bool, Vec<KeyRange>) {
+        let state = self.state.read();
+        let budget = max_bytes.max(1);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut ended = true;
+
+        let empty_bounds = match (start, end) {
+            (Some(s), Some(e)) => s >= e,
+            _ => false,
+        };
+        if !empty_bounds {
+            let lower = start.map_or(Bound::Unbounded, Bound::Included);
+            let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
+
+            for (k, v) in state.data.range::<[u8], _>((lower, upper)).rev() {
+                if bytes >= budget && !entries.is_empty() {
+                    ended = false;
+                    break;
+                }
+                bytes += k.len() + v.as_ref().map_or(0, Vec::len);
+                entries.push((k.clone(), v.clone()));
             }
-            next = entry.next();
-            if entry.remove() {
-                let size = entry.key().len() + entry.value().as_ref().map_or(0, Vec::len) + 16;
-                self.size.fetch_sub(size, Ordering::Relaxed);
-            }
+            entries.reverse();
         }
+
+        let forgotten_ranges = if self.has_forgotten.load(Ordering::SeqCst) {
+            ranges_within(&state.forgotten, start, end)
+        } else {
+            Vec::new()
+        };
+        (entries, ended, forgotten_ranges)
     }
 
     /// Get all entries in sorted order (for flushing to SSTable)
     pub fn iter(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        self.data
+        self.state
+            .read()
+            .data
             .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
-    /// Get approximate size in bytes
+    /// Get tracked size in bytes
     pub fn size(&self) -> usize {
         self.size.load(Ordering::Relaxed)
     }
@@ -274,20 +386,22 @@ impl Memtable {
     /// Whether the memtable holds nothing to flush: no entry and no
     /// forgotten range.
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && !self.has_forgotten.load(Ordering::SeqCst)
+        let state = self.state.read();
+        state.data.is_empty() && state.forgotten.is_empty()
     }
 
     /// Get number of entries
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.state.read().data.len()
     }
 
     /// Clear the memtable
     pub fn clear(&self) {
-        let mut forgotten = self.forgotten.write();
-        forgotten.clear();
+        let mut state = self.state.write();
+        state.forgotten.clear();
+        state.data.clear();
+        state.size = 0;
         self.has_forgotten.store(false, Ordering::SeqCst);
-        self.data.clear();
         self.size.store(0, Ordering::Relaxed);
     }
 }
@@ -593,5 +707,100 @@ mod tests {
         assert_eq!(mem.get(b"a"), None);
         assert_eq!(mem.get(b"b"), None);
         assert_eq!(mem.get(b"c"), None);
+    }
+
+    #[test]
+    fn concurrent_overwrite_never_drops_key_from_get_or_scan() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mem = Arc::new(Memtable::new());
+        let keys: Vec<Vec<u8>> = (0..64u32)
+            .map(|i| format!("k{i:04}").into_bytes())
+            .collect();
+        for k in &keys {
+            mem.put(k, b"v0");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let w_mem = Arc::clone(&mem);
+        let w_stop = Arc::clone(&stop);
+        let w_keys = keys.clone();
+        let writer = std::thread::spawn(move || {
+            let mut gen = 1u64;
+            while !w_stop.load(Ordering::Relaxed) {
+                let val = gen.to_le_bytes();
+                for k in &w_keys {
+                    w_mem.insert(k.clone(), Some(val.to_vec()));
+                }
+                gen += 1;
+            }
+        });
+
+        let mut missing_get = 0usize;
+        let mut missing_scan = 0usize;
+        for _ in 0..2000 {
+            for k in &keys {
+                if mem.get(k).is_none() {
+                    missing_get += 1;
+                }
+            }
+            let (entries, ended, _) = mem.scan_chunk(None, true, None, 64 * 1024);
+            assert!(ended);
+            if entries.len() != keys.len() {
+                missing_scan += 1;
+            }
+            if missing_get > 0 || missing_scan > 0 {
+                break;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(
+            (missing_get, missing_scan),
+            (0, 0),
+            "existing keys transiently vanished during concurrent overwrite"
+        );
+    }
+
+    #[test]
+    fn concurrent_apply_batch_never_exposes_torn_writes() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mem = Arc::new(Memtable::new());
+        mem.apply_batch(vec![
+            WriteOp::Put(b"a_row".to_vec(), 0u64.to_le_bytes().to_vec()),
+            WriteOp::Put(b"b_idx".to_vec(), 0u64.to_le_bytes().to_vec()),
+        ]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let w_mem = Arc::clone(&mem);
+        let w_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut gen = 1u64;
+            while !w_stop.load(Ordering::Relaxed) {
+                let bytes = gen.to_le_bytes().to_vec();
+                w_mem.apply_batch(vec![
+                    WriteOp::Put(b"a_row".to_vec(), bytes.clone()),
+                    WriteOp::Put(b"b_idx".to_vec(), bytes),
+                ]);
+                gen += 1;
+            }
+        });
+
+        for _ in 0..5000 {
+            let (entries, ended, _) = mem.scan_chunk(None, true, None, 64 * 1024);
+            assert!(ended);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                entries[0].1, entries[1].1,
+                "observed torn batch across a_row and b_idx"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
     }
 }

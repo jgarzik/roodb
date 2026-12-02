@@ -383,3 +383,247 @@ async fn views_routines_and_triggers_belong_to_a_database() {
     conn.query_drop("DROP DATABASE dbs_r2").await.unwrap();
     server.shutdown().await;
 }
+
+/// Qualified `[db.]name` (including backticked identifiers and mixed-case
+/// databases) works across `CHECK TABLE`, `CHECKSUM TABLE`, `DESCRIBE`/`DESC`,
+/// `SHOW COLUMNS/FIELDS`, `SHOW [FULL] TABLES`, `SHOW CREATE VIEW/PROCEDURE/
+/// FUNCTION`, `CREATE/DROP TRIGGER`, and `CALL`/`DROP FUNCTION`.
+#[tokio::test]
+async fn qualified_db_table_in_check_describe_show_and_ddl() {
+    let server = TestServer::start("db_qualified_misc").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE DATABASE dbs_q1").await.unwrap();
+    conn.query_drop("CREATE DATABASE dbs_q2").await.unwrap();
+    conn.query_drop("CREATE DATABASE MixedDb").await.unwrap();
+
+    conn.query_drop("CREATE TABLE dbs_q1.t1 (id INT PRIMARY KEY, k INT, INDEX idx_k (k))")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE dbs_q1.t1_log (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE dbs_q2.t2 (id INT PRIMARY KEY, s VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dbs_q1.t1 VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dbs_q2.t2 VALUES (1, 'a')")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE VIEW dbs_q1.v1 AS SELECT id, k FROM dbs_q1.t1")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PROCEDURE dbs_q1.p1() SELECT 1")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE FUNCTION dbs_q1.f1(x BIGINT) RETURNS BIGINT BEGIN RETURN x + 1; END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE MixedDb.mlog (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PROCEDURE MixedDb.mp() BEGIN INSERT INTO mlog VALUES (42); END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE FUNCTION MixedDb.mf(x BIGINT) RETURNS BIGINT BEGIN RETURN x * 2; END")
+        .await
+        .unwrap();
+
+    // Switch away to a third database so unqualified lookups cannot accidentally match.
+    conn.query_drop("USE test").await.unwrap();
+
+    // CHECK TABLE: single, multi-table across DBs, backticked, with option.
+    let chk: Vec<(String, String, String, String)> = conn
+        .query("CHECK TABLE `dbs_q1`.`t1`, `dbs_q2`.`t2` QUICK")
+        .await
+        .unwrap();
+    assert_eq!(
+        chk,
+        vec![
+            (
+                "dbs_q1.t1".to_string(),
+                "check".to_string(),
+                "status".to_string(),
+                "OK".to_string(),
+            ),
+            (
+                "dbs_q2.t2".to_string(),
+                "check".to_string(),
+                "status".to_string(),
+                "OK".to_string(),
+            ),
+        ]
+    );
+
+    // CHECKSUM TABLE with qualified db.t
+    let csum: Vec<(String, String, String, String)> =
+        conn.query("CHECKSUM TABLE `dbs_q2`.`t2`").await.unwrap();
+    assert_eq!(csum[0].0, "dbs_q2.t2");
+
+    // DESCRIBE / DESC with db.t, backticked `db`.`t`, and information_schema
+    let d1: Vec<(String, String, String, String, Option<String>, String)> =
+        conn.query("DESCRIBE `dbs_q1`.`t1`;").await.unwrap();
+    assert_eq!(d1.len(), 2);
+    assert_eq!(d1[0].0, "id");
+    assert_eq!(d1[1].0, "k");
+
+    let d_is: Vec<(String, String, String, String, Option<String>, String)> =
+        conn.query("DESC information_schema.TABLES").await.unwrap();
+    assert!(d_is.iter().any(|r| r.0 == "TABLE_SCHEMA"));
+    assert!(d_is.iter().any(|r| r.0 == "TABLE_NAME"));
+
+    // DESC SELECT / DESCRIBE FORMAT=TREE fall through to EXPLAIN
+    let exp_trad: Vec<mysql_async::Row> = conn
+        .query("DESC SELECT * FROM dbs_q1.t1 WHERE k = 10")
+        .await
+        .unwrap();
+    assert_eq!(exp_trad.len(), 1);
+    assert_eq!(exp_trad[0].len(), 12);
+
+    let exp_tree: Vec<(String,)> = conn
+        .query("DESCRIBE FORMAT=TREE SELECT * FROM dbs_q1.t1 WHERE k = 10")
+        .await
+        .unwrap();
+    assert_eq!(exp_tree.len(), 1);
+    assert!(
+        exp_tree[0].0.contains("t1") && exp_tree[0].0.contains("idx_k"),
+        "tree={}",
+        exp_tree[0].0
+    );
+
+    // SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
+    for q in [
+        "SHOW COLUMNS FROM dbs_q1.t1",
+        "SHOW COLUMNS IN `dbs_q1`.`t1`",
+        "SHOW FULL FIELDS FROM t1 FROM dbs_q1",
+        "SHOW COLUMNS IN `t1` IN `dbs_q1`",
+    ] {
+        let cols: Vec<(String, String, String, String, Option<String>, String)> =
+            conn.query(q).await.unwrap();
+        assert_eq!(cols.len(), 2, "{q}");
+        assert_eq!(cols[0].0, "id", "{q}");
+    }
+    let is_cols: Vec<(String, String, String, String, Option<String>, String)> = conn
+        .query("SHOW COLUMNS FROM SCHEMATA FROM information_schema")
+        .await
+        .unwrap();
+    assert!(is_cols.iter().any(|r| r.0 == "SCHEMA_NAME"));
+
+    // SHOW [FULL] TABLES {FROM | IN} db (including trailing `;`, views, and information_schema)
+    let tbls: Vec<String> = conn.query("SHOW TABLES FROM dbs_q1;").await.unwrap();
+    assert_eq!(tbls, vec!["t1", "t1_log", "v1"]);
+
+    let full_tbls: Vec<(String, String)> =
+        conn.query("SHOW FULL TABLES IN `dbs_q1`").await.unwrap();
+    assert_eq!(
+        full_tbls,
+        vec![
+            ("t1".to_string(), "BASE TABLE".to_string()),
+            ("t1_log".to_string(), "BASE TABLE".to_string()),
+            ("v1".to_string(), "VIEW".to_string()),
+        ]
+    );
+
+    let is_tbls: Vec<(String, String)> = conn
+        .query("SHOW FULL TABLES FROM information_schema")
+        .await
+        .unwrap();
+    assert!(is_tbls
+        .iter()
+        .any(|(n, k)| n == "TABLES" && k == "SYSTEM VIEW"));
+    assert!(is_tbls
+        .iter()
+        .any(|(n, k)| n == "TRIGGERS" && k == "SYSTEM VIEW"));
+
+    let err = conn
+        .query_drop("SHOW TABLES FROM dbs_no_such_db")
+        .await
+        .expect_err("unknown db must error");
+    assert_eq!(code(&err), 1049, "{err}");
+
+    // SHOW CREATE VIEW [db.]v (and 1347 on base table, 1146 on missing)
+    let scv: Vec<(String, String)> = conn.query("SHOW CREATE VIEW `dbs_q1`.`v1`").await.unwrap();
+    assert_eq!(scv.len(), 1);
+    assert_eq!(scv[0].0, "v1");
+    assert!(scv[0].1.contains("VIEW `v1`"), "{}", scv[0].1);
+
+    let err = conn
+        .query_drop("SHOW CREATE VIEW dbs_q1.t1")
+        .await
+        .expect_err("base table is not a view");
+    assert_eq!(code(&err), 1347, "{err}");
+
+    let err = conn
+        .query_drop("SHOW CREATE VIEW dbs_q1.missing_v")
+        .await
+        .expect_err("missing view must error");
+    assert_eq!(code(&err), 1146, "{err}");
+
+    // SHOW CREATE PROCEDURE / FUNCTION with backticked `db`.`name` and kind check
+    let scp: Vec<(String, String, String, String, String, String)> = conn
+        .query("SHOW CREATE PROCEDURE `dbs_q1`.`p1`")
+        .await
+        .unwrap();
+    assert_eq!(scp[0].0, "p1");
+    assert!(scp[0].2.contains("CREATE PROCEDURE p1"), "{}", scp[0].2);
+
+    let scf: Vec<(String, String, String, String, String, String)> = conn
+        .query("SHOW CREATE FUNCTION `dbs_q1`.`f1`")
+        .await
+        .unwrap();
+    assert_eq!(scf[0].0, "f1");
+    assert!(scf[0].2.contains("CREATE FUNCTION f1"), "{}", scf[0].2);
+
+    // Calling SHOW CREATE PROCEDURE on a function (and vice versa) errors
+    assert!(conn
+        .query_drop("SHOW CREATE PROCEDURE dbs_q1.f1")
+        .await
+        .is_err());
+    assert!(conn
+        .query_drop("SHOW CREATE FUNCTION dbs_q1.p1")
+        .await
+        .is_err());
+
+    // Mixed-case database in CALL and DROP FUNCTION
+    conn.query_drop("CALL MixedDb.mp()").await.unwrap();
+    let mp_res: Vec<i32> = conn.query("SELECT id FROM MixedDb.mlog").await.unwrap();
+    assert_eq!(mp_res, vec![42]);
+    let mf_res: Vec<i64> = conn.query("SELECT MixedDb.mf(21)").await.unwrap();
+    assert_eq!(mf_res, vec![42]);
+    conn.query_drop("DROP FUNCTION MixedDb.mf").await.unwrap();
+
+    // Qualified CREATE TRIGGER [db.]trg ON [db.]tbl and wrong-schema 1435
+    let err = conn
+        .query_drop(
+            "CREATE TRIGGER dbs_q2.bad_trg AFTER INSERT ON dbs_q1.t1 \
+             FOR EACH ROW INSERT INTO dbs_q1.t1_log VALUES (NEW.id)",
+        )
+        .await
+        .expect_err("trigger in wrong schema must fail with 1435");
+    assert_eq!(code(&err), 1435, "{err}");
+
+    conn.query_drop(
+        "CREATE TRIGGER `dbs_q1`.`q1_trg` AFTER INSERT ON `dbs_q1`.`t1` \
+         FOR EACH ROW INSERT INTO dbs_q1.t1_log VALUES (NEW.id)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO dbs_q1.t1 VALUES (3, 30)")
+        .await
+        .unwrap();
+    let logged: Vec<i32> = conn
+        .query("SELECT id FROM dbs_q1.t1_log ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(logged, vec![3]);
+    conn.query_drop("DROP TRIGGER `dbs_q1`.`q1_trg`")
+        .await
+        .unwrap();
+
+    conn.query_drop("DROP DATABASE dbs_q1").await.unwrap();
+    conn.query_drop("DROP DATABASE dbs_q2").await.unwrap();
+    conn.query_drop("DROP DATABASE MixedDb").await.unwrap();
+    server.shutdown().await;
+}

@@ -10,15 +10,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::catalog::DataType;
+use crate::planner::key_span::KeySchema;
 use crate::server::session::UserVariables;
+use crate::storage::KeyRange;
 use crate::txn::MvccStorage;
 
-use super::context::TransactionContext;
+use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
+use super::encoding::{
+    encode_pk_key, index_key_end, index_key_prefix, table_key_end, table_key_prefix,
+};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::index_maint::prefix_end;
+use super::index_scan::SecondaryIndexScanner;
 use super::key::for_point;
 use super::row::Row;
 use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
@@ -28,14 +34,20 @@ use super::Executor;
 /// lists stay bounded in memory and yield cooperatively between chunks.
 const MULTI_GET_CHUNK_KEYS: usize = 4096;
 
-/// Batched multi-key primary key lookup executor.
+/// Batched multi-key lookup executor (primary or unique secondary index).
 pub struct MultiGet {
     table: crate::catalog::TableName,
     layout: TableLayout,
     /// Key tuple expressions to probe (each inner vec has length == `key_types.len()`).
     key_exprs: Vec<Vec<Arc<ExecExpr>>>,
-    /// Declared data type of each PK part.
+    /// Declared data type of each key part.
     key_types: Vec<DataType>,
+    /// Secondary index schema when `index != ROWS` (`None` for PRIMARY key).
+    secondary_schema: Option<KeySchema>,
+    /// Primary key column specs for covering index-only decoding.
+    pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+    /// Whether this secondary lookup can be served index-only.
+    covering: bool,
     /// Optional residual filter expression.
     remaining_filter: Option<Arc<ExecExpr>>,
     /// Bound prepared-statement parameters.
@@ -45,7 +57,7 @@ pub struct MultiGet {
     user_variables: UserVariables,
     /// Subset of column positions required by ancestors (`None` = all).
     required_cols: Option<Vec<usize>>,
-    /// Sorted, deduplicated encoded storage keys computed in `open()`.
+    /// Sorted, deduplicated encoded storage keys computed in `open()` (primary key path).
     storage_keys: Vec<Vec<u8>>,
     /// Next key index in `storage_keys` to fetch.
     key_cursor: usize,
@@ -57,6 +69,8 @@ pub struct MultiGet {
     decoder: Option<SelectiveDecoder>,
     /// Reused sparse row buffer for filter-before-decode.
     scratch: Row,
+    /// Secondary index scanner (when `secondary_schema.is_some()`).
+    secondary_scanner: Option<SecondaryIndexScanner>,
 }
 
 impl MultiGet {
@@ -78,6 +92,9 @@ impl MultiGet {
             layout,
             key_exprs,
             key_types,
+            secondary_schema: None,
+            pk_parts: Vec::new(),
+            covering: false,
             remaining_filter,
             params,
             mvcc,
@@ -90,7 +107,22 @@ impl MultiGet {
             val_cursor: 0,
             decoder: None,
             scratch: Row::empty(),
+            secondary_scanner: None,
         }
+    }
+
+    /// Execute this multi-point lookup against a unique secondary index instead of `PRIMARY`.
+    #[must_use]
+    pub fn with_secondary_schema(
+        mut self,
+        schema: Option<KeySchema>,
+        pk_parts: Vec<crate::planner::key_span::KeyColumnSpec>,
+        covering: bool,
+    ) -> Self {
+        self.secondary_schema = schema;
+        self.pk_parts = pk_parts;
+        self.covering = covering;
+        self
     }
 }
 
@@ -101,10 +133,81 @@ impl Executor for MultiGet {
         self.key_cursor = 0;
         self.raw_values.clear();
         self.val_cursor = 0;
+        self.secondary_scanner = None;
 
         let empty_row = Row::empty();
         let strict = StrictFlags::from_vars(&self.user_variables);
         let ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+
+        if let Some(ref sec_schema) = self.secondary_schema {
+            let idx_low = index_key_prefix(self.layout.id, sec_schema.index_id);
+            let idx_high = index_key_end(self.layout.id, sec_schema.index_id);
+            let mut ranges: Vec<KeyRange> = Vec::with_capacity(self.key_exprs.len());
+            let mut tuple_vals = Vec::with_capacity(self.key_types.len());
+            for (i, tuple_exprs) in self.key_exprs.iter().enumerate() {
+                if i > 0 && i.is_multiple_of(super::DEFAULT_BATCH_SIZE * 8) {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                tuple_vals.clear();
+                let mut valid = true;
+                for (expr, key_type) in tuple_exprs.iter().zip(self.key_types.iter()) {
+                    let d = match expr.as_ref() {
+                        ExecExpr::Literal(lit) => lit.clone(),
+                        ExecExpr::Param(idx) => {
+                            self.params.get(*idx).cloned().ok_or_else(|| {
+                                super::error::ExecutorError::Internal(format!(
+                                    "Missing parameter for placeholder index {} (got {} params)",
+                                    idx,
+                                    self.params.len()
+                                ))
+                            })?
+                        }
+                        _ => evaluate(expr, &ctx)?,
+                    };
+                    match for_point(d, Some(key_type)) {
+                        Some(coerced) => tuple_vals.push(coerced),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid {
+                    let mut prefix = idx_low.clone();
+                    for (val, spec) in tuple_vals.iter().zip(sec_schema.parts.iter()) {
+                        super::key::encode_part(&mut prefix, val, &spec.to_key_part());
+                    }
+                    let end = prefix_end(&prefix);
+                    ranges.push(KeyRange::bounded(prefix, end));
+                }
+            }
+            if ranges.is_empty() {
+                return Ok(());
+            }
+            let stream = if let Some(ref txn_ctx) = self.txn_context {
+                txn_ctx
+                    .open_multi_range_stream(&self.table, &self.mvcc, ranges, &idx_low, &idx_high)
+                    .await?
+            } else {
+                let scan = self.mvcc.inner().open_multi_range(ranges).await?;
+                RowStream::from_raw(scan)
+            };
+            self.secondary_scanner = Some(SecondaryIndexScanner::new(
+                self.table.clone(),
+                self.layout.clone(),
+                sec_schema.clone(),
+                self.pk_parts.clone(),
+                self.covering,
+                self.remaining_filter.clone(),
+                Arc::clone(&self.params),
+                Arc::clone(&self.mvcc),
+                self.txn_context.clone(),
+                self.user_variables.clone(),
+                self.required_cols.as_deref(),
+                stream,
+            )?);
+            return Ok(());
+        }
 
         self.storage_keys.reserve(self.key_exprs.len());
         let mut tuple_vals = Vec::with_capacity(self.key_types.len());
@@ -165,6 +268,9 @@ impl Executor for MultiGet {
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(ref mut scanner) = self.secondary_scanner {
+            return scanner.next_batch(out).await;
+        }
         let strict = if self.remaining_filter.is_some() {
             StrictFlags::from_vars(&self.user_variables)
         } else {
@@ -288,6 +394,7 @@ impl Executor for MultiGet {
         self.raw_values.clear();
         self.key_cursor = 0;
         self.val_cursor = 0;
+        self.secondary_scanner = None;
         Ok(())
     }
 }

@@ -7,6 +7,7 @@
 //! - Leader/replica awareness for distributed operation
 
 pub mod auto_inc;
+mod gap_tree;
 mod lock;
 mod manager;
 mod mdl;

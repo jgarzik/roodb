@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use crate::catalog::Catalog;
 use crate::raft::RaftNode;
 use crate::server::connections::Connections;
+use crate::server::ddl_jobs::{DdlJobRunner, DEFAULT_DDL_BACKFILL_BATCH_SIZE};
 use crate::storage::StorageEngine;
 use crate::txn::TransactionManager;
 
@@ -30,6 +31,11 @@ pub struct ServerContext {
     next_conn_id: Arc<AtomicU32>,
     /// The open connections, for `KILL`
     pub connections: Arc<Connections>,
+    /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290,
+    /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
+    pub secure_file_priv: Option<String>,
+    /// Primary-driven online DDL and table-rebuild job runner.
+    pub ddl_jobs: Arc<DdlJobRunner>,
 }
 
 impl ServerContext {
@@ -40,6 +46,13 @@ impl ServerContext {
         txn_manager: Arc<TransactionManager>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
+        let ddl_jobs = Arc::new(DdlJobRunner::new(
+            storage.clone(),
+            catalog.clone(),
+            txn_manager.clone(),
+            raft_node.clone(),
+            DEFAULT_DDL_BACKFILL_BATCH_SIZE,
+        ));
         Self {
             storage,
             catalog,
@@ -47,7 +60,20 @@ impl ServerContext {
             raft_node,
             next_conn_id: Arc::new(AtomicU32::new(1)),
             connections: Arc::new(Connections::default()),
+            secure_file_priv: None,
+            ddl_jobs,
         }
+    }
+
+    /// Replace the DDL job runner with one configured for `batch_size` rows per backfill chunk.
+    pub fn set_ddl_backfill_batch_size(&mut self, batch_size: usize) {
+        self.ddl_jobs = Arc::new(DdlJobRunner::new(
+            self.storage.clone(),
+            self.catalog.clone(),
+            self.txn_manager.clone(),
+            self.raft_node.clone(),
+            batch_size,
+        ));
     }
 
     /// Allocate a connection ID, unique across all listeners.

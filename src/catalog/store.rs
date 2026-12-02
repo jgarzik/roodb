@@ -14,13 +14,13 @@ use crate::executor::{Datum, Row};
 use crate::raft::RowChange;
 
 use super::system_tables::{system_table_id, SYSTEM_TABLES};
-use super::{IndexDef, TableDef, TableName};
+use super::{TableDef, TableName};
 
-/// What is stored of a table.
+/// What is stored of a table: its definition, including its per-table
+/// [`IndexDef`](super::IndexDef) entries and monotonic `next_index_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableRecord {
     pub def: TableDef,
-    pub indexes: Vec<IndexDef>,
 }
 
 /// The key of a table's record.
@@ -73,6 +73,15 @@ pub fn replace_table(record: &TableRecord) -> RowChange {
     let mut next = record.clone();
     next.def.version += 1;
     RowChange::update(table_key(&next.def.name), table_row(&next))
+}
+
+/// The change that switches a table's record from `old_id` to `record`'s new
+/// `TableId` (used by `TRUNCATE TABLE` and table rebuilds). The stored record
+/// must still have ID `old_id` and `record.def.version` is incremented by 1.
+pub fn switch_table(old_id: crate::executor::encoding::TableId, record: &TableRecord) -> RowChange {
+    let mut next = record.clone();
+    next.def.version += 1;
+    RowChange::switch_table(table_key(&next.def.name), table_row(&next), old_id)
 }
 
 /// The change that removes a table's record. It means the table with this
@@ -159,21 +168,14 @@ fn key_columns(table: &str) -> &'static [usize] {
         super::system_tables::bootstrap_system_tables()
             .into_iter()
             .map(|def| {
-                // The primary key, or for a table that has none, its unique
-                // constraint.
-                let columns = def.primary_key().map(<[String]>::to_vec).or_else(|| {
-                    def.constraints
-                        .iter()
-                        .find_map(|constraint| match constraint {
-                            super::Constraint::Unique(columns) => Some(columns.clone()),
-                            _ => None,
-                        })
-                });
-                let indexes = columns
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|column| def.get_column_index(column))
-                    .collect();
+                // The primary key, or for a table that has none (such as
+                // `mysql.grants`), its first unique index.
+                let key_index = def
+                    .primary_index()
+                    .or_else(|| def.indexes.iter().find(|idx| idx.unique));
+                let indexes = key_index
+                    .map(|idx| def.index_column_indices(idx))
+                    .unwrap_or_default();
                 (def.name.table, indexes)
             })
             .collect()
@@ -268,18 +270,27 @@ mod tests {
 
     #[test]
     fn a_record_survives_being_stored() {
-        let def = TableDef::new(TableName::new("shop", "orders"))
+        let mut def = TableDef::new(TableName::new("shop", "orders"))
             .column(ColumnDef::new("id", DataType::Int).nullable(false))
             .column(ColumnDef::new("note", DataType::Varchar(40)))
             .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
-        let record = TableRecord {
-            def,
-            indexes: vec![IndexDef::new(
-                "by_note",
-                TableName::new("shop", "orders"),
-                vec!["note".to_string()],
-            )],
-        };
+        let note_col_id = def.get_column("note").unwrap().id;
+        let idx_id = def
+            .add_index_def(
+                Some("by_note".to_string()),
+                vec![crate::catalog::IndexPart {
+                    column_id: note_col_id,
+                    descending: true,
+                    prefix_len: Some(12),
+                }],
+                false,
+                false,
+                "note prefix".to_string(),
+                crate::catalog::IndexState::WriteOnly { job_id: 9 },
+            )
+            .unwrap();
+        assert_eq!(idx_id, 1);
+        let record = TableRecord { def };
         let change = create_table(&record);
         assert_eq!(
             table_of_key(&change.key),
@@ -288,9 +299,21 @@ mod tests {
         let back = decode_table(change.value.as_deref().unwrap()).unwrap();
         assert_eq!(back.def.name, TableName::new("shop", "orders"));
         assert_eq!(back.def.columns.len(), 2);
-        assert_eq!(back.def.primary_key(), Some(&["id".to_string()][..]));
-        assert_eq!(back.indexes.len(), 1);
-        assert_eq!(back.indexes[0].name, "by_note");
+        assert_eq!(back.def.primary_key(), Some(vec!["id".to_string()]));
+        assert_eq!(back.def.next_index_id, 2);
+        assert_eq!(back.def.indexes.len(), 2);
+        let by_note = back.def.get_index("by_note").unwrap();
+        assert_eq!(by_note.id, 1);
+        assert!(!by_note.unique);
+        assert!(!by_note.visible);
+        assert_eq!(by_note.comment, "note prefix");
+        assert_eq!(
+            by_note.state,
+            crate::catalog::IndexState::WriteOnly { job_id: 9 }
+        );
+        assert_eq!(by_note.parts[0].column_id, note_col_id);
+        assert!(by_note.parts[0].descending);
+        assert_eq!(by_note.parts[0].prefix_len, Some(12));
         // Names with a dot, or with bytes the key encoding escapes, come
         // back whole, each part its own.
         for name in [

@@ -35,6 +35,8 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         log_budget_mb: 256,
         log_segment_mb: 64,
         connection_threads: 2,
+        secure_file_priv: None,
+        ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
     }
 }
 

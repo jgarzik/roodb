@@ -325,3 +325,97 @@ async fn test_schema_and_generated_ids_survive_restarts() {
     storage.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_large_drop_table_and_database_survive_restart_and_recreate() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // First boot: populate a multi-thousand-row table and a multi-table database,
+    // flush them to SSTables, then drop both (forgetting their ranges in O(1) log entries).
+    let (handle, storage, port) = start(dir.path(), true).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE big_drop (id INT PRIMARY KEY, pad VARCHAR(128))")
+        .await
+        .unwrap();
+    let pad = "x".repeat(80);
+    for chunk in 0..20 {
+        let values: Vec<String> = (0..100)
+            .map(|i| format!("({}, '{pad}')", chunk * 100 + i + 1))
+            .collect();
+        conn.query_drop(format!("INSERT INTO big_drop VALUES {}", values.join(", ")))
+            .await
+            .unwrap();
+    }
+    let count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM big_drop")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 2000);
+
+    conn.query_drop("CREATE DATABASE drop_db_test")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE drop_db_test.t1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE drop_db_test.t2 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO drop_db_test.t1 VALUES (1, 10), (2, 20), (3, 30)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO drop_db_test.t2 VALUES (1, 100), (2, 200)")
+        .await
+        .unwrap();
+
+    storage.flush().await.unwrap();
+
+    conn.query_drop("DROP TABLE big_drop").await.unwrap();
+    conn.query_drop("DROP DATABASE drop_db_test").await.unwrap();
+    drop(conn);
+
+    handle.shutdown().await;
+    storage.close().await.unwrap();
+    drop(storage);
+
+    // Second boot: recreate under the same names and verify every table starts empty.
+    let (handle, storage, port) = start(dir.path(), false).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE big_drop (id INT PRIMARY KEY, pad VARCHAR(128))")
+        .await
+        .unwrap();
+    let after_drop: i64 = conn
+        .query_first("SELECT COUNT(*) FROM big_drop")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_drop, 0, "recreated table must not see forgotten rows");
+    conn.query_drop("INSERT INTO big_drop VALUES (1, 'fresh')")
+        .await
+        .unwrap();
+    let row: Option<(i32, String)> = conn
+        .query_first("SELECT id, pad FROM big_drop")
+        .await
+        .unwrap();
+    assert_eq!(row, Some((1, "fresh".to_string())));
+
+    conn.query_drop("CREATE DATABASE drop_db_test")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE drop_db_test.t1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    let db_count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM drop_db_test.t1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(db_count, 0, "recreated database table must be empty");
+
+    drop(conn);
+    handle.shutdown().await;
+    storage.close().await.unwrap();
+}

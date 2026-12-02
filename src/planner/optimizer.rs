@@ -54,16 +54,19 @@ impl PredicatePushdown {
                         table,
                         columns,
                         filter: None,
+                        index_hints,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(predicate),
+                        index_hints,
                     },
                     // Merge filter into scan if scan already has filter (AND them)
                     LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(existing),
+                        index_hints,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
@@ -73,6 +76,7 @@ impl PredicatePushdown {
                             right: Box::new(predicate),
                             result_type: DataType::Boolean,
                         }),
+                        index_hints,
                     },
                     // Otherwise keep the filter
                     other => LogicalPlan::Filter {
@@ -154,30 +158,39 @@ impl PredicatePushdown {
                 source,
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source: Box::new(self.transform(*source)),
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             // Leaf nodes and other DML/DDL pass through unchanged
@@ -300,30 +313,39 @@ impl FilterMerge {
                 source,
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source: Box::new(self.transform(*source)),
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             // Leaf nodes and other DML/DDL pass through unchanged
@@ -364,10 +386,12 @@ impl PredicateNormalize {
                 table,
                 columns,
                 filter,
+                index_hints,
             } => LogicalPlan::Scan {
                 table,
                 columns,
                 filter: filter.map(normalize_filter_predicate),
+                index_hints,
             },
 
             LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
@@ -453,24 +477,32 @@ impl PredicateNormalize {
                 source,
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
                 source: Box::new(self.transform(*source)),
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             },
 
             LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source: Box::new(self.transform(*source)),
             },
@@ -481,12 +513,14 @@ impl PredicateNormalize {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => LogicalPlan::Update {
                 table,
                 assignments,
                 filter: filter.map(normalize_filter_predicate),
                 order_by,
                 limit,
+                index_hints,
             },
 
             LogicalPlan::Delete {
@@ -494,15 +528,18 @@ impl PredicateNormalize {
                 filter,
                 order_by,
                 limit,
+                index_hints,
             } => LogicalPlan::Delete {
                 table,
                 filter: filter.map(normalize_filter_predicate),
                 order_by,
                 limit,
+                index_hints,
             },
 
-            LogicalPlan::Explain { inner } => LogicalPlan::Explain {
+            LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
                 inner: Box::new(self.transform(*inner)),
+                format,
             },
 
             other => other,
@@ -2067,6 +2104,7 @@ mod tests {
                 nullable: false,
             }],
             filter: None,
+            index_hints: Vec::new(),
         }
     }
 

@@ -112,7 +112,7 @@ Schema metadata cache. The catalog is an in-memory cache of schema metadata, reb
 **System Tables** (stored in LSM, replicated via Raft):
 - The system tables are the tables of the database `mysql` (`catalog/system_tables.rs`); `information_schema` exists as a name and holds nothing. Every other database is a row of `mysql.databases`.
 - A table, view, routine or trigger belongs to a database. The catalog, the plans and the executors name a table by `TableName { database, table }` (`catalog/name.rs`), never by one string: a dot in either part is part of that name. The resolver turns a name as written into a `TableName` (`Resolver::canonical`): the session's current database for a name without one (error 1046 if there is none), error 1049 for a database that does not exist. A view's query is resolved in the view's database; a procedure's or trigger's body is run with the session's database set to its own for the duration.
-- `mysql.tables` - one record per table, keyed by its database and name: its definition (columns, constraints) and its indexes, whole (`catalog/store.rs`). A change to a table replaces that one record, so it is applied whole or not at all; the state machine brings the catalog up to date from the record as each log entry is applied, with nothing else to read and nothing that can fail. Definitions are validated before they are proposed (`Catalog::validate_table`). A replacement must be the next version (`TableDef::version`) of the record that is stored, and a drop must carry the stored record's ID; otherwise the change is refused. So two statements that each read a table and changed it cannot silently undo one another, and since the check reads what is stored and not the in-memory catalog (which also holds each node's sessions' temporary tables), every node decides the same.
+- `mysql.tables` - one record per table, keyed by its database and name: its `TableDef` whole (`catalog/store.rs`), including columns (with stable monotonic `ColumnDef::id`), constraints (`FOREIGN KEY`, `CHECK`), and per-table indexes (`TableDef::indexes` with stable monotonic `IndexId`: `ROWS = 0` for `PRIMARY`, `>= 1` never reused for secondary indexes, `IndexPart` referencing `column_id` with direction/prefix length, visibility, comment, and `IndexState`). Index names are scoped per table (case-insensitively), and `TableDef::clustered_key()` resolves clustered storage order as `PRIMARY`, else the first `Public` non-prefixed `NOT NULL` `UNIQUE` index, else a hidden row ID. A change to a table replaces that one record, so it is applied whole or not at all; the state machine brings the catalog up to date from the record as each log entry is applied, with nothing else to read and nothing that can fail. Definitions are validated before they are proposed (`Catalog::validate_table`). A replacement must be the next version (`TableDef::version`) of the record that is stored, and a drop must carry the stored record's ID; otherwise the change is refused. So two statements that each read a table and changed it cannot silently undo one another, and since the check reads what is stored and not the in-memory catalog, every node decides the same.
 - Every system table's rows are keyed by what they describe (an account by name and host, a view by its name, ...) and carry the version header every stored row has, from initialisation on. `catalog/store.rs` is the one place that builds their keys and reads them; a second row with the same key is refused when it is applied.
 - `mysql.databases` - databases
 - `mysql.views`, `mysql.procedures` (stored procedures and functions), `mysql.triggers`
@@ -125,15 +125,19 @@ applied (on every node), and is rebuilt in full from them at startup. Stored
 functions are copied from the catalog into each session when the catalog's
 schema version changes.
 
-Temporary tables are the exception: their definition is registered in the
-catalog of the node the session is on, and their rows are kept in that
-session's memory (`server/temp_store.rs`), never in the log or the LSM. To
-every other session the table does not exist: statements naming it fail with
-"table doesn't exist". (The name is still taken, so two sessions cannot use
-the same temporary table name at once.) The check is in the `Resolver`,
-which is given the session's own temporary tables and finds no others.
-Triggers and views cannot be created on temporary tables, nor triggers on
-system tables.
+Temporary tables are the exception: both their definitions (including row
+layouts and indexes) and their rows live exclusively in the owning session's
+`SessionStorage` (`server/temp_store.rs`), never in the shared `Catalog`,
+the Raft log, or the LSM. Because they never touch the shared catalog, two
+sessions can use the same temporary table name simultaneously, a temporary
+table can shadow a permanent table of the same name for its session (and
+unshadow it when dropped), `SHOW TABLES` never lists temporary tables, and
+Raft snapshot installs (`rebuild_catalog_from_system_tables`) never disturb
+live sessions' temporary tables. `Resolver`, `PhysicalPlanner` (via
+`SchemaView`), and `ExecutorEngine` consult the session's `SessionStorage`
+overlay before the shared `Catalog`; stored views ignore the overlay so
+they always resolve against permanent tables. Triggers and views cannot be
+created on temporary tables, nor triggers on system tables.
 
 **Types**:
 - `DataType`: Boolean, TinyInt, SmallInt, Int, BigInt, BigIntUnsigned, Float, Double, Decimal, Varchar(n), Text, Blob, Bit(n) (n = 1..64, held as a u64), Timestamp, Json, Geometry
@@ -568,7 +572,7 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 
 **Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (3). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.
 
-**Forgotten ranges** (`WriteOp::ForgetRange` in `StorageEngine::write_batch`): a key range `[start, end)` that the engine is told to forget, on the caller's promise that nothing is written there again. It is how a whole table's or index's rows can go without a delete marker per row. Nothing above the storage engine uses it yet.
+**Forgotten ranges** (`WriteOp::ForgetRange` in `StorageEngine::write_batch`): a key range `[start, end)` that the engine is told to forget, on the caller's promise that nothing is written there again. It is how a whole table's or index's rows can go without a delete marker per row. Raft changesets carry `ChangeSet.forget: Vec<Forget>` (`Forget::Table(TableId)`), validated at apply so a table's range is only forgotten when the same changeset drops or replaces its table record and writes nothing new under that ID. `DROP TABLE` and `DROP DATABASE` use `Forget::Table` so drop log entries are O(1) in row count and cover all indexes under `table_range(id)`. `TRUNCATE TABLE` likewise switches the table record to a fresh `TableId` (`ChangeOp::SwitchTable` / `CatalogOp::Switch`), forgets the old ID's range, and drops the old `AUTO_INCREMENT` counter in one Raft entry. Measured via `bench/drop_l0.py` (60 transient tables × 6,000 rows + 40,000 retained rows sharing L0 SSTables, 240 B pad): `DROP TABLE` avg 0.90 ms (p95 1.85 ms, max 2.28 ms) with retained point-select avg 0.08 ms (p95 0.08 ms).
 
 Forgetting a range is a write of its batch, like the puts and deletes next to it, and obeys the same three rules. It is ordered: it forgets what was written to the range before it, the earlier writes of its own batch included, and nothing written after it (a later write to the range, even later in the same batch, is a new write and is read as usual; callers promise not to make one, but what happens is defined). It is visible when `write_batch` returns. And it is durable exactly when its batch is: with the flush that writes out the memtable holding the batch, never before and never after. That last rule is what the Raft state machine needs. Each log entry is one batch that also writes the position it was applied at, and after a crash the log is replayed from the position storage holds; so what is on disk must be the result of applying the log up to exactly that position. A range that reached disk ahead of its batch would have a replayed entry read rows as absent that were present the first time (a duplicate-key check, a version check), and the entry could be accepted or refused differently.
 - *Memory*: the range goes to the active memtable, under the batch's lock. The memtable removes the entries it holds in the range, tombstones too, and keeps the range in a set of its own, in which ranges that overlap or touch are joined (`Memtable::forget_range`). Older frozen memtables are left as they are: each is flushed on its own, and what it holds was written before the range was forgotten.

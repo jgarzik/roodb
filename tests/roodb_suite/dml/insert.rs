@@ -438,3 +438,718 @@ async fn test_insert_ignore_select_intra_batch_duplicate_skip() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_replace_pk_unique_multi_conflict_and_check_table() {
+    let server = TestServer::start("replace_multi").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE rep_t (
+            id INT NOT NULL PRIMARY KEY,
+            u1 INT UNIQUE,
+            u2 INT UNIQUE,
+            tag VARCHAR(20),
+            INDEX idx_tag (tag)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Pure inserts: affected = 3
+    conn.query_drop(
+        "REPLACE INTO rep_t VALUES (1, 10, 100, 'a'), (2, 20, 200, 'b'), (3, 30, 300, 'c')",
+    )
+    .await
+    .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 3);
+
+    // Single row conflicting with THREE existing rows: id=1 (PK), u1=20 (row 2), u2=300 (row 3).
+    // All 3 old rows must be deleted and the 1 new row inserted => affected = 4.
+    conn.query_drop("REPLACE INTO rep_t VALUES (1, 20, 300, 'merged')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 4);
+
+    let rows: Vec<(i32, Option<i32>, Option<i32>, String)> = conn
+        .query("SELECT id, u1, u2, tag FROM rep_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, Some(20), Some(300), "merged".to_string())]);
+
+    // Multi-row intra-batch conflict: row 2 replaces row 1 => 1 insert + (1 delete + 1 insert) = 3
+    conn.query_drop("REPLACE INTO rep_t VALUES (5, 50, 500, 'x'), (5, 55, 550, 'y')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 3);
+
+    // NULLs in UNIQUE columns do not conflict
+    conn.query_drop("REPLACE INTO rep_t VALUES (6, NULL, NULL, 'n1'), (7, NULL, NULL, 'n2')")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 2);
+
+    // Secondary index lookup reflects replacements and deletions cleanly
+    let by_tag: Vec<(i32,)> = conn
+        .query("SELECT id FROM rep_t WHERE tag = 'b'")
+        .await
+        .unwrap();
+    assert!(by_tag.is_empty(), "stale index entry for deleted row 2");
+    let by_u1: Vec<(i32,)> = conn
+        .query("SELECT id FROM rep_t WHERE u1 = 55")
+        .await
+        .unwrap();
+    assert_eq!(by_u1, vec![(5,)]);
+
+    // CHECK TABLE verifies every secondary index matches clustered rows
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE rep_t").await.unwrap();
+    assert!(
+        check
+            .iter()
+            .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    conn.query_drop("DROP TABLE rep_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_replace_set_select_no_pk_and_auto_increment() {
+    let server = TestServer::start("replace_forms").await;
+    let mut conn = server.connect().await;
+
+    // Table with AUTO_INCREMENT PK + secondary UNIQUE
+    conn.query_drop(
+        "CREATE TABLE rep_ai (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            code VARCHAR(20) UNIQUE,
+            val INT DEFAULT 7
+        )",
+    )
+    .await
+    .unwrap();
+
+    // REPLACE ... SET without explicit id draws from AUTO_INCREMENT counter
+    conn.query_drop("REPLACE INTO rep_ai SET code = 'k1', val = 10")
+        .await
+        .unwrap();
+    let id1: i64 = conn
+        .query_first("SELECT LAST_INSERT_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id1, 1);
+
+    // REPLACE ... SET conflicting on secondary UNIQUE deletes old id=1 and allocates id=2
+    conn.query_drop("REPLACE INTO rep_ai SET code = 'k1'")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 2);
+    let id2: i64 = conn
+        .query_first("SELECT LAST_INSERT_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id2, 2);
+
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, code, val FROM rep_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, "k1".to_string(), 7)]);
+
+    // Self-referencing REPLACE ... SELECT (Halloween safety + db.table qualification)
+    conn.query_drop("CREATE DATABASE rep_db").await.unwrap();
+    conn.query_drop(
+        "CREATE TABLE rep_db.rep_ai (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            code VARCHAR(20) UNIQUE,
+            val INT DEFAULT 7
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "REPLACE INTO rep_db.rep_ai (id, code, val) VALUES (2, 'k1', 7), (3, 'k3', 30)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "REPLACE INTO rep_db.rep_ai (id, code, val) SELECT id, code, val + 100 FROM rep_db.rep_ai",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, code, val FROM rep_db.rep_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(2, "k1".to_string(), 107), (3, "k3".to_string(), 130)]
+    );
+    conn.query_drop("DROP DATABASE rep_db").await.unwrap();
+
+    // Table with NO PRIMARY KEY, only secondary UNIQUE + non-unique index
+    conn.query_drop(
+        "CREATE TABLE rep_nopk (a INT UNIQUE, b INT NOT NULL UNIQUE, c INT NOT NULL, INDEX (c))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("REPLACE INTO rep_nopk VALUES (1, 1, 1), (2, 2, 2), (3, 1, 3)")
+        .await
+        .unwrap();
+    let rc: i64 = conn
+        .query_first("SELECT ROW_COUNT()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc, 4); // 1 + 1 + (1 delete + 1 insert)
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT a, b, c FROM rep_nopk ORDER BY a")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, 2, 2), (3, 1, 3)]);
+
+    // CHECK TABLE on both tables
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE rep_ai, rep_nopk").await.unwrap();
+    assert_eq!(
+        check
+            .iter()
+            .filter(|(_, _, t, msg)| t == "status" && msg == "OK")
+            .count(),
+        2,
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    // Invalid syntax: REPLACE cannot combine with ON DUPLICATE KEY UPDATE
+    let err = conn
+        .query_drop("REPLACE INTO rep_ai (id, code, val) VALUES (2, 'k1', 1) ON DUPLICATE KEY UPDATE val = 2")
+        .await;
+    assert!(err.is_err());
+
+    conn.query_drop("DROP TABLE rep_ai, rep_nopk")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_odku_unique_indexes_values_alias_and_affected_rows() {
+    let server = TestServer::start("odku_full").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE odku_t (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            u1 INT UNIQUE,
+            u2 INT UNIQUE,
+            val INT NOT NULL,
+            note VARCHAR(40),
+            INDEX idx_note (note)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Pure inserts: affected = 2, LAST_INSERT_ID = 1
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 100, 1, 'a'), (20, 200, 2, 'b')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Secondary UNIQUE conflict (u1 = 10) using VALUES(col) + left-to-right assignment:
+    // val becomes 1 + 5 = 6, then note uses updated val or VALUES(note).
+    // Affected = 2 (changed), LAST_INSERT_ID preserved (not overwritten by speculative auto-inc).
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 999, 5, 'x')
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val), note = CONCAT(note, '-', VALUES(note))",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
+    // Matched but UNCHANGED row => affected = 0
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 999, 5, 'x')
+         ON DUPLICATE KEY UPDATE val = val",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(0)
+    );
+
+    // MySQL 8.0 row alias `AS new` (bare `val` = existing, `new.val` = proposed)
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (20, 888, 30, 'y') AS new_row
+         ON DUPLICATE KEY UPDATE val = val + new_row.val, note = new_row.note",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // MySQL 8.0 row + column alias `AS new_row(nu1, nu2, nval, nnote)`
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (20, 777, 8, 'z') AS nr(nu1, nu2, nval, nnote)
+         ON DUPLICATE KEY UPDATE val = val + nval, note = nr.nnote",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // Index priority: row conflicts on BOTH PK (id=1) and u2 (u2=200 of row 2).
+    // PRIMARY must win over secondary UNIQUE!
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (1, 999, 200, 100, 'prio')
+         ON DUPLICATE KEY UPDATE val = val + 100, note = VALUES(note)",
+    )
+    .await
+    .unwrap();
+    type OdkuRow = (i32, Option<i32>, Option<i32>, i32, Option<String>);
+    let rows: Vec<OdkuRow> = conn
+        .query("SELECT id, u1, u2, val, note FROM odku_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, Some(10), Some(100), 106, Some("prio".to_string())),
+            (2, Some(20), Some(200), 40, Some("z".to_string())),
+        ]
+    );
+
+    // Updating PK inside ODKU (moves clustered key and secondary index entries)
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (1, 10, 100, 1, 'moved')
+         ON DUPLICATE KEY UPDATE id = 10, note = VALUES(note)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    let moved: Vec<(i32, Option<String>)> = conn
+        .query("SELECT id, note FROM odku_t WHERE u1 = 10")
+        .await
+        .unwrap();
+    assert_eq!(moved, vec![(10, Some("moved".to_string()))]);
+
+    // ODKU causing secondary UNIQUE conflict errors with 1062, and skips under IGNORE
+    let dup_err = conn
+        .query_drop(
+            "INSERT INTO odku_t (id, u1, u2, val, note) VALUES (10, 10, 100, 1, 'dup')
+             ON DUPLICATE KEY UPDATE u1 = 20",
+        )
+        .await;
+    assert!(
+        dup_err.is_err(),
+        "ODKU conflicting on another UNIQUE must error"
+    );
+    conn.query_drop(
+        "INSERT IGNORE INTO odku_t (id, u1, u2, val, note) VALUES (10, 10, 100, 1, 'dup')
+         ON DUPLICATE KEY UPDATE u1 = 20",
+    )
+    .await
+    .unwrap();
+
+    // LAST_INSERT_ID(expr) idiom inside ODKU
+    conn.query_drop(
+        "INSERT INTO odku_t (u1, u2, val, note) VALUES (10, 100, 1, 'lid')
+         ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), val = val + 1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+            .await
+            .unwrap(),
+        Some(10)
+    );
+
+    // INSERT ... SET ... ON DUPLICATE KEY UPDATE
+    conn.query_drop(
+        "INSERT INTO odku_t SET u1 = 20, u2 = 200, val = 5, note = 'set'
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val)",
+    )
+    .await
+    .unwrap();
+    let v2: i32 = conn
+        .query_first("SELECT val FROM odku_t WHERE id = 2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v2, 45);
+
+    // INSERT ... SELECT ... ON DUPLICATE KEY UPDATE (including self-reference + VALUES())
+    conn.query_drop(
+        "INSERT INTO odku_t (id, u1, u2, val, note)
+         SELECT id, u1, u2, 5, note FROM odku_t
+         ON DUPLICATE KEY UPDATE val = val + VALUES(val)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.query_first::<i64, _>("SELECT ROW_COUNT()")
+            .await
+            .unwrap(),
+        Some(4) // 2 rows updated * 2
+    );
+
+    // Prepared statement with placeholders + VALUES(col)
+    let stmt = conn
+        .prep("INSERT INTO odku_t (id, u1, u2, val, note) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE val = val + VALUES(val)")
+        .await
+        .unwrap();
+    conn.exec_drop(&stmt, (2, 20, 200, 10, "prep"))
+        .await
+        .unwrap();
+    let final_rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, val FROM odku_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(final_rows, vec![(2, 60), (10, 112)]);
+
+    // CHECK TABLE verifies full secondary index consistency
+    let check: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE odku_t").await.unwrap();
+    assert!(
+        check
+            .iter()
+            .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+        "CHECK TABLE failed: {:?}",
+        check
+    );
+
+    conn.query_drop("DROP TABLE odku_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_load_data_default_secure_file_priv_null_and_local_refused() {
+    let server = TestServer::start("load_data_denied").await;
+    let mut conn = server.connect().await;
+
+    // Default @@secure_file_priv is NULL
+    let priv_val: Option<Option<String>> =
+        conn.query_first("SELECT @@secure_file_priv").await.unwrap();
+    assert_eq!(priv_val, Some(None));
+
+    conn.query_drop("CREATE TABLE ld_denied (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+
+    // Server-side LOAD DATA INFILE is refused with 1290 when --secure-file-priv is unset
+    let err = conn
+        .query_drop("LOAD DATA INFILE '/etc/hosts' INTO TABLE ld_denied")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1290, "expected 1290, got {se:?}"),
+        other => panic!("expected server error 1290, got {other:?}"),
+    }
+
+    // LOAD DATA LOCAL INFILE is refused with 1235 (deferred to MTS)
+    let err = conn
+        .query_drop("LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE ld_denied")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "expected 1235, got {se:?}"),
+        other => panic!("expected server error 1235, got {other:?}"),
+    }
+
+    conn.query_drop("DROP TABLE ld_denied").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    use crate::test_utils::certs::write_raft_cluster_certs;
+    use crate::test_utils::process::free_port;
+
+    let dir = TempDir::new().unwrap();
+    let allowed = dir.path().join("imports");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.csv"), "99,secret,0\n").unwrap();
+
+    let certs = write_raft_cluster_certs();
+    let port = free_port();
+    let data_dir = dir.path().join("data");
+    let status = Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("ROODB_ROOT_PASSWORD", "")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let log_path = dir.path().join("server.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roodb"))
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--cert-path")
+        .arg(&certs.node1_cert_path)
+        .arg("--key-path")
+        .arg(&certs.node1_key_path)
+        .arg("--raft-ca-cert-path")
+        .arg(&certs.ca_cert_path)
+        .arg("--secure-file-priv")
+        .arg(&allowed)
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!(
+                "roodb exited early ({st}):\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let opts: mysql_async::Opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(port)
+        .user(Some("root"))
+        .ssl_opts(mysql_async::SslOpts::default().with_danger_accept_invalid_certs(true))
+        .into();
+
+    let test_res: Result<(), Box<dyn std::error::Error>> = async {
+        let mut conn = mysql_async::Conn::new(opts).await?;
+        conn.query_drop("CREATE DATABASE IF NOT EXISTS test")
+            .await?;
+        conn.query_drop("USE test").await?;
+
+        // @@secure_file_priv reports the configured directory
+        let priv_val: Option<Option<String>> =
+            conn.query_first("SELECT @@secure_file_priv").await?;
+        assert_eq!(
+            priv_val.flatten().as_deref(),
+            Some(allowed.to_str().unwrap())
+        );
+
+        conn.query_drop(
+            "CREATE TABLE ld_t (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                code VARCHAR(32) UNIQUE,
+                name VARCHAR(64),
+                score INT DEFAULT 10,
+                INDEX idx_name (name)
+            )",
+        )
+        .await?;
+
+        // 1. Traversal outside --secure-file-priv fails with 1290
+        let err = conn
+            .query_drop("LOAD DATA INFILE '../outside/secret.csv' INTO TABLE ld_t")
+            .await
+            .unwrap_err();
+        match err {
+            mysql_async::Error::Server(se) => assert_eq!(se.code, 1290),
+            other => panic!("expected 1290, got {other:?}"),
+        }
+
+        // 2. Full CSV with header (IGNORE 1 LINES), quotes, embedded newline, \N, @var + SET, AUTO_INCREMENT
+        let csv_path = allowed.join("items.csv");
+        std::fs::write(
+            &csv_path,
+            "code,raw_name,score\n\
+             \"c1\",\"alice\",100\n\
+             \"c2\",\"bob \"\"B\"\"\",200\n\
+             \"c3\",\"line1\nline2\",\\N\n",
+        )?;
+        conn.query_drop(
+            "LOAD DATA INFILE 'items.csv' INTO TABLE ld_t
+             FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' ESCAPED BY '\\\\'
+             LINES TERMINATED BY '\\n'
+             IGNORE 1 LINES
+             (code, @raw, score)
+             SET name = UPPER(@raw)",
+        )
+        .await?;
+        assert_eq!(conn.affected_rows(), 3);
+        assert_eq!(
+            conn.query_first::<i64, _>("SELECT LAST_INSERT_ID()")
+                .await?,
+            Some(1)
+        );
+        let rows: Vec<(i32, String, String, Option<i32>)> = conn
+            .query("SELECT id, code, name, score FROM ld_t ORDER BY id")
+            .await?;
+        assert_eq!(
+            rows,
+            vec![
+                (1, "c1".to_string(), "ALICE".to_string(), Some(100)),
+                (2, "c2".to_string(), "BOB \"B\"".to_string(), Some(200)),
+                (3, "c3".to_string(), "LINE1\nLINE2".to_string(), None),
+            ]
+        );
+
+        // 3. REPLACE conflicting on secondary UNIQUE (`code = 'c2'`)
+        let rep_path = allowed.join("replace.csv");
+        std::fs::write(&rep_path, "c2\tBobby\t250\nc4\tDave\t400\n")?;
+        conn.query_drop(
+            "LOAD DATA INFILE 'replace.csv' REPLACE INTO TABLE ld_t (code, name, score)",
+        )
+        .await?;
+        // c2 deletes old row id=2 (+1) and inserts id=4 (+1), c4 inserts id=5 (+1) => affected = 3
+        assert_eq!(conn.affected_rows(), 3);
+        let c2_row: Option<(i32, String, i32)> = conn
+            .query_first("SELECT id, name, score FROM ld_t WHERE code = 'c2'")
+            .await?;
+        assert_eq!(c2_row, Some((4, "Bobby".to_string(), 250)));
+
+        // 4. IGNORE skips duplicate row and handles fewer/more columns with warnings
+        let ign_path = allowed.join("ignore.csv");
+        std::fs::write(&ign_path, "c1\tDup\t1\nc5\tEve\nc6\tFrank\t600\textra\n")?;
+        conn.query_drop("LOAD DATA INFILE 'ignore.csv' IGNORE INTO TABLE ld_t (code, name, score)")
+            .await?;
+        assert_eq!(conn.affected_rows(), 2); // c1 skipped, c5 & c6 inserted
+        assert!(
+            conn.get_warnings() >= 3,
+            "expected 1062 + 1261 + 1262 warnings"
+        );
+        let ok_info = conn.info();
+        assert!(
+            ok_info.contains("Records: 3") && ok_info.contains("Skipped: 1"),
+            "unexpected OK info: {ok_info}"
+        );
+
+        // 5. Multi-chunk load (> 512 rows) + transactional ROLLBACK
+        let big_path = allowed.join("big.csv");
+        let mut big = String::new();
+        for i in 1..=650 {
+            big.push_str(&format!("b{i}\tname{i}\t{i}\n"));
+        }
+        std::fs::write(&big_path, &big)?;
+
+        conn.query_drop("BEGIN").await?;
+        conn.query_drop("LOAD DATA INFILE 'big.csv' INTO TABLE ld_t (code, name, score)")
+            .await?;
+        conn.query_drop("ROLLBACK").await?;
+        let count_after_rb: i64 = conn
+            .query_first("SELECT COUNT(*) FROM ld_t WHERE code LIKE 'b%'")
+            .await?
+            .unwrap();
+        assert_eq!(count_after_rb, 0);
+
+        // Now commit the 650-row multi-chunk load
+        conn.query_drop("LOAD DATA INFILE 'big.csv' INTO TABLE ld_t (code, name, score)")
+            .await?;
+        let count_after_load: i64 = conn
+            .query_first("SELECT COUNT(*) FROM ld_t WHERE code LIKE 'b%'")
+            .await?
+            .unwrap();
+        assert_eq!(count_after_load, 650);
+
+        // CHECK TABLE confirms all secondary indexes match clustered rows
+        let check: Vec<(String, String, String, String)> = conn.query("CHECK TABLE ld_t").await?;
+        assert!(
+            check
+                .iter()
+                .any(|(_, _, t, msg)| t == "status" && msg == "OK"),
+            "CHECK TABLE failed: {check:?}"
+        );
+
+        conn.query_drop("DROP TABLE ld_t").await?;
+        conn.disconnect().await?;
+        Ok(())
+    }
+    .await;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    test_res.unwrap();
+}

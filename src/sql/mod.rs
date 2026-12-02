@@ -7,6 +7,7 @@
 //! - `privileges`: MySQL-compatible privilege system
 
 pub mod error;
+pub mod load_data;
 pub mod parser;
 pub mod privileges;
 pub mod resolver;

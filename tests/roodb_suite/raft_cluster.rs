@@ -529,10 +529,7 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
         for column in columns {
             def = def.column(ColumnDef::new(*column, DataType::Int));
         }
-        TableRecord {
-            def,
-            indexes: Vec::new(),
-        }
+        TableRecord { def }
     };
     let propose = |change| node.propose_changes(ChangeSet::new_with_changes(0, vec![change]));
     let id_now = || catalog.read().get_table(&"racing".into()).map(|def| def.id);
@@ -581,7 +578,6 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
     // silently undoing the first.
     let read = || TableRecord {
         def: catalog.read().get_table(&"racing".into()).unwrap().clone(),
-        indexes: Vec::new(),
     };
     let (mut one, mut other) = (read(), read());
     one.def = one.def.column(ColumnDef::new("c", DataType::Int));
@@ -637,6 +633,502 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
     assert!(propose(store::drop_table(&"racing".into(), TableId(7001)))
         .await
         .is_err());
+
+    node.shutdown().await.unwrap();
+}
+
+/// Forgetting a dropped table's key range replicates across a 3-node cluster,
+/// survives restart + log replay, and omits the forgotten rows from snapshots.
+#[tokio::test]
+async fn forget_table_survives_replication_restart_and_snapshot() {
+    use roodb::catalog::store::{self, TableRecord};
+    use roodb::catalog::{ColumnDef, DataType, TableDef};
+    use roodb::executor::encoding::{encode_row_key, table_range, TableId};
+
+    let (tls1, tls2, tls3, _certs) = generate_cluster_tls_configs();
+    let base = test_port(15400);
+    let addr1: SocketAddr = format!("127.0.0.1:{base}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base + 2).parse().unwrap();
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let dir3 = tempfile::tempdir().unwrap();
+
+    let open_dir = |path: &std::path::Path| {
+        let path = path.to_path_buf();
+        async move {
+            let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig::for_data_dir(&path, Durability::Os),
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    let (s1, l1) = open_dir(dir1.path()).await;
+    let (s2, l2) = open_dir(dir2.path()).await;
+    let (s3, l3) = open_dir(dir3.path()).await;
+
+    let mut n1 = RaftNode::new(
+        1,
+        addr1,
+        tls1.clone(),
+        s1.clone(),
+        test_catalog(),
+        l1,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut n2 = RaftNode::new(
+        2,
+        addr2,
+        tls2.clone(),
+        s2.clone(),
+        test_catalog(),
+        l2,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut n3 = RaftNode::new(
+        3,
+        addr3,
+        tls3.clone(),
+        s3.clone(),
+        test_catalog(),
+        l3,
+        false,
+    )
+    .await
+    .unwrap();
+
+    n1.start_rpc_server().await.unwrap();
+    n2.start_rpc_server().await.unwrap();
+    n3.start_rpc_server().await.unwrap();
+
+    n1.bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+    let nodes = [&n1, &n2, &n3];
+    let leader = wait_for_leader(&nodes, 30_000)
+        .await
+        .expect("leader elected");
+
+    let tid = TableId(7100);
+    let rec = TableRecord {
+        def: TableDef::new("forget_me")
+            .with_id(tid)
+            .column(ColumnDef::new("a", DataType::Int)),
+    };
+    leader
+        .propose_changes(ChangeSet::new_with_changes(
+            1,
+            vec![store::create_table(&rec)],
+        ))
+        .await
+        .unwrap();
+
+    let mut insert_cs = ChangeSet::new(2);
+    for i in 1..=20u64 {
+        insert_cs.push(RowChange::insert(encode_row_key(tid, i), vec![i as u8; 16]));
+    }
+    leader.propose_changes(insert_cs).await.unwrap();
+
+    // Wait for replication and flush so the table's rows live in SSTables.
+    let (r_start, r_end) = table_range(tid);
+    for s in [&s1, &s2, &s3] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while s.scan(Some(&r_start), Some(&r_end)).await.unwrap().len() < 20 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for inserted rows to replicate"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        s.flush().await.unwrap();
+    }
+
+    // Forgetting a live table must be rejected and leave rows intact.
+    let mut bad = ChangeSet::new(3);
+    bad.forget_table(tid);
+    assert!(leader.propose_changes(bad).await.is_err());
+    assert_eq!(
+        s1.scan(Some(&r_start), Some(&r_end)).await.unwrap().len(),
+        20
+    );
+
+    // Drop the table and forget its range in one log entry.
+    let mut drop_cs =
+        ChangeSet::new_with_changes(4, vec![store::drop_table(&"forget_me".into(), tid)]);
+    drop_cs.forget_table(tid);
+    leader.propose_changes(drop_cs).await.unwrap();
+
+    // Every node must see the forgotten range as empty.
+    for s in [&s1, &s2, &s3] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !s
+            .scan(Some(&r_start), Some(&r_end))
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for forgotten table range to vanish"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Snapshot view on node 1 after flush must omit the forgotten rows.
+    s1.flush().await.unwrap();
+    let view = s1.snapshot_view().await.unwrap();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (chunk, done) = view.next_chunk(after.as_deref(), 4096).await.unwrap();
+        for (k, _) in &chunk {
+            assert!(
+                !(k.as_slice() >= r_start.as_slice() && k.as_slice() < r_end.as_slice()),
+                "snapshot_view must not emit keys from a forgotten table"
+            );
+        }
+        after = chunk.last().map(|(k, _)| k.clone());
+        if done {
+            break;
+        }
+    }
+
+    n1.shutdown().await.unwrap();
+    n2.shutdown().await.unwrap();
+    n3.shutdown().await.unwrap();
+    s1.close().await.unwrap();
+    s2.close().await.unwrap();
+    s3.close().await.unwrap();
+
+    // Restart node 1 with a fresh catalog and verify forgotten rows remain gone.
+    let (s1_reopened, l1_reopened) = open_dir(dir1.path()).await;
+    let n1_reopened = RaftNode::new(
+        1,
+        addr1,
+        tls1,
+        s1_reopened.clone(),
+        test_catalog(),
+        l1_reopened,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(s1_reopened
+        .scan(Some(&r_start), Some(&r_end))
+        .await
+        .unwrap()
+        .is_empty());
+    n1_reopened.shutdown().await.unwrap();
+    s1_reopened.close().await.unwrap();
+
+    // Also test crash-style restart (unflushed forget replayed from the Raft log).
+    let replay_dir = tempfile::tempdir().unwrap();
+    let tid2 = TableId(7101);
+    let (rs_start, rs_end) = table_range(tid2);
+    {
+        let (s, l) = open_dir(replay_dir.path()).await;
+        let mut node = RaftNode::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            test_raft_tls_config(),
+            s.clone(),
+            test_catalog(),
+            l,
+            true,
+        )
+        .await
+        .unwrap();
+        node.start_rpc_server().await.unwrap();
+        node.bootstrap_single_node().await.unwrap();
+        assert!(wait_for_leader(&[&node], 5000).await.is_some());
+
+        let rec2 = TableRecord {
+            def: TableDef::new("replay_forget")
+                .with_id(tid2)
+                .column(ColumnDef::new("a", DataType::Int)),
+        };
+        node.propose_changes(ChangeSet::new_with_changes(
+            1,
+            vec![store::create_table(&rec2)],
+        ))
+        .await
+        .unwrap();
+        node.propose_changes(ChangeSet::new_with_changes(
+            2,
+            vec![RowChange::insert(encode_row_key(tid2, 1), vec![42; 16])],
+        ))
+        .await
+        .unwrap();
+        // Flush rows to SSTable, then forget WITHOUT flushing storage before drop.
+        s.flush().await.unwrap();
+
+        let mut drop2 =
+            ChangeSet::new_with_changes(3, vec![store::drop_table(&"replay_forget".into(), tid2)]);
+        drop2.forget_table(tid2);
+        node.propose_changes(drop2).await.unwrap();
+        assert!(s
+            .scan(Some(&rs_start), Some(&rs_end))
+            .await
+            .unwrap()
+            .is_empty());
+        // Drop without closing/flushing LSM so recovery replays the forget from the log.
+        node.shutdown().await.unwrap();
+        drop(node);
+        drop(s);
+    }
+    {
+        let (s, l) = open_dir(replay_dir.path()).await;
+        let mut node = RaftNode::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            test_raft_tls_config(),
+            s.clone(),
+            test_catalog(),
+            l,
+            true,
+        )
+        .await
+        .unwrap();
+        node.start_rpc_server().await.unwrap();
+        node.bootstrap_single_node().await.unwrap();
+        assert!(wait_for_leader(&[&node], 5000).await.is_some());
+        assert!(
+            s.scan(Some(&rs_start), Some(&rs_end))
+                .await
+                .unwrap()
+                .is_empty(),
+            "replayed Raft log entry must re-apply Forget::Table over flushed SSTables"
+        );
+        node.shutdown().await.unwrap();
+        s.close().await.unwrap();
+    }
+}
+
+/// Raft apply enforces secondary UNIQUE constraints deterministically across
+/// direct ChangeSets (bypassing statement locks): duplicate non-NULL unique
+/// prefixes are rejected atomically, NULL prefixes are allowed, and
+/// delete+insert in the same changeset succeeds.
+#[tokio::test]
+async fn raft_apply_enforces_secondary_unique_constraint() {
+    use roodb::catalog::store::{self, TableRecord};
+    use roodb::catalog::{ColumnDef, DataType, IndexPartSpec, IndexSpec, TableDef};
+    use roodb::executor::datum::Datum;
+    use roodb::executor::encoding::{encode_pk_key, TableId};
+    use roodb::executor::index_maint::{encode_index_key, TableIndexes};
+    use roodb::executor::row::Row;
+
+    let (node, storage) = single_node("raft_unique").await;
+
+    let tid = TableId(7200);
+    let mut def = TableDef::new("uq_raft")
+        .with_id(tid)
+        .column(ColumnDef::new("id", DataType::Int).nullable(false))
+        .column(ColumnDef::new("u", DataType::Int));
+    def.apply_index_spec(&IndexSpec {
+        is_primary: true,
+        name: Some("PRIMARY".to_string()),
+        parts: vec![IndexPartSpec {
+            column: "id".to_string(),
+            descending: false,
+            prefix_len: None,
+        }],
+        unique: true,
+        visible: true,
+        comment: String::new(),
+    })
+    .unwrap();
+    def.apply_index_spec(&IndexSpec {
+        is_primary: false,
+        name: Some("uq_u".to_string()),
+        parts: vec![IndexPartSpec {
+            column: "u".to_string(),
+            descending: false,
+            prefix_len: None,
+        }],
+        unique: true,
+        visible: true,
+        comment: String::new(),
+    })
+    .unwrap();
+
+    let indexes = TableIndexes::from_table_def(&def);
+    let uq_idx = &indexes.indexes[0];
+
+    let rec = TableRecord { def };
+    node.propose_changes(ChangeSet::new_with_changes(
+        1,
+        vec![store::create_table(&rec)],
+    ))
+    .await
+    .unwrap();
+
+    // Insert row (1, 100) + its unique index entry.
+    let rk1 = encode_pk_key(tid, &[Datum::Int(1)]);
+    let row1 = Row::new(vec![Datum::Int(1), Datum::Int(100)]);
+    let ik1 = encode_index_key(tid, uq_idx, &row1, &rk1);
+    node.propose_changes(ChangeSet::new_with_changes(
+        2,
+        vec![
+            RowChange::insert(rk1.clone(), b"row1".to_vec()),
+            RowChange::insert(ik1.clone(), Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Distinct PK (2, 100) with colliding unique prefix -> rejected atomically (no partial row).
+    let rk2 = encode_pk_key(tid, &[Datum::Int(2)]);
+    let row2 = Row::new(vec![Datum::Int(2), Datum::Int(100)]);
+    let ik2 = encode_index_key(tid, uq_idx, &row2, &rk2);
+    let err = node
+        .propose_changes(ChangeSet::new_with_changes(
+            3,
+            vec![
+                RowChange::insert(rk2.clone(), b"row2".to_vec()),
+                RowChange::insert(ik2.clone(), Vec::new()),
+            ],
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Duplicate entry for key 'uq_raft.uq_u'"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(stored_row(&storage, &rk2).await, None, "partial row write");
+
+    // Multiple NULL unique keys are allowed.
+    let rk3 = encode_pk_key(tid, &[Datum::Int(3)]);
+    let row3 = Row::new(vec![Datum::Int(3), Datum::Null]);
+    let ik3 = encode_index_key(tid, uq_idx, &row3, &rk3);
+    let rk4 = encode_pk_key(tid, &[Datum::Int(4)]);
+    let row4 = Row::new(vec![Datum::Int(4), Datum::Null]);
+    let ik4 = encode_index_key(tid, uq_idx, &row4, &rk4);
+    node.propose_changes(ChangeSet::new_with_changes(
+        4,
+        vec![
+            RowChange::insert(rk3, b"row3".to_vec()),
+            RowChange::insert(ik3, Vec::new()),
+            RowChange::insert(rk4, b"row4".to_vec()),
+            RowChange::insert(ik4, Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Intra-changeset duplicate unique key -> rejected atomically.
+    let rk5 = encode_pk_key(tid, &[Datum::Int(5)]);
+    let row5 = Row::new(vec![Datum::Int(5), Datum::Int(200)]);
+    let ik5 = encode_index_key(tid, uq_idx, &row5, &rk5);
+    let rk6 = encode_pk_key(tid, &[Datum::Int(6)]);
+    let row6 = Row::new(vec![Datum::Int(6), Datum::Int(200)]);
+    let ik6 = encode_index_key(tid, uq_idx, &row6, &rk6);
+    let err = node
+        .propose_changes(ChangeSet::new_with_changes(
+            5,
+            vec![
+                RowChange::insert(rk5.clone(), b"row5".to_vec()),
+                RowChange::insert(ik5, Vec::new()),
+                RowChange::insert(rk6.clone(), b"row6".to_vec()),
+                RowChange::insert(ik6, Vec::new()),
+            ],
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Duplicate entry for key 'uq_raft.uq_u'"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(stored_row(&storage, &rk5).await, None);
+    assert_eq!(stored_row(&storage, &rk6).await, None);
+
+    // Deleting row 1's unique entry and inserting row 2 with value 100 in the
+    // same changeset succeeds.
+    node.propose_changes(ChangeSet::new_with_changes(
+        6,
+        vec![
+            RowChange::delete(rk1.clone()),
+            RowChange::delete(ik1),
+            RowChange::insert(rk2.clone(), b"row2".to_vec()),
+            RowChange::insert(ik2, Vec::new()),
+        ],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(stored_row(&storage, &rk1).await, None);
+    assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
+
+    // INSERT IGNORE (ignore_duplicates = true):
+    // 1. PK collision on row 2 must skip BOTH row 2 AND its secondary index entry
+    //    (leaving zero orphan index entries in storage).
+    let row2_dup = Row::new(vec![Datum::Int(2), Datum::Int(777)]);
+    let ik2_orphan = encode_index_key(tid, uq_idx, &row2_dup, &rk2);
+    let mut cs_pk_ign = ChangeSet::new_with_changes(
+        7,
+        vec![
+            RowChange::insert(rk2.clone(), b"row2_new".to_vec()),
+            RowChange::insert(ik2_orphan.clone(), Vec::new()),
+        ],
+    );
+    cs_pk_ign.ignore_duplicates = true;
+    node.propose_changes(cs_pk_ign).await.unwrap();
+    assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
+    assert_eq!(
+        stored_row(&storage, &ik2_orphan).await,
+        None,
+        "skipped PK duplicate must not write orphan secondary index entry"
+    );
+
+    // 2. Secondary UNIQUE collision on row 7 (u=100, colliding with row 2) under
+    //    ignore_duplicates must roll back row 7 cleanly while still applying
+    //    non-conflicting row 8 (u=800) in the same batch.
+    let rk7 = encode_pk_key(tid, &[Datum::Int(7)]);
+    let row7 = Row::new(vec![Datum::Int(7), Datum::Int(100)]);
+    let ik7 = encode_index_key(tid, uq_idx, &row7, &rk7);
+    let rk8 = encode_pk_key(tid, &[Datum::Int(8)]);
+    let row8 = Row::new(vec![Datum::Int(8), Datum::Int(800)]);
+    let ik8 = encode_index_key(tid, uq_idx, &row8, &rk8);
+    let mut cs_uq_ign = ChangeSet::new_with_changes(
+        8,
+        vec![
+            RowChange::insert(rk7.clone(), b"row7".to_vec()),
+            RowChange::insert(ik7.clone(), Vec::new()),
+            RowChange::insert(rk8.clone(), b"row8".to_vec()),
+            RowChange::insert(ik8.clone(), Vec::new()),
+        ],
+    );
+    cs_uq_ign.ignore_duplicates = true;
+    node.propose_changes(cs_uq_ign).await.unwrap();
+    assert_eq!(
+        stored_row(&storage, &rk7).await,
+        None,
+        "secondary UNIQUE conflict under ignore_duplicates must roll back clustered row"
+    );
+    assert_eq!(stored_row(&storage, &ik7).await, None);
+    assert_eq!(stored_row(&storage, &rk8).await, Some(b"row8".to_vec()));
+    assert_eq!(stored_row(&storage, &ik8).await, Some(Vec::new()));
 
     node.shutdown().await.unwrap();
 }

@@ -19,6 +19,11 @@ use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::index_maint::{
+    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
+    UniqueCheckOutcome,
+};
+use super::index_scan::{scan_index_for_dml, CompiledDmlIndexScan, MatchedDmlRow};
 use super::row::Row;
 use super::Executor;
 
@@ -37,6 +42,8 @@ pub struct Update {
     /// PK tuples for batched MultiGet DML fast path (deadlock-safe sorted locking)
     multi_keys: Vec<Vec<Arc<ExecExpr>>>,
     multi_key_types: Vec<crate::catalog::DataType>,
+    /// Index range/multi-range scan path (PRIMARY ranges or any secondary index)
+    index_scan: Option<CompiledDmlIndexScan>,
     /// ORDER BY expressions for UPDATE ... ORDER BY ... LIMIT
     order_by: Vec<(Arc<ExecExpr>, bool)>,
     /// LIMIT for UPDATE ... LIMIT n
@@ -55,6 +62,8 @@ pub struct Update {
     done: bool,
     /// User variables
     user_variables: UserVariables,
+    /// Maintained secondary indexes on this table
+    indexes: TableIndexes,
 }
 
 /// Parameters for creating an Update executor.
@@ -85,6 +94,7 @@ pub struct CompiledUpdateParams {
     pub key_type: Option<crate::catalog::DataType>,
     pub multi_keys: Vec<Vec<Arc<ExecExpr>>>,
     pub multi_key_types: Vec<crate::catalog::DataType>,
+    pub index_scan: Option<CompiledDmlIndexScan>,
     pub order_by: Vec<(Arc<ExecExpr>, bool)>,
     pub limit: Option<usize>,
     pub pk_column_indices: Vec<usize>,
@@ -110,6 +120,7 @@ impl Update {
             key_type: p.key_type,
             multi_keys: Vec::new(),
             multi_key_types: Vec::new(),
+            index_scan: None,
             order_by: p
                 .order_by
                 .iter()
@@ -134,6 +145,7 @@ impl Update {
             key_type: p.key_type,
             multi_keys: p.multi_keys,
             multi_key_types: p.multi_key_types,
+            index_scan: p.index_scan,
             order_by: p.order_by,
             limit: p.limit,
             pk_column_indices: p.pk_column_indices,
@@ -143,7 +155,15 @@ impl Update {
             rows_updated: 0,
             done: false,
             user_variables: p.user_variables,
+            indexes: TableIndexes::default(),
         }
+    }
+
+    /// Attach maintained secondary indexes for this table.
+    #[must_use]
+    pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
+        self.indexes = indexes;
+        self
     }
 }
 
@@ -156,6 +176,7 @@ impl Update {
     async fn emit_row_change(
         &mut self,
         old_key: Vec<u8>,
+        old_row: &Row,
         row: &Row,
         row_version: Option<u64>,
     ) -> ExecutorResult<()> {
@@ -182,18 +203,47 @@ impl Update {
             // there. Lock the place as an insert does, then see whether it
             // is taken.
             let locked = ctx.locks_rows();
-            if locked {
-                ctx.lock_for_insert(&new_key, true).await?;
-            }
+            let new_pk_lock = if locked {
+                ctx.lock_for_insert(&new_key, true).await?
+            } else {
+                false
+            };
             let taken = ctx.has_buffered_key(&new_key)
                 || (locked
                     && !ctx.is_buffered_deleted(&new_key)
                     && self.mvcc.get_current(&new_key).await?.is_some());
             if taken {
+                if new_pk_lock {
+                    ctx.unlock_record(&new_key);
+                }
                 return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry for key 'PRIMARY' in table '{}'",
+                    "Duplicate entry '{}' for key '{}.PRIMARY'",
+                    format_pk_duplicate_values(&self.pk_column_indices, row),
                     self.table
                 )));
+            }
+            match lock_and_check_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                (&new_key, row),
+                Some(self.mvcc.as_ref()),
+                ctx,
+            )
+            .await
+            {
+                Ok(UniqueCheckOutcome::Ok) => {}
+                Ok(UniqueCheckOutcome::Duplicate(msg)) => {
+                    if new_pk_lock {
+                        ctx.unlock_record(&new_key);
+                    }
+                    return Err(super::error::ExecutorError::DuplicateKey(msg));
+                }
+                Err(e) => {
+                    if new_pk_lock {
+                        ctx.unlock_record(&new_key);
+                    }
+                    return Err(e);
+                }
             }
             // Delete old key, insert at new key
             let del = match row_version {
@@ -201,16 +251,40 @@ impl Update {
                 None => RowChange::delete(old_key.clone()),
             };
             ctx.add_change(del);
-            ctx.buffer_delete(old_key);
+            ctx.buffer_delete(old_key.clone());
             ctx.add_change(RowChange::insert(new_key.clone(), new_value.clone()));
+            maintain_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                Some((&new_key, row)),
+                ctx,
+            );
             ctx.buffer_write(new_key, new_value);
         } else {
-            // Same key: normal update
+            // Same key: lock/check all moved secondary index entries before emitting changes.
+            if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                (&old_key, row),
+                Some(self.mvcc.as_ref()),
+                ctx,
+            )
+            .await?
+            {
+                return Err(super::error::ExecutorError::DuplicateKey(msg));
+            }
+            // Normal update
             let upd = match row_version {
                 Some(v) => RowChange::update_with_version(old_key.clone(), new_value.clone(), v),
                 None => RowChange::update(old_key.clone(), new_value.clone()),
             };
             ctx.add_change(upd);
+            maintain_indexes(
+                &self.indexes,
+                Some((&old_key, old_row)),
+                Some((&old_key, row)),
+                ctx,
+            );
             ctx.buffer_write(old_key, new_value);
         }
 
@@ -249,8 +323,9 @@ impl Update {
         // left is what this statement changes. If the key is only in this
         // transaction's write buffer, keep the record lock rather than
         // downgrading to a gap lock.
+        let mut new_lock = false;
         let result = if ctx.locks_rows() {
-            let new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
+            new_lock = ctx.lock_record(&storage_key, LockMode::Exclusive).await?;
             let current = self.mvcc.get_current(&storage_key).await?;
             if current.is_none() && !ctx.has_buffered_key(&storage_key) {
                 // No such row. What is locked instead is its absence: the
@@ -269,6 +344,7 @@ impl Update {
                 }
                 if new_lock {
                     ctx.unlock_record(&storage_key);
+                    new_lock = false;
                 }
             }
             current
@@ -286,9 +362,17 @@ impl Update {
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let result = evaluate(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
+                    if new_lock && !ctx.locks_gaps() {
+                        ctx.unlock_record(&storage_key);
+                    }
                     return Ok(());
                 }
             }
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -299,7 +383,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(storage_key, &row, row_version).await?;
+            self.emit_row_change(storage_key, &old_row, &row, row_version)
+                .await?;
         }
 
         Ok(())
@@ -357,6 +442,11 @@ impl Update {
                     continue;
                 }
             }
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -367,7 +457,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(storage_key, &row, row_version).await?;
+            self.emit_row_change(storage_key, &old_row, &row, row_version)
+                .await?;
         }
         Ok(())
     }
@@ -616,6 +707,40 @@ impl Update {
             }
         }
 
+        self.apply_matched_rows(matching, strict).await
+    }
+
+    /// Index scan path: PRIMARY range/multi-range or any secondary index access path.
+    async fn next_index_scan(&mut self) -> ExecutorResult<()> {
+        let strict = StrictFlags::from_vars(&self.user_variables);
+        let early_limit = if self.order_by.is_empty() {
+            self.limit
+        } else {
+            None
+        };
+        let scan = self.index_scan.as_ref().unwrap();
+        let matching = scan_index_for_dml(
+            scan,
+            &self.layout,
+            self.filter.as_deref(),
+            &self.params,
+            &self.user_variables,
+            &self.mvcc,
+            self.txn_context.as_ref(),
+            early_limit,
+            strict,
+        )
+        .await?;
+        self.apply_matched_rows(matching, strict).await
+    }
+
+    /// Apply ORDER BY, LIMIT, assignments, and row/index updates to already-materialized
+    /// matching rows (preventing Halloween revisits when modifying indexed columns or PK).
+    async fn apply_matched_rows(
+        &mut self,
+        mut matching: Vec<MatchedDmlRow>,
+        strict: StrictFlags,
+    ) -> ExecutorResult<()> {
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors
         if !self.order_by.is_empty() {
             let order_by = &self.order_by;
@@ -652,6 +777,11 @@ impl Update {
 
         // Perform the updates
         for (key, _value, row_version, mut row) in matching {
+            let old_row = if self.indexes.is_empty() {
+                Row::empty()
+            } else {
+                row.clone()
+            };
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
@@ -662,7 +792,8 @@ impl Update {
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
                 row.set(col.index, new_value)?;
             }
-            self.emit_row_change(key, &row, row_version).await?;
+            self.emit_row_change(key, &old_row, &row, row_version)
+                .await?;
         }
 
         Ok(())
@@ -694,6 +825,8 @@ impl Executor for Update {
             self.next_point_get().await?;
         } else if !self.multi_keys.is_empty() {
             self.next_multi_get().await?;
+        } else if self.index_scan.is_some() {
+            self.next_index_scan().await?;
         } else {
             self.next_full_scan().await?;
         }

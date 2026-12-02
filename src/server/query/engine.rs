@@ -110,6 +110,10 @@ pub struct QueryEngine {
     connections: Arc<Connections>,
     /// This connection's place among them
     registration: Registration,
+    /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290)
+    secure_file_priv: Option<String>,
+    /// Replicated primary-driven online DDL / rebuild job runner
+    ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
 }
 
 /// What a plan was made from: the stored tables and the views it uses,
@@ -299,17 +303,20 @@ enum LockWait {
     Metadata,
 }
 
-/// What is left of a DROP TABLE once temporary tables are dealt with.
+/// What is left of a DDL plan once session-local temporary tables are dealt with.
 enum TempDrop {
-    /// Run this plan (the statement, or what remains of it).
+    /// Run this plan against the shared catalog (the statement, or what remains of it).
     Plan(Box<PhysicalPlan>),
-    /// Nothing remains: the statement has been carried out.
+    /// Run this plan against the shared catalog, and drop `temps` from the
+    /// session's temporary storage ONLY after the shared DDL succeeds.
+    PlanWithDeferredTemps {
+        plan: Box<PhysicalPlan>,
+        temps: Vec<TableName>,
+    },
+    /// Nothing remains: the statement has been carried out on the session's temporary tables.
     Done,
-    /// The statement names a table this session cannot see.
-    NoSuchTable(TableName),
-    /// The statement names an index this session cannot see (it belongs to
-    /// another session's temporary table).
-    NoSuchIndex(String),
+    /// A session-local temporary DDL error (e.g. duplicate key name).
+    Error(crate::executor::ExecutorError),
 }
 
 impl QueryEngine {
@@ -351,6 +358,8 @@ impl QueryEngine {
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
+            secure_file_priv: ctx.secure_file_priv.clone(),
+            ddl_jobs: ctx.ddl_jobs.clone(),
         }
     }
 
@@ -452,17 +461,23 @@ impl QueryEngine {
                 .await;
         };
 
-        // Plan cache: reuse the compiled plan unless the schema changed since.
+        // Plan cache: reuse the compiled plan unless the shared or session
+        // temporary schema changed since.
         // Only Arc handles are bumped; no PhysicalPlan or ResolvedExpr cloning.
         let cached = match &ps.cached_plan {
-            Some(cp) if cp.schema_version == self.catalog.read().schema_version() => Some((
-                Arc::clone(&cp.compiled),
-                Arc::clone(&cp.required_privileges),
-                PlanUse {
-                    used: Arc::clone(&cp.used),
-                    planned_at: cp.schema_version,
-                },
-            )),
+            Some(cp)
+                if cp.schema_version == self.catalog.read().schema_version()
+                    && cp.temp_version == self.temp.schema_version() =>
+            {
+                Some((
+                    Arc::clone(&cp.compiled),
+                    Arc::clone(&cp.required_privileges),
+                    PlanUse {
+                        used: Arc::clone(&cp.used),
+                        planned_at: cp.schema_version,
+                    },
+                ))
+            }
             _ => None,
         };
 
@@ -560,13 +575,16 @@ impl QueryEngine {
             Arc<[RequiredPrivilege]>,
             PlanUse,
             u64,
+            u64,
         );
         let plan_result: Result<Planned, PlanError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
+            let temp_version = self.temp.schema_version();
             let catalog_guard = self.catalog.read();
             let schema_version = catalog_guard.schema_version();
 
             let resolver = Resolver::new_with_placeholders(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver
                 .resolve(parsed_stmt.clone())
                 .map_err(PlanError::Sql)?;
@@ -583,17 +601,25 @@ impl QueryEngine {
             let optimized = Optimizer::new().optimize(logical);
 
             let physical =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(PlanError::Planner)?;
             let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
 
-            Ok((compiled, required_privileges, plan_use, schema_version))
+            Ok((
+                compiled,
+                required_privileges,
+                plan_use,
+                schema_version,
+                temp_version,
+            ))
         })();
 
-        let (compiled, required_privileges, plan_use, schema_version) = match plan_result {
-            Ok(planned) => planned,
-            Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
-            Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
-        };
+        let (compiled, required_privileges, plan_use, schema_version, temp_version) =
+            match plan_result {
+                Ok(planned) => planned,
+                Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
+                Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
+            };
 
         // Cache the compiled plan for future executions (zero cloning on hit)
         if let Some(ps_mut) = self.prepared_stmts.get_mut(statement_id) {
@@ -601,6 +627,7 @@ impl QueryEngine {
                 compiled: Arc::clone(&compiled),
                 required_privileges: Arc::clone(&required_privileges),
                 schema_version,
+                temp_version,
                 used: Arc::clone(&plan_use.used),
             });
         }
@@ -820,18 +847,13 @@ impl QueryEngine {
                 } else {
                     (false, rest)
                 };
-            return self
-                .handle_drop_procedure(&name.to_lowercase(), if_exists)
-                .await;
+            return self.handle_drop_procedure(name, if_exists).await;
         }
         if starts_with_ci("CREATE FUNCTION ") {
             return self.handle_create_function_text(sql).await;
         }
         if starts_with_ci("LOAD DATA ") {
             return self.handle_load_data(sql).await;
-        }
-        if starts_with_ci("REPLACE ") {
-            return self.handle_replace(sql).await;
         }
 
         // Handle CREATE TEMPORARY TABLE
@@ -841,11 +863,6 @@ impl QueryEngine {
 
         // Handle ALTER CLUSTER
         if let Some(()) = self.try_handle_alter_cluster(sql).await? {
-            return Ok(());
-        }
-
-        // Handle ALTER TABLE
-        if let Some(()) = self.try_handle_alter_table(sql).await? {
             return Ok(());
         }
 
@@ -893,9 +910,6 @@ impl QueryEngine {
         {
             return self.send_ok().await;
         }
-        if starts_with_ci("DROP FUNCTION") && trimmed.to_uppercase().contains("IF EXISTS") {
-            return self.send_ok().await;
-        }
         if starts_with_ci("CREATE TRIGGER ") {
             return self.handle_create_trigger_sql(sql).await;
         }
@@ -903,24 +917,24 @@ impl QueryEngine {
             return self.handle_drop_trigger_sql(sql).await;
         }
 
-        // Handle INFORMATION_SCHEMA and performance_schema queries
-        if let Some(()) = self.try_handle_information_schema(sql).await? {
+        // Handle performance_schema compatibility probes (information_schema is
+        // planned and executed through the real SQL pipeline).
+        if let Some(()) = self.try_handle_performance_schema(sql).await? {
             return Ok(());
         }
 
-        // Handle CHECK TABLE as no-op
-        if starts_with_ci("CHECK TABLE") || starts_with_ci("CHECKSUM TABLE") {
-            static CHECK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r"(?i)(?:CHECK|CHECKSUM)\s+TABLE\s+(\w+)").unwrap()
-            });
-            let table_name = CHECK_RE
-                .captures(trimmed)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            let qualified = match self.session.database.as_deref() {
-                Some(db) => format!("{}.{}", db, table_name),
-                None => table_name.clone(),
+        // Handle CHECKSUM TABLE as no-op (CHECK TABLE is resolved and executed)
+        if starts_with_ci("CHECKSUM TABLE ") {
+            let rest = trimmed["CHECKSUM TABLE ".len()..].trim();
+            let (raw_table, _) = extract_object_token(rest);
+            let qualified = if raw_table.is_empty() {
+                "unknown".to_string()
+            } else {
+                match self.table_name(raw_table) {
+                    Ok(t) => t.to_string(),
+                    Err(ProtocolError::Sql(e)) => return self.send_sql_error(&e).await,
+                    Err(e) => return Err(e),
+                }
             };
             return self
                 .send_custom_result_set(
@@ -1070,7 +1084,7 @@ impl QueryEngine {
                 return self.handle_drop_view_raft(&names, if_exists).await;
             }
             Intercept::Call(func) => {
-                let proc_name = func.name.to_string().to_lowercase();
+                let proc_name = func.name.to_string();
                 let call_args: Vec<sqlparser::ast::Expr> = match func.args {
                     sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
                         .args
@@ -1109,10 +1123,11 @@ impl QueryEngine {
         // Returns both the physical plan and required privileges for authorization
         type Planned = (PhysicalPlan, Vec<RequiredPrivilege>, PlanUse);
         let plan_result: Result<Planned, PlanError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -1130,7 +1145,8 @@ impl QueryEngine {
 
             // Build physical plan
             let physical =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(PlanError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(PlanError::Planner)?;
 
             Ok((physical, required_privileges, plan_use))
         })(); // catalog_guard dropped here
@@ -1237,12 +1253,36 @@ impl QueryEngine {
                 // it reads from
                 select_from(select)
             }
-            ResolvedStatement::Insert { table, .. } => {
-                vec![RequiredPrivilege::insert(&table.database, &table.table)]
-            }
-            // INSERT on the table, and SELECT on what the rows come from
-            ResolvedStatement::InsertSelect { table, source, .. } => {
+            ResolvedStatement::Insert {
+                table,
+                replace,
+                on_duplicate,
+                ..
+            } => {
                 let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table));
+                }
+                privs
+            }
+            // INSERT (and DELETE for REPLACE, UPDATE for ODKU) on the table, and SELECT on what the rows come from
+            ResolvedStatement::InsertSelect {
+                table,
+                source,
+                replace,
+                on_duplicate,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table));
+                }
                 privs.extend(self.extract_required_privileges(source, catalog));
                 privs
             }
@@ -1261,28 +1301,109 @@ impl QueryEngine {
             | ResolvedStatement::CreateView { name, .. } => {
                 vec![RequiredPrivilege::create_table(&name.database)]
             }
+            ResolvedStatement::AlterTable { table, ops, .. } => {
+                if self.temp.is_temp_table(table) {
+                    vec![]
+                } else {
+                    let mut privs = vec![RequiredPrivilege::new(
+                        Privilege::Alter,
+                        PrivilegeObject::Table {
+                            database: table.database.clone(),
+                            table: table.table.clone(),
+                        },
+                    )];
+                    for op in ops {
+                        if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op
+                        {
+                            privs
+                                .push(RequiredPrivilege::drop_table(&table.database, &table.table));
+                            privs.push(RequiredPrivilege::new(
+                                Privilege::Create,
+                                PrivilegeObject::Table {
+                                    database: new_name.database.clone(),
+                                    table: new_name.table.clone(),
+                                },
+                            ));
+                            privs.push(RequiredPrivilege::insert(
+                                &new_name.database,
+                                &new_name.table,
+                            ));
+                        }
+                    }
+                    privs
+                }
+            }
+            ResolvedStatement::RenameTable { pairs } => {
+                let mut privs = Vec::with_capacity(pairs.len() * 4);
+                for (old_name, new_name) in pairs {
+                    privs.push(RequiredPrivilege::new(
+                        Privilege::Alter,
+                        PrivilegeObject::Table {
+                            database: old_name.database.clone(),
+                            table: old_name.table.clone(),
+                        },
+                    ));
+                    privs.push(RequiredPrivilege::drop_table(
+                        &old_name.database,
+                        &old_name.table,
+                    ));
+                    privs.push(RequiredPrivilege::new(
+                        Privilege::Create,
+                        PrivilegeObject::Table {
+                            database: new_name.database.clone(),
+                            table: new_name.table.clone(),
+                        },
+                    ));
+                    privs.push(RequiredPrivilege::insert(
+                        &new_name.database,
+                        &new_name.table,
+                    ));
+                }
+                privs
+            }
             ResolvedStatement::DropView { .. } => {
                 vec![] // Views don't need special privileges
             }
             ResolvedStatement::DropTable { name, .. } => {
                 vec![RequiredPrivilege::drop_table(&name.database, &name.table)]
             }
+            ResolvedStatement::TruncateTable { table } => {
+                vec![RequiredPrivilege::drop_table(&table.database, &table.table)]
+            }
             ResolvedStatement::DropMultipleTables { names, .. } => names
                 .iter()
                 .map(|name| RequiredPrivilege::drop_table(&name.database, &name.table))
                 .collect(),
             ResolvedStatement::CreateIndex { table, .. } => {
-                vec![RequiredPrivilege::create_index(
-                    &table.database,
-                    &table.table,
-                )]
+                if self.temp.is_temp_table(table) {
+                    vec![]
+                } else {
+                    vec![RequiredPrivilege::create_index(
+                        &table.database,
+                        &table.table,
+                    )]
+                }
             }
-            ResolvedStatement::DropIndex { name } => {
+            ResolvedStatement::DropIndex { name, table, .. } => {
+                if let Some(table) = table {
+                    if self.temp.is_temp_table(table) {
+                        return vec![];
+                    }
+                    return vec![RequiredPrivilege::create_index(
+                        &table.database,
+                        &table.table,
+                    )];
+                }
+                if self.temp.find_index_by_name(name).is_some() {
+                    return vec![];
+                }
                 // DROP INDEX requires the INDEX privilege on the index's
                 // table. (For an index that does not exist the statement
                 // fails whatever the privileges; the session's database
                 // stands in.)
-                let table = catalog.get_index(name).map(|index| index.table.clone());
+                let table = catalog
+                    .find_index_by_name(name)
+                    .map(|(table, _)| table.clone());
                 match table {
                     Some(table) => {
                         vec![RequiredPrivilege::create_index(
@@ -1306,8 +1427,10 @@ impl QueryEngine {
                 // These require CREATE USER or GRANT privileges - checked elsewhere
                 vec![]
             }
-            ResolvedStatement::ShowGrants { .. } => {
-                // Users can always see their own grants
+            ResolvedStatement::ShowGrants { .. }
+            | ResolvedStatement::ShowIndex { .. }
+            | ResolvedStatement::ShowCreateTable { .. } => {
+                // SHOW metadata statements don't require extra table privileges
                 vec![]
             }
             // CREATE DATABASE needs CREATE on the database, DROP DATABASE
@@ -1324,8 +1447,8 @@ impl QueryEngine {
                     PrivilegeObject::Database(name.clone()),
                 )]
             }
-            // ANALYZE TABLE - no special privileges needed (root bypasses anyway)
-            ResolvedStatement::AnalyzeTable { .. } => {
+            // ANALYZE TABLE / CHECK TABLE - no special privileges needed (root bypasses anyway)
+            ResolvedStatement::AnalyzeTable { .. } | ResolvedStatement::CheckTable { .. } => {
                 vec![]
             }
             // UNION - requires SELECT on both sides' tables
@@ -1336,7 +1459,7 @@ impl QueryEngine {
                 privs
             }
             // EXPLAIN - same privileges as inner statement
-            ResolvedStatement::Explain { inner } => {
+            ResolvedStatement::Explain { inner, .. } => {
                 self.extract_required_privileges(inner, catalog)
             }
         }
@@ -1478,22 +1601,30 @@ impl QueryEngine {
         stale: &mut bool,
     ) -> ProtocolResult<()> {
         let owned_replacement;
+        let mut deferred_temp_drops: Vec<TableName> = Vec::new();
         let compiled = if matches!(
             compiled.physical,
             PhysicalPlan::DropTable { .. }
                 | PhysicalPlan::DropMultipleTables { .. }
+                | PhysicalPlan::AlterTable { .. }
+                | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::DropIndex { .. }
+                | PhysicalPlan::TruncateTable { .. }
         ) {
-            match self.drop_temp_tables(compiled.physical.clone()) {
+            match self.drop_temp_tables(compiled.physical.clone()).await {
                 TempDrop::Plan(plan) => {
                     owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
                     &owned_replacement
                 }
+                TempDrop::PlanWithDeferredTemps { plan, temps } => {
+                    deferred_temp_drops = temps;
+                    owned_replacement = crate::executor::exec_expr::CompiledPlan::compile(*plan);
+                    &owned_replacement
+                }
                 TempDrop::Done => return self.send_ok().await,
-                TempDrop::NoSuchTable(name) => return self.send_no_such_table(&name).await,
-                TempDrop::NoSuchIndex(name) => {
-                    let message = crate::executor::ExecutorError::CantDropKey(name).to_string();
-                    return self.send_error(1091, "42000", &message).await;
+                TempDrop::Error(err) => {
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await;
                 }
             }
         } else {
@@ -1523,7 +1654,10 @@ impl QueryEngine {
                 | PhysicalPlan::SingleRow
                 | PhysicalPlan::Materialize { .. }
                 | PhysicalPlan::ShowGrants { .. }
+                | PhysicalPlan::ShowIndex { .. }
+                | PhysicalPlan::ShowCreateTable { .. }
                 | PhysicalPlan::AnalyzeTable { .. }
+                | PhysicalPlan::CheckTable { .. }
                 | PhysicalPlan::Explain { .. }
         );
 
@@ -1586,15 +1720,76 @@ impl QueryEngine {
         // between the planning and the locking.
         if is_ddl {
             let names = self.schema_change_names(plan);
+            let took_exclusive_for_alter = names.iter().any(|(n, m)| {
+                matches!(plan, PhysicalPlan::AlterTable { table, .. } if n == table)
+                    && *m == crate::txn::MdlMode::Exclusive
+            });
             if !self.begin_schema_change(names).await? {
                 return Ok(());
+            }
+            // Online LOCK=NONE backfill for CREATE INDEX and ALTER TABLE ADD INDEX/UNIQUE,
+            // and LOCK=SHARED table rebuilds for ALTER TABLE on permanent tables.
+            match plan {
+                PhysicalPlan::CreateIndex {
+                    table,
+                    spec,
+                    algorithm,
+                    lock,
+                } if !self.temp.is_temp_table(table) => {
+                    return self
+                        .execute_online_create_index(table, spec, *algorithm, *lock)
+                        .await;
+                }
+                PhysicalPlan::AlterTable {
+                    table,
+                    ops,
+                    algorithm,
+                    lock,
+                } if !self.temp.is_temp_table(table) => {
+                    let needs_rebuild = {
+                        let catalog = self.catalog.read();
+                        catalog.get_table(table).is_some_and(|def| {
+                            crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                        })
+                    };
+                    if needs_rebuild {
+                        return self
+                            .execute_alter_table_rebuild(
+                                table,
+                                ops,
+                                *algorithm,
+                                *lock,
+                                took_exclusive_for_alter,
+                            )
+                            .await;
+                    }
+                    if !took_exclusive_for_alter {
+                        // Predicted rebuild before locking, but schema changed:
+                        // upgrade to Exclusive before running instant/online DDL.
+                        self.lock_schema_change(&[(table.clone(), crate::txn::MdlMode::Exclusive)])
+                            .await?;
+                    }
+                    if crate::executor::ddl::alter_ops_add_index(ops) {
+                        return self
+                            .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
+                            .await;
+                    }
+                }
+                _ => {}
             }
         } else {
             let owner = match &txn_context {
                 Some(context) if context.txn_id != 0 => context.txn_id,
                 _ => self.lock_owner(),
             };
-            self.lock_used(owner, plan_use).await?;
+            let write_target = match plan {
+                PhysicalPlan::Insert { table, .. }
+                | PhysicalPlan::InsertSelect { table, .. }
+                | PhysicalPlan::Update { table, .. }
+                | PhysicalPlan::Delete { table, .. } => Some(table),
+                _ => None,
+            };
+            self.lock_used(owner, plan_use, write_target).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -1626,7 +1821,8 @@ impl QueryEngine {
                 txn_context,
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor)
@@ -1658,7 +1854,8 @@ impl QueryEngine {
                 txn_context,
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -1685,6 +1882,9 @@ impl QueryEngine {
                 }
             }
             executor.close().await?;
+            for temp_name in deferred_temp_drops {
+                self.drop_own_temp_table(&temp_name);
+            }
 
             // Fire triggers for INSERT operations
             if let Some(ref trigger_info) = insert_trigger_info {
@@ -1729,11 +1929,802 @@ impl QueryEngine {
                     affected_rows: affected,
                     last_insert_id,
                     command,
+                    ..Default::default()
                 },
                 status,
             );
             Ok(())
         }
+    }
+
+    /// Run an online (`LOCK=NONE`) `CREATE [UNIQUE] INDEX` on a permanent table.
+    ///
+    /// Empty tables add the index directly in `Public` state in one Raft entry;
+    /// populated tables commit `IndexState::WriteOnly { job_id }` + a
+    /// `mysql.schema_jobs` row under brief exclusive MDL, release the MDL so
+    /// concurrent DML double-writes freely during backfill, and promote to
+    /// `Public` (or roll back via `Forget::Index` on 1062 / cancel).
+    async fn execute_online_create_index(
+        &mut self,
+        table: &TableName,
+        spec: &crate::catalog::IndexSpec,
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::is_system_table_id;
+        use crate::catalog::IndexState;
+        use crate::executor::ddl::{
+            catalog_index_error, sql_to_exec_error, table_has_live_rows, validate_algorithm_lock,
+            MAX_INDEXES_PER_TABLE,
+        };
+        use crate::executor::ExecutorError;
+        use crate::planner::logical::AlterLock;
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, SchemaJob, SchemaJobKind, SchemaJobState,
+        };
+
+        validate_algorithm_lock(algorithm, lock, false, true, true)
+            .map_err(ProtocolError::Executor)?;
+
+        let mut def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
+            return Err(ProtocolError::Executor(ExecutorError::mysql(
+                1069,
+                "42000",
+                format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+            )));
+        }
+        crate::sql::resolver::validate_index_spec_against_columns(&def.columns, spec)
+            .map_err(sql_to_exec_error)
+            .map_err(ProtocolError::Executor)?;
+        let old_ids: std::collections::HashSet<_> = def.indexes.iter().map(|i| i.id).collect();
+        def.apply_index_spec(spec)
+            .map_err(catalog_index_error)
+            .map_err(ProtocolError::Executor)?;
+
+        let populated = table_has_live_rows(def.id, self.mvcc.inner().as_ref())
+            .await
+            .map_err(ProtocolError::Executor)?;
+
+        if !populated {
+            let record = crate::catalog::store::TableRecord { def };
+            let mut cs = ChangeSet::new(0);
+            cs.push(crate::catalog::store::replace_table(&record));
+            self.raft_node
+                .propose_changes(cs)
+                .await
+                .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+            return self.send_ok().await;
+        }
+
+        let job_id = self
+            .ddl_jobs
+            .alloc_job_id()
+            .await
+            .map_err(ddl_job_to_proto)?;
+        let mut new_index_ids = Vec::new();
+        for idx in &mut def.indexes {
+            if !idx.is_primary() && !old_ids.contains(&idx.id) {
+                idx.state = IndexState::WriteOnly { job_id };
+                new_index_ids.push(idx.id);
+            }
+        }
+
+        let job = SchemaJob {
+            id: job_id,
+            table: def.name.clone(),
+            kind: SchemaJobKind::AddIndexes {
+                table_id: def.id,
+                index_ids: new_index_ids,
+            },
+            state: SchemaJobState::Running,
+            cursor: None,
+            error: None,
+        };
+        let job_row = encode_job_row(&job)
+            .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+
+        let record = crate::catalog::store::TableRecord { def };
+        let mut cs = ChangeSet::new(0);
+        cs.push(crate::catalog::store::replace_table(&record));
+        cs.push(RowChange::insert(job_storage_key(job_id), job_row));
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        let held_exclusive = lock == AlterLock::Exclusive;
+        self.finish_online_add_indexes(job, held_exclusive).await
+    }
+
+    /// Run `ALTER TABLE` that adds one or more secondary indexes on a permanent
+    /// table, using online `LOCK=NONE` backfill whenever the table has live rows.
+    async fn execute_online_alter_add_indexes(
+        &mut self,
+        table: &TableName,
+        ops: &[crate::planner::logical::AlterTableOp],
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::{
+            is_system_database, is_system_table, is_system_table_id, trigger_def_to_row,
+            SYSTEM_TRIGGERS,
+        };
+        use crate::catalog::{IndexState, TriggerDef};
+        use crate::executor::ddl::{
+            apply_alter_table_ops, compute_effective_auto_increment, needs_rebuild,
+            table_columns_have_null, table_has_live_rows,
+        };
+        use crate::executor::ExecutorError;
+        use crate::planner::logical::AlterLock;
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, SchemaJob, SchemaJobKind, SchemaJobState,
+        };
+
+        let old_name = table.clone();
+        let mut new_def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        let old_def = new_def.clone();
+        let requested_auto_inc = apply_alter_table_ops(&mut new_def, ops, algorithm, lock)
+            .map_err(ProtocolError::Executor)?;
+
+        let shrinks_composite_secondary_index = old_def.indexes.iter().any(|old_idx| {
+            !old_idx.is_primary()
+                && new_def.indexes.iter().any(|new_idx| {
+                    new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                })
+        });
+        let populated = table_has_live_rows(new_def.id, self.mvcc.inner().as_ref())
+            .await
+            .map_err(ProtocolError::Executor)?;
+        if shrinks_composite_secondary_index && populated {
+            return Err(ProtocolError::Executor(needs_rebuild(
+                "dropping a column from a composite secondary index on a non-empty table",
+            )));
+        }
+
+        let tightened_not_null: Vec<u32> = new_def
+            .columns
+            .iter()
+            .filter_map(|new_col| {
+                if !new_col.nullable
+                    && old_def
+                        .get_column_by_id(new_col.id)
+                        .is_some_and(|old_col| old_col.nullable)
+                {
+                    Some(new_col.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tightened_not_null.is_empty()
+            && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
+                .await
+                .map_err(ProtocolError::Executor)?
+        {
+            return Err(ProtocolError::Executor(ExecutorError::mysql(
+                1138,
+                "22004",
+                "Invalid use of NULL value",
+            )));
+        }
+
+        let moved_triggers: Vec<TriggerDef> = {
+            let catalog = self.catalog.read();
+            catalog
+                .validate_table(&new_def)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e.to_string())))?;
+            if new_def.name != old_name {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                        new_def.name.to_string(),
+                    )));
+                }
+                if !catalog.database_exists(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_def.name.database),
+                    )));
+                }
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_def.name),
+                    )));
+                }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    )));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let effective_auto_inc = if let Some(req) = requested_auto_inc {
+            compute_effective_auto_increment(&new_def, req, self.mvcc.inner().as_ref())
+                .await
+                .map_err(ProtocolError::Executor)?
+        } else {
+            None
+        };
+
+        let old_ids: std::collections::HashSet<_> = old_def.indexes.iter().map(|i| i.id).collect();
+        let mut new_index_ids = Vec::new();
+        let job = if populated {
+            let job_id = self
+                .ddl_jobs
+                .alloc_job_id()
+                .await
+                .map_err(ddl_job_to_proto)?;
+            for idx in &mut new_def.indexes {
+                if !idx.is_primary() && !old_ids.contains(&idx.id) {
+                    idx.state = IndexState::WriteOnly { job_id };
+                    new_index_ids.push(idx.id);
+                }
+            }
+            if new_index_ids.is_empty() {
+                None
+            } else {
+                Some(SchemaJob {
+                    id: job_id,
+                    table: new_def.name.clone(),
+                    kind: SchemaJobKind::AddIndexes {
+                        table_id: new_def.id,
+                        index_ids: new_index_ids,
+                    },
+                    state: SchemaJobState::Running,
+                    cursor: None,
+                    error: None,
+                })
+            }
+        } else {
+            None
+        };
+
+        let mut record = crate::catalog::store::TableRecord { def: new_def };
+        let mut cs = ChangeSet::new(0);
+        if old_name == record.def.name {
+            let mut change = crate::catalog::store::replace_table(&record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+        } else {
+            record.def.version = record.def.version.saturating_add(1);
+            cs.push(crate::catalog::store::drop_table(&old_name, record.def.id));
+            let mut change = crate::catalog::store::create_table(&record);
+            if let Some(next) = effective_auto_inc {
+                change = change.with_auto_inc(Some(next));
+            }
+            cs.push(change);
+            for trigger in &moved_triggers {
+                cs.push(crate::catalog::store::put_row(
+                    SYSTEM_TRIGGERS,
+                    &trigger_def_to_row(trigger),
+                ));
+            }
+        }
+        for old_idx in &old_def.indexes {
+            if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
+                cs.forget_index(old_def.id, old_idx.id);
+            }
+        }
+        if let Some(ref job) = job {
+            let job_row = encode_job_row(job)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+            cs.push(RowChange::insert(job_storage_key(job.id), job_row));
+        }
+
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        if let Some(job) = job {
+            let held_exclusive = lock == AlterLock::Exclusive;
+            self.finish_online_add_indexes(job, held_exclusive).await
+        } else {
+            self.send_ok().await
+        }
+    }
+
+    async fn finish_online_add_indexes(
+        &mut self,
+        job: crate::server::ddl_jobs::SchemaJob,
+        held_exclusive: bool,
+    ) -> ProtocolResult<()> {
+        if !held_exclusive {
+            // Release Phase 1 exclusive MDL so Phase 2 backfill runs under LOCK=NONE.
+            self.mdl.release(self.lock_owner());
+        }
+        self.ddl_jobs
+            .run_add_indexes_job(job, Some(&self.interrupt), held_exclusive)
+            .await
+            .map_err(ddl_job_to_proto)?;
+        self.send_ok().await
+    }
+
+    /// Execute a table-rebuilding `ALTER TABLE` on a permanent table under
+    /// `LOCK=SHARED` (or `LOCK=EXCLUSIVE` when requested / renaming): stages
+    /// rows into a fresh `TableId` and swaps atomically via Raft `SwitchTable`
+    /// + `Forget::Table(old_id)`.
+    async fn execute_alter_table_rebuild(
+        &mut self,
+        table: &TableName,
+        ops: &[crate::planner::logical::AlterTableOp],
+        algorithm: crate::planner::logical::AlterAlgorithm,
+        lock: crate::planner::logical::AlterLock,
+        held_exclusive_mdl: bool,
+    ) -> ProtocolResult<()> {
+        use crate::catalog::system_tables::{
+            is_system_database, is_system_table, is_system_table_id,
+        };
+        use crate::catalog::TriggerDef;
+        use crate::executor::ddl::apply_alter_table_ops_for_rebuild;
+        use crate::executor::ExecutorError;
+        use crate::raft::{ChangeSet, RowChange};
+        use crate::server::ddl_jobs::{
+            encode_job_row, job_storage_key, RebuildTableParams, SchemaJob, SchemaJobKind,
+            SchemaJobState,
+        };
+
+        let old_name = table.clone();
+        let old_def = {
+            let catalog = self.catalog.read();
+            let Some(def) = catalog.get_table(table) else {
+                return Err(ProtocolError::Executor(ExecutorError::mysql(
+                    1146,
+                    "42S02",
+                    format!("Table '{table}' doesn't exist"),
+                )));
+            };
+            if is_system_table_id(def.id) {
+                return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                    table.to_string(),
+                )));
+            }
+            def.clone()
+        };
+
+        let mut new_def = old_def.clone();
+        let requested_auto_inc =
+            apply_alter_table_ops_for_rebuild(&mut new_def, ops, algorithm, lock)
+                .map_err(ProtocolError::Executor)?;
+
+        let moved_triggers: Vec<TriggerDef> = {
+            let catalog = self.catalog.read();
+            catalog
+                .validate_table(&new_def)
+                .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e.to_string())))?;
+            if new_def.name != old_name {
+                if is_system_table(&new_def.name) || is_system_database(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::NoSystemTableAccess(
+                        new_def.name.to_string(),
+                    )));
+                }
+                if !catalog.database_exists(&new_def.name.database) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1049,
+                        "42000",
+                        format!("Unknown database '{}'", new_def.name.database),
+                    )));
+                }
+                if catalog.table_exists(&new_def.name) || catalog.view_exists(&new_def.name) {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_def.name),
+                    )));
+                }
+                let triggers = catalog.triggers_on_table(&old_name);
+                if !triggers.is_empty() && old_name.database != new_def.name.database {
+                    return Err(ProtocolError::Executor(ExecutorError::mysql(
+                        1435,
+                        "HY000",
+                        "Trigger in wrong schema",
+                    )));
+                }
+                triggers
+                    .into_iter()
+                    .map(|mut t| {
+                        t.table_name = new_def.name.clone();
+                        t
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let new_table_id = crate::executor::encoding::TableId(
+            self.raft_node
+                .alloc_ids(1)
+                .await
+                .map_err(|e| ProtocolError::Raft(e.to_string()))?,
+        );
+        new_def.id = new_table_id;
+
+        let job_id = self
+            .ddl_jobs
+            .alloc_job_id()
+            .await
+            .map_err(ddl_job_to_proto)?;
+        let job = SchemaJob {
+            id: job_id,
+            table: old_name.clone(),
+            kind: SchemaJobKind::RebuildTable {
+                old_table_id: old_def.id,
+                new_table_id,
+            },
+            state: SchemaJobState::Running,
+            cursor: None,
+            error: None,
+        };
+        let job_row = encode_job_row(&job)
+            .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
+        let mut cs = ChangeSet::new(0);
+        cs.push(RowChange::insert(job_storage_key(job_id), job_row));
+        self.raft_node
+            .propose_changes(cs)
+            .await
+            .map_err(|e| ProtocolError::Raft(e.to_string()))?;
+
+        let strict = self.session.has_sql_mode("STRICT_TRANS_TABLES")
+            || self.session.has_sql_mode("STRICT_ALL_TABLES");
+        let mdl_owner = self.lock_owner();
+        let mdl_wait = self.session.metadata_lock_wait;
+
+        self.ddl_jobs
+            .run_rebuild_table_job(RebuildTableParams {
+                job,
+                old_def,
+                new_def,
+                old_name,
+                moved_triggers,
+                requested_auto_inc,
+                strict,
+                mdl_session: &self.mdl,
+                mdl_owner,
+                mdl_wait,
+                held_exclusive_mdl,
+                interrupt: Some(&self.interrupt),
+            })
+            .await
+            .map_err(ddl_job_to_proto)?;
+
+        self.send_ok().await
+    }
+
+    async fn execute_show_table_status(&mut self, sql: &str) -> ProtocolResult<()> {
+        let rest = sql
+            .trim()
+            .trim_end_matches(';')
+            .get("SHOW TABLE STATUS".len()..)
+            .unwrap_or("")
+            .trim();
+        let rest_upper = rest.to_uppercase();
+
+        let (db_override, after_db) = if let Some(after_kw) = rest_upper
+            .strip_prefix("FROM ")
+            .or_else(|| rest_upper.strip_prefix("IN "))
+        {
+            let kw_len = rest.len() - after_kw.len();
+            let tail = rest[kw_len..].trim_start();
+            let (raw_db, remaining) = if let Some(stripped) = tail.strip_prefix('`') {
+                if let Some(end) = stripped.find('`') {
+                    (&stripped[..end], stripped[end + 1..].trim_start())
+                } else {
+                    (tail, "")
+                }
+            } else {
+                match tail.find(char::is_whitespace) {
+                    Some(pos) => (&tail[..pos], tail[pos..].trim_start()),
+                    None => (tail, ""),
+                }
+            };
+            (Some(raw_db.to_string()), remaining)
+        } else {
+            (None, rest)
+        };
+
+        let like_pattern = {
+            let bytes = after_db.as_bytes();
+            bytes
+                .windows(5)
+                .position(|w| w.eq_ignore_ascii_case(b"LIKE "))
+                .map(|idx| {
+                    after_db[idx + 5..]
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
+                        .to_string()
+                })
+        };
+
+        let db = match db_override {
+            Some(d) => {
+                if !crate::catalog::info_schema::is_info_schema_db(&d)
+                    && !self.catalog.read().database_exists(&d)
+                {
+                    self.send_error(
+                        codes::ER_BAD_DB_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Unknown database '{d}'"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                d
+            }
+            None => match self.session.database.clone() {
+                Some(d) => d,
+                None => {
+                    self.send_error(1046, "3D000", "No database selected")
+                        .await?;
+                    return Ok(());
+                }
+            },
+        };
+
+        let (tables_snapshot, views_snapshot) =
+            if crate::catalog::info_schema::is_info_schema_db(&db) {
+                let mut vts: Vec<String> = crate::catalog::info_schema::InfoSchemaTable::all()
+                    .iter()
+                    .map(|vt| vt.sql_name().to_string())
+                    .collect();
+                vts.sort();
+                (Vec::new(), vts)
+            } else {
+                let catalog = self.catalog.read();
+                let mut tables: Vec<(
+                    String,
+                    crate::catalog::TableDef,
+                    crate::catalog::TableStats,
+                )> = catalog
+                    .list_tables()
+                    .into_iter()
+                    .filter(|name| name.is_in(&db))
+                    .filter_map(|name| {
+                        let def = catalog.get_table(name)?;
+                        let st = catalog.table_stats(def.id);
+                        Some((name.table.clone(), def.clone(), st))
+                    })
+                    .collect();
+                tables.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let mut views: Vec<String> = catalog
+                    .get_view_names()
+                    .into_iter()
+                    .filter(|v| v.is_in(&db))
+                    .map(|v| v.table)
+                    .collect();
+                views.sort();
+                (tables, views)
+            };
+
+        let matches_like = |name: &str| {
+            like_pattern.as_deref().is_none_or(|pat| {
+                crate::executor::datum::like_match(&name.to_lowercase(), &pat.to_lowercase())
+            })
+        };
+
+        let mut rows = Vec::new();
+        for (name, def, stats) in tables_snapshot {
+            if !matches_like(&name) {
+                continue;
+            }
+            let auto_inc = if def.columns.iter().any(|c| c.auto_increment) {
+                match self.mvcc.peek_auto_increment(def.id).await {
+                    Ok(Some(next)) => Datum::Int(next as i64),
+                    _ => Datum::Int(1),
+                }
+            } else {
+                Datum::Null
+            };
+            rows.push(crate::executor::row::Row::new(vec![
+                Datum::String(name),
+                Datum::String("RooDB".to_string()),
+                Datum::Int(10),
+                Datum::String("Dynamic".to_string()),
+                Datum::Int(stats.row_count as i64),
+                Datum::Int(stats.avg_row_length() as i64),
+                Datum::Int(stats.data_bytes as i64),
+                Datum::Int(0),
+                Datum::Int(stats.index_bytes as i64),
+                Datum::Int(0),
+                auto_inc,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::String("utf8mb4_bin".to_string()),
+                Datum::Null,
+                Datum::String(String::new()),
+                Datum::String(String::new()),
+            ]));
+        }
+        for vname in views_snapshot {
+            if !matches_like(&vname) {
+                continue;
+            }
+            rows.push(crate::executor::row::Row::new(vec![
+                Datum::String(vname),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::String("VIEW".to_string()),
+            ]));
+        }
+
+        let columns = vec![
+            crate::planner::logical::OutputColumn {
+                id: 0,
+                name: "Name".to_string(),
+                data_type: crate::catalog::DataType::Varchar(64),
+                nullable: false,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 1,
+                name: "Engine".to_string(),
+                data_type: crate::catalog::DataType::Varchar(64),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 2,
+                name: "Version".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 3,
+                name: "Row_format".to_string(),
+                data_type: crate::catalog::DataType::Varchar(10),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 4,
+                name: "Rows".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 5,
+                name: "Avg_row_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 6,
+                name: "Data_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 7,
+                name: "Max_data_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 8,
+                name: "Index_length".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 9,
+                name: "Data_free".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 10,
+                name: "Auto_increment".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 11,
+                name: "Create_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 12,
+                name: "Update_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 13,
+                name: "Check_time".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 14,
+                name: "Collation".to_string(),
+                data_type: crate::catalog::DataType::Varchar(32),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 15,
+                name: "Checksum".to_string(),
+                data_type: crate::catalog::DataType::BigInt,
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 16,
+                name: "Create_options".to_string(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            },
+            crate::planner::logical::OutputColumn {
+                id: 17,
+                name: "Comment".to_string(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            },
+        ];
+        self.send_collected_result_set(&columns, rows).await
     }
 
     /// Open an executor and send its rows to the client
@@ -1986,80 +2977,475 @@ impl QueryEngine {
         self.functions_seen = Some(seen);
     }
 
-    /// Handle the part of a DROP TABLE that concerns temporary tables. One
-    /// of this session's lives in the session only: dropping it touches
-    /// neither the log nor the system tables. Another session's does not
-    /// exist as far as this one can tell.
-    fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
+    /// Handle DDL statements targeting this session's temporary tables.
+    /// Temporary tables live only in `self.temp`: altering, indexing,
+    /// truncating, or dropping them touches neither the shared catalog, the
+    /// metadata lock table, nor the Raft log.
+    async fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
         match plan {
-            PhysicalPlan::DropTable { name, if_exists } => {
-                if self.drop_own_temp_table(&name) {
-                    TempDrop::Done
-                } else if !self.is_foreign_temp_table(&name) {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable { name, if_exists }))
-                } else if if_exists {
+            PhysicalPlan::DropTable {
+                name,
+                if_exists,
+                temporary,
+            } => {
+                if temporary {
+                    if self.drop_own_temp_table(&name) || if_exists {
+                        TempDrop::Done
+                    } else {
+                        TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
+                            name.to_string(),
+                        ))
+                    }
+                } else if self.drop_own_temp_table(&name) {
                     TempDrop::Done
                 } else {
-                    TempDrop::NoSuchTable(name)
+                    TempDrop::Plan(Box::new(PhysicalPlan::DropTable {
+                        name,
+                        if_exists,
+                        temporary: false,
+                    }))
                 }
             }
-            PhysicalPlan::DropMultipleTables { names, if_exists } => {
-                if !if_exists {
-                    if let Some(foreign) = names.iter().find(|n| self.is_foreign_temp_table(n)) {
-                        return TempDrop::NoSuchTable(foreign.clone());
+            PhysicalPlan::DropMultipleTables {
+                names,
+                if_exists,
+                temporary,
+            } => {
+                if temporary {
+                    if !if_exists {
+                        for name in &names {
+                            if !self.temp.is_temp_table(name) {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::TableNotFound(name.to_string()),
+                                );
+                            }
+                        }
                     }
+                    for name in names {
+                        self.drop_own_temp_table(&name);
+                    }
+                    return TempDrop::Done;
                 }
-                // Whatever else was named goes the ordinary way.
+                // Partition into session temporary vs shared permanent tables
+                // WITHOUT dropping temp tables yet: if permanent targets fail
+                // read_only(), system-table, existence, MDL, or Raft checks,
+                // session temporary tables remain untouched.
+                let mut temp_targets = Vec::new();
                 let mut ordinary = Vec::new();
                 for name in names {
-                    if !self.drop_own_temp_table(&name) && !self.is_foreign_temp_table(&name) {
+                    if self.temp.is_temp_table(&name) {
+                        temp_targets.push(name);
+                    } else {
                         ordinary.push(name);
                     }
                 }
                 if ordinary.is_empty() {
-                    TempDrop::Done
-                } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropMultipleTables {
+                    for name in temp_targets {
+                        self.drop_own_temp_table(&name);
+                    }
+                    return TempDrop::Done;
+                }
+                if !if_exists {
+                    let catalog = self.catalog.read();
+                    for name in &ordinary {
+                        if catalog.get_table(name).is_none() {
+                            return TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
+                                name.to_string(),
+                            ));
+                        }
+                    }
+                }
+                TempDrop::PlanWithDeferredTemps {
+                    plan: Box::new(PhysicalPlan::DropMultipleTables {
                         names: ordinary,
                         if_exists,
+                        temporary: false,
+                    }),
+                    temps: temp_targets,
+                }
+            }
+            PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => {
+                if let Some(old_def) = self.temp.get_table(&table) {
+                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                        return TempDrop::Error(e);
+                    }
+                    let old_name = table.clone();
+                    let needs_rebuild =
+                        crate::executor::ddl::alter_ops_need_rebuild(&old_def, &ops, algorithm);
+                    if needs_rebuild {
+                        let new_table_id = crate::executor::encoding::local_table_id();
+                        let mut new_def = old_def.clone();
+                        new_def.id = new_table_id;
+                        let requested_auto_inc =
+                            match crate::executor::ddl::apply_alter_table_ops_for_rebuild(
+                                &mut new_def,
+                                &ops,
+                                algorithm,
+                                lock,
+                            ) {
+                                Ok(req) => req,
+                                Err(e) => return TempDrop::Error(e),
+                            };
+                        if new_def.name != old_name {
+                            if crate::catalog::system_tables::is_system_table(&new_def.name) {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::NoSystemTableAccess(
+                                        new_def.name.to_string(),
+                                    ),
+                                );
+                            }
+                            if self.temp.is_temp_table(&new_def.name) {
+                                return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                    1050,
+                                    "42S01",
+                                    format!("Table '{}' already exists", new_def.name),
+                                ));
+                            }
+                        }
+                        new_def.is_temporary = true;
+                        if let Err(e) = self.catalog.read().validate_table(&new_def) {
+                            return TempDrop::Error(crate::executor::ExecutorError::Internal(
+                                e.to_string(),
+                            ));
+                        }
+                        let has_auto_inc = new_def.columns.iter().any(|c| c.auto_increment);
+                        let same_auto_inc = new_def.columns.iter().any(|nc| {
+                            nc.auto_increment
+                                && old_def
+                                    .get_column_by_id(nc.id)
+                                    .is_some_and(|oc| oc.auto_increment)
+                        });
+                        let prev_auto_inc = if same_auto_inc {
+                            self.txn_manager
+                                .auto_increment()
+                                .peek(self.temp.as_ref(), old_def.id)
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        let strict = crate::executor::eval::StrictFlags::from_vars(
+                            &self.session.user_variables(),
+                        )
+                        .strict_trans_tables;
+                        let max_auto_inc = match self.temp.rebuild_table(
+                            &old_name,
+                            &old_def,
+                            new_def.clone(),
+                            strict,
+                        ) {
+                            Ok(m) => m,
+                            Err(e) => return TempDrop::Error(e),
+                        };
+                        self.txn_manager.auto_increment().forget(old_def.id);
+                        if has_auto_inc {
+                            let mut next_val = max_auto_inc.saturating_add(1).max(1);
+                            if let Some(prev) = prev_auto_inc {
+                                next_val = next_val.max(prev);
+                            }
+                            if let Some(req) = requested_auto_inc {
+                                next_val = next_val.max(req);
+                            }
+                            self.txn_manager
+                                .auto_increment()
+                                .set(new_table_id, next_val);
+                        }
+                        return TempDrop::Done;
+                    }
+
+                    let mut def = old_def.clone();
+                    let requested_auto_inc = match crate::executor::ddl::apply_alter_table_ops(
+                        &mut def, &ops, algorithm, lock,
+                    ) {
+                        Ok(req) => req,
+                        Err(e) => return TempDrop::Error(e),
+                    };
+                    if def.name != old_name {
+                        if crate::catalog::system_tables::is_system_table(&def.name) {
+                            return TempDrop::Error(
+                                crate::executor::ExecutorError::NoSystemTableAccess(
+                                    def.name.to_string(),
+                                ),
+                            );
+                        }
+                        if self.temp.is_temp_table(&def.name) {
+                            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                1050,
+                                "42S01",
+                                format!("Table '{}' already exists", def.name),
+                            ));
+                        }
+                    }
+                    def.is_temporary = true;
+                    if let Err(e) = self.catalog.read().validate_table(&def) {
+                        return TempDrop::Error(crate::executor::ExecutorError::Internal(
+                            e.to_string(),
+                        ));
+                    }
+
+                    let old_idx_ids: std::collections::HashSet<_> = old_def
+                        .indexes
+                        .iter()
+                        .filter(|i| !i.is_primary())
+                        .map(|i| i.id)
+                        .collect();
+                    let new_idx_ids: std::collections::HashSet<_> = def
+                        .indexes
+                        .iter()
+                        .filter(|i| !i.is_primary())
+                        .map(|i| i.id)
+                        .collect();
+                    let added_ids: Vec<_> = new_idx_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !old_idx_ids.contains(id))
+                        .collect();
+                    let dropped_ids: Vec<_> = old_idx_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !new_idx_ids.contains(id))
+                        .collect();
+
+                    if !added_ids.is_empty() {
+                        if let Err(e) = self.temp.backfill_indexes(&def, &added_ids) {
+                            return TempDrop::Error(e);
+                        }
+                    }
+                    if let Some(req) = requested_auto_inc {
+                        match crate::executor::ddl::compute_effective_auto_increment(
+                            &def,
+                            req,
+                            self.temp.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(Some(effective)) => {
+                                self.txn_manager.auto_increment().set(def.id, effective);
+                            }
+                            Ok(None) => {}
+                            Err(e) => return TempDrop::Error(e),
+                        }
+                    }
+                    let table_id = def.id;
+                    if let Err(e) = self.temp.replace_table(&old_name, def) {
+                        return TempDrop::Error(e);
+                    }
+                    for dropped_id in dropped_ids {
+                        self.temp.drop_index_keys(table_id, dropped_id);
+                    }
+                    TempDrop::Done
+                } else {
+                    TempDrop::Plan(Box::new(PhysicalPlan::AlterTable {
+                        table,
+                        ops,
+                        algorithm,
+                        lock,
                     }))
                 }
             }
-            PhysicalPlan::DropIndex { name } => {
-                // An index of another session's temporary table does not
-                // exist as far as this session can tell.
-                let table = self
-                    .catalog
-                    .read()
-                    .get_index(&name)
-                    .map(|index| index.table.clone());
-                if table.is_some_and(|table| self.is_foreign_temp_table(&table)) {
-                    TempDrop::NoSuchIndex(name)
+            PhysicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } => {
+                if let Some(mut def) = self.temp.get_table(&table) {
+                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                        return TempDrop::Error(e);
+                    }
+                    if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
+                        algorithm, lock, false, true, true,
+                    ) {
+                        return TempDrop::Error(e);
+                    }
+                    if def.indexes.len() >= 64 {
+                        return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                            1069,
+                            "42000",
+                            "Too many keys specified; max 64 keys allowed",
+                        ));
+                    }
+                    if let Err(e) = crate::sql::resolver::validate_index_spec_against_columns(
+                        &def.columns,
+                        &spec,
+                    ) {
+                        let err = match e {
+                            crate::sql::SqlError::Mysql {
+                                code,
+                                state,
+                                message,
+                            } => crate::executor::ExecutorError::Mysql {
+                                code,
+                                state,
+                                message,
+                            },
+                            other => crate::executor::ExecutorError::Internal(other.to_string()),
+                        };
+                        return TempDrop::Error(err);
+                    }
+                    let prev_ids: std::collections::HashSet<_> =
+                        def.indexes.iter().map(|i| i.id).collect();
+                    if let Err(e) = def.apply_index_spec(&spec) {
+                        let err = match e {
+                            crate::catalog::CatalogError::IndexExists(n) => {
+                                crate::executor::ExecutorError::DuplicateKeyName(n)
+                            }
+                            crate::catalog::CatalogError::ColumnNotFound(t, c) => {
+                                crate::executor::ExecutorError::ColumnNotFound {
+                                    table: t,
+                                    column: c,
+                                }
+                            }
+                            other => crate::executor::ExecutorError::Internal(other.to_string()),
+                        };
+                        return TempDrop::Error(err);
+                    }
+                    let new_ids: Vec<_> = def
+                        .indexes
+                        .iter()
+                        .map(|i| i.id)
+                        .filter(|id| !prev_ids.contains(id))
+                        .collect();
+                    if let Err(e) = self.temp.backfill_indexes(&def, &new_ids) {
+                        return TempDrop::Error(e);
+                    }
+                    if let Err(e) = self.temp.replace_table(&table, def) {
+                        return TempDrop::Error(e);
+                    }
+                    TempDrop::Done
                 } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::DropIndex { name }))
+                    TempDrop::Plan(Box::new(PhysicalPlan::CreateIndex {
+                        table,
+                        spec,
+                        algorithm,
+                        lock,
+                    }))
+                }
+            }
+            PhysicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => {
+                let target_temp = match &table {
+                    Some(t) if self.temp.is_temp_table(t) => Some(t.clone()),
+                    Some(_) => None,
+                    None => self.temp.find_index_by_name(&name).map(|(t, _)| t),
+                };
+                if let Some(target) = target_temp {
+                    if let Err(e) = self.flush_temp_pending_changes(&target) {
+                        return TempDrop::Error(e);
+                    }
+                    if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
+                        algorithm, lock, false, true, true,
+                    ) {
+                        return TempDrop::Error(e);
+                    }
+                    if let Some(mut def) = self.temp.get_table(&target) {
+                        let dropped = match def.drop_index(&name) {
+                            Ok(idx) => idx,
+                            Err(_) => {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::CantDropKey(name),
+                                );
+                            }
+                        };
+                        let table_id = def.id;
+                        if let Err(e) = self.temp.replace_table(&target, def) {
+                            return TempDrop::Error(e);
+                        }
+                        self.temp.drop_index_keys(table_id, dropped.id);
+                        return TempDrop::Done;
+                    }
+                }
+                TempDrop::Plan(Box::new(PhysicalPlan::DropIndex {
+                    name,
+                    table,
+                    algorithm,
+                    lock,
+                }))
+            }
+            PhysicalPlan::TruncateTable { table } => {
+                if self.truncate_own_temp_table(&table) {
+                    TempDrop::Done
+                } else {
+                    TempDrop::Plan(Box::new(PhysicalPlan::TruncateTable { table }))
                 }
             }
             other => TempDrop::Plan(Box::new(other)),
         }
     }
 
-    /// Drop one of this session's temporary tables: its rows, its entry in
-    /// the catalog, and any changes to it that an open transaction has not
-    /// committed yet (they would otherwise be committed as changes to an
-    /// ordinary table of that name). False if the table is not one.
+    /// Flush any uncommitted pending changes targeting `table` into `self.temp`
+    /// before executing schema/index DDL on that temporary table, without
+    /// touching pending changes on permanent tables or other temporary tables.
+    fn flush_temp_pending_changes(
+        &mut self,
+        table: &TableName,
+    ) -> crate::executor::ExecutorResult<()> {
+        let Some((start, end)) = self.temp.key_range(table) else {
+            return Ok(());
+        };
+        if !self.session.has_pending_changes() {
+            return Ok(());
+        }
+        let all = self.session.take_pending_changes();
+        let (ours, rest): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|c| start <= c.key && c.key < end);
+        if ours.is_empty() {
+            self.session.add_pending_changes(rest);
+            return Ok(());
+        }
+        if let Err(msg) = self.temp.check(&ours, false) {
+            self.session.add_pending_changes(rest);
+            self.session.add_pending_changes(ours);
+            return Err(crate::executor::ExecutorError::Internal(msg));
+        }
+        self.temp.apply(0, ours, false);
+        self.session.add_pending_changes(rest);
+        Ok(())
+    }
+
+    /// Drop one of this session's temporary tables: its rows, its definition in
+    /// `self.temp`, and any changes to it that an open transaction has not
+    /// committed yet. False if the table is not one.
     fn drop_own_temp_table(&mut self, name: &TableName) -> bool {
         let Some((start, end)) = self.temp.key_range(name) else {
             return false;
         };
         self.session
             .retain_pending_changes(|change| !(start <= change.key && change.key < end));
-        self.temp.remove_table(name);
-        // Its AUTO_INCREMENT counter was only ever in memory.
-        if let Some(id) = self.catalog.read().get_table(name).map(|def| def.id) {
+        if let Some(id) = self.temp.remove_table(name) {
+            // Its AUTO_INCREMENT counter was only ever in memory.
             self.txn_manager.auto_increment().forget(id);
+            true
+        } else {
+            false
         }
-        let _ = self.catalog.write().drop_table(name);
-        true
+    }
+
+    /// Truncate one of this session's temporary tables: clear its rows, any
+    /// uncommitted pending changes targeting it, and its in-memory
+    /// AUTO_INCREMENT counter. False if the table is not one.
+    fn truncate_own_temp_table(&mut self, name: &TableName) -> bool {
+        let Some((start, end)) = self.temp.key_range(name) else {
+            return false;
+        };
+        self.session
+            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
+        if let Some(id) = self.temp.truncate_table(name) {
+            self.txn_manager.auto_increment().forget(id);
+            true
+        } else {
+            false
+        }
     }
 
     /// The name the catalog knows a table by, for a name as a statement
@@ -2068,19 +3454,6 @@ impl QueryEngine {
     /// MySQL (1046).
     fn table_name(&self, written: &str) -> ProtocolResult<TableName> {
         self.table_name_parts(&name_parts(written))
-    }
-
-    /// As `table_name`, for a name the parser read.
-    fn object_name(&self, name: &sqlparser::ast::ObjectName) -> ProtocolResult<TableName> {
-        let parts: Vec<String> = name
-            .0
-            .iter()
-            .map(|part| match part.as_ident() {
-                Some(ident) => ident.value.clone(),
-                None => part.to_string(),
-            })
-            .collect();
-        self.table_name_parts(&parts)
     }
 
     /// The database and name of a routine or trigger, for its name as a
@@ -2094,20 +3467,9 @@ impl QueryEngine {
     fn table_name_parts(&self, parts: &[String]) -> ProtocolResult<TableName> {
         // As the resolver names a table, with its errors.
         crate::sql::Resolver::new(&self.catalog.read())
-            .for_session(Vec::new(), self.session.database.clone())
+            .for_session(None, self.session.database.clone())
             .canonical_parts(parts)
             .map_err(ProtocolError::Sql)
-    }
-
-    /// Whether `table` is a temporary table that belongs to another session.
-    /// To this session it does not exist.
-    fn is_foreign_temp_table(&self, table: &TableName) -> bool {
-        !self.temp.is_temp_table(table)
-            && self
-                .catalog
-                .read()
-                .get_table(table)
-                .is_some_and(|def| def.is_temporary)
     }
 
     async fn send_no_such_table(&mut self, table: &TableName) -> ProtocolResult<()> {
@@ -2144,21 +3506,13 @@ impl QueryEngine {
         self.temp
             .check(&temporary, ignore_duplicates)
             .map_err(|e| format!("Raft error: {e}"))?;
-        // Another session's temporary table is not this session's to write
-        // to: its rows would go to shared storage, where nothing would ever
-        // remove them.
-        // (What is left after this session's own temporary tables were
-        // taken out, and still belongs to a temporary table, is another
-        // session's.)
-        //
-        // The tables the rest belongs to go with the changes, each with
+        // The tables the shared changes belong to go with them, each with
         // the version of its definition: the changes were made against
         // those (the statement holds the tables shared), and are applied
         // only if that is still what the tables are.
-        let (foreign, tables) = {
+        let tables = {
             let catalog = self.catalog.read();
             let mut tables: Vec<(crate::executor::encoding::TableId, u64)> = Vec::new();
-            let mut foreign = None;
             for change in &shared {
                 let Some(id) = change.table() else { continue };
                 if tables.last().is_some_and(|(last, _)| *last == id)
@@ -2167,24 +3521,17 @@ impl QueryEngine {
                     continue;
                 }
                 match catalog.table_by_id(id) {
-                    Some(def) if def.is_temporary => {
-                        foreign = Some(def.name.clone());
-                        break;
-                    }
                     // The system's own tables have no versions: their
                     // definitions are the server's.
-                    Some(def) if crate::catalog::system_tables::is_system_table(&def.name) => {}
+                    Some(def) if crate::catalog::system_tables::is_system_table_id(def.id) => {}
                     Some(def) => tables.push((id, def.version)),
                     // Not a table this node knows (any more): no version
                     // of it is the right one.
                     None => tables.push((id, u64::MAX)),
                 }
             }
-            (foreign, tables)
+            tables
         };
-        if let Some(name) = foreign {
-            return Err(format!("Table '{name}' doesn't exist"));
-        }
         if !shared.is_empty() {
             let changeset = ChangeSet::new_with_changes_ignore(txn_id, shared, ignore_duplicates)
                 .for_tables(tables);
@@ -2295,16 +3642,29 @@ impl QueryEngine {
     /// schema change then waits until the owner has finished with them. A
     /// statement that finds a schema change holding or waiting for one of
     /// them waits its turn.
-    async fn lock_used(&mut self, owner: u64, plan_use: &PlanUse) -> ProtocolResult<()> {
+    async fn lock_used(
+        &mut self,
+        owner: u64,
+        plan_use: &PlanUse,
+        write_target: Option<&TableName>,
+    ) -> ProtocolResult<()> {
         if plan_use.used.is_empty() {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
+        let locking_read = self.read_lock.is_some();
         for (name, _) in plan_use.used.iter() {
-            self.mdl
-                .lock_shared(owner, name, wait)
-                .await
-                .map_err(metadata_lock_error)?;
+            if locking_read || write_target == Some(name) {
+                self.mdl
+                    .lock_shared_write(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            } else {
+                self.mdl
+                    .lock_shared(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            }
         }
         Ok(())
     }
@@ -2314,12 +3674,16 @@ impl QueryEngine {
     /// transaction, or for the session. An error if the catalog changed
     /// between the planning and the locking; the statement can be run
     /// again.
-    async fn lock_used_now(&mut self, plan_use: &PlanUse) -> ProtocolResult<()> {
+    async fn lock_used_now(
+        &mut self,
+        plan_use: &PlanUse,
+        write_target: Option<&TableName>,
+    ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use).await?;
+        self.lock_used(owner, plan_use, write_target).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -2366,8 +3730,51 @@ impl QueryEngine {
             }
         };
         match plan {
-            PhysicalPlan::CreateTable { name, .. } | PhysicalPlan::DropTable { name, .. } => {
+            PhysicalPlan::CreateTable { name, .. }
+            | PhysicalPlan::DropTable { name, .. }
+            | PhysicalPlan::TruncateTable { table: name } => {
                 table(&mut names, name);
+            }
+            PhysicalPlan::AlterTable {
+                table: name,
+                ops,
+                algorithm,
+                lock,
+            } => {
+                let renames = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        crate::planner::logical::AlterTableOp::RenameTable { .. }
+                    )
+                });
+                let use_shared_rebuild = !self.temp.is_temp_table(name)
+                    && *lock != crate::planner::logical::AlterLock::Exclusive
+                    && !renames
+                    && self.catalog.read().get_table(name).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                    });
+                if use_shared_rebuild {
+                    names.push((database_lock(&name.database), Shared));
+                    names.push((name.clone(), crate::txn::MdlMode::SharedNoWrite));
+                } else {
+                    table(&mut names, name);
+                }
+                for op in ops {
+                    if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
+                        table(&mut names, new_name);
+                    }
+                }
+            }
+            PhysicalPlan::RenameTable { pairs } => {
+                // RENAME TABLE always targets permanent tables/views (never
+                // session temporary tables), so lock every source and target
+                // name exclusively and their databases shared.
+                for (old_name, new_name) in pairs {
+                    names.push((database_lock(&old_name.database), Shared));
+                    names.push((old_name.clone(), Exclusive));
+                    names.push((database_lock(&new_name.database), Shared));
+                    names.push((new_name.clone(), Exclusive));
+                }
             }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {
                 for name in tables {
@@ -2375,14 +3782,22 @@ impl QueryEngine {
                 }
             }
             PhysicalPlan::CreateIndex { table: on, .. } => table(&mut names, on),
-            PhysicalPlan::DropIndex { name } => {
-                let on = self
-                    .catalog
-                    .read()
-                    .get_index(name)
-                    .map(|index| index.table.clone());
-                if let Some(on) = on {
-                    table(&mut names, &on);
+            PhysicalPlan::DropIndex {
+                name,
+                table: target,
+                ..
+            } => {
+                if let Some(on) = target {
+                    table(&mut names, on);
+                } else {
+                    let on = self
+                        .catalog
+                        .read()
+                        .find_index_by_name(name)
+                        .map(|(table, _)| table.clone());
+                    if let Some(on) = on {
+                        table(&mut names, &on);
+                    }
                 }
             }
             PhysicalPlan::CreateDatabase { name, .. } => {
@@ -2392,8 +3807,7 @@ impl QueryEngine {
                 names.push((database_lock(name), Exclusive));
                 let catalog = self.catalog.read();
                 for table in catalog.list_tables() {
-                    let temporary = catalog.get_table(table).is_some_and(|def| def.is_temporary);
-                    if table.is_in(name) && !temporary {
+                    if table.is_in(name) {
                         names.push((table.clone(), Exclusive));
                     }
                 }
@@ -2545,7 +3959,7 @@ impl QueryEngine {
         if e.contains("Write conflict") {
             self.send_error(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
                 .await
-        } else if e.contains("Duplicate key") {
+        } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
             self.send_error(codes::ER_DUP_ENTRY, "23000", e).await
         } else {
             self.send_error(
@@ -2671,19 +4085,13 @@ impl QueryEngine {
         }
 
         // Parse with sqlparser to detect UNION
-        let dialect = sqlparser::dialect::MySqlDialect {};
-        let normalized = crate::sql::Parser::normalize_for_alter(sql);
-        let ast = match sqlparser::parser::Parser::parse_sql(&dialect, &normalized) {
-            Ok(ast) => ast,
+        let stmt = match crate::sql::Parser::parse_one(sql) {
+            Ok(stmt) => stmt,
             Err(_) => return Ok(None),
         };
 
-        if ast.len() != 1 {
-            return Ok(None);
-        }
-
         // Check if it's a UNION query
-        let is_union = match &ast[0] {
+        let is_union = match &stmt {
             sqlparser::ast::Statement::Query(q) => {
                 matches!(
                     q.body.as_ref(),
@@ -2709,20 +4117,22 @@ impl QueryEngine {
         // Execute first query to get columns and initial rows
         let first_sql = parts[0].trim();
         let (plan, plan_use) = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let stmt = crate::sql::Parser::parse_one(first_sql).map_err(ProtocolError::Sql)?;
             let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(ProtocolError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(ProtocolError::Sql)?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
             let optimized = Optimizer::new().optimize(logical);
             let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(ProtocolError::Planner)?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use).await?;
+        self.lock_used_now(&plan_use, None).await?;
 
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
@@ -2740,7 +4150,8 @@ impl QueryEngine {
             txn_context.clone(),
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
@@ -2755,13 +4166,14 @@ impl QueryEngine {
             // A part that names something that does not exist fails the
             // whole statement; it is not quietly left out of the result.
             let planned = {
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog_guard = self.catalog.read();
                 let stmt = match crate::sql::Parser::parse_one(part_sql) {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
                 let resolver = crate::sql::Resolver::new(&catalog_guard)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 match resolver.resolve(stmt) {
                     Ok(resolved) => {
                         let plan_use = PlanUse::of(&resolver, &catalog_guard);
@@ -2771,7 +4183,11 @@ impl QueryEngine {
                             Err(_) => continue,
                         };
                         let optimized = Optimizer::new().optimize(logical);
-                        match PhysicalPlanner::plan(optimized, &catalog_guard) {
+                        match PhysicalPlanner::plan_with_temp(
+                            optimized,
+                            &catalog_guard,
+                            temp_map.as_ref(),
+                        ) {
                             Ok(p) => Ok((p, plan_use)),
                             Err(_) => continue,
                         }
@@ -2781,7 +4197,7 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use).await?;
+                    self.lock_used_now(&plan_use, None).await?;
                     plan
                 }
                 Err(e) => return self.send_sql_error(&e).await.map(|_| Some(())),
@@ -2806,7 +4222,8 @@ impl QueryEngine {
                 txn_context.clone(),
                 self.raft_node.clone(),
                 self.session.user_variables(),
-            );
+            )
+            .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
@@ -2832,7 +4249,7 @@ impl QueryEngine {
 
         // Apply trailing ORDER BY to the combined UNION result
         // Extract ORDER BY from the parsed statement (sqlparser already parsed it)
-        if let sqlparser::ast::Statement::Query(q) = &ast[0] {
+        if let sqlparser::ast::Statement::Query(q) = &stmt {
             // Apply ORDER BY from the full UNION query
             if let Some(ref order_by) = q.order_by {
                 if let sqlparser::ast::OrderByKind::Expressions(ref exprs) = order_by.kind {
@@ -2943,50 +4360,120 @@ impl QueryEngine {
             }
         };
 
-        // Resolve the CREATE TABLE (drop catalog guard before await)
-        let resolved = {
+        // Resolve, type-check, and gather MDL/privilege requirements (drop catalog guard before await)
+        let resolved_res = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
-                .for_session(self.temp.table_names(), self.session.database.clone());
-            resolver.resolve(stmt).map_err(|e| e.to_string())
-        };
-        let resolved = match resolved {
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let resolved = resolver.resolve(stmt)?;
+            let plan_use = PlanUse::of(&resolver, &catalog);
+            let required_privileges = self.extract_required_privileges(&resolved, &catalog);
+            crate::sql::TypeChecker::check(&resolved)?;
+            Ok::<_, crate::sql::SqlError>((resolved, plan_use, required_privileges))
+        })();
+        let (resolved, plan_use, required_privileges) = match resolved_res {
             Ok(r) => r,
             Err(e) => {
-                return self.send_error(1064, "42000", &e).await.map(|_| Some(()));
+                return self.send_sql_error(&e).await.map(|_| Some(()));
             }
         };
 
-        // Extract table name and columns from resolved statement
-        let (name, columns, constraints, if_not_exists) = match resolved {
-            crate::planner::logical::ResolvedStatement::CreateTable {
-                name,
-                columns,
-                constraints,
-                if_not_exists,
-            } => (name, columns, constraints, if_not_exists),
-            crate::planner::logical::ResolvedStatement::CreateTableAs {
-                name,
-                columns,
-                constraints,
-                if_not_exists,
-                ..
-            } => (name, columns, constraints, if_not_exists),
-            _ => {
+        if !required_privileges.is_empty() {
+            if let Err(e) = self.check_authorization(&required_privileges).await {
                 return self
-                    .send_error(
-                        1064,
-                        "42000",
-                        "Unexpected resolved statement for TEMPORARY TABLE",
-                    )
+                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
                     .await
                     .map(|_| Some(()));
             }
-        };
+        }
+
+        // Extract table name, columns, constraints, indexes, and optional AS SELECT source
+        let (name, columns, constraints, indexes, auto_increment, if_not_exists, source_opt) =
+            match resolved {
+                crate::planner::logical::ResolvedStatement::CreateTable {
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                } => (
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    None,
+                ),
+                crate::planner::logical::ResolvedStatement::CreateTableAs {
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    source,
+                } => (
+                    name,
+                    columns,
+                    constraints,
+                    indexes,
+                    auto_increment,
+                    if_not_exists,
+                    Some(*source),
+                ),
+                _ => {
+                    return self
+                        .send_error(
+                            1064,
+                            "42000",
+                            "Unexpected resolved statement for TEMPORARY TABLE",
+                        )
+                        .await
+                        .map(|_| Some(()));
+                }
+            };
+
+        if crate::catalog::system_tables::is_system_table(&name) {
+            return self
+                .send_error(
+                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
+                    states::GENERAL_ERROR,
+                    &format!("Access to system table '{}' is rejected.", name),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+
+        if !self.catalog.read().database_exists(&name.database) {
+            return self
+                .send_error(
+                    codes::ER_BAD_DB_ERROR,
+                    states::SYNTAX_ERROR,
+                    &format!("Unknown database '{}'", name.database),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+
+        // Duplicate check is scoped strictly to this session's temporary tables:
+        // a temporary table may shadow a permanent table or match another
+        // session's temporary table name.
+        if self.temp.is_temp_table(&name) {
+            if if_not_exists {
+                return self.send_ok().await.map(|_| Some(()));
+            }
+            return self
+                .send_error(1050, "42S01", &format!("Table '{}' already exists", name))
+                .await
+                .map(|_| Some(()));
+        }
 
         // Build TableDef with is_temporary flag
-        // Its ID is this process's own: a temporary table's rows never
-        // leave the session.
+        // Its ID is this process's own: a temporary table's definition and rows
+        // live exclusively in `self.temp` and never enter the shared catalog or Raft log.
         let table_id = crate::executor::encoding::local_table_id();
         let mut table_def = crate::catalog::TableDef::new(&name).with_id(table_id);
         table_def.is_temporary = true;
@@ -2996,475 +4483,140 @@ impl QueryEngine {
         for constraint in &constraints {
             table_def = table_def.constraint(constraint.clone());
         }
+        for spec in &indexes {
+            table_def
+                .apply_index_spec(spec)
+                .map_err(|e| ProtocolError::Internal(e.to_string()))?;
+        }
 
-        // Create directly in catalog (skip Raft, skip system table persistence)
-        let create_result = {
-            let mut catalog = self.catalog.write();
-            if catalog.get_table(&name).is_some() {
-                if if_not_exists {
-                    Ok(true) // already exists, but IF NOT EXISTS
-                } else {
-                    Err(format!("Table '{}' already exists", name))
+        self.catalog
+            .read()
+            .validate_table(&table_def)
+            .map_err(|e| ProtocolError::Internal(e.to_string()))?;
+
+        // For `CREATE TEMPORARY TABLE tmp AS SELECT ...`, acquire Shared MDL
+        // on source tables and evaluate the SELECT BEFORE registering `tmp` in
+        // `self.temp` so `CREATE TEMPORARY TABLE t AS SELECT * FROM t` reads
+        // from the existing permanent table `t` and a failing SELECT leaves no
+        // temporary table behind.
+        let source_rows = if let Some(source_stmt) = source_opt {
+            self.lock_used_now(&plan_use, None).await?;
+            let logical = match LogicalPlanBuilder::build(source_stmt) {
+                Ok(lp) => lp,
+                Err(e) => {
+                    return self
+                        .send_error(1064, "42000", &format!("Planning error: {e}"))
+                        .await
+                        .map(|_| Some(()));
                 }
+            };
+            let optimized = Optimizer::new().optimize(logical);
+            let physical_res = {
+                let temp_map = self.temp.table_defs_snapshot();
+                let catalog = self.catalog.read();
+                PhysicalPlanner::plan_with_temp(optimized, &catalog, temp_map.as_ref())
+            };
+            let physical = match physical_res {
+                Ok(p) => p,
+                Err(e) => {
+                    return self
+                        .send_error(1064, "42000", &format!("Planning error: {e}"))
+                        .await
+                        .map(|_| Some(()));
+                }
+            };
+
+            let compiled = crate::executor::exec_expr::CompiledPlan::compile(physical);
+            let txn_ctx = if let Some(txn_id) = self.session.current_txn {
+                let read_view = self.txn_manager.create_read_view(txn_id)?;
+                let pending = self.session.get_pending_changes();
+                TransactionContext::with_pending_changes(txn_id, read_view, pending)
             } else {
-                catalog
-                    .create_table(table_def)
-                    .map_err(|e| ProtocolError::Internal(e.to_string()))?;
-                Ok(false) // newly created
-            }
-        };
+                let read_view = self.txn_manager.create_read_view(0)?;
+                TransactionContext::new(0, read_view)
+            };
+            let engine = ExecutorEngine::with_raft(
+                self.mvcc.clone(),
+                self.catalog.clone(),
+                Some(txn_ctx),
+                self.raft_node.clone(),
+                self.session.user_variables(),
+            )
+            .with_temp_storage(self.temp.clone());
 
-        match create_result {
-            Ok(true) => return self.send_ok().await.map(|_| Some(())),
-            Err(msg) => {
-                return self.send_error(1050, "42S01", &msg).await.map(|_| Some(()));
-            }
-            Ok(false) => {} // success, continue
-        }
-
-        // Its rows are kept in this session from here on.
-        self.temp.add_table(&name, table_id);
-
-        self.send_ok().await.map(|_| Some(()))
-    }
-
-    /// Handle ALTER TABLE statements.
-    /// Modifies the catalog and persists changes to system tables via Raft.
-    async fn try_handle_alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // A statement that fails is answered with an error; only a failure
-        // to talk to the client ends the connection.
-        match self.alter_table(sql).await {
-            Err(ProtocolError::Sql(e)) => self.send_sql_error(&e).await.map(Some),
-            Err(ProtocolError::Planner(e)) => self.send_planner_error(&e).await.map(Some),
-            Err(
-                e @ (ProtocolError::Unsupported(_)
-                | ProtocolError::Executor(_)
-                | ProtocolError::Transaction(_)
-                | ProtocolError::Raft(_)
-                | ProtocolError::Internal(_)),
-            ) => self
-                .send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &e.to_string(),
-                )
-                .await
-                .map(Some),
-            other => other,
-        }
-    }
-
-    async fn alter_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let trimmed = sql.trim();
-        if trimmed.len() < 12 || !trimmed.as_bytes()[..12].eq_ignore_ascii_case(b"ALTER TABLE ") {
-            return Ok(None);
-        }
-
-        // Parse using sqlparser
-        let dialect = sqlparser::dialect::MySqlDialect {};
-        let normalized = crate::sql::Parser::normalize_for_alter(sql);
-        let ast = sqlparser::parser::Parser::parse_sql(&dialect, &normalized)
-            .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string())))?;
-
-        if ast.is_empty() {
-            return self.send_ok().await.map(|_| Some(()));
-        }
-
-        match &ast[0] {
-            sqlparser::ast::Statement::AlterTable(alter) => {
-                let table_name = self.object_name(&alter.name)?;
-                if self.is_foreign_temp_table(&table_name) {
-                    self.send_no_such_table(&table_name).await?;
-                    return Ok(Some(()));
-                }
-                // A change to a stored table is a schema change: the open
-                // transaction is committed, and the table (with its new
-                // name, if it is given one) is taken from everyone else
-                // before its definition is read. A temporary table is its
-                // session's own.
-                if !self.temp.is_temp_table(&table_name) {
-                    use crate::txn::MdlMode::{Exclusive, Shared};
-                    let mut names = vec![
-                        (database_lock(&table_name.database), Shared),
-                        (table_name.clone(), Exclusive),
-                    ];
-                    for op in &alter.operations {
-                        if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } = op
-                        {
-                            let (sqlparser::ast::RenameTableNameKind::As(to)
-                            | sqlparser::ast::RenameTableNameKind::To(to)) = table_name;
-                            let to = self.object_name(to)?;
-                            names.push((database_lock(&to.database), Shared));
-                            names.push((to, Exclusive));
-                        }
-                    }
-                    if !self.begin_schema_change(names).await? {
-                        return Ok(Some(()));
-                    }
-                }
-
-                // Clone current table def from catalog
-                let old_table_name = table_name.clone();
-                let mut new_def = {
-                    let catalog = self.catalog.read();
-                    catalog
-                        .get_table(&table_name)
-                        .ok_or_else(|| {
-                            ProtocolError::Sql(crate::sql::SqlError::TableNotFound(
-                                table_name.to_string(),
-                            ))
-                        })?
-                        .clone()
-                };
-
-                // Apply each operation to the cloned def
-                let mut effects = AlterEffects::default();
-                for op in &alter.operations {
-                    self.apply_alter_op(&mut new_def, op, &mut effects)?;
-                }
-
-                // A temporary table is known to this session only: its new
-                // definition goes to the catalog and nowhere else. Written to
-                // the system tables it would become an ordinary table that
-                // every session could see.
-                if self.temp.is_temp_table(&old_table_name) {
-                    if new_def.name != old_table_name {
-                        return Err(ProtocolError::Unsupported(
-                            "renaming a temporary table".to_string(),
-                        ));
-                    }
-                    new_def.is_temporary = true;
-                    self.catalog.write().replace_table(&old_table_name, new_def);
-                    return self.send_ok().await.map(|_| Some(()));
-                }
-
-                // The new definition is checked here, before it is proposed:
-                // what is in the log is applied as it is.
-                let indexes = {
-                    let catalog = self.catalog.read();
-                    catalog
-                        .validate_table(&new_def)
-                        .map_err(|e| ProtocolError::Internal(e.to_string()))?;
-                    if new_def.name != old_table_name && catalog.table_exists(&new_def.name) {
-                        return Err(ProtocolError::Internal(format!(
-                            "Table '{}' already exists",
-                            new_def.name
-                        )));
-                    }
-                    // The table's indexes stay with it, less those dropped
-                    // here, and under its new name if it has one.
-                    let mut indexes = catalog.table_indexes(&old_table_name);
-                    indexes.retain(|index| !effects.dropped_indexes.contains(&index.name));
-                    for index in &mut indexes {
-                        index.table.clone_from(&new_def.name);
-                        effects.apply_to_columns(&mut index.columns);
-                    }
-                    // An index all of whose columns were dropped goes too.
-                    indexes.retain(|index| !index.columns.is_empty());
-                    indexes
-                };
-                self.persist_alter_table(&old_table_name, new_def, indexes)
+            let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
+                let mut exec = engine
+                    .build_compiled_async(&compiled, Arc::from([] as [Datum; 0]))
                     .await?;
-
-                self.send_ok().await.map(|_| Some(()))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Apply a single ALTER TABLE operation to a cloned TableDef.
-    fn apply_alter_op(
-        &self,
-        def: &mut crate::catalog::TableDef,
-        op: &sqlparser::ast::AlterTableOperation,
-        effects: &mut AlterEffects,
-    ) -> ProtocolResult<()> {
-        use sqlparser::ast::AlterTableOperation;
-
-        match op {
-            AlterTableOperation::AddColumn {
-                column_def,
-                column_position,
-                ..
-            } => {
-                let mut col = crate::sql::resolver::convert_column_def_pub(column_def)?;
-                // A key written with the column would re-key the rows.
-                let keyed = column_def.options.iter().any(|option| {
-                    matches!(option.option, sqlparser::ast::ColumnOption::PrimaryKey(_))
-                });
-                if keyed {
-                    return Err(needs_rebuild(format!(
-                        "adding the primary key column '{}'",
-                        col.name
-                    )));
-                }
-                // What the rows that are already there read as for it.
-                col.missing = missing_value(&col)?;
-                def.alter_add_column(col, &column_place(column_position.as_ref()))
-                    .map_err(alter_error)?;
-            }
-
-            AlterTableOperation::DropColumn { column_names, .. } => {
-                for ident in column_names {
-                    def.alter_drop_column(&ident.value).map_err(|e| match e {
-                        // MySQL's words for a column that is not there.
-                        crate::catalog::AlterError::NoSuchColumn(name) => {
-                            ProtocolError::Sql(crate::sql::SqlError::Parse(format!(
-                                "Can't DROP '{name}'; check that column/key exists"
-                            )))
-                        }
-                        other => alter_error(other),
-                    })?;
-                    effects.dropped_columns.push(ident.value.clone());
-                }
-            }
-
-            AlterTableOperation::AddConstraint { constraint, .. } => {
-                let resolved = crate::sql::Resolver::new(&self.catalog.read())
-                    .for_session(self.temp.table_names(), self.session.database.clone())
-                    .table_constraint(constraint)?;
-                if let Some(crate::catalog::Constraint::PrimaryKey(_)) = resolved {
-                    // The rows are stored under their key.
-                    return Err(needs_rebuild("adding a primary key".to_string()));
-                }
-                if let Some(c) = resolved {
-                    def.constraints.push(c);
-                }
-            }
-
-            AlterTableOperation::ModifyColumn {
-                col_name,
-                data_type,
-                options,
-                column_position,
-            } => {
-                let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                self.alter_column(def, &col_name.value, new_type, options)?;
-                if let Some(position) = column_position {
-                    def.alter_move_column(&col_name.value, &column_place(Some(position)))
-                        .map_err(alter_error)?;
-                }
-            }
-
-            AlterTableOperation::ChangeColumn {
-                old_name,
-                new_name,
-                data_type,
-                options,
-                column_position,
-            } => {
-                let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                self.alter_column(def, &old_name.value, new_type, options)?;
-                def.alter_rename_column(&old_name.value, &new_name.value)
-                    .map_err(alter_error)?;
-                effects
-                    .renamed_columns
-                    .push((old_name.value.clone(), new_name.value.clone()));
-                if let Some(position) = column_position {
-                    def.alter_move_column(&new_name.value, &column_place(Some(position)))
-                        .map_err(alter_error)?;
-                }
-            }
-
-            AlterTableOperation::RenameTable { table_name } => {
-                let new_name = match table_name {
-                    sqlparser::ast::RenameTableNameKind::As(name)
-                    | sqlparser::ast::RenameTableNameKind::To(name) => self.object_name(name)?,
-                };
-                def.name = new_name;
-            }
-
-            AlterTableOperation::RenameColumn {
-                old_column_name,
-                new_column_name,
-            } => {
-                def.alter_rename_column(&old_column_name.value, &new_column_name.value)
-                    .map_err(alter_error)?;
-                effects
-                    .renamed_columns
-                    .push((old_column_name.value.clone(), new_column_name.value.clone()));
-            }
-
-            AlterTableOperation::DropPrimaryKey { .. } => {
-                // The rows are stored under their key.
-                return Err(needs_rebuild("dropping the primary key".to_string()));
-            }
-
-            AlterTableOperation::DropForeignKey { name, .. } => {
-                let fk_name = name.value.clone();
-                let before = def.constraints.len();
-                def.constraints.retain(|c| {
-                    if let crate::catalog::Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(&fk_name)
-                    } else {
-                        true
+                exec.open().await?;
+                let mut rows = Vec::new();
+                let mut batch = Vec::with_capacity(crate::executor::DEFAULT_BATCH_SIZE);
+                loop {
+                    crate::executor::cancel::yield_checkpoint().await?;
+                    batch.clear();
+                    exec.next_batch(&mut batch).await?;
+                    if batch.is_empty() {
+                        break;
                     }
-                });
-                if def.constraints.len() == before {
-                    warn!("DROP FOREIGN KEY '{}': no foreign key found", fk_name);
+                    rows.append(&mut batch);
+                }
+                exec.close().await?;
+                Ok(rows)
+            }
+            .await;
+
+            match run_res {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
                 }
             }
-
-            AlterTableOperation::DropIndex { name } => {
-                effects.dropped_indexes.push(name.value.clone());
-            }
-
-            AlterTableOperation::DropConstraint { name, .. } => {
-                // A constraint may be backed by an index of the same name.
-                effects.dropped_indexes.push(name.value.clone());
-            }
-
-            AlterTableOperation::AlterColumn { column_name, op } => {
-                let name = column_name.value.clone();
-                if let Some(col) = def
-                    .columns
-                    .iter_mut()
-                    .find(|c| c.name.eq_ignore_ascii_case(&name))
-                {
-                    use sqlparser::ast::AlterColumnOperation;
-                    match op {
-                        AlterColumnOperation::SetDefault { value } => {
-                            col.default = Some(value.to_string());
-                        }
-                        AlterColumnOperation::DropDefault => {
-                            col.default = None;
-                        }
-                        AlterColumnOperation::SetNotNull => {
-                            col.nullable = false;
-                        }
-                        AlterColumnOperation::DropNotNull => {
-                            col.nullable = true;
-                        }
-                        AlterColumnOperation::SetDataType { data_type, .. } => {
-                            let new_type = crate::sql::resolver::convert_data_type(data_type)?;
-                            if !col.data_type.values_fit(&new_type) {
-                                return Err(needs_rebuild(format!(
-                                    "changing column '{}' from {:?} to {:?}",
-                                    col.name, col.data_type, new_type
-                                )));
-                            }
-                            col.data_type = new_type;
-                        }
-                        _ => {}
-                    }
-                } else {
-                    return Err(ProtocolError::Sql(crate::sql::SqlError::Parse(format!(
-                        "Unknown column '{}' in '{}'",
-                        name, def.name
-                    ))));
-                }
-            }
-
-            AlterTableOperation::Algorithm { .. }
-            | AlterTableOperation::Lock { .. }
-            | AlterTableOperation::AutoIncrement { .. } => {
-                // MySQL-specific options that don't affect schema — silently accept
-            }
-
-            _ => {
-                return Err(ProtocolError::Sql(crate::sql::SqlError::Unsupported(
-                    format!("ALTER TABLE operation: {:?}", op),
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// `MODIFY`/`CHANGE COLUMN`: the column's new type and options.
-    fn alter_column(
-        &self,
-        def: &mut crate::catalog::TableDef,
-        name: &str,
-        new_type: crate::catalog::DataType,
-        options: &[sqlparser::ast::ColumnOption],
-    ) -> ProtocolResult<()> {
-        def.alter_column_type(name, new_type).map_err(alter_error)?;
-        let Some(col) = def
-            .columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
-        else {
-            return Err(alter_error(crate::catalog::AlterError::NoSuchColumn(
-                name.to_string(),
-            )));
-        };
-        let counted = col.auto_increment;
-        self.apply_column_options(col, options);
-        if col.auto_increment && !counted {
-            // The counter would have to start above the values the column
-            // already has, which means reading every row.
-            return Err(needs_rebuild(format!(
-                "making column '{}' AUTO_INCREMENT",
-                col.name
-            )));
-        }
-        Ok(())
-    }
-
-    /// Apply sqlparser ColumnOption list to our ColumnDef (used by MODIFY/CHANGE COLUMN).
-    fn apply_column_options(
-        &self,
-        col: &mut crate::catalog::ColumnDef,
-        options: &[sqlparser::ast::ColumnOption],
-    ) {
-        // Reset to defaults before reapplying
-        col.nullable = true;
-        col.default = None;
-        col.auto_increment = false;
-
-        for option in options {
-            match option {
-                sqlparser::ast::ColumnOption::Null => col.nullable = true,
-                sqlparser::ast::ColumnOption::NotNull => col.nullable = false,
-                sqlparser::ast::ColumnOption::Default(expr) => {
-                    col.default = Some(expr.to_string());
-                }
-                sqlparser::ast::ColumnOption::PrimaryKey(_) => {
-                    col.nullable = false;
-                }
-                sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
-                    let token_str: String = tokens
-                        .iter()
-                        .map(|t| t.to_string())
-                        .collect::<String>()
-                        .to_uppercase();
-                    if token_str.contains("AUTO_INCREMENT") || token_str.contains("AUTOINCREMENT") {
-                        col.auto_increment = true;
-                        col.nullable = false;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Replace a table's record with its new definition: one change, so
-    /// the alteration is applied whole or not at all. A renamed table's
-    /// record moves to its new name.
-    async fn persist_alter_table(
-        &mut self,
-        old_table_name: &TableName,
-        def: crate::catalog::TableDef,
-        indexes: Vec<crate::catalog::IndexDef>,
-    ) -> ProtocolResult<()> {
-        use crate::catalog::store;
-
-        let record = store::TableRecord { def, indexes };
-        let mut changeset = ChangeSet::new(0);
-        if *old_table_name == record.def.name {
-            changeset.push(store::replace_table(&record));
         } else {
-            changeset.push(store::drop_table(old_table_name, record.def.id));
-            changeset.push(store::create_table(&record));
+            Vec::new()
+        };
+
+        let has_auto_inc = table_def.columns.iter().any(|c| c.auto_increment);
+        // Store both definition and row range exclusively in this session.
+        self.temp
+            .add_table(table_def.clone())
+            .map_err(ProtocolError::Executor)?;
+
+        let mut affected = 0u64;
+        let mut next_auto_inc = auto_increment.unwrap_or(1).max(1);
+        if !source_rows.is_empty() {
+            let strict =
+                crate::executor::eval::StrictFlags::from_vars(&self.session.user_variables())
+                    .strict_trans_tables;
+            match self
+                .temp
+                .populate_rows(&table_def, source_rows, next_auto_inc, strict)
+            {
+                Ok((count, max_ai)) => {
+                    affected = count;
+                    next_auto_inc = next_auto_inc.max(max_ai.saturating_add(1));
+                }
+                Err(err) => {
+                    self.temp.remove_table(&name);
+                    self.txn_manager.auto_increment().forget(table_id);
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                }
+            }
         }
-        // The catalog is updated when the change is applied, before the
-        // proposal returns.
-        self.raft_node
-            .propose_changes(changeset)
-            .await
-            .map_err(|e| ProtocolError::Internal(format!("Raft propose ALTER TABLE: {}", e)))?;
-        Ok(())
+        if has_auto_inc && (auto_increment.is_some() || next_auto_inc > 1) {
+            self.txn_manager
+                .auto_increment()
+                .set(table_id, next_auto_inc);
+        }
+
+        if affected > 0 {
+            self.send_row_count(OkCommand::Insert, affected, 0)
+                .await
+                .map(|_| Some(()))
+        } else {
+            self.send_ok().await.map(|_| Some(()))
+        }
     }
 
     /// Handle SQL-level PREPARE/EXECUTE/DEALLOCATE for text protocol prepared statements.
@@ -3596,6 +4748,13 @@ impl QueryEngine {
                 .map(|_| Some(()));
         }
 
+        if crate::catalog::info_schema::is_info_schema_db(&db_name) {
+            self.session.set_database(Some(
+                crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+            ));
+            return self.send_ok().await.map(Some);
+        }
+
         // Check if database exists in the catalog
         let exists = {
             let catalog = self.catalog.read();
@@ -3677,207 +4836,128 @@ impl QueryEngine {
                 .await
                 .map(Some)
         }
-        // SHOW TABLES FROM db / SHOW TABLES IN db
-        else if sql_upper.starts_with("SHOW TABLES FROM ")
-            || sql_upper.starts_with("SHOW TABLES IN ")
-        {
-            let db_name = sql_trimmed
-                .split_whitespace()
-                .nth(3)
-                .unwrap_or("")
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-
-            let tables = {
-                let catalog = self.catalog.read();
-                catalog.get_tables_in_database(db_name)
-            };
-            let col_name = format!("Tables_in_{}", db_name);
-            let rows: Vec<Vec<String>> = tables.into_iter().map(|t| vec![t]).collect();
-            self.send_custom_result_set(&[&col_name], &rows)
-                .await
-                .map(Some)
-        }
-        // SHOW TABLES
+        // SHOW [FULL] TABLES [{FROM | IN} db]
         else if sql_upper == "SHOW TABLES"
             || sql_upper.starts_with("SHOW TABLES;")
-            || sql_upper.starts_with("SHOW FULL TABLES")
+            || sql_upper.starts_with("SHOW TABLES ")
+            || sql_upper == "SHOW FULL TABLES"
+            || sql_upper.starts_with("SHOW FULL TABLES;")
+            || sql_upper.starts_with("SHOW FULL TABLES ")
         {
-            let Some(db) = self.session.database.clone() else {
-                return Err(ProtocolError::Sql(crate::sql::SqlError::NoDatabaseSelected));
+            let full = sql_upper.starts_with("SHOW FULL TABLES");
+            let prefix_len = if full {
+                "SHOW FULL TABLES".len()
+            } else {
+                "SHOW TABLES".len()
             };
-            let tables = {
-                let catalog = self.catalog.read();
-                let mut tables = catalog.get_tables_in_database(&db);
-                // Include views in SHOW TABLES output
-                tables.extend(catalog.get_views_in_database(&db));
-                tables.sort();
-                tables
-            };
-            let col_name = format!("Tables_in_{}", db);
-            let rows: Vec<Vec<String>> = tables.into_iter().map(|t| vec![t]).collect();
-            self.send_custom_result_set(&[&col_name], &rows)
-                .await
-                .map(Some)
-        }
-        // SHOW CREATE TABLE
-        else if sql_upper.starts_with("SHOW CREATE TABLE ") {
-            let table_name = sql_trimmed[18..]
+            let rest = sql_trimmed[prefix_len..]
                 .trim()
                 .trim_end_matches(';')
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-
-            let table_name = &self.table_name(table_name)?;
-            let result = {
-                let catalog = self.catalog.read();
-                catalog.get_table(table_name).map(reconstruct_create_table)
-            };
-
-            match result {
-                Some(ddl) => {
-                    let rows = vec![vec![table_name.table.clone(), ddl]];
-                    self.send_custom_result_set(&["Table", "Create Table"], &rows)
-                        .await
-                        .map(Some)
-                }
-                None => {
-                    // Check if it's a view
-                    let view_def = {
-                        let catalog = self.catalog.read();
-                        catalog.get_view(table_name).cloned()
-                    };
-                    if let Some(vd) = view_def {
-                        let create_view = format!(
-                            "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
-                            vd.name.table, vd.query_sql
-                        );
-                        let rows = vec![vec![table_name.table.clone(), create_view]];
-                        self.send_custom_result_set(&["View", "Create View"], &rows)
-                            .await
-                            .map(Some)
-                    } else {
-                        self.send_error(
-                            codes::ER_NO_SUCH_TABLE,
-                            states::NO_SUCH_TABLE,
-                            &format!("Table '{}' doesn't exist", table_name),
+                .trim();
+            let rest_upper = rest.to_uppercase();
+            let db = if let Some(after_kw) = rest_upper
+                .strip_prefix("FROM ")
+                .or_else(|| rest_upper.strip_prefix("IN "))
+            {
+                let kw_len = rest.len() - after_kw.len();
+                let (tok, _) = extract_object_token(&rest[kw_len..]);
+                let db_name = tok
+                    .trim_matches('`')
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+                if !crate::catalog::info_schema::is_info_schema_db(&db_name)
+                    && !self.catalog.read().database_exists(&db_name)
+                {
+                    return self
+                        .send_error(
+                            codes::ER_BAD_DB_ERROR,
+                            states::SYNTAX_ERROR,
+                            &format!("Unknown database '{db_name}'"),
                         )
                         .await
-                        .map(|_| Some(()))
-                    }
+                        .map(|_| Some(()));
                 }
+                db_name
+            } else if let Some(db) = self.session.database.clone() {
+                db
+            } else {
+                return Err(ProtocolError::Sql(crate::sql::SqlError::NoDatabaseSelected));
+            };
+
+            let mut entries: Vec<(String, &'static str)> =
+                if crate::catalog::info_schema::is_info_schema_db(&db) {
+                    crate::catalog::info_schema::InfoSchemaTable::all()
+                        .iter()
+                        .map(|vt| (vt.sql_name().to_string(), "SYSTEM VIEW"))
+                        .collect()
+                } else {
+                    let catalog = self.catalog.read();
+                    let mut list: Vec<(String, &'static str)> = catalog
+                        .get_tables_in_database(&db)
+                        .into_iter()
+                        .map(|t| (t, "BASE TABLE"))
+                        .collect();
+                    list.extend(
+                        catalog
+                            .get_views_in_database(&db)
+                            .into_iter()
+                            .map(|v| (v, "VIEW")),
+                    );
+                    list
+                };
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let col_name = format!("Tables_in_{}", db);
+            if full {
+                let rows: Vec<Vec<String>> = entries
+                    .into_iter()
+                    .map(|(t, kind)| vec![t, kind.to_string()])
+                    .collect();
+                self.send_custom_result_set(&[&col_name, "Table_type"], &rows)
+                    .await
+                    .map(Some)
+            } else {
+                let rows: Vec<Vec<String>> = entries.into_iter().map(|(t, _)| vec![t]).collect();
+                self.send_custom_result_set(&[&col_name], &rows)
+                    .await
+                    .map(Some)
             }
         }
-        // SHOW KEYS FROM / SHOW INDEX FROM / SHOW INDEXES FROM
-        else if sql_upper.starts_with("SHOW KEYS FROM ")
-            || sql_upper.starts_with("SHOW INDEX FROM ")
-            || sql_upper.starts_with("SHOW INDEXES FROM ")
-        {
-            let table_name = sql_trimmed
-                .split_whitespace()
-                .nth(3)
-                .unwrap_or("")
-                .trim_end_matches(';')
-                .trim_matches('`');
-
-            // Shown under the table's own name; looked up under the
-            // catalog's.
-            let table_name = &self.table_name(table_name)?;
-            let shown = table_name.table.clone();
-            let rows = {
-                let catalog = self.catalog.read();
-                let indexes = catalog.get_indexes_for_table(table_name);
-                let mut rows = Vec::new();
-                for idx in &indexes {
-                    for (seq, col) in idx.columns.iter().enumerate() {
-                        rows.push(vec![
-                            shown.clone(),
-                            if idx.unique { "0" } else { "1" }.to_string(),
-                            idx.name.clone(),
-                            (seq + 1).to_string(),
-                            col.clone(),
-                        ]);
-                    }
-                }
-                if let Some(table_def) = catalog.get_table(table_name) {
-                    if let Some(pk_cols) = table_def.primary_key() {
-                        for (seq, col) in pk_cols.iter().enumerate() {
-                            rows.push(vec![
-                                shown.clone(),
-                                "0".to_string(),
-                                "PRIMARY".to_string(),
-                                (seq + 1).to_string(),
-                                col.clone(),
-                            ]);
-                        }
-                    }
-                }
-                rows
-            };
-            self.send_custom_result_set(
-                &[
-                    "Table",
-                    "Non_unique",
-                    "Key_name",
-                    "Seq_in_index",
-                    "Column_name",
-                ],
-                &rows,
-            )
-            .await
-            .map(Some)
-        }
-        // DESCRIBE / DESC / SHOW COLUMNS FROM / SHOW FULL COLUMNS FROM
-        else if sql_upper.starts_with("DESCRIBE ")
-            || sql_upper.starts_with("DESC ")
-            || sql_upper.starts_with("SHOW COLUMNS FROM ")
-            || sql_upper.starts_with("SHOW FIELDS FROM ")
-            || sql_upper.starts_with("SHOW FULL COLUMNS FROM ")
-            || sql_upper.starts_with("SHOW FULL FIELDS FROM ")
-        {
-            let table_name = if sql_upper.starts_with("SHOW FULL COLUMNS FROM ")
-                || sql_upper.starts_with("SHOW FULL FIELDS FROM ")
+        // DESCRIBE / DESC / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
+        else if let Some((raw_table, trailing)) = parse_describe_target(sql_trimmed, &sql_upper) {
+            // Optional trailing `{FROM | IN} db` (for SHOW COLUMNS FROM t FROM db)
+            let trailing_upper = trailing.to_uppercase();
+            let db_override = if let Some(after_kw) = trailing_upper
+                .strip_prefix("FROM ")
+                .or_else(|| trailing_upper.strip_prefix("IN "))
             {
-                sql_trimmed
-                    .split_whitespace()
-                    .nth(4)
-                    .unwrap_or("")
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
-            } else if sql_upper.starts_with("SHOW COLUMNS FROM ")
-                || sql_upper.starts_with("SHOW FIELDS FROM ")
-            {
-                sql_trimmed
-                    .split_whitespace()
-                    .nth(3)
-                    .unwrap_or("")
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
-            } else {
-                // DESCRIBE / DESC
-                let start = if sql_upper.starts_with("DESCRIBE ") {
-                    9
+                let kw_len = trailing.len() - after_kw.len();
+                let (tok, _) = extract_object_token(&trailing[kw_len..]);
+                let unquoted = tok.trim_matches('`').trim_matches('\'').trim_matches('"');
+                if unquoted.is_empty() {
+                    None
                 } else {
-                    5
-                };
-                sql_trimmed[start..]
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
+                    Some(unquoted.to_string())
+                }
+            } else {
+                None
             };
 
-            let table_name = &self.table_name(table_name)?;
-            let result = {
+            let parts = name_parts(raw_table);
+            let table_name = match (parts.as_slice(), db_override) {
+                ([bare], Some(db)) => self.table_name_parts(&[db, bare.clone()])?,
+                _ => self.table_name_parts(&parts)?,
+            };
+
+            let result = if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                    .map(|vt| describe_table(&vt.to_table_def()))
+            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
+                Some(describe_table(&temp_def))
+            } else {
                 let catalog = self.catalog.read();
-                catalog.get_table(table_name).map(describe_table)
+                catalog.get_table(&table_name).map(describe_table)
             };
 
             match result {
@@ -3997,6 +5077,13 @@ impl QueryEngine {
             )
             .await
             .map(Some)
+        }
+        // SHOW TABLE STATUS [{FROM | IN} db_name] [LIKE 'pattern']
+        else if sql_upper == "SHOW TABLE STATUS"
+            || sql_upper.starts_with("SHOW TABLE STATUS ")
+            || sql_upper.starts_with("SHOW TABLE STATUS;")
+        {
+            self.execute_show_table_status(sql_trimmed).await.map(Some)
         }
         // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST - return empty for compatibility
         else if sql_upper.starts_with("SHOW VARIABLES")
@@ -4148,23 +5235,25 @@ impl QueryEngine {
             .await
             .map(Some)
         }
-        // SHOW CREATE PROCEDURE proc_name / SHOW CREATE FUNCTION func_name
+        // SHOW CREATE PROCEDURE [db.]proc_name / SHOW CREATE FUNCTION [db.]func_name
         else if sql_upper.starts_with("SHOW CREATE PROCEDURE ")
             || sql_upper.starts_with("SHOW CREATE FUNCTION ")
         {
             let is_function = sql_upper.starts_with("SHOW CREATE FUNCTION");
-            let offset = if is_function { 21 } else { 22 };
-            let proc_name = sql_trimmed[offset..]
-                .trim()
-                .trim_end_matches(';')
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-            let (database, proc_name) = self.routine_name(proc_name)?;
+            let offset = if is_function {
+                "SHOW CREATE FUNCTION ".len()
+            } else {
+                "SHOW CREATE PROCEDURE ".len()
+            };
+            let (raw_name, _) = extract_object_token(&sql_trimmed[offset..]);
+            let (database, proc_name) = self.routine_name(raw_name)?;
             let proc_name = proc_name.as_str();
             let proc_def = {
                 let catalog = self.catalog.read();
-                catalog.get_procedure(&database, proc_name).cloned()
+                catalog
+                    .get_procedure(&database, proc_name)
+                    .filter(|def| def.returns_type.is_some() == is_function)
+                    .cloned()
             };
             match proc_def {
                 Some(def) => {
@@ -4241,197 +5330,23 @@ impl QueryEngine {
     ///
     /// Returns Some(()) if handled, None if not a system variable query.
     /// Try to handle SELECT DATABASE() query
-    /// Handle queries against INFORMATION_SCHEMA and performance_schema virtual tables
-    async fn try_handle_information_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        let has_schema = sql.as_bytes().windows(18).any(|w| {
-            w.eq_ignore_ascii_case(b"INFORMATION_SCHEMA")
-                || w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA")
-        });
-        if !has_schema {
+    /// Handle `performance_schema.*` driver compatibility probes with empty result sets.
+    /// (`information_schema.*` is served by the real SQL planner via `InfoSchemaScan`.)
+    async fn try_handle_performance_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        let has_perf = sql
+            .as_bytes()
+            .windows(18)
+            .any(|w| w.eq_ignore_ascii_case(b"PERFORMANCE_SCHEMA"));
+        if !has_perf {
             return Ok(None);
         }
         let upper = sql.trim().to_uppercase();
-
-        // INFORMATION_SCHEMA.ENGINES
-        if upper.contains("INFORMATION_SCHEMA.ENGINES")
-            || upper.contains("INFORMATION_SCHEMA.`ENGINES`")
-        {
-            let rows = vec![vec![
-                "RooDB".to_string(),
-                "DEFAULT".to_string(),
-                "RooDB distributed LSM storage engine".to_string(),
-                "YES".to_string(),
-                "YES".to_string(),
-                "NO".to_string(),
-            ]];
-            return self
-                .send_custom_result_set(
-                    &[
-                        "ENGINE",
-                        "SUPPORT",
-                        "COMMENT",
-                        "TRANSACTIONS",
-                        "XA",
-                        "SAVEPOINTS",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.SCHEMATA
-        if upper.contains("INFORMATION_SCHEMA.SCHEMATA") {
-            let databases = {
-                let catalog = self.catalog.read();
-                catalog.list_databases()
-            };
-            let rows: Vec<Vec<String>> = databases
-                .into_iter()
-                .map(|db| {
-                    vec![
-                        "def".to_string(),
-                        db,
-                        "utf8mb4".to_string(),
-                        "utf8mb4_general_ci".to_string(),
-                        String::new(),
-                        "NO".to_string(),
-                    ]
-                })
-                .collect();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "CATALOG_NAME",
-                        "SCHEMA_NAME",
-                        "DEFAULT_CHARACTER_SET_NAME",
-                        "DEFAULT_COLLATION_NAME",
-                        "SQL_PATH",
-                        "DEFAULT_ENCRYPTION",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.TABLES
-        if upper.contains("INFORMATION_SCHEMA.TABLES") {
-            let db = self.session.database.clone().unwrap_or_default();
-            let tables = {
-                let catalog = self.catalog.read();
-                catalog.get_tables_in_database(&db)
-            };
-            let rows: Vec<Vec<String>> = tables
-                .into_iter()
-                .map(|t| {
-                    vec![
-                        "def".to_string(),
-                        db.clone(),
-                        t,
-                        "BASE TABLE".to_string(),
-                        "RooDB".to_string(),
-                        "10".to_string(),
-                        "Dynamic".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        String::new(),
-                        "utf8mb4_general_ci".to_string(),
-                        String::new(),
-                        String::new(),
-                    ]
-                })
-                .collect();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "TABLE_CATALOG",
-                        "TABLE_SCHEMA",
-                        "TABLE_NAME",
-                        "TABLE_TYPE",
-                        "ENGINE",
-                        "VERSION",
-                        "ROW_FORMAT",
-                        "TABLE_ROWS",
-                        "AVG_ROW_LENGTH",
-                        "DATA_LENGTH",
-                        "MAX_DATA_LENGTH",
-                        "INDEX_LENGTH",
-                        "DATA_FREE",
-                        "CREATE_OPTIONS",
-                        "TABLE_COLLATION",
-                        "CHECKSUM",
-                        "TABLE_COMMENT",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.PLUGINS
-        if upper.contains("INFORMATION_SCHEMA.PLUGINS") {
-            let rows: Vec<Vec<String>> = Vec::new();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "PLUGIN_NAME",
-                        "PLUGIN_VERSION",
-                        "PLUGIN_STATUS",
-                        "PLUGIN_TYPE",
-                        "PLUGIN_TYPE_VERSION",
-                        "PLUGIN_LIBRARY",
-                        "PLUGIN_LIBRARY_VERSION",
-                        "PLUGIN_AUTHOR",
-                        "PLUGIN_DESCRIPTION",
-                        "PLUGIN_LICENSE",
-                        "LOAD_OPTION",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // INFORMATION_SCHEMA.COLUMNS
-        if upper.contains("INFORMATION_SCHEMA.COLUMNS") {
-            let rows: Vec<Vec<String>> = Vec::new();
-            return self
-                .send_custom_result_set(
-                    &[
-                        "TABLE_CATALOG",
-                        "TABLE_SCHEMA",
-                        "TABLE_NAME",
-                        "COLUMN_NAME",
-                        "ORDINAL_POSITION",
-                        "COLUMN_DEFAULT",
-                        "IS_NULLABLE",
-                        "DATA_TYPE",
-                        "CHARACTER_MAXIMUM_LENGTH",
-                        "COLUMN_TYPE",
-                        "COLUMN_KEY",
-                        "EXTRA",
-                        "PRIVILEGES",
-                        "COLUMN_COMMENT",
-                    ],
-                    &rows,
-                )
-                .await
-                .map(Some);
-        }
-
-        // PERFORMANCE_SCHEMA.* — return empty result sets
         if upper.contains("PERFORMANCE_SCHEMA.") {
             return self
                 .send_custom_result_set(&["VARIABLE_NAME", "VARIABLE_VALUE"], &[])
                 .await
                 .map(Some);
         }
-
         Ok(None)
     }
 
@@ -4478,9 +5393,10 @@ impl QueryEngine {
             // Resolve inside a block so the catalog guard is dropped before await
             let datum = (|| -> Option<Datum> {
                 let val_stmt = Parser::parse_one(&scope_expr).ok()?;
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog = self.catalog.read();
                 let resolver = Resolver::new(&catalog)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 let resolved = resolver.resolve(val_stmt).ok()?;
 
                 if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
@@ -4536,9 +5452,10 @@ impl QueryEngine {
 
             let datum = (|| -> Option<Datum> {
                 let val_stmt = Parser::parse_one(&scope_expr).ok()?;
+                let temp_map = self.temp.table_defs_snapshot();
                 let catalog = self.catalog.read();
                 let resolver = Resolver::new(&catalog)
-                    .for_session(self.temp.table_names(), self.session.database.clone());
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
                 let resolved = resolver.resolve(val_stmt).ok()?;
 
                 if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
@@ -4682,60 +5599,65 @@ impl QueryEngine {
         );
 
         // Build response with default values for common variables
-        let mut values: Vec<String> = Vec::new();
+        let mut datums: Vec<Datum> = Vec::new();
         let mut col_names: Vec<String> = Vec::new();
 
         for var in &vars {
             let var_lower = var.to_lowercase();
-            let value = match var_lower.as_str() {
-                "max_allowed_packet" => "16777216",
-                "wait_timeout" => "28800",
-                "interactive_timeout" => "28800",
-                "net_write_timeout" => "60",
-                "net_read_timeout" => "30",
-                "socket" => "/tmp/roodb.sock",
-                "character_set_client" => "utf8mb4",
-                "character_set_connection" => "utf8mb4",
-                "character_set_results" => "utf8mb4",
-                "collation_connection" => "utf8mb4_general_ci",
-                "sql_mode" => {
-                    // Dynamic: return session sql_mode
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.sql_mode_string());
-                    continue;
+            let datum = match var_lower.as_str() {
+                "max_allowed_packet" => Datum::String("16777216".to_string()),
+                "wait_timeout" => Datum::String("28800".to_string()),
+                "interactive_timeout" => Datum::String("28800".to_string()),
+                "net_write_timeout" => Datum::String("60".to_string()),
+                "net_read_timeout" => Datum::String("30".to_string()),
+                "socket" => Datum::String("/tmp/roodb.sock".to_string()),
+                "character_set_client" => Datum::String("utf8mb4".to_string()),
+                "character_set_connection" => Datum::String("utf8mb4".to_string()),
+                "character_set_results" => Datum::String("utf8mb4".to_string()),
+                "collation_connection" => Datum::String("utf8mb4_general_ci".to_string()),
+                "sql_mode" => Datum::String(self.session.sql_mode_string()),
+                "time_zone" => Datum::String("SYSTEM".to_string()),
+                "system_time_zone" => Datum::String("UTC".to_string()),
+                "transaction_isolation" | "tx_isolation" => {
+                    Datum::String("REPEATABLE-READ".to_string())
                 }
-                "time_zone" => "SYSTEM",
-                "system_time_zone" => "UTC",
-                "transaction_isolation" | "tx_isolation" => "REPEATABLE-READ",
                 "autocommit" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(if self.session.autocommit { "1" } else { "0" }.to_string());
-                    continue;
+                    Datum::String(if self.session.autocommit { "1" } else { "0" }.to_string())
                 }
                 "innodb_lock_wait_timeout" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.lock_wait_timeout.as_secs().to_string());
-                    continue;
+                    Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
                 }
                 "lock_wait_timeout" => {
-                    col_names.push(format!("@@{}", var_lower));
-                    values.push(self.session.metadata_lock_wait.as_secs().to_string());
-                    continue;
+                    Datum::String(self.session.metadata_lock_wait.as_secs().to_string())
                 }
-                "version" => "8.0.0-RooDB",
-                "version_comment" => "RooDB",
-                "default_storage_engine" | "storage_engine" => "RooDB",
-                "lower_case_table_names" => "0",
-                "have_openssl" | "have_ssl" => "YES",
-                _ => "", // Unknown variable, return empty string
+                "secure_file_priv" => match &self.secure_file_priv {
+                    Some(dir) => Datum::String(dir.clone()),
+                    None => Datum::Null,
+                },
+                "version" => Datum::String("8.0.0-RooDB".to_string()),
+                "version_comment" => Datum::String("RooDB".to_string()),
+                "default_storage_engine" | "storage_engine" => Datum::String("RooDB".to_string()),
+                "lower_case_table_names" => Datum::String("0".to_string()),
+                "have_openssl" | "have_ssl" => Datum::String("YES".to_string()),
+                _ => Datum::String(String::new()), // Unknown variable, return empty string
             };
             col_names.push(format!("@@{}", var_lower));
-            values.push(value.to_string());
+            datums.push(datum);
         }
 
         // Send result set with one row
-        let names: Vec<&str> = col_names.iter().map(String::as_str).collect();
-        self.send_custom_result_set(&names, &[values]).await?;
+        let columns: Vec<crate::planner::logical::OutputColumn> = col_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| crate::planner::logical::OutputColumn {
+                id: i,
+                name: name.clone(),
+                data_type: crate::catalog::DataType::Varchar(255),
+                nullable: true,
+            })
+            .collect();
+        self.send_collected_result_set(&columns, vec![crate::executor::row::Row::new(datums)])
+            .await?;
 
         debug!(
             connection_id = self.connection_id,
@@ -4766,51 +5688,49 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Validate the view query parses correctly
-        if let Err(e) = crate::sql::Parser::parse_one(query_sql) {
-            return self
-                .send_error(
-                    codes::ER_PARSE_ERROR,
-                    states::SYNTAX_ERROR,
-                    &format!("Invalid view query: {}", e),
-                )
-                .await;
-        }
-
-        // A view is stored for every session, so it cannot be built on a
-        // temporary table, this session's or another's: the query must
-        // resolve the same with no temporary table in sight.
-        let on_temp_table = {
-            let catalog = self.catalog.read();
-            let resolves = |hide_temp: bool| {
-                let Ok(stmt) = crate::sql::Parser::parse_one(query_sql) else {
-                    return false;
-                };
-                // With every temporary table in sight, or with none.
-                let visible: Vec<TableName> = if hide_temp {
-                    Vec::new()
-                } else {
-                    catalog
-                        .list_tables()
-                        .into_iter()
-                        .filter(|name| catalog.get_table(name).is_some_and(|def| def.is_temporary))
-                        .cloned()
-                        .collect()
-                };
-                let resolver = crate::sql::Resolver::new(&catalog)
-                    .for_session(visible, self.session.database.clone());
-                resolver.resolve(stmt).is_ok()
-            };
-            resolves(false) && !resolves(true)
+        // Validate the view query parses and resolves against existing
+        // permanent tables (not temporary tables, which cannot back a view).
+        let view_stmt = match crate::sql::Parser::parse_one(query_sql) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                return self
+                    .send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Invalid view query: {}", e),
+                    )
+                    .await;
+            }
         };
-        if on_temp_table {
-            return self
-                .send_error(
-                    1352,
-                    states::GENERAL_ERROR,
-                    "View's SELECT refers to a temporary table",
-                )
-                .await;
+
+        let view_check = {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let res = resolver.resolve(view_stmt);
+            if resolver.used_temp_table() {
+                Err(None)
+            } else if let Err(e @ crate::sql::SqlError::TableNotFound(_)) = res {
+                Err(Some(e))
+            } else {
+                Ok(())
+            }
+        };
+        match view_check {
+            Ok(()) => {}
+            Err(None) => {
+                return self
+                    .send_error(
+                        1352,
+                        states::GENERAL_ERROR,
+                        "View's SELECT refers to a temporary table",
+                    )
+                    .await;
+            }
+            Err(Some(e)) => {
+                return self.send_sql_error(&e).await;
+            }
         }
 
         // Check if view already exists
@@ -4971,33 +5891,42 @@ impl QueryEngine {
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
+        // A trigger is named within its table's database; if qualified, the
+        // database must match the table's database (MySQL 1435).
+        let trg_parts = name_parts(&def.name);
+        def.name = match trg_parts.as_slice() {
+            [bare] => bare.clone(),
+            [db, bare] => {
+                if db != &def.table_name.database {
+                    return self
+                        .send_error(1435, "HY000", "Trigger in wrong schema")
+                        .await;
+                }
+                bare.clone()
+            }
+            _ => {
+                return self
+                    .send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Invalid trigger name '{}'", def.name),
+                    )
+                    .await;
+            }
+        };
         // A trigger on a system table would run on every schema or account
         // change, for whoever makes it.
         if crate::catalog::system_tables::is_system_table(&def.table_name) {
             return self
                 .send_error(
-                    codes::ER_UNKNOWN_ERROR,
+                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
                     states::GENERAL_ERROR,
-                    "Triggers cannot be created on system tables",
+                    &format!("Access to system table '{}' is rejected.", def.table_name),
                 )
                 .await;
         }
-        // A trigger changes what happens to its table's rows: the table is
-        // taken from everyone else while it is added.
-        if !self.temp.is_temp_table(&def.table_name)
-            && !self
-                .begin_schema_change(self.object_change(&def.table_name))
-                .await?
-        {
-            return Ok(());
-        }
         // Nor on a temporary table: the trigger would be stored for everyone
-        // and outlive the table. Another session's does not exist at all.
-        if self.is_foreign_temp_table(&def.table_name)
-            || self.catalog.read().get_table(&def.table_name).is_none()
-        {
-            return self.send_no_such_table(&def.table_name).await;
-        }
+        // and outlive the table.
         if self.temp.is_temp_table(&def.table_name) {
             return self
                 .send_error(
@@ -5006,6 +5935,17 @@ impl QueryEngine {
                     "Triggers cannot be created on temporary tables",
                 )
                 .await;
+        }
+        // A trigger changes what happens to its table's rows: the table is
+        // taken from everyone else while it is added.
+        if !self
+            .begin_schema_change(self.object_change(&def.table_name))
+            .await?
+        {
+            return Ok(());
+        }
+        if self.catalog.read().get_table(&def.table_name).is_none() {
+            return self.send_no_such_table(&def.table_name).await;
         }
         // A trigger is named within its table's database.
         if self
@@ -5150,6 +6090,7 @@ impl QueryEngine {
             table,
             columns,
             values,
+            replace: false,
             ..
         } = &compiled.physical
         {
@@ -5408,254 +6349,262 @@ impl QueryEngine {
         }
     }
 
-    /// Handle CREATE FUNCTION via text parsing (MySQL syntax with BEGIN/END body)
-    /// Handle REPLACE INTO — MySQL semantics: if duplicate key, delete old row + insert new.
-    /// Approach: parse table + columns + values, for each row try INSERT;
-    /// on duplicate key, DELETE by PK then INSERT.
-    async fn handle_replace(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse REPLACE INTO table (cols) VALUES (vals), (vals)...
-        let re =
-            regex::Regex::new(r"(?is)REPLACE\s+INTO\s+(\w+)\s*(?:\(([^)]+)\))?\s+VALUES\s+(.*)")
-                .unwrap();
-
-        let caps = match re.captures(sql.trim().trim_end_matches(';')) {
-            Some(c) => c,
-            None => {
-                // Fallback: convert REPLACE to INSERT and try directly
-                let insert_sql = regex::Regex::new(r"(?i)^REPLACE\b")
-                    .unwrap()
-                    .replace(sql, "INSERT");
-                return self.handle_query(&insert_sql).await;
-            }
-        };
-
-        let table = caps.get(1).unwrap().as_str();
-        let cols = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let values_part = caps.get(3).unwrap().as_str();
-
-        // For each VALUES group, try INSERT; on dup key error, DELETE + INSERT
-        let col_clause = if cols.is_empty() {
-            String::new()
-        } else {
-            format!("({})", cols)
-        };
-
-        // Split value groups: (v1,v2), (v3,v4)
-        let mut total_affected = 0u64;
-        let val_re = regex::Regex::new(r"\(([^)]*)\)").unwrap();
-        for val_match in val_re.captures_iter(values_part) {
-            let vals = val_match.get(1).unwrap().as_str();
-            let insert_sql = format!("INSERT INTO {} {} VALUES ({})", table, col_clause, vals);
-            match self.execute_sql_silent(&insert_sql).await {
-                Ok(n) => total_affected += n,
-                Err(e) => {
-                    if e.contains("Duplicate entry") || e.contains("duplicate key") {
-                        // Build DELETE WHERE pk = val using the first column value
-                        // For multi-column PK, we'd need schema introspection.
-                        // Simplified: delete by first column value
-                        let first_val = vals.split(',').next().unwrap_or("").trim();
-                        let first_col = if cols.is_empty() {
-                            // No column list; assume first column is PK
-                            String::new()
-                        } else {
-                            cols.split(',').next().unwrap_or("").trim().to_string()
-                        };
-                        if !first_col.is_empty() {
-                            let delete_sql = format!(
-                                "DELETE FROM {} WHERE {} = {}",
-                                table, first_col, first_val
-                            );
-                            if let Ok(d) = self.execute_sql_silent(&delete_sql).await {
-                                total_affected += d;
-                            }
-                        }
-                        // Retry INSERT
-                        if let Ok(n) = self.execute_sql_silent(&insert_sql).await {
-                            total_affected += n;
-                        }
-                    }
-                    // Else: non-duplicate error, skip row
-                }
-            }
-        }
-
-        self.send_row_count(OkCommand::Insert, total_affected, 0)
-            .await
-    }
-
-    /// Handle LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table_name [CHARACTER SET cs]
+    /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
+    /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
+    /// `--secure-file-priv` (default `NULL` → error 1290).
     async fn handle_load_data(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse: LOAD DATA [LOCAL] INFILE 'path' INTO TABLE table_name
-        let re = regex::Regex::new(
-            r#"(?i)LOAD\s+DATA\s+(?:LOCAL\s+)?INFILE\s+['"]([^'"]+)['"]\s+INTO\s+TABLE\s+(\w+)"#,
-        )
-        .unwrap();
-
-        let caps = match re.captures(sql) {
-            Some(c) => c,
-            None => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        "Failed to parse LOAD DATA statement",
-                    )
-                    .await;
-            }
+        use crate::executor::exec_expr::ExecExpr;
+        use crate::executor::index_maint::TableIndexes;
+        use crate::executor::load_data::execute_load_data;
+        use crate::executor::rowcodec::TableLayout;
+        use crate::sql::load_data::{
+            parse_load_data, resolve_secure_file_path, LoadDataDuplicate, SecureFileError,
         };
 
-        let file_path = caps.get(1).unwrap().as_str();
-        let table_name = caps.get(2).unwrap().as_str();
-
-        // Resolve file path: try multiple base directories
-        let resolved = Self::resolve_load_data_path(file_path);
-        let resolved_path = match resolved {
-            Some(p) => p,
-            None => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!(
-                            "Can't find file '{}' (resolved from data directory)",
-                            file_path
-                        ),
-                    )
-                    .await;
-            }
+        let stmt = match parse_load_data(sql) {
+            Ok(s) => s,
+            Err(e) => return self.send_error(e.code, e.sqlstate, &e.message).await,
         };
 
-        // Read the file
-        let data = match std::fs::read(&resolved_path) {
-            Ok(d) => d,
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!("Can't read file '{}': {}", resolved_path.display(), e),
-                    )
-                    .await;
-            }
-        };
-
-        // Convert to UTF-8 string (best effort)
-        let text = String::from_utf8_lossy(&data);
-
-        // Split by lines, handling backslash-newline continuation
-        let mut rows_inserted = 0u64;
-        let raw_lines: Vec<&str> = text.split('\n').collect();
-        let mut lines: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < raw_lines.len() {
-            let mut line = raw_lines[i].to_string();
-            // Handle backslash continuation: line ending with \ joins with next
-            while line.ends_with('\\') && i + 1 < raw_lines.len() {
-                line.pop(); // remove trailing backslash
-                i += 1;
-                line.push_str(raw_lines[i]);
-            }
-            i += 1;
-            if !line.is_empty() {
-                lines.push(line);
-            }
+        if stmt.local {
+            return self
+                .send_error(
+                    1235,
+                    states::SYNTAX_ERROR,
+                    "This version of RooDB doesn't yet support 'LOAD DATA LOCAL INFILE'",
+                )
+                .await;
         }
 
-        for line in &lines {
-            // Process MySQL backslash escaping: remove lone backslashes
-            let processed = Self::process_load_data_escapes(line);
-            // Escape single quotes for INSERT
-            let escaped = processed.replace('\'', "''");
-            let insert_sql = format!("INSERT INTO {} VALUES ('{}')", table_name, escaped);
-            match self.execute_sql_silent(&insert_sql).await {
-                Ok(n) => rows_inserted += n,
-                Err(e) => {
-                    // Add warning but continue (MySQL LOAD DATA behavior)
-                    self.session.add_warning("Warning", 1265, e);
+        if self.read_only() {
+            return self
+                .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
+                .await;
+        }
+
+        let resolved_path = match resolve_secure_file_path(
+            self.secure_file_priv.as_deref(),
+            &stmt.file_path,
+        ) {
+            Ok(p) => p,
+            Err(SecureFileError::PreventedByOption) => {
+                return self
+                        .send_error(
+                            1290,
+                            states::GENERAL_ERROR,
+                            "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                        )
+                        .await;
+            }
+            Err(SecureFileError::Io(e)) => {
+                return self
+                    .send_error(
+                        29,
+                        states::GENERAL_ERROR,
+                        &format!("File '{}' not found ({})", stmt.file_path, e),
+                    )
+                    .await;
+            }
+        };
+
+        let db = match &stmt.table_db {
+            Some(db) => db.clone(),
+            None => match &self.session.database {
+                Some(db) => db.clone(),
+                None => {
+                    return self.send_error(1046, "3D000", "No database selected").await;
                 }
+            },
+        };
+        let table = TableName::new(&db, &stmt.table_name);
+        let is_temp = self.temp.is_temp_table(&table);
+
+        // Enforce INSERT (and DELETE for REPLACE) privileges on permanent tables.
+        if !is_temp {
+            let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
+            if stmt.duplicate == LoadDataDuplicate::Replace {
+                privs.push(RequiredPrivilege::delete(&table.database, &table.table));
+            }
+            if let Err(e) = self.check_authorization(&privs).await {
+                return self
+                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
+                    .await;
             }
         }
 
-        self.send_row_count(OkCommand::Insert, rows_inserted, 0)
-            .await
-    }
+        self.ensure_transaction()?;
 
-    /// Resolve a LOAD DATA INFILE path, trying multiple base directories.
-    fn resolve_load_data_path(path: &str) -> Option<std::path::PathBuf> {
-        let p = std::path::Path::new(path);
+        // Set up transaction context (explicit or implicit autocommit).
+        let (mut txn_context, implicit_txn_id) = if let Some(txn_id) = self.session.current_txn {
+            let read_view = self.txn_manager.create_read_view(txn_id)?;
+            let pending = self.session.get_pending_changes();
+            (
+                TransactionContext::with_pending_changes(txn_id, read_view, pending)
+                    .with_locks(self.lock_handle()),
+                None,
+            )
+        } else {
+            let txn = self
+                .txn_manager
+                .begin(self.session.isolation_level, self.read_only())?;
+            self.implicit_txns.push(txn.txn_id);
+            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
+            (
+                TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()),
+                Some(txn.txn_id),
+            )
+        };
 
-        // 1. Absolute path
-        if p.is_absolute() && p.exists() {
-            return Some(p.to_path_buf());
-        }
-
-        // 2. Relative to CWD
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-
-        // 3. Try resolving from /usr/lib/mysql-test/ (MTR basedir)
-        // The test path ../../std_data/file.dat from mysql-test/var/data/
-        // resolves to mysql-test/std_data/file.dat
-        let mtr_base = std::path::Path::new("/usr/lib/mysql-test");
-        // Extract the std_data/... portion from relative paths like ../../std_data/file.dat
-        if let Some(std_data_idx) = path.find("std_data") {
-            let relative = &path[std_data_idx..];
-            let mtr_path = mtr_base.join(relative);
-            if mtr_path.exists() {
-                return Some(mtr_path);
+        // Acquire shared metadata lock on permanent tables before reading schema.
+        let mdl_owner = if txn_context.txn_id != 0 {
+            txn_context.txn_id
+        } else {
+            self.lock_owner()
+        };
+        if !is_temp {
+            let wait = self.session.metadata_lock_wait;
+            if let Err(e) = self.mdl.lock_shared_write(mdl_owner, &table, wait).await {
+                self.abandon_implicit_txn().await;
+                return self
+                    .send_error_from_protocol_error(&metadata_lock_error(e))
+                    .await;
             }
         }
 
-        // 4. Try as relative from MTR basedir directly
-        let mtr_path = mtr_base.join(path);
-        if mtr_path.exists() {
-            return Some(mtr_path);
-        }
-
-        None
-    }
-
-    /// Process MySQL LOAD DATA escape sequences in a field value.
-    /// MySQL's default ESCAPED BY is backslash (\).
-    fn process_load_data_escapes(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                // Escape sequence
-                match chars.peek() {
-                    Some('n') => {
-                        result.push('\n');
-                        chars.next();
-                    }
-                    Some('t') => {
-                        result.push('\t');
-                        chars.next();
-                    }
-                    Some('0') => {
-                        result.push('\0');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        result.push('\\');
-                        chars.next();
-                    }
-                    Some(_) => {
-                        // Backslash before any other char: skip the backslash
-                        if let Some(next) = chars.next() {
-                            result.push(next);
-                        }
-                    }
-                    None => {
-                        // Trailing backslash: skip it
-                    }
-                }
+        // Snapshot table definition, layout, secondary indexes, and compiled SET exprs.
+        let prep_result: Result<_, ProtocolError> = (|| {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog_guard = self.catalog.read();
+            let table_def = if is_temp {
+                self.temp.get_table(&table)
             } else {
-                result.push(c);
+                catalog_guard.get_table(&table).cloned()
+            }
+            .ok_or_else(|| {
+                ProtocolError::Sql(crate::sql::SqlError::TableNotFound(table.to_string()))
+            })?;
+            if !is_temp && crate::catalog::system_tables::is_system_table_id(table_def.id) {
+                return Err(ProtocolError::Executor(
+                    crate::executor::ExecutorError::NoSystemTableAccess(table.to_string()),
+                ));
+            }
+
+            let shape = table_def.row_shape().map_err(|e| {
+                ProtocolError::Executor(crate::executor::ExecutorError::Internal(e.to_string()))
+            })?;
+            let layout = TableLayout::new(table_def.id, shape);
+            let indexes = TableIndexes::from_table_def(&table_def);
+
+            let resolver = Resolver::new(&catalog_guard)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
+            for (col_name, raw_expr) in &stmt.set_clauses {
+                let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
+                    ProtocolError::Sql(crate::sql::SqlError::ColumnNotFound(col_name.clone()))
+                })?;
+                let resolved = resolver
+                    .resolve_load_data_set_expr(&table, &table_def, col_idx, raw_expr)
+                    .map_err(ProtocolError::Sql)?;
+                compiled_sets.push((col_idx, ExecExpr::compile_arc(&resolved)));
+            }
+            Ok((table_def, layout, indexes, compiled_sets))
+        })();
+
+        let (table_def, layout, indexes, compiled_sets) = match prep_result {
+            Ok(v) => v,
+            Err(e) => {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                return self.send_error_from_protocol_error(&e).await;
+            }
+        };
+
+        let mvcc = self.mvcc.clone();
+        let user_vars = self.session.user_variables();
+        let exec_res = execute_load_data(
+            &stmt,
+            &resolved_path,
+            &table,
+            &table_def,
+            &layout,
+            &indexes,
+            &compiled_sets,
+            &user_vars,
+            &mvcc,
+            &mut txn_context,
+        )
+        .await;
+
+        let report = match exec_res {
+            Ok(r) => r,
+            Err(e) => {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                let pe = ProtocolError::Executor(e);
+                if matches!(
+                    &pe,
+                    ProtocolError::Executor(crate::executor::ExecutorError::LockDeadlock)
+                ) {
+                    self.roll_back_open_transaction().await;
+                }
+                return self.send_error_from_protocol_error(&pe).await;
+            }
+        };
+
+        let changes = txn_context.take_changes();
+        let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
+        if !changes.is_empty() {
+            if self.session.in_transaction() {
+                self.session.add_pending_changes(changes);
+            } else if let Err(e) = self
+                .commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
+                .await
+            {
+                self.abandon_implicit_txn().await;
+                if implicit_txn_id.is_some() {
+                    self.mdl.release(mdl_owner);
+                }
+                return self
+                    .send_error_from_protocol_error(&ProtocolError::Raft(e))
+                    .await;
             }
         }
-        result
+
+        if let Some(txn_id) = implicit_txn_id {
+            self.txn_manager.commit(txn_id).await?;
+            self.implicit_txns.retain(|id| *id != txn_id);
+            self.mdl.release(mdl_owner);
+        }
+
+        self.session.clear_warnings();
+        for (code, msg) in &report.warnings {
+            self.session.add_warning("Warning", *code, msg.clone());
+        }
+        if report.last_insert_id != 0 {
+            self.session.set_user_variable(
+                "__sys_last_insert_id",
+                Datum::Int(report.last_insert_id as i64),
+            );
+        }
+        self.session
+            .set_user_variable("__sys_row_count", Datum::Int(report.affected_rows as i64));
+
+        let status = self.status();
+        self.out.ok(
+            OkInfo {
+                affected_rows: report.affected_rows,
+                last_insert_id: report.last_insert_id,
+                command: OkCommand::Insert,
+                warnings: report.warnings.len().min(u16::MAX as usize) as u16,
+                info: Some(report.info_string()),
+            },
+            status,
+        );
+        Ok(())
     }
 
     async fn handle_create_function_text(&mut self, sql: &str) -> ProtocolResult<()> {
@@ -6741,19 +7690,21 @@ impl QueryEngine {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
 
         let (plan, plan_use) = {
+            let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
             let optimized = Optimizer::new().optimize(logical);
             let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(|e| e.to_string())?;
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use)
+        self.lock_used_now(&plan_use, None)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -6782,7 +7733,8 @@ impl QueryEngine {
             txn_context,
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -6819,48 +7771,77 @@ impl QueryEngine {
             }
         }
 
-        // Parse and execute through the pipeline
-        let stmt = match crate::sql::Parser::parse_one(sql) {
-            Ok(s) => s,
-            Err(e) => return Err(e.to_string()),
-        };
+        // Parse, plan, and acquire MDL, re-planning if a concurrent schema
+        // change landed between planning and locking (while holding the newly
+        // acquired MDL so the retry cannot race again).
+        let mut replans = 0u8;
+        let (plan, sp_deferred_temps, is_ddl) = loop {
+            let stmt = match crate::sql::Parser::parse_one(sql) {
+                Ok(s) => s,
+                Err(e) => return Err(e.to_string()),
+            };
 
-        let (plan, plan_use) = {
-            let catalog_guard = self.catalog.read();
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(self.temp.table_names(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-            let optimized = Optimizer::new().optimize(logical);
-            let plan =
-                PhysicalPlanner::plan(optimized, &catalog_guard).map_err(|e| e.to_string())?;
-            (plan, plan_use)
-        };
+            let (plan, plan_use) = {
+                let temp_map = self.temp.table_defs_snapshot();
+                let catalog_guard = self.catalog.read();
+                let resolver = crate::sql::Resolver::new(&catalog_guard)
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
+                let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
+                let plan_use = PlanUse::of(&resolver, &catalog_guard);
+                crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
+                let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
+                let optimized = Optimizer::new().optimize(logical);
+                let plan =
+                    PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                        .map_err(|e| e.to_string())?;
+                (plan, plan_use)
+            };
 
-        let plan = match self.drop_temp_tables(plan) {
-            TempDrop::Plan(plan) => *plan,
-            TempDrop::Done => return Ok(0),
-            TempDrop::NoSuchTable(name) => return Err(format!("Table '{name}' doesn't exist")),
-            TempDrop::NoSuchIndex(name) => {
-                return Err(crate::executor::ExecutorError::CantDropKey(name).to_string())
+            let mut sp_deferred_temps = Vec::new();
+            let plan = match self.drop_temp_tables(plan).await {
+                TempDrop::Plan(plan) => *plan,
+                TempDrop::PlanWithDeferredTemps { plan, temps } => {
+                    sp_deferred_temps = temps;
+                    *plan
+                }
+                TempDrop::Done => return Ok(0),
+                TempDrop::Error(err) => return Err(err.to_string()),
+            };
+            let is_ddl = plan.is_ddl();
+            // A schema change commits the open transaction and takes the names
+            // it changes; anything else takes what it uses shared.
+            if is_ddl {
+                let mut names = self.schema_change_names(&plan);
+                for (_, mode) in &mut names {
+                    if *mode == crate::txn::MdlMode::SharedNoWrite {
+                        *mode = crate::txn::MdlMode::Exclusive;
+                    }
+                }
+                self.commit_open_transaction().await?;
+                self.lock_schema_change(&names)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                break (plan, sp_deferred_temps, is_ddl);
+            } else {
+                let write_target = match &plan {
+                    PhysicalPlan::Insert { table, .. }
+                    | PhysicalPlan::InsertSelect { table, .. }
+                    | PhysicalPlan::Update { table, .. }
+                    | PhysicalPlan::Delete { table, .. } => Some(table),
+                    _ => None,
+                };
+                match self.lock_used_now(&plan_use, write_target).await {
+                    Ok(()) => break (plan, sp_deferred_temps, is_ddl),
+                    Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
+                        if replans < MAX_REPLANS =>
+                    {
+                        replans += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         };
-        let is_ddl = plan.is_ddl();
-        // A schema change commits the open transaction and takes the names
-        // it changes; anything else takes what it uses shared.
-        if is_ddl {
-            let names = self.schema_change_names(&plan);
-            self.commit_open_transaction().await?;
-            self.lock_schema_change(&names)
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            self.lock_used_now(&plan_use)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
         if !is_ddl {
             self.ensure_transaction().map_err(|e| e.to_string())?;
         }
@@ -6909,7 +7890,8 @@ impl QueryEngine {
             txn_context,
             self.raft_node.clone(),
             self.session.user_variables(),
-        );
+        )
+        .with_temp_storage(self.temp.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -6925,6 +7907,9 @@ impl QueryEngine {
             }
         }
         executor.close().await.map_err(|e| e.to_string())?;
+        for temp_name in sp_deferred_temps {
+            self.drop_own_temp_table(&temp_name);
+        }
 
         // Handle changes
         let ignore_dups = executor.is_ignore_duplicates();
@@ -7000,6 +7985,7 @@ impl QueryEngine {
                 affected_rows,
                 last_insert_id,
                 command,
+                ..Default::default()
             },
             status,
         );
@@ -7078,6 +8064,7 @@ impl QueryEngine {
             }
             SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
             SqlError::NotSupportedYet(_) => (1235, "42000"),
+            SqlError::Mysql { code, state, .. } => (*code, *state),
             SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
             SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
             SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
@@ -7111,7 +8098,7 @@ impl QueryEngine {
             ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
             _ => {
                 let msg = e.to_string();
-                if msg.contains("Duplicate key") {
+                if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
                     (codes::ER_DUP_ENTRY, "23000", msg)
                 } else if msg.contains("Write conflict") {
                     // Another transaction changed a row this one read
@@ -7148,6 +8135,11 @@ fn executor_error_code_and_state(
     use crate::executor::ExecutorError;
 
     match exec_err {
+        ExecutorError::Mysql {
+            code,
+            state,
+            message,
+        } => (*code, *state, message.clone()),
         ExecutorError::TableNotFound(_) => (
             codes::ER_BAD_TABLE_ERROR,
             states::NO_SUCH_TABLE,
@@ -7184,6 +8176,11 @@ fn executor_error_code_and_state(
             "22007",
             exec_err.to_string(),
         ),
+        ExecutorError::NoSystemTableAccess(_) => (
+            codes::ER_NO_SYSTEM_TABLE_ACCESS,
+            states::GENERAL_ERROR,
+            exec_err.to_string(),
+        ),
         ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),
         ExecutorError::InvalidOperation(msg) => {
             let code = if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
@@ -7199,7 +8196,10 @@ fn executor_error_code_and_state(
             let msg = exec_err.to_string();
             if msg.contains("already exists") {
                 (1050, "42S01", msg)
-            } else if msg.contains("Duplicate key") || msg.contains("duplicate key") {
+            } else if msg.contains("Duplicate key")
+                || msg.contains("duplicate key")
+                || msg.contains("Duplicate entry")
+            {
                 (codes::ER_DUP_ENTRY, "23000", msg)
             } else {
                 (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
@@ -7208,107 +8208,22 @@ fn executor_error_code_and_state(
     }
 }
 
-/// Reconstruct a CREATE TABLE DDL statement from a TableDef
-fn reconstruct_create_table(td: &crate::catalog::TableDef) -> String {
-    use crate::catalog::system_tables::data_type_to_string;
-    use crate::catalog::Constraint;
-
-    let mut parts = Vec::new();
-
-    for col in &td.columns {
-        let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
-        if !col.nullable {
-            col_str.push_str(" NOT NULL");
-        }
-        if let Some(ref default) = col.default {
-            col_str.push_str(&format!(" DEFAULT {}", default));
-        }
-        if col.auto_increment {
-            col_str.push_str(" AUTO_INCREMENT");
-        }
-        parts.push(col_str);
-    }
-
-    for constraint in &td.constraints {
-        match constraint {
-            Constraint::PrimaryKey(cols) => {
-                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
-            }
-            Constraint::Unique(cols) => {
-                let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
-            }
-            Constraint::ForeignKey {
-                name,
-                columns,
-                ref_table,
-                ref_columns,
-            } => {
-                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
-                let ref_list: Vec<String> =
-                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
-                if let Some(fk_name) = name {
-                    parts.push(format!(
-                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        fk_name,
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
-                } else {
-                    parts.push(format!(
-                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
-                }
-            }
-            Constraint::Check(expr) => {
-                parts.push(format!("CHECK ({})", expr));
-            }
-        }
-    }
-
-    format!(
-        "CREATE TABLE `{}` (\n  {}\n) ENGINE=RooDB DEFAULT CHARSET=utf8mb4",
-        td.name.table,
-        parts.join(",\n  ")
-    )
-}
-
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
     use crate::catalog::system_tables::data_type_to_string;
-    use crate::catalog::Constraint;
 
-    // Collect primary key columns
-    let pk_cols: std::collections::HashSet<String> = td
-        .constraints
-        .iter()
-        .filter_map(|c| {
-            if let Constraint::PrimaryKey(cols) = c {
-                Some(cols.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect();
+    // Collect primary key column IDs
+    let pk_col_ids: std::collections::HashSet<u32> = td
+        .primary_index()
+        .map(|idx| idx.parts.iter().map(|p| p.column_id).collect())
+        .unwrap_or_default();
 
-    // Collect unique key columns
-    let uni_cols: std::collections::HashSet<String> = td
-        .constraints
+    // Collect unique key column IDs
+    let uni_col_ids: std::collections::HashSet<u32> = td
+        .indexes
         .iter()
-        .filter_map(|c| {
-            if let Constraint::Unique(cols) = c {
-                Some(cols.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
+        .filter(|idx| !idx.is_primary() && idx.unique && idx.is_public())
+        .flat_map(|idx| idx.parts.iter().map(|p| p.column_id))
         .collect();
 
     td.columns
@@ -7317,9 +8232,9 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
             let field = col.name.clone();
             let type_str = data_type_to_string(&col.data_type);
             let null_str = if col.nullable { "YES" } else { "NO" };
-            let key = if pk_cols.contains(&col.name) {
+            let key = if pk_col_ids.contains(&col.id) {
                 "PRI"
-            } else if uni_cols.contains(&col.name) {
+            } else if uni_col_ids.contains(&col.id) {
                 "UNI"
             } else {
                 ""
@@ -7359,87 +8274,19 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
     })
 }
 
-/// What an `ALTER TABLE` did that the table's indexes must follow.
-#[derive(Default)]
-struct AlterEffects {
-    /// Indexes dropped by name.
-    dropped_indexes: Vec<String>,
-    /// Columns dropped.
-    dropped_columns: Vec<String>,
-    /// Columns renamed: old name, new name, in the order it was done.
-    renamed_columns: Vec<(String, String)>,
-}
-
-impl AlterEffects {
-    /// Bring a list of column names (an index's) up to date: dropped
-    /// columns leave it, renamed ones take their new names.
-    fn apply_to_columns(&self, columns: &mut Vec<String>) {
-        columns.retain(|column| {
-            !self
-                .dropped_columns
-                .iter()
-                .any(|dropped| dropped.eq_ignore_ascii_case(column))
-        });
-        for (old, new) in &self.renamed_columns {
-            for column in columns.iter_mut().filter(|c| c.eq_ignore_ascii_case(old)) {
-                column.clone_from(new);
-            }
-        }
-    }
-}
-
-/// The error for a change to a table that cannot be made without
-/// rewriting its rows or storing them under other keys (MySQL error 1235,
-/// until the online rebuild of a table does it).
-fn needs_rebuild(change: String) -> ProtocolError {
-    ProtocolError::Sql(crate::sql::SqlError::NotSupportedYet(change))
-}
-
-/// A refused change to a table's columns, as the client is told.
-fn alter_error(e: crate::catalog::AlterError) -> ProtocolError {
-    match e {
-        crate::catalog::AlterError::NeedsRebuild(change) => needs_rebuild(change),
-        other => ProtocolError::Sql(crate::sql::SqlError::Parse(other.to_string())),
-    }
-}
-
-/// Where `ALTER TABLE` says a column goes: `FIRST`, `AFTER column`, or
-/// (saying nothing) after all the others.
-fn column_place(
-    position: Option<&sqlparser::ast::MySQLColumnPosition>,
-) -> crate::catalog::ColumnPlace {
-    use crate::catalog::ColumnPlace;
-    match position {
-        None => ColumnPlace::Last,
-        Some(sqlparser::ast::MySQLColumnPosition::First) => ColumnPlace::First,
-        Some(sqlparser::ast::MySQLColumnPosition::After(column)) => {
-            ColumnPlace::After(column.value.clone())
-        }
-    }
-}
-
-/// What the rows a table already has read as for a column added to it:
-/// the column's default, the type's own default for a column that has
-/// none and cannot be NULL, or nothing (NULL). Encoded as the catalog
-/// keeps it (`ColumnDef::missing`).
-fn missing_value(col: &crate::catalog::ColumnDef) -> ProtocolResult<Option<Vec<u8>>> {
-    let datum = match &col.default {
-        Some(default) => {
-            let literal = crate::sql::resolver::parse_default_value(default);
-            crate::executor::eval::coerce_to_column_type(
-                Datum::from_literal(&literal),
-                &col.data_type,
-            )?
-        }
-        None if col.nullable => Datum::Null,
-        None => Datum::default_for_type(&col.data_type),
-    };
-    if datum.is_null() {
-        return Ok(None);
-    }
-    let mut encoded = Vec::new();
-    crate::executor::encoding::encode_value(&mut encoded, &datum);
-    Ok(Some(encoded))
+fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
+    use crate::executor::ExecutorError;
+    use crate::server::ddl_jobs::DdlJobError;
+    ProtocolError::Executor(match e {
+        DdlJobError::DuplicateKey(msg) => ExecutorError::DuplicateKey(msg),
+        DdlJobError::Interrupted => ExecutorError::QueryInterrupted,
+        DdlJobError::LockTimeout => ExecutorError::LockWaitTimeout,
+        DdlJobError::Deadlock => ExecutorError::LockDeadlock,
+        DdlJobError::NotPrimary => ExecutorError::mysql(1290, "HY000", NOT_PRIMARY),
+        DdlJobError::TableChanged(msg) => ExecutorError::mysql(1412, "HY000", msg),
+        DdlJobError::Executor(err) => err,
+        DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
+    })
 }
 
 /// SELECT on every table and view a query reads from, in its FROM clause
@@ -7457,13 +8304,123 @@ fn select_privileges(
     for table_ref in refs {
         match (&table_ref.table, &table_ref.inner_query) {
             (Some(table), _) => {
-                required.push(RequiredPrivilege::select(&table.database, &table.table));
+                if !crate::catalog::info_schema::is_info_schema_db(&table.database) {
+                    required.push(RequiredPrivilege::select(&table.database, &table.table));
+                }
             }
             (None, Some(inner)) => select_privileges(inner, required),
             // DUAL
             (None, None) => {}
         }
     }
+}
+
+/// Split the leading `[db.]name` token (respecting backtick quoting, doubled
+/// backticks, and optional whitespace around `.`) from the remainder of a
+/// statement text.
+fn extract_object_token(input: &str) -> (&str, &str) {
+    let s = input.trim_start();
+    let scan_ident = |start: usize| -> usize {
+        let bytes = s.as_bytes();
+        let mut i = start;
+        let mut in_bt = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => {
+                    if in_bt && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    in_bt = !in_bt;
+                    i += 1;
+                }
+                b';' if !in_bt => break,
+                b if !in_bt && b.is_ascii_whitespace() => break,
+                _ => i += 1,
+            }
+        }
+        i
+    };
+
+    let mut end = scan_ident(0);
+    // Handle `db . tbl` where whitespace surrounds the qualifying dot.
+    let after_first = s[end..].trim_start();
+    if let Some(after_dot) = after_first.strip_prefix('.') {
+        let after_dot_trimmed = after_dot.trim_start();
+        let offset = s.len() - after_dot_trimmed.len();
+        let end2 = scan_ident(offset);
+        if end2 > offset {
+            end = end2;
+        }
+    }
+    (&s[..end], s[end..].trim_start())
+}
+
+/// Match `DESCRIBE`/`DESC` table forms (passing `DESC SELECT ...` and
+/// `DESCRIBE FORMAT=...` through to `EXPLAIN`) and
+/// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]`.
+fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&'a str, &'a str)> {
+    // Strip leading `DESCRIBE ` / `DESC `
+    if let Some(prefix_len) = if sql_upper.starts_with("DESCRIBE ") {
+        Some("DESCRIBE ".len())
+    } else if sql_upper.starts_with("DESC ") {
+        Some("DESC ".len())
+    } else {
+        None
+    } {
+        let rest = sql_trimmed[prefix_len..].trim_start();
+        if rest.starts_with('(') {
+            return None;
+        }
+        let first = rest.split_whitespace().next().unwrap_or("");
+        let first_kw = first.split('=').next().unwrap_or(first);
+        if matches!(
+            first_kw.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "REPLACE"
+                | "WITH"
+                | "FORMAT"
+                | "EXPLAIN"
+                | "TABLE"
+                | "VALUES"
+                | "ANALYZE"
+        ) {
+            return None;
+        }
+        let (tok, trailing) = extract_object_token(rest);
+        if tok.is_empty() {
+            return None;
+        }
+        return Some((tok, trailing));
+    }
+
+    // Match `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} <target> [<trailing>]`
+    let mut rest = sql_trimmed;
+    let strip_kw = |s: &'a str, kw: &str| -> Option<&'a str> {
+        let s = s.trim_start();
+        if s.len() >= kw.len()
+            && s[..kw.len()].eq_ignore_ascii_case(kw)
+            && s[kw.len()..].starts_with(char::is_whitespace)
+        {
+            Some(s[kw.len()..].trim_start())
+        } else {
+            None
+        }
+    };
+    rest = strip_kw(rest, "SHOW")?;
+    if let Some(after_full) = strip_kw(rest, "FULL") {
+        rest = after_full;
+    }
+    rest = strip_kw(rest, "COLUMNS").or_else(|| strip_kw(rest, "FIELDS"))?;
+    rest = strip_kw(rest, "FROM").or_else(|| strip_kw(rest, "IN"))?;
+    let (tok, trailing) = extract_object_token(rest);
+    if tok.is_empty() {
+        return None;
+    }
+    Some((tok, trailing))
 }
 
 /// The parts of a name as written in a statement's text: `t`, `db.t`,

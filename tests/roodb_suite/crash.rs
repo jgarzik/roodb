@@ -336,10 +336,10 @@ async fn a_table_recreated_before_a_kill_is_the_new_one() {
     conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY, old_col INT)")
         .await
         .unwrap();
-    conn.query_drop("INSERT INTO t VALUES (1, 10)")
+    conn.query_drop("CREATE INDEX idx_old ON t (old_col)")
         .await
         .unwrap();
-    conn.query_drop("CREATE INDEX idx_old ON t (old_col)")
+    conn.query_drop("INSERT INTO t VALUES (1, 10)")
         .await
         .unwrap();
     conn.query_drop("DROP TABLE t").await.unwrap();
@@ -653,7 +653,7 @@ async fn an_oversized_key_is_refused_without_harm() {
     let mut server = ServerProcess::init(&[]);
     server.start();
     let mut conn = connect(&server).await;
-    conn.query_drop("CREATE TABLE wide (k TEXT PRIMARY KEY, v INT)")
+    conn.query_drop("CREATE TABLE wide (k VARCHAR(255) PRIMARY KEY, v INT)")
         .await
         .unwrap();
     conn.query_drop("INSERT INTO wide VALUES ('small', 1)")

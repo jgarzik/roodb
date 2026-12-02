@@ -9,6 +9,14 @@ pub mod expr;
 pub use builder::LogicalPlanBuilder;
 pub use expr::{AggregateFunc, ColumnId, OutputColumn};
 
+/// Output format requested by `EXPLAIN [FORMAT=...]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExplainFormat {
+    #[default]
+    Traditional,
+    Tree,
+}
+
 use crate::catalog::TableName;
 use crate::catalog::{ColumnDef, Constraint, DataType};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -313,6 +321,49 @@ pub enum ResolvedSelectItem {
     Columns(Vec<ResolvedColumn>),
 }
 
+/// Kind of MySQL table index hint (`USE` / `FORCE` / `IGNORE INDEX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintKind {
+    Use,
+    Force,
+    Ignore,
+}
+
+/// Scope of a MySQL table index hint (`FOR JOIN` / `ORDER BY` / `GROUP BY`, or all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexHintScope {
+    All,
+    Join,
+    OrderBy,
+    GroupBy,
+}
+
+/// Resolved MySQL index hint attached to a table reference, carrying resolved
+/// [`crate::executor::encoding::IndexId`]s (`ROWS` = 0 for `PRIMARY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIndexHint {
+    pub kind: IndexHintKind,
+    pub scope: IndexHintScope,
+    pub indexes: Vec<crate::executor::encoding::IndexId>,
+}
+
+impl ResolvedIndexHint {
+    #[inline]
+    pub fn applies_to_join(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::Join)
+    }
+
+    #[inline]
+    pub fn applies_to_order_by(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::OrderBy)
+    }
+
+    #[inline]
+    pub fn applies_to_group_by(&self) -> bool {
+        matches!(self.scope, IndexHintScope::All | IndexHintScope::GroupBy)
+    }
+}
+
 /// Resolved table reference
 #[derive(Debug, Clone)]
 pub struct ResolvedTableRef {
@@ -327,6 +378,8 @@ pub struct ResolvedTableRef {
     pub columns: Vec<(String, DataType, bool)>, // (name, type, nullable)
     /// Set for derived tables (subquery in FROM) and view expansions
     pub inner_query: Option<Box<ResolvedSelect>>,
+    /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
+    pub index_hints: Vec<ResolvedIndexHint>,
 }
 
 /// Resolved ORDER BY item
@@ -367,6 +420,128 @@ pub struct ResolvedSelect {
 }
 
 /// Resolved statement
+/// `ALGORITHM` option for `ALTER TABLE`, `CREATE INDEX`, and `DROP INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlterAlgorithm {
+    #[default]
+    Default,
+    Instant,
+    Inplace,
+    Copy,
+}
+
+impl AlterAlgorithm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlterAlgorithm::Default => "DEFAULT",
+            AlterAlgorithm::Instant => "INSTANT",
+            AlterAlgorithm::Inplace => "INPLACE",
+            AlterAlgorithm::Copy => "COPY",
+        }
+    }
+}
+
+/// `LOCK` option for `ALTER TABLE`, `CREATE INDEX`, and `DROP INDEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlterLock {
+    #[default]
+    Default,
+    None,
+    Shared,
+    Exclusive,
+}
+
+impl AlterLock {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlterLock::Default => "DEFAULT",
+            AlterLock::None => "NONE",
+            AlterLock::Shared => "SHARED",
+            AlterLock::Exclusive => "EXCLUSIVE",
+        }
+    }
+}
+
+/// A single resolved operation inside `ALTER TABLE`.
+#[derive(Debug, Clone)]
+pub enum AlterTableOp {
+    AddColumn {
+        column: ColumnDef,
+        place: crate::catalog::ColumnPlace,
+        inline_primary_key: bool,
+        inline_unique: bool,
+    },
+    DropColumn {
+        name: String,
+    },
+    ModifyColumn {
+        name: String,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<String>,
+        auto_increment: bool,
+        inline_primary_key: bool,
+        inline_unique: bool,
+        place: Option<crate::catalog::ColumnPlace>,
+    },
+    ChangeColumn {
+        old_name: String,
+        new_name: String,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<String>,
+        auto_increment: bool,
+        inline_primary_key: bool,
+        inline_unique: bool,
+        place: Option<crate::catalog::ColumnPlace>,
+    },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
+    AlterColumnSetDefault {
+        name: String,
+        default: String,
+    },
+    AlterColumnDropDefault {
+        name: String,
+    },
+    AlterColumnSetNotNull {
+        name: String,
+    },
+    AlterColumnDropNotNull {
+        name: String,
+    },
+    AlterColumnSetDataType {
+        name: String,
+        data_type: DataType,
+    },
+    AddIndex(crate::catalog::IndexSpec),
+    DropIndex {
+        name: String,
+    },
+    RenameIndex {
+        old_name: String,
+        new_name: String,
+    },
+    AlterIndexVisibility {
+        name: String,
+        visible: bool,
+    },
+    AddConstraint(Constraint),
+    DropPrimaryKey,
+    DropForeignKey {
+        name: String,
+    },
+    DropConstraint {
+        name: String,
+    },
+    RenameTable {
+        new_name: TableName,
+    },
+    AutoIncrement(u64),
+}
+
 #[derive(Debug, Clone)]
 pub enum ResolvedStatement {
     /// CREATE TABLE (passthrough, no resolution needed)
@@ -374,38 +549,62 @@ pub enum ResolvedStatement {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
     },
-    /// DROP TABLE
-    DropTable { name: TableName, if_exists: bool },
-    /// DROP TABLE t1, t2, t3 (multiple tables)
+    /// ALTER TABLE
+    AlterTable {
+        table: TableName,
+        ops: Vec<AlterTableOp>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
+    /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
+    RenameTable { pairs: Vec<(TableName, TableName)> },
+    /// DROP [TEMPORARY] TABLE
+    DropTable {
+        name: TableName,
+        if_exists: bool,
+        temporary: bool,
+    },
+    /// DROP [TEMPORARY] TABLE t1, t2, t3 (multiple tables)
     DropMultipleTables {
         names: Vec<TableName>,
         if_exists: bool,
+        temporary: bool,
     },
+    /// TRUNCATE TABLE
+    TruncateTable { table: TableName },
     /// CREATE INDEX
     CreateIndex {
-        name: String,
         table: TableName,
-        columns: Vec<(String, usize)>, // (name, index)
-        unique: bool,
+        spec: crate::catalog::IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
     /// DROP INDEX
-    DropIndex { name: String },
+    DropIndex {
+        name: String,
+        table: Option<TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
     /// CREATE DATABASE
     CreateDatabase { name: String, if_not_exists: bool },
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
-    /// INSERT with resolved columns
+    /// INSERT (or REPLACE) with resolved columns
     Insert {
         table: TableName,
         columns: Vec<ResolvedColumn>,
         values: Vec<Vec<ResolvedExpr>>,
         ignore: bool,
+        replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
-    /// INSERT ... SELECT with resolved source query
+    /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -414,6 +613,9 @@ pub enum ResolvedStatement {
         /// None when all columns are targeted (1:1 mapping).
         column_map: Option<Vec<usize>>,
         ignore: bool,
+        replace: bool,
+        /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
+        on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -423,6 +625,7 @@ pub enum ResolvedStatement {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -431,6 +634,7 @@ pub enum ResolvedStatement {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
     /// SELECT with resolved references
     Select(ResolvedSelect),
@@ -445,6 +649,8 @@ pub enum ResolvedStatement {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
         source: Box<ResolvedStatement>,
     },
@@ -495,10 +701,19 @@ pub enum ResolvedStatement {
         /// If None, show grants for current user
         for_user: Option<(String, HostPattern)>,
     },
+    /// SHOW {INDEX | INDEXES | KEYS} {FROM | IN} [db.]table [{FROM | IN} db]
+    ShowIndex { table: TableName },
+    /// SHOW CREATE TABLE [db.]table
+    ShowCreateTable { table: TableName, is_view: bool },
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
+    /// CHECK TABLE t1 [, t2 ...]
+    CheckTable { tables: Vec<TableName> },
     /// EXPLAIN statement
-    Explain { inner: Box<ResolvedStatement> },
+    Explain {
+        inner: Box<ResolvedStatement>,
+        format: ExplainFormat,
+    },
     /// CREATE VIEW
     CreateView {
         name: TableName,
@@ -518,6 +733,8 @@ pub enum LogicalPlan {
         columns: Vec<OutputColumn>,
         /// Optional pushed-down filter predicate
         filter: Option<ResolvedExpr>,
+        /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints for this scan
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     /// Filter rows based on a predicate
@@ -589,16 +806,17 @@ pub enum LogicalPlan {
     },
 
     // ============ DML Operations ============
-    /// INSERT rows into a table
+    /// INSERT (or REPLACE) rows into a table
     Insert {
         table: TableName,
         columns: Vec<ResolvedColumn>,
         values: Vec<Vec<ResolvedExpr>>,
         ignore: bool,
+        replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
-    /// INSERT ... SELECT — insert rows from a source query
+    /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
     InsertSelect {
         table: TableName,
         columns: Vec<ResolvedColumn>,
@@ -607,6 +825,8 @@ pub enum LogicalPlan {
         /// None when all columns are targeted (1:1 mapping).
         column_map: Option<Vec<usize>>,
         ignore: bool,
+        replace: bool,
+        on_duplicate: Vec<(usize, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -617,6 +837,7 @@ pub enum LogicalPlan {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     /// DELETE rows from a table
@@ -625,6 +846,7 @@ pub enum LogicalPlan {
         filter: Option<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        index_hints: Vec<ResolvedIndexHint>,
     },
 
     // ============ DDL Operations (passthrough) ============
@@ -633,6 +855,8 @@ pub enum LogicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
     },
 
@@ -641,29 +865,53 @@ pub enum LogicalPlan {
         name: TableName,
         columns: Vec<ColumnDef>,
         constraints: Vec<Constraint>,
+        indexes: Vec<crate::catalog::IndexSpec>,
+        auto_increment: Option<u64>,
         if_not_exists: bool,
         source: Box<LogicalPlan>,
     },
 
-    /// DROP TABLE
-    DropTable { name: TableName, if_exists: bool },
+    /// ALTER TABLE
+    AlterTable {
+        table: TableName,
+        ops: Vec<AlterTableOp>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
+    /// RENAME TABLE old1 TO new1 [, old2 TO new2, ...]
+    RenameTable { pairs: Vec<(TableName, TableName)> },
 
-    /// DROP TABLE t1, t2, t3 (multiple tables)
+    /// DROP [TEMPORARY] TABLE
+    DropTable {
+        name: TableName,
+        if_exists: bool,
+        temporary: bool,
+    },
+
+    /// DROP [TEMPORARY] TABLE t1, t2, t3 (multiple tables)
     DropMultipleTables {
         names: Vec<TableName>,
         if_exists: bool,
+        temporary: bool,
     },
+    /// TRUNCATE TABLE
+    TruncateTable { table: TableName },
 
     /// CREATE INDEX
     CreateIndex {
-        name: String,
         table: TableName,
-        columns: Vec<(String, usize)>,
-        unique: bool,
+        spec: crate::catalog::IndexSpec,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
     },
 
     /// DROP INDEX
-    DropIndex { name: String },
+    DropIndex {
+        name: String,
+        table: Option<TableName>,
+        algorithm: AlterAlgorithm,
+        lock: AlterLock,
+    },
 
     /// CREATE DATABASE
     CreateDatabase { name: String, if_not_exists: bool },
@@ -732,12 +980,21 @@ pub enum LogicalPlan {
     ShowGrants {
         for_user: Option<(String, HostPattern)>,
     },
+    /// SHOW {INDEX | INDEXES | KEYS}
+    ShowIndex { table: TableName },
+    /// SHOW CREATE TABLE
+    ShowCreateTable { table: TableName, is_view: bool },
 
     /// ANALYZE TABLE
     AnalyzeTable { table: TableName },
+    /// CHECK TABLE t1 [, t2 ...]
+    CheckTable { tables: Vec<TableName> },
 
     /// EXPLAIN — wraps the inner plan for EXPLAIN output
-    Explain { inner: Box<LogicalPlan> },
+    Explain {
+        inner: Box<LogicalPlan>,
+        format: ExplainFormat,
+    },
 }
 
 impl LogicalPlan {
@@ -812,8 +1069,11 @@ impl LogicalPlan {
             // DDL operations don't produce output columns
             LogicalPlan::CreateTable { .. }
             | LogicalPlan::CreateTableAs { .. }
+            | LogicalPlan::AlterTable { .. }
+            | LogicalPlan::RenameTable { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::DropMultipleTables { .. }
+            | LogicalPlan::TruncateTable { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::DropIndex { .. }
             | LogicalPlan::CreateDatabase { .. }
@@ -828,7 +1088,10 @@ impl LogicalPlan {
             | LogicalPlan::SetPassword { .. }
             | LogicalPlan::Grant { .. }
             | LogicalPlan::Revoke { .. }
-            | LogicalPlan::ShowGrants { .. } => vec![],
+            | LogicalPlan::ShowGrants { .. }
+            | LogicalPlan::ShowIndex { .. }
+            | LogicalPlan::ShowCreateTable { .. }
+            | LogicalPlan::CheckTable { .. } => vec![],
 
             // ANALYZE TABLE returns a result set (handled by executor)
             LogicalPlan::AnalyzeTable { .. } => vec![],
@@ -846,8 +1109,11 @@ impl LogicalPlan {
         matches!(
             self,
             LogicalPlan::CreateTable { .. }
+                | LogicalPlan::AlterTable { .. }
+                | LogicalPlan::RenameTable { .. }
                 | LogicalPlan::DropTable { .. }
                 | LogicalPlan::DropMultipleTables { .. }
+                | LogicalPlan::TruncateTable { .. }
                 | LogicalPlan::CreateIndex { .. }
                 | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::CreateDatabase { .. }

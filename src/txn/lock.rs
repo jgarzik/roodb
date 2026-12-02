@@ -39,6 +39,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use super::gap_tree::GapLockIndex;
+
 /// How a record is locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
@@ -85,8 +87,9 @@ struct State {
     /// Record locks: who holds each key, and how. Ordered, so that the
     /// locks inside a key range can be found.
     records: BTreeMap<Vec<u8>, Vec<(u64, LockMode)>>,
-    /// Gap locks: `(low, high, transaction)`, both ends exclusive.
-    gaps: Vec<(Vec<u8>, Vec<u8>, u64)>,
+    /// Gap locks partitioned by `(TableId, IndexId)` inside augmented interval
+    /// trees (`O(log N + k)` insert-intention lookup and `O(g * log N)` release).
+    gaps: GapLockIndex,
     /// Requests that could not be granted at once, oldest first.
     waiters: Vec<Waiter>,
     /// Keys each transaction holds record locks on, for release.
@@ -129,11 +132,7 @@ impl State {
                 }
             }
             Wanted::Insert => {
-                for (low, high, holder) in &self.gaps {
-                    if *holder != txn && low.as_slice() < key && key < high.as_slice() {
-                        blockers.push(*holder);
-                    }
-                }
+                self.gaps.collect_blockers(txn, key, &mut blockers);
             }
         }
         blockers.sort_unstable();
@@ -378,14 +377,7 @@ impl LockManager {
         if low >= high {
             return;
         }
-        let mut state = self.state.lock();
-        let covered = state
-            .gaps
-            .iter()
-            .any(|(l, h, holder)| *holder == txn && l.as_slice() <= low && high <= h.as_slice());
-        if !covered {
-            state.gaps.push((low.to_vec(), high.to_vec(), txn));
-        }
+        self.state.lock().gaps.insert(txn, low, high);
     }
 
     async fn acquire(
@@ -467,8 +459,7 @@ impl LockManager {
     /// ends.
     pub fn release_all(&self, txn: u64) {
         let mut state = self.state.lock();
-        let had_gaps = state.gaps.iter().any(|(_, _, holder)| *holder == txn);
-        state.gaps.retain(|(_, _, holder)| *holder != txn);
+        let had_gaps = state.gaps.release_txn(txn);
         let keys = state.held.remove(&txn).unwrap_or_default();
         for key in &keys {
             if let Some(holders) = state.records.get_mut(key) {

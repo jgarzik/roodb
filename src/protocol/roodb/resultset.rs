@@ -106,7 +106,19 @@ pub fn encode_ok_packet(
     status: u16,
     warnings: u16,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(16);
+    encode_ok_packet_with_info(affected_rows, last_insert_id, status, warnings, None)
+}
+
+/// Encode a MySQL OK packet with an optional trailing human-readable `info` message.
+pub fn encode_ok_packet_with_info(
+    affected_rows: u64,
+    last_insert_id: u64,
+    status: u16,
+    warnings: u16,
+    info: Option<&str>,
+) -> Vec<u8> {
+    let extra = info.map_or(0, str::len);
+    let mut buf = Vec::with_capacity(16 + extra);
 
     // Header (0x00 = OK)
     buf.push(0x00);
@@ -122,6 +134,14 @@ pub fn encode_ok_packet(
 
     // warnings (2 bytes)
     buf.extend_from_slice(&warnings.to_le_bytes());
+
+    if let Some(msg) = info {
+        if !msg.is_empty() {
+            // MySQL `net_send_ok` encodes the OK info string as `string<lenenc>`.
+            buf.extend_from_slice(&encode_length_encoded_int(msg.len() as u64));
+            buf.extend_from_slice(msg.as_bytes());
+        }
+    }
 
     buf
 }

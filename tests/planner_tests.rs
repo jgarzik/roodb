@@ -367,9 +367,14 @@ fn test_plan_drop_table() {
     let physical = PhysicalPlanner::plan(logical, &catalog).unwrap();
 
     match physical {
-        PhysicalPlan::DropTable { name, if_exists } => {
+        PhysicalPlan::DropTable {
+            name,
+            if_exists,
+            temporary,
+        } => {
             assert_eq!(name.table, "users");
             assert!(if_exists);
+            assert!(!temporary);
         }
         _ => panic!("Expected DropTable"),
     }

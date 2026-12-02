@@ -33,9 +33,33 @@ pub const SYSTEM_VIEWS: &str = "views";
 // Triggers
 pub const SYSTEM_TRIGGERS: &str = "triggers";
 
-/// Check if a table name is a system table
+// Replicated online DDL / schema-change jobs
+pub const SYSTEM_SCHEMA_JOBS: &str = "schema_jobs";
+
+// Per-index distinct-prefix cardinality statistics (ANALYZE TABLE)
+pub const SYSTEM_INDEX_STATISTICS: &str = "index_statistics";
+
+/// Check if a table ID belongs to one of the system's own tables (`1..FIRST_USER_TABLE_ID`).
+pub fn is_system_table_id(id: TableId) -> bool {
+    id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
+}
+
+/// Check if a table name refers to one of the system's own built-in tables in
+/// `mysql`. User-created tables in database `mysql` return `false`.
 pub fn is_system_table(name: &TableName) -> bool {
-    name.is_in(SYSTEM_DATABASE)
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+
+    if !name.is_in(SYSTEM_DATABASE) {
+        return false;
+    }
+    static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        bootstrap_system_tables()
+            .into_iter()
+            .map(|def| def.name.table)
+            .collect()
+    });
+    NAMES.contains(name.table.as_str())
 }
 
 /// The database the system's own tables are in, as in MySQL.
@@ -209,16 +233,80 @@ pub fn trigger_def_to_row(def: &crate::catalog::TriggerDef) -> Row {
 
 /// Rebuild a trigger from its system.triggers row.
 pub fn row_to_trigger_def(row: &Row) -> Option<crate::catalog::TriggerDef> {
-    let [Datum::String(database), Datum::String(_), Datum::String(table), Datum::String(create_sql)] =
+    let [Datum::String(database), Datum::String(name), Datum::String(table), Datum::String(create_sql)] =
         row.values()
     else {
         return None;
     };
     let mut def = crate::catalog::TriggerDef::from_create_sql(create_sql).ok()?;
-    // The statement names the table as its author wrote it; the row holds
-    // the table it meant, with its database.
+    // The statement names the trigger and table as its author wrote them;
+    // the row holds the canonical names with their database.
+    def.name = name.clone();
     def.table_name = TableName::new(database.clone(), table.clone());
     Some(def)
+}
+
+/// Create the TableDef for mysql.schema_jobs (replicated online DDL jobs)
+pub fn schema_jobs_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_SCHEMA_JOBS))
+        .column(ColumnDef::new("job_id", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("payload", DataType::Blob).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec!["job_id".to_string()]))
+}
+
+/// Create the TableDef for mysql.index_statistics (per-index prefix cardinality)
+pub fn index_statistics_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_INDEX_STATISTICS))
+        .column(ColumnDef::new("table_id", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("index_id", DataType::Int).nullable(false))
+        .column(ColumnDef::new("prefix_len", DataType::Int).nullable(false))
+        .column(ColumnDef::new("n_diff", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("sample_rows", DataType::BigInt).nullable(false))
+        .column(ColumnDef::new("updated_at", DataType::BigInt).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec![
+            "table_id".to_string(),
+            "index_id".to_string(),
+            "prefix_len".to_string(),
+        ]))
+}
+
+/// Build a row for `mysql.index_statistics`.
+pub fn index_stats_to_row(
+    table_id: TableId,
+    index_id: crate::executor::encoding::IndexId,
+    prefix_len: usize,
+    n_diff: u64,
+    sample_rows: u64,
+    updated_at: i64,
+) -> Row {
+    Row::new(vec![
+        Datum::Int(table_id.0 as i64),
+        Datum::Int(i64::from(index_id)),
+        Datum::Int(prefix_len as i64),
+        Datum::Int(n_diff as i64),
+        Datum::Int(sample_rows as i64),
+        Datum::Int(updated_at),
+    ])
+}
+
+/// Decode a `mysql.index_statistics` row into `(table_id, index_id, prefix_len, n_diff)`.
+pub fn row_to_index_stats(
+    row: &Row,
+) -> Option<(TableId, crate::executor::encoding::IndexId, usize, u64)> {
+    let [Datum::Int(tid), Datum::Int(idx_id), Datum::Int(prefix_len), Datum::Int(n_diff), ..] =
+        row.values()
+    else {
+        return None;
+    };
+    if *tid < 0 || *idx_id < 0 || *prefix_len <= 0 || *n_diff < 0 {
+        return None;
+    }
+    Some((
+        TableId(*tid as u64),
+        *idx_id as crate::executor::encoding::IndexId,
+        *prefix_len as usize,
+        *n_diff as u64,
+    ))
 }
 
 pub fn bootstrap_system_tables() -> Vec<TableDef> {
@@ -235,6 +323,8 @@ pub fn bootstrap_system_tables() -> Vec<TableDef> {
         procedures_table_def(),
         views_table_def(),
         triggers_table_def(),
+        schema_jobs_table_def(),
+        index_statistics_table_def(),
     ]
     .into_iter()
     .zip(1..)
@@ -343,9 +433,13 @@ mod tests {
     #[test]
     fn test_is_system_table() {
         assert!(is_system_table(&system_name(SYSTEM_TABLES)));
-        assert!(is_system_table(&TableName::new("mysql", "anything")));
+        assert!(is_system_table(&system_name(SYSTEM_USERS)));
+        assert!(!is_system_table(&TableName::new("mysql", "anything")));
         assert!(!is_system_table(&TableName::new("shop", "tables")));
         assert!(!is_system_table(&TableName::bare("mysql")));
+        assert!(is_system_table_id(system_table_id(SYSTEM_TABLES)));
+        assert!(!is_system_table_id(TableId(0)));
+        assert!(!is_system_table_id(TableId(FIRST_USER_TABLE_ID)));
         assert!(is_system_database("mysql"));
         assert!(is_system_database("INFORMATION_SCHEMA"));
         assert!(!is_system_database("shop"));
@@ -354,7 +448,7 @@ mod tests {
     #[test]
     fn test_bootstrap_system_tables() {
         let tables = bootstrap_system_tables();
-        assert_eq!(tables.len(), 10);
+        assert_eq!(tables.len(), 12);
 
         let names: Vec<&str> = tables.iter().map(|t| t.name.table.as_str()).collect();
         assert!(names.contains(&SYSTEM_TABLES));
@@ -367,5 +461,7 @@ mod tests {
         assert!(names.contains(&SYSTEM_VIEWS));
         assert!(names.contains(&SYSTEM_PROCEDURES));
         assert!(names.contains(&SYSTEM_TRIGGERS));
+        assert!(names.contains(&SYSTEM_SCHEMA_JOBS));
+        assert!(names.contains(&SYSTEM_INDEX_STATISTICS));
     }
 }

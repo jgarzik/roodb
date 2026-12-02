@@ -1056,14 +1056,7 @@ impl Inner {
         self.wait_for_flusher().await?;
         let full = {
             let memtable = self.memtable.read();
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => memtable.insert(key, Some(value)),
-                    WriteOp::Delete(key) => memtable.insert(key, None),
-                    WriteOp::ForgetRange { start, end } => memtable.forget_range(&start, &end),
-                }
-            }
-            memtable.size() >= self.memtable_limit()
+            memtable.apply_batch(batch) >= self.memtable_limit()
         };
         if forgets && !full {
             // The memtable may have shrunk.
@@ -1564,6 +1557,26 @@ impl Inner {
         }))
     }
 
+    fn open_reverse_scan(
+        self: &Arc<Self>,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.check_open()?;
+        if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
+            if s >= e {
+                return Ok(Box::new(LsmReverseScan::empty()));
+            }
+        }
+        Ok(Box::new(LsmReverseScan {
+            engine: Some(Arc::downgrade(self)),
+            start,
+            end,
+            cursor: None,
+            done: false,
+        }))
+    }
+
     async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
         self.check_open()?;
         if keys.is_empty() {
@@ -1736,6 +1749,262 @@ impl Inner {
             ranges: merged.into(),
             current: None,
         }))
+    }
+
+    fn open_reverse_multi_range(
+        self: &Arc<Self>,
+        ranges: Vec<StorageKeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.check_open()?;
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(Box::new(LsmReverseScan::empty()));
+        }
+        if merged.len() == 1 {
+            let r = merged.into_iter().next().unwrap();
+            return Ok(Box::new(LsmReverseScan {
+                engine: Some(Arc::downgrade(self)),
+                start: r.start,
+                end: r.end,
+                cursor: None,
+                done: false,
+            }));
+        }
+        Ok(Box::new(LsmReverseMultiRangeScan {
+            engine: Arc::downgrade(self),
+            ranges: merged.into(),
+            current: None,
+        }))
+    }
+}
+
+/// Bounded streaming reverse scan over multiple sorted, disjoint key ranges.
+struct LsmReverseMultiRangeScan {
+    engine: Weak<Inner>,
+    ranges: std::collections::VecDeque<StorageKeyRange>,
+    current: Option<LsmReverseScan>,
+}
+
+#[async_trait]
+impl StorageScan for LsmReverseMultiRangeScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        loop {
+            if let Some(ref mut scan) = self.current {
+                let chunk = scan.next_chunk(max_bytes).await?;
+                if !chunk.is_empty() {
+                    return Ok(chunk);
+                }
+                self.current = None;
+            }
+            let Some(next_range) = self.ranges.pop_back() else {
+                return Ok(Vec::new());
+            };
+            self.current = Some(LsmReverseScan {
+                engine: Some(Weak::clone(&self.engine)),
+                start: next_range.start,
+                end: next_range.end,
+                cursor: None,
+                done: false,
+            });
+        }
+    }
+}
+
+/// Bounded streaming reverse range scan over an LSM engine (descending key order).
+///
+/// Mirrors [`LsmScan`]: captures `ReadSources` transiently per `next_chunk` call
+/// and holds a `Weak<Inner>`, streaming blocks backwards with an exclusive upper
+/// cursor without pinning memtables or retired SSTables.
+struct LsmReverseScan {
+    engine: Option<Weak<Inner>>,
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    /// Exclusive upper bound for the next chunk (`None` uses `self.end`).
+    cursor: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl LsmReverseScan {
+    fn empty() -> Self {
+        Self {
+            engine: None,
+            start: None,
+            end: None,
+            cursor: None,
+            done: true,
+        }
+    }
+}
+
+#[async_trait]
+impl StorageScan for LsmReverseScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let Some(engine) = self.engine.as_ref().and_then(Weak::upgrade) else {
+            self.done = true;
+            return Err(StorageError::Closed);
+        };
+        engine.check_open()?;
+        let sources = engine.read_sources()?;
+        let budget = max_bytes.max(1);
+
+        loop {
+            let start = self.start.as_deref();
+            let ub = self.cursor.as_deref().or(self.end.as_deref());
+            if let (Some(s), Some(u)) = (start, ub) {
+                if s >= u {
+                    self.done = true;
+                    self.engine = None;
+                    return Ok(Vec::new());
+                }
+            }
+
+            let (active_entries, active_ended, active_forgotten) =
+                sources.active.scan_chunk_reverse(start, ub, budget);
+            let above = sources.forgotten_above(active_forgotten, start, ub);
+            let mut mem_bound: Option<Vec<u8>> = if !active_ended {
+                active_entries.first().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
+            let mut frozen_chunks: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> =
+                Vec::with_capacity(sources.frozen.len());
+            for (idx, mem) in sources.frozen.iter().rev().enumerate() {
+                let (mut entries, ended, _) = mem.scan_chunk_reverse(start, ub, budget);
+                if !ended {
+                    if let Some((first, _)) = entries.first() {
+                        if mem_bound.as_ref().is_none_or(|b| first > b) {
+                            mem_bound = Some(first.clone());
+                        }
+                    }
+                }
+                let hidden = Forgotten::of_memtable(&above[idx]);
+                if !hidden.above.is_empty() {
+                    entries.retain(|(key, _)| {
+                        let gone = hidden.range_of(key).is_some();
+                        if gone {
+                            mem_left_out.push(key.clone());
+                        }
+                        !gone
+                    });
+                }
+                frozen_chunks.push(entries);
+            }
+
+            let table_forgotten_above = &above[sources.frozen.len()];
+            let remaining_tables: Vec<(usize, &TableSource)> = sources
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, src)| {
+                    let meta = src.table.metadata();
+                    start.is_none_or(|s| meta.max_key.as_slice() >= s)
+                        && ub.is_none_or(|u| meta.min_key.as_slice() < u)
+                })
+                .collect();
+
+            let mut reach: Option<Vec<u8>> = None;
+            loop {
+                let started = |src: &TableSource| {
+                    let max_key = src.table.metadata().max_key.as_slice();
+                    ub.is_some_and(|u| max_key >= u)
+                        || reach.as_deref().is_some_and(|r| max_key >= r)
+                };
+                let prev_end: Option<Vec<u8>> = remaining_tables
+                    .iter()
+                    .filter(|(_, src)| !started(src))
+                    .map(|(_, src)| src.table.metadata().max_key.clone())
+                    .max();
+                let chosen: Vec<(usize, &TableSource)> = remaining_tables
+                    .iter()
+                    .filter(|(_, src)| started(src))
+                    .copied()
+                    .collect();
+
+                let mut bound = mem_bound.clone();
+                let mut left_out = mem_left_out.clone();
+                let mut merger = MergeIterator::new();
+                merger.add(active_entries.clone(), 0);
+                let mut priority = 1usize;
+                for entries in &frozen_chunks {
+                    merger.add(entries.clone(), priority);
+                    priority += 1;
+                }
+
+                if !chosen.is_empty() {
+                    let futs = chosen
+                        .iter()
+                        .map(|(_, src)| src.table.scan_chunk_reverse(start, ub, budget));
+                    let fetched = futures_util::future::try_join_all(futs).await?;
+                    for ((tbl_idx, src), (mut entries, ended)) in chosen.into_iter().zip(fetched) {
+                        if !ended {
+                            if let Some((first, _)) = entries.first() {
+                                if bound.as_ref().is_none_or(|b| first > b) {
+                                    bound = Some(first.clone());
+                                }
+                            }
+                        }
+                        let hidden =
+                            Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
+                        if !hidden.above.is_empty() || !hidden.listed.is_empty() {
+                            entries.retain(|(key, _)| {
+                                let gone = hidden.range_of(key).is_some();
+                                if gone {
+                                    left_out.push(key.clone());
+                                }
+                                !gone
+                            });
+                        }
+                        merger.add(entries, priority + tbl_idx);
+                    }
+                }
+
+                let mut merged = merger.merge();
+                let covered = |key: &Vec<u8>| {
+                    bound.as_ref().is_none_or(|b| key >= b)
+                        && prev_end.as_ref().is_none_or(|pe| key > pe)
+                };
+                merged.retain(|(key, _)| covered(key));
+                let reached = merged
+                    .first()
+                    .map(|(k, _)| k)
+                    .into_iter()
+                    .chain(left_out.iter().filter(|k| covered(k)))
+                    .min()
+                    .cloned();
+
+                if let Some(reached_key) = reached {
+                    let chunk_done = bound.is_none() && prev_end.is_none();
+                    if chunk_done {
+                        self.done = true;
+                        self.engine = None;
+                    } else {
+                        self.cursor = Some(reached_key);
+                    }
+                    let mut live: Vec<KeyValue> = merged
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .collect();
+                    live.reverse();
+                    if !live.is_empty() || self.done {
+                        return Ok(live);
+                    }
+                    break;
+                }
+
+                match prev_end {
+                    Some(pe) => reach = Some(pe),
+                    None => {
+                        self.done = true;
+                        self.engine = None;
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2016,6 +2285,14 @@ impl StorageEngine for LsmEngine {
         self.inner.open_scan(start, end)
     }
 
+    async fn open_reverse_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_reverse_scan(start, end)
+    }
+
     async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
         self.inner.multi_get(keys).await
     }
@@ -2025,6 +2302,13 @@ impl StorageEngine for LsmEngine {
         ranges: Vec<StorageKeyRange>,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.inner.open_multi_range(ranges)
+    }
+
+    async fn open_reverse_multi_range(
+        &self,
+        ranges: Vec<StorageKeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        self.inner.open_reverse_multi_range(ranges)
     }
 
     async fn snapshot_view(&self) -> StorageResult<Arc<dyn SnapshotView>> {
@@ -2594,5 +2878,105 @@ mod tests {
             multi_scan.next_chunk(256).await,
             Err(StorageError::Closed)
         ));
+    }
+
+    #[tokio::test]
+    async fn reverse_streaming_scan_matches_forward_across_sstables_tombstones_and_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(
+            io,
+            LsmConfig {
+                dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Write 120 keys across multiple flushed SSTables.
+        for i in 0..120u32 {
+            engine
+                .put(
+                    format!("k:{i:04}").as_bytes(),
+                    format!("v1:{i:04}-{}", "a".repeat(32)).as_bytes(),
+                )
+                .await
+                .unwrap();
+            if i % 30 == 29 {
+                engine.flush().await.unwrap();
+            }
+        }
+        // Overwrite some keys in a newer SSTable and delete others.
+        for i in (0..120u32).step_by(3) {
+            engine
+                .put(
+                    format!("k:{i:04}").as_bytes(),
+                    format!("v2:{i:04}").as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        for i in (1..120u32).step_by(5) {
+            engine.delete(format!("k:{i:04}").as_bytes()).await.unwrap();
+        }
+        engine.flush().await.unwrap();
+
+        // Forget a middle range and write fresh entries into active memtable.
+        engine
+            .write_batch(vec![
+                WriteOp::forget(b"k:0040", b"k:0070"),
+                WriteOp::Put(b"k:0050".to_vec(), b"reborn".to_vec()),
+                WriteOp::Put(b"k:0125".to_vec(), b"active_tail".to_vec()),
+                WriteOp::Delete(b"k:0118".to_vec()),
+            ])
+            .await
+            .unwrap();
+
+        // Helper to drain a scan using tiny 48-byte chunks to exercise many cursor hops.
+        async fn drain(mut scan: Box<dyn StorageScan>, budget: usize) -> Vec<KeyValue> {
+            let mut out = Vec::new();
+            loop {
+                let chunk = scan.next_chunk(budget).await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                out.extend(chunk);
+            }
+            out
+        }
+
+        // 1. Full unbounded reverse scan vs forward reversed.
+        let mut expected = engine.scan(None, None).await.unwrap();
+        expected.reverse();
+        let actual = drain(engine.open_reverse_scan(None, None).await.unwrap(), 48).await;
+        assert_eq!(actual, expected);
+
+        // 2. Bounded reverse scan [k:0015, k:0095) vs forward reversed.
+        let mut expected_b = engine.scan(Some(b"k:0015"), Some(b"k:0095")).await.unwrap();
+        expected_b.reverse();
+        let actual_b = drain(
+            engine
+                .open_reverse_scan(Some(b"k:0015".to_vec()), Some(b"k:0095".to_vec()))
+                .await
+                .unwrap(),
+            32,
+        )
+        .await;
+        assert_eq!(actual_b, expected_b);
+
+        // 3. Multi-range reverse scan with overlapping/unsorted ranges.
+        let ranges = vec![
+            StorageKeyRange::bounded(b"k:0080".to_vec(), b"k:0105".to_vec()),
+            StorageKeyRange::bounded(b"k:0010".to_vec(), b"k:0025".to_vec()),
+            StorageKeyRange::bounded(b"k:0020".to_vec(), b"k:0035".to_vec()),
+            StorageKeyRange::bounded(b"k:0045".to_vec(), b"k:0055".to_vec()),
+        ];
+        let mut expected_mr =
+            drain(engine.open_multi_range(ranges.clone()).await.unwrap(), 64).await;
+        expected_mr.reverse();
+        let actual_mr = drain(engine.open_reverse_multi_range(ranges).await.unwrap(), 40).await;
+        assert_eq!(actual_mr, expected_mr);
+        assert!(actual_mr.windows(2).all(|w| w[0].0 > w[1].0));
     }
 }

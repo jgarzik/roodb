@@ -11,11 +11,13 @@ use std::collections::{HashMap, HashSet};
 use sqlparser::ast as sp;
 
 use crate::catalog::TableName;
-use crate::catalog::{Catalog, ColumnDef, Constraint, DataType};
+use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, IndexState, TableDef};
+use crate::executor::encoding::ROWS;
 use crate::planner::logical::{
-    BinaryOp, BooleanTestType, JoinType, Literal, ResolvedAssignment, ResolvedColumn, ResolvedExpr,
-    ResolvedJoin, ResolvedOrderByItem, ResolvedSelect, ResolvedSelectItem, ResolvedStatement,
-    ResolvedTableRef, UnaryOp,
+    BinaryOp, BooleanTestType, IndexHintKind, IndexHintScope, JoinType, Literal,
+    ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
+    ResolvedOrderByItem, ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef,
+    UnaryOp,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -32,13 +34,17 @@ pub struct Resolver<'a> {
     view_depth: Cell<usize>,
     /// CTE definitions (WITH ... AS) — populated at resolve_query time
     ctes: std::cell::RefCell<std::collections::HashMap<String, ResolvedSelect>>,
+    /// Whether resolving on behalf of a client session (enforces selected
+    /// database and database existence checks).
+    for_session: bool,
     /// The database the session is in (`USE`), which a table named without
     /// one belongs to. Only looked at when resolving for a session.
     database: Option<String>,
-    /// The temporary tables of the session being resolved for. When set, any
-    /// other temporary table in the catalog belongs to another session and
-    /// is not found.
-    session_temp_tables: Option<Vec<TableName>>,
+    /// The temporary tables owned by the session being resolved for, shadowing
+    /// permanent tables of the same name.
+    temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
+    /// Whether any table resolved during this statement came from `temp_tables`.
+    used_temp: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -54,7 +60,9 @@ impl<'a> Resolver<'a> {
             placeholder_counter: Cell::new(0),
             view_depth: Cell::new(0),
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            session_temp_tables: None,
+            for_session: false,
+            temp_tables: None,
+            used_temp: Cell::new(false),
             database: None,
             used: Default::default(),
         }
@@ -68,18 +76,30 @@ impl<'a> Resolver<'a> {
             placeholder_counter: Cell::new(0),
             view_depth: Cell::new(0),
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
-            session_temp_tables: None,
+            for_session: false,
+            temp_tables: None,
+            used_temp: Cell::new(false),
             database: None,
             used: Default::default(),
         }
     }
 
-    /// Resolve on behalf of a session that owns these temporary tables. No
-    /// other temporary table can then be named, in any part of a statement.
-    pub fn for_session(mut self, temp_tables: Vec<TableName>, database: Option<String>) -> Self {
-        self.session_temp_tables = Some(temp_tables);
+    /// Resolve on behalf of a session with its optional temporary tables
+    /// (shadowing permanent tables) and current database.
+    pub fn for_session(
+        mut self,
+        temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
+        database: Option<String>,
+    ) -> Self {
+        self.for_session = true;
+        self.temp_tables = temp_tables;
         self.database = database;
         self
+    }
+
+    /// Whether any table resolved so far was a session temporary table.
+    pub fn used_temp_table(&self) -> bool {
+        self.used_temp.get()
     }
 
     /// The name a table is known by in the catalog: its database and its
@@ -103,11 +123,11 @@ impl<'a> Resolver<'a> {
     /// `[database, table]`. A dot inside a part is part of the name.
     pub fn canonical_parts(&self, parts: &[String]) -> SqlResult<TableName> {
         match parts {
-            [table] => match (&self.session_temp_tables, &self.database) {
+            [table] => match (self.for_session, &self.database) {
                 // Not for a session: in no database.
-                (None, _) => Ok(TableName::bare(table.clone())),
-                (Some(_), Some(database)) => self.in_database(database, table),
-                (Some(_), None) => Err(SqlError::NoDatabaseSelected),
+                (false, _) => Ok(TableName::bare(table.clone())),
+                (true, Some(database)) => self.in_database(database, table),
+                (true, None) => Err(SqlError::NoDatabaseSelected),
             },
             [database, table] => self.in_database(database, table),
             _ => Err(SqlError::Parse(format!(
@@ -120,7 +140,13 @@ impl<'a> Resolver<'a> {
     /// The name of `table` in `database`, which must exist (for a session;
     /// a resolver that works for none has no databases to speak of).
     fn in_database(&self, database: &str, table: &str) -> SqlResult<TableName> {
-        if self.session_temp_tables.is_some() && !self.catalog.database_exists(database) {
+        if crate::catalog::info_schema::is_info_schema_db(database) {
+            return Ok(TableName::new(
+                crate::catalog::info_schema::INFO_SCHEMA_DB,
+                table,
+            ));
+        }
+        if self.for_session && !self.catalog.database_exists(database) {
             return Err(SqlError::UnknownDatabase(database.to_string()));
         }
         Ok(TableName::new(database, table))
@@ -141,18 +167,16 @@ impl<'a> Resolver<'a> {
         table_ref.table.as_ref().and_then(|name| self.table(name))
     }
 
-    /// Look a table up as this session sees it.
+    /// Look a table up as this session sees it (session temporary tables
+    /// shadow permanent tables of the same name).
     fn table(&self, name: &TableName) -> Option<&'a crate::catalog::TableDef> {
-        let def = self.catalog.get_table(name)?;
-        match &self.session_temp_tables {
-            Some(owned) if def.is_temporary && !owned.contains(name) => None,
-            _ => {
-                if !def.is_temporary {
-                    self.used.borrow_mut().push(name.clone());
-                }
-                Some(def)
-            }
+        if let Some(def) = self.temp_tables.and_then(|t| t.get(name)) {
+            self.used_temp.set(true);
+            return Some(def);
         }
+        let def = self.catalog.get_table(name)?;
+        self.used.borrow_mut().push(name.clone());
+        Some(def)
     }
 
     /// The stored tables and the views the statements resolved so far use,
@@ -168,22 +192,137 @@ impl<'a> Resolver<'a> {
     /// Resolve a statement
     pub fn resolve(&self, stmt: sp::Statement) -> SqlResult<ResolvedStatement> {
         match stmt {
+            sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::Table,
+                obj_name,
+            } => {
+                let table = self.canonical(&obj_name)?;
+                let is_view = if self.table(&table).is_some() {
+                    false
+                } else if self.catalog.get_view(&table).is_some() {
+                    self.used.borrow_mut().push(table.clone());
+                    true
+                } else {
+                    false
+                };
+                Ok(ResolvedStatement::ShowCreateTable { table, is_view })
+            }
+            sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::View,
+                obj_name,
+            } => {
+                let table = self.canonical(&obj_name)?;
+                if self.catalog.get_view(&table).is_some() {
+                    self.used.borrow_mut().push(table.clone());
+                    Ok(ResolvedStatement::ShowCreateTable {
+                        table,
+                        is_view: true,
+                    })
+                } else if self.table(&table).is_some() {
+                    Err(SqlError::mysql(
+                        1347,
+                        "HY000",
+                        format!("'{table}' is not VIEW"),
+                    ))
+                } else {
+                    Err(SqlError::TableNotFound(table.to_string()))
+                }
+            }
+            sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::Event,
+                obj_name,
+            } if obj_name
+                .0
+                .first()
+                .and_then(|p| p.as_ident())
+                .is_some_and(|id| id.value == crate::sql::parser::SHOW_INDEX_SENTINEL) =>
+            {
+                let rest = sp::ObjectName(obj_name.0[1..].to_vec());
+                let table = self.canonical(&rest)?;
+                let _ = self.table(&table);
+                Ok(ResolvedStatement::ShowIndex { table })
+            }
             sp::Statement::CreateTable(create) => self.resolve_create_table(&create),
+            sp::Statement::AlterTable(alter) => self.resolve_alter_table(&alter),
+            sp::Statement::RenameTable(renames) => {
+                if renames.is_empty() {
+                    return Err(SqlError::Parse(
+                        "RENAME TABLE requires at least one table pair".to_string(),
+                    ));
+                }
+                let mut pairs = Vec::with_capacity(renames.len());
+                for pair in renames {
+                    let old_name = self.canonical(&pair.old_name)?;
+                    let new_name = self.canonical(&pair.new_name)?;
+                    pairs.push((old_name, new_name));
+                }
+                Ok(ResolvedStatement::RenameTable { pairs })
+            }
+            sp::Statement::Drop {
+                object_type: sp::ObjectType::Table,
+                names,
+                ..
+            } if names.len() >= 2
+                && names[0].0.len() == 1
+                && names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .is_some_and(|id| id.value == crate::sql::parser::CHECK_TABLE_SENTINEL) =>
+            {
+                let mut tables = Vec::with_capacity(names.len() - 1);
+                for name in &names[1..] {
+                    let table = self.canonical(name)?;
+                    let _ = self.table(&table);
+                    tables.push(table);
+                }
+                Ok(ResolvedStatement::CheckTable { tables })
+            }
             sp::Statement::Drop {
                 object_type,
                 names,
                 if_exists,
+                temporary,
                 ..
-            } => self.resolve_drop(&object_type, &names, if_exists),
+            } => self.resolve_drop(&object_type, &names, if_exists, temporary),
             sp::Statement::CreateIndex(create_index) => self.resolve_create_index(&create_index),
             sp::Statement::Insert(insert) => self.resolve_insert(&insert),
-            sp::Statement::Update(update) => self.resolve_update(
-                &update.table,
-                &update.assignments,
-                &update.selection,
-                &[], // ORDER BY not in sqlparser Update (only Delete)
-                &update.limit,
-            ),
+            sp::Statement::Update(update) => {
+                let mut order_by = Vec::new();
+                if let Some(ref returning) = update.returning {
+                    for item in returning {
+                        if let sp::SelectItem::ExprWithAlias { expr, alias } = item {
+                            let asc = if alias.value
+                                == crate::sql::parser::UPDATE_ORDER_ASC_SENTINEL
+                            {
+                                Some(true)
+                            } else if alias.value == crate::sql::parser::UPDATE_ORDER_DESC_SENTINEL
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            if let Some(asc) = asc {
+                                order_by.push(sp::OrderByExpr {
+                                    expr: expr.clone(),
+                                    options: sp::OrderByOptions {
+                                        asc: Some(asc),
+                                        nulls_first: None,
+                                    },
+                                    with_fill: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                self.resolve_update(
+                    &update.table,
+                    &update.assignments,
+                    &update.selection,
+                    &order_by,
+                    &update.limit,
+                )
+            }
             sp::Statement::Delete(delete) => self.resolve_delete(&delete),
             sp::Statement::Query(query) => self.resolve_query(&query),
 
@@ -243,37 +382,45 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::AnalyzeTable { table })
             }
 
-            // TRUNCATE TABLE — resolve as DELETE with no filter (deletes all rows)
+            // TRUNCATE TABLE — resolved as a schema change (replaces table ID,
+            // forgets old range, resets AUTO_INCREMENT; views return 1146).
             sp::Statement::Truncate(truncate) => {
                 let table = match truncate.table_names.first() {
                     Some(target) => self.canonical(&target.name)?,
                     None => return Err(SqlError::Parse("a table name is required".to_string())),
                 };
-                // Verify table exists
+                reject_info_schema_write(&table)?;
+                // Verify table exists (views are not in catalog.tables -> 1146).
                 self.table(&table)
                     .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
-                Ok(ResolvedStatement::Delete {
-                    table: table.clone(),
-                    table_columns: self
-                        .table(&table)
-                        .map(|td| {
-                            td.columns
-                                .iter()
-                                .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    filter: None,
-                    order_by: Vec::new(),
-                    limit: None,
-                })
+                Ok(ResolvedStatement::TruncateTable { table })
             }
 
             // EXPLAIN statement
-            sp::Statement::Explain { statement, .. } => {
+            sp::Statement::Explain {
+                statement, format, ..
+            } => {
+                use crate::planner::logical::ExplainFormat;
+                let explain_format = match format {
+                    None => ExplainFormat::Traditional,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TRADITIONAL)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TRADITIONAL),
+                    ) => ExplainFormat::Traditional,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TREE)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TREE),
+                    ) => ExplainFormat::Tree,
+                    Some(other) => {
+                        return Err(SqlError::NotSupportedYet(format!(
+                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE)"
+                        )));
+                    }
+                };
                 let inner = self.resolve(*statement)?;
                 Ok(ResolvedStatement::Explain {
                     inner: Box::new(inner),
+                    format: explain_format,
                 })
             }
 
@@ -284,68 +431,221 @@ impl<'a> Resolver<'a> {
     /// Resolve CREATE TABLE
     fn resolve_create_table(&self, create: &sp::CreateTable) -> SqlResult<ResolvedStatement> {
         let name = self.canonical(&create.name)?;
+        if crate::catalog::info_schema::is_info_schema_db(&name.database) {
+            return Err(SqlError::mysql(
+                1044,
+                "42000",
+                "Access denied for user to database 'information_schema'",
+            ));
+        }
         let if_not_exists = create.if_not_exists;
+
+        // `CREATE [TEMPORARY] TABLE [IF NOT EXISTS] dst LIKE src` (or `(LIKE src)`).
+        // Under `MySqlDialect`, `sqlparser` 0.61 parses parenthesized `(LIKE src)`
+        // as a single column definition named `LIKE` whose type is `Custom(src, [])`.
+        let like_target: Option<&sp::ObjectName> = if let Some(ref like_kind) = create.like {
+            let like_spec = match like_kind {
+                sp::CreateTableLikeKind::Plain(l) | sp::CreateTableLikeKind::Parenthesized(l) => l,
+            };
+            Some(&like_spec.name)
+        } else if create.columns.len() == 1
+            && create.constraints.is_empty()
+            && create.columns[0].options.is_empty()
+            && create.columns[0].name.value.eq_ignore_ascii_case("LIKE")
+        {
+            match &create.columns[0].data_type {
+                sp::DataType::Custom(obj, mods) if mods.is_empty() => Some(obj),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(like_obj) = like_target {
+            let src_name = self.canonical(like_obj)?;
+            let src_def = match self.table(&src_name) {
+                Some(def) => def,
+                None => {
+                    if self.catalog.get_view(&src_name).is_some() {
+                        return Err(SqlError::mysql(
+                            1347,
+                            "HY000",
+                            format!("'{}' is not BASE TABLE", src_name),
+                        ));
+                    }
+                    return Err(SqlError::TableNotFound(src_name.to_string()));
+                }
+            };
+            let mut columns = Vec::with_capacity(src_def.columns.len());
+            for col in &src_def.columns {
+                let mut c = col.clone();
+                c.id = 0;
+                c.missing = None;
+                columns.push(c);
+            }
+            let constraints = src_def.constraints.clone();
+            let mut indexes = Vec::new();
+            for idx in &src_def.indexes {
+                if !idx.is_public() {
+                    continue;
+                }
+                let mut parts = Vec::with_capacity(idx.parts.len());
+                for part in &idx.parts {
+                    if let Some(col) = src_def.get_column_by_id(part.column_id) {
+                        parts.push(crate::catalog::IndexPartSpec {
+                            column: col.name.clone(),
+                            descending: part.descending,
+                            prefix_len: part.prefix_len,
+                        });
+                    }
+                }
+                if !parts.is_empty() {
+                    indexes.push(crate::catalog::IndexSpec {
+                        is_primary: idx.is_primary(),
+                        name: if idx.is_primary() {
+                            None
+                        } else {
+                            Some(idx.name.clone())
+                        },
+                        parts,
+                        unique: idx.unique,
+                        visible: idx.visible,
+                        comment: idx.comment.clone(),
+                    });
+                }
+            }
+            return Ok(ResolvedStatement::CreateTable {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment: None,
+                if_not_exists,
+            });
+        }
 
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
-        let mut inline_pk_columns = Vec::new();
+        let mut raw_indexes: Vec<RawIndexSpec> = Vec::new();
+        let mut pk_count = 0usize;
+
+        // Track column names (case-insensitive) for duplicate check (1060),
+        // and bounded BINARY(n)/VARBINARY(n) lengths (which map to DataType::Blob
+        // in storage but do not require a key prefix in MySQL).
+        let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut bounded_binary: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
 
         for col in &create.columns {
-            // Check for inline PRIMARY KEY before converting
-            let col_name = col.name.value.clone();
+            let col_def = convert_column_def(col)?;
+            let lower = col_def.name.to_ascii_lowercase();
+            if !seen_cols.insert(lower.clone()) {
+                return Err(SqlError::mysql(
+                    1060,
+                    "42S21",
+                    format!("Duplicate column name '{}'", col_def.name),
+                ));
+            }
+            match &col.data_type {
+                sp::DataType::Binary(len) => {
+                    bounded_binary.insert(lower, len.unwrap_or(1) as u32);
+                }
+                sp::DataType::Varbinary(len) => {
+                    let n = match len {
+                        Some(sp::BinaryLength::IntegerLength { length }) => *length as u32,
+                        _ => 255,
+                    };
+                    bounded_binary.insert(lower, n);
+                }
+                sp::DataType::Enum(..) | sp::DataType::Set(_) => {
+                    bounded_binary.insert(lower, 255);
+                }
+                sp::DataType::Time(_, _) => {
+                    bounded_binary.insert(lower, 32);
+                }
+                _ => {}
+            }
             for opt_def in &col.options {
-                if matches!(opt_def.option, sp::ColumnOption::PrimaryKey(_)) {
-                    inline_pk_columns.push(col_name.clone());
+                match &opt_def.option {
+                    sp::ColumnOption::PrimaryKey(_) => {
+                        pk_count += 1;
+                        raw_indexes.push(RawIndexSpec::Inline {
+                            is_primary: true,
+                            column: col_def.name.clone(),
+                            unique: true,
+                        });
+                    }
+                    sp::ColumnOption::Unique(_) => {
+                        raw_indexes.push(RawIndexSpec::Inline {
+                            is_primary: false,
+                            column: col_def.name.clone(),
+                            unique: true,
+                        });
+                    }
+                    _ => {}
                 }
             }
-            columns.push(convert_column_def(col)?);
+            columns.push(col_def);
         }
 
         for constraint in &create.constraints {
-            if let Some(c) = self.table_constraint(constraint)? {
-                constraints.push(c);
-            }
-        }
-
-        // Check for multiple primary key definitions (MySQL error 1068)
-        let has_table_level_pk = constraints
-            .iter()
-            .any(|c| matches!(c, Constraint::PrimaryKey(_)));
-        if !inline_pk_columns.is_empty() && has_table_level_pk {
-            return Err(SqlError::Unsupported(
-                "Multiple primary key defined".to_string(),
-            ));
-        }
-
-        // Check for multiple table-level PK constraints
-        let pk_count = constraints
-            .iter()
-            .filter(|c| matches!(c, Constraint::PrimaryKey(_)))
-            .count();
-        if pk_count > 1 {
-            return Err(SqlError::Unsupported(
-                "Multiple primary key defined".to_string(),
-            ));
-        }
-
-        // Add PrimaryKey constraint for inline PK columns if not already present
-        if !inline_pk_columns.is_empty() && !has_table_level_pk {
-            constraints.push(Constraint::PrimaryKey(inline_pk_columns));
-        }
-
-        // Enforce NOT NULL on all PRIMARY KEY columns (MySQL behavior)
-        for constraint in &constraints {
-            if let Constraint::PrimaryKey(pk_cols) = constraint {
-                for pk_col in pk_cols {
-                    if let Some(col) = columns
-                        .iter_mut()
-                        .find(|c| c.name.eq_ignore_ascii_case(pk_col))
-                    {
-                        col.nullable = false;
+            match constraint {
+                sp::TableConstraint::PrimaryKey(pk) => {
+                    pk_count += 1;
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: true,
+                        name: None,
+                        columns: pk.columns.clone(),
+                        unique: true,
+                        options: pk.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::Unique(uc) => {
+                    let idx_name = uc
+                        .index_name
+                        .as_ref()
+                        .or(uc.name.as_ref())
+                        .map(|id| id.value.clone());
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: false,
+                        name: idx_name,
+                        columns: uc.columns.clone(),
+                        unique: true,
+                        options: uc.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::Index(ic) => {
+                    raw_indexes.push(RawIndexSpec::Table {
+                        is_primary: false,
+                        name: ic.name.as_ref().map(|id| id.value.clone()),
+                        columns: ic.columns.clone(),
+                        unique: false,
+                        options: ic.index_options.clone(),
+                    });
+                }
+                sp::TableConstraint::FulltextOrSpatial(_) => {
+                    return Err(SqlError::NotSupportedYet(
+                        "FULLTEXT and SPATIAL indexes".to_string(),
+                    ));
+                }
+                other => {
+                    if let Some(c) = self.table_constraint(other)? {
+                        constraints.push(c);
                     }
                 }
             }
         }
+
+        // Check for multiple primary key definitions (MySQL error 1068)
+        if pk_count > 1 {
+            return Err(SqlError::mysql(
+                1068,
+                "42000",
+                "Multiple primary key defined",
+            ));
+        }
+
+        let auto_increment = extract_create_table_auto_increment(&create.table_options)?;
 
         // Handle CREATE TABLE ... SELECT (CTAS)
         if let Some(ref query) = create.query {
@@ -368,25 +668,278 @@ impl<'a> Resolver<'a> {
             // Merge: explicit columns first, then derived columns from SELECT
             let mut merged = columns;
             for dc in derived_columns {
-                if !merged.iter().any(|c| c.name == dc.name) {
+                if !merged.iter().any(|c| c.name.eq_ignore_ascii_case(&dc.name)) {
                     merged.push(dc);
                 }
             }
+
+            let indexes = resolve_create_table_indexes(&mut merged, raw_indexes, &bounded_binary)?;
 
             return Ok(ResolvedStatement::CreateTableAs {
                 name,
                 columns: merged,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source: Box::new(resolved),
             });
         }
 
+        let indexes = resolve_create_table_indexes(&mut columns, raw_indexes, &bounded_binary)?;
+
         Ok(ResolvedStatement::CreateTable {
             name,
             columns,
             constraints,
+            indexes,
+            auto_increment,
             if_not_exists,
+        })
+    }
+
+    /// Resolve ALTER TABLE into a typed list of operations, ALGORITHM, and LOCK.
+    fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
+        use crate::sql::parser::{ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX};
+
+        let table = self.canonical(&alter.name)?;
+        reject_info_schema_write(&table)?;
+        let mut ops = Vec::new();
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+
+        for op in &alter.operations {
+            match op {
+                sp::AlterTableOperation::AddColumn {
+                    column_def,
+                    column_position,
+                    ..
+                } => {
+                    let mut col = convert_column_def(column_def)?;
+                    let inline_primary_key = column_def
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sp::ColumnOption::PrimaryKey(_)));
+                    let inline_unique = column_def
+                        .options
+                        .iter()
+                        .any(|o| matches!(o.option, sp::ColumnOption::Unique(_)));
+                    col.missing = encode_missing_default(&col)?;
+                    ops.push(AlterTableOp::AddColumn {
+                        column: col,
+                        place: convert_column_place(column_position.as_ref()),
+                        inline_primary_key,
+                        inline_unique,
+                    });
+                }
+                sp::AlterTableOperation::DropColumn { column_names, .. } => {
+                    for ident in column_names {
+                        ops.push(AlterTableOp::DropColumn {
+                            name: ident.value.clone(),
+                        });
+                    }
+                }
+                sp::AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
+                    sp::TableConstraint::PrimaryKey(pk) => {
+                        let spec =
+                            parse_raw_index_spec(&pk.columns, true, None, true, &pk.index_options)?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::Unique(uc) => {
+                        let idx_name = uc
+                            .index_name
+                            .as_ref()
+                            .or(uc.name.as_ref())
+                            .map(|id| id.value.clone());
+                        let spec = parse_raw_index_spec(
+                            &uc.columns,
+                            false,
+                            idx_name,
+                            true,
+                            &uc.index_options,
+                        )?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::Index(ic) => {
+                        let spec = parse_raw_index_spec(
+                            &ic.columns,
+                            false,
+                            ic.name.as_ref().map(|id| id.value.clone()),
+                            false,
+                            &ic.index_options,
+                        )?;
+                        ops.push(AlterTableOp::AddIndex(spec));
+                    }
+                    sp::TableConstraint::FulltextOrSpatial(_) => {
+                        return Err(SqlError::NotSupportedYet(
+                            "FULLTEXT and SPATIAL indexes".to_string(),
+                        ));
+                    }
+                    other => {
+                        if let Some(c) = self.table_constraint(other)? {
+                            ops.push(AlterTableOp::AddConstraint(c));
+                        }
+                    }
+                },
+                sp::AlterTableOperation::ModifyColumn {
+                    col_name,
+                    data_type,
+                    options,
+                    column_position,
+                } => {
+                    let new_type = convert_data_type(data_type)?;
+                    let opts = extract_alter_column_options(options);
+                    ops.push(AlterTableOp::ModifyColumn {
+                        name: col_name.value.clone(),
+                        data_type: new_type,
+                        nullable: opts.nullable,
+                        default: opts.default,
+                        auto_increment: opts.auto_increment,
+                        inline_primary_key: opts.inline_primary_key,
+                        inline_unique: opts.inline_unique,
+                        place: column_position
+                            .as_ref()
+                            .map(|p| convert_column_place(Some(p))),
+                    });
+                }
+                sp::AlterTableOperation::ChangeColumn {
+                    old_name,
+                    new_name,
+                    data_type,
+                    options,
+                    column_position,
+                } => {
+                    let new_type = convert_data_type(data_type)?;
+                    let opts = extract_alter_column_options(options);
+                    ops.push(AlterTableOp::ChangeColumn {
+                        old_name: old_name.value.clone(),
+                        new_name: new_name.value.clone(),
+                        data_type: new_type,
+                        nullable: opts.nullable,
+                        default: opts.default,
+                        auto_increment: opts.auto_increment,
+                        inline_primary_key: opts.inline_primary_key,
+                        inline_unique: opts.inline_unique,
+                        place: column_position
+                            .as_ref()
+                            .map(|p| convert_column_place(Some(p))),
+                    });
+                }
+                sp::AlterTableOperation::RenameColumn {
+                    old_column_name,
+                    new_column_name,
+                } => {
+                    if let Some(old_idx) = old_column_name
+                        .value
+                        .strip_prefix(ALTER_RENAME_INDEX_PREFIX)
+                    {
+                        ops.push(AlterTableOp::RenameIndex {
+                            old_name: old_idx.to_string(),
+                            new_name: new_column_name.value.clone(),
+                        });
+                    } else {
+                        ops.push(AlterTableOp::RenameColumn {
+                            old_name: old_column_name.value.clone(),
+                            new_name: new_column_name.value.clone(),
+                        });
+                    }
+                }
+                sp::AlterTableOperation::AlterColumn { column_name, op } => {
+                    if let Some(idx_name) = column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX) {
+                        let visible = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                !value.to_string().to_uppercase().contains("INVISIBLE")
+                            }
+                            _ => true,
+                        };
+                        ops.push(AlterTableOp::AlterIndexVisibility {
+                            name: idx_name.to_string(),
+                            visible,
+                        });
+                    } else {
+                        match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                ops.push(AlterTableOp::AlterColumnSetDefault {
+                                    name: column_name.value.clone(),
+                                    default: value.to_string(),
+                                });
+                            }
+                            sp::AlterColumnOperation::DropDefault => {
+                                ops.push(AlterTableOp::AlterColumnDropDefault {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::SetNotNull => {
+                                ops.push(AlterTableOp::AlterColumnSetNotNull {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::DropNotNull => {
+                                ops.push(AlterTableOp::AlterColumnDropNotNull {
+                                    name: column_name.value.clone(),
+                                });
+                            }
+                            sp::AlterColumnOperation::SetDataType { data_type, .. } => {
+                                ops.push(AlterTableOp::AlterColumnSetDataType {
+                                    name: column_name.value.clone(),
+                                    data_type: convert_data_type(data_type)?,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                sp::AlterTableOperation::DropIndex { name } => {
+                    ops.push(AlterTableOp::DropIndex {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::DropPrimaryKey { .. } => {
+                    ops.push(AlterTableOp::DropPrimaryKey);
+                }
+                sp::AlterTableOperation::DropForeignKey { name, .. } => {
+                    ops.push(AlterTableOp::DropForeignKey {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::DropConstraint { name, .. } => {
+                    ops.push(AlterTableOp::DropConstraint {
+                        name: name.value.clone(),
+                    });
+                }
+                sp::AlterTableOperation::RenameTable { table_name } => {
+                    let target = match table_name {
+                        sp::RenameTableNameKind::As(n) | sp::RenameTableNameKind::To(n) => {
+                            self.canonical(n)?
+                        }
+                    };
+                    ops.push(AlterTableOp::RenameTable { new_name: target });
+                }
+                sp::AlterTableOperation::Algorithm { algorithm: alg, .. } => {
+                    algorithm = convert_alter_algorithm(*alg);
+                }
+                sp::AlterTableOperation::Lock { lock: l, .. } => {
+                    lock = convert_alter_lock(*l);
+                }
+                sp::AlterTableOperation::AutoIncrement { value, .. } => {
+                    let n = parse_auto_increment_value(&value.value)?;
+                    ops.push(AlterTableOp::AutoIncrement(n));
+                }
+                _ => {
+                    return Err(SqlError::Unsupported(format!(
+                        "ALTER TABLE operation: {:?}",
+                        op
+                    )));
+                }
+            }
+        }
+
+        Ok(ResolvedStatement::AlterTable {
+            table,
+            ops,
+            algorithm,
+            lock,
         })
     }
 
@@ -396,7 +949,11 @@ impl<'a> Resolver<'a> {
         object_type: &sp::ObjectType,
         names: &[sp::ObjectName],
         if_exists: bool,
+        temporary: bool,
     ) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock};
+        use crate::sql::parser::{DROP_INDEX_ALG_PREFIX, DROP_INDEX_LOCK_PREFIX};
+
         if names.is_empty() {
             return Err(SqlError::Parse("DROP requires a name".to_string()));
         }
@@ -409,26 +966,58 @@ impl<'a> Resolver<'a> {
             }),
             sp::ObjectType::Table => {
                 if names.len() > 1 {
-                    // Multi-table DROP: DROP TABLE t1, t2, t3
+                    // Multi-table DROP: DROP [TEMPORARY] TABLE t1, t2, t3
                     let table_names: Vec<TableName> = names
                         .iter()
-                        .map(|n| self.canonical(n))
+                        .map(|n| {
+                            let t = self.canonical(n)?;
+                            reject_info_schema_write(&t)?;
+                            Ok(t)
+                        })
                         .collect::<SqlResult<_>>()?;
                     Ok(ResolvedStatement::DropMultipleTables {
                         names: table_names,
                         if_exists,
+                        temporary,
                     })
                 } else {
+                    let name = self.canonical(&names[0])?;
+                    reject_info_schema_write(&name)?;
                     Ok(ResolvedStatement::DropTable {
-                        name: self.canonical(&names[0])?,
+                        name,
                         if_exists,
+                        temporary,
                     })
                 }
             }
-            // An index is named within its table; a database by itself.
-            sp::ObjectType::Index => Ok(ResolvedStatement::DropIndex {
-                name: names[0].to_string(),
-            }),
+            // `DROP INDEX name` (legacy) or `DROP INDEX name ON table [ALGORITHM=...] [LOCK=...]`
+            sp::ObjectType::Index => {
+                let name = names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .map(|id| id.value.clone())
+                    .unwrap_or_else(|| names[0].to_string());
+                let mut table = None;
+                let mut algorithm = AlterAlgorithm::Default;
+                let mut lock = AlterLock::Default;
+                for extra in &names[1..] {
+                    let s = extra.to_string();
+                    if let Some(alg_str) = s.strip_prefix(DROP_INDEX_ALG_PREFIX) {
+                        algorithm = parse_algorithm_str(alg_str)?;
+                    } else if let Some(lock_str) = s.strip_prefix(DROP_INDEX_LOCK_PREFIX) {
+                        lock = parse_lock_str(lock_str)?;
+                    } else if table.is_none() {
+                        table = Some(self.canonical(extra)?);
+                    }
+                }
+                Ok(ResolvedStatement::DropIndex {
+                    name,
+                    table,
+                    algorithm,
+                    lock,
+                })
+            }
             sp::ObjectType::Schema | sp::ObjectType::Database => {
                 Ok(ResolvedStatement::DropDatabase {
                     name: database_name(&names[0]),
@@ -441,39 +1030,69 @@ impl<'a> Resolver<'a> {
 
     /// Resolve CREATE INDEX
     fn resolve_create_index(&self, create: &sp::CreateIndex) -> SqlResult<ResolvedStatement> {
+        use crate::planner::logical::{AlterAlgorithm, AlterLock};
+
         let name = create
             .name
             .as_ref()
-            .map(|n| n.to_string())
+            .map(|n| {
+                n.0.first()
+                    .and_then(|p| p.as_ident())
+                    .map(|id| id.value.clone())
+                    .unwrap_or_else(|| n.to_string())
+            })
             .ok_or_else(|| SqlError::Parse("CREATE INDEX requires a name".to_string()))?;
 
         let table = self.canonical(&create.table_name)?;
-        let unique = create.unique;
-
-        // Resolve column indices
+        reject_info_schema_write(&table)?;
         let table_def = self
             .table(&table)
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
 
-        let mut resolved_cols = Vec::new();
-        for col_expr in &create.columns {
-            let col_name = col_expr.column.expr.to_string();
-            let idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            resolved_cols.push((col_name, idx));
+        let spec = resolve_index_spec(
+            &table_def.columns,
+            &create.columns,
+            false,
+            Some(name),
+            create.unique,
+            &create.index_options,
+        )?;
+
+        let mut algorithm = AlterAlgorithm::Default;
+        let mut lock = AlterLock::Default;
+        for opt in &create.alter_options {
+            match opt {
+                sp::AlterTableOperation::Algorithm { algorithm: alg, .. } => {
+                    algorithm = convert_alter_algorithm(*alg)
+                }
+                sp::AlterTableOperation::Lock { lock: l, .. } => lock = convert_alter_lock(*l),
+                _ => {}
+            }
         }
 
         Ok(ResolvedStatement::CreateIndex {
-            name,
             table,
-            columns: resolved_cols,
-            unique,
+            spec,
+            algorithm,
+            lock,
         })
     }
 
-    /// Resolve INSERT statement
+    /// Resolve INSERT (or REPLACE) statement
     fn resolve_insert(&self, insert: &sp::Insert) -> SqlResult<ResolvedStatement> {
+        if insert.replace_into {
+            if insert.on.is_some() {
+                return Err(SqlError::Parse(
+                    "REPLACE cannot be combined with ON DUPLICATE KEY UPDATE".to_string(),
+                ));
+            }
+            if insert.ignore {
+                return Err(SqlError::Parse(
+                    "REPLACE IGNORE is not valid SQL syntax".to_string(),
+                ));
+            }
+        }
+
         let table = match &insert.table {
             sp::TableObject::TableName(name) => self.canonical(name)?,
             other => {
@@ -482,6 +1101,7 @@ impl<'a> Resolver<'a> {
                 )))
             }
         };
+        reject_info_schema_write(&table)?;
 
         let table_def = self
             .table(&table)
@@ -538,12 +1158,21 @@ impl<'a> Resolver<'a> {
                     Some(map)
                 };
 
+                let on_duplicate = self.resolve_odku_assignments(
+                    insert,
+                    &table,
+                    table_def,
+                    column_map.as_deref(),
+                )?;
+
                 return Ok(ResolvedStatement::InsertSelect {
                     table,
                     columns: all_columns,
                     source: Box::new(resolved_source),
                     column_map,
                     ignore: insert.ignore,
+                    replace: insert.replace_into,
+                    on_duplicate,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -679,33 +1308,152 @@ impl<'a> Resolver<'a> {
             resolved_values.push(full_row);
         }
 
-        // Resolve ON DUPLICATE KEY UPDATE assignments
-        let on_duplicate =
-            if let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on {
-                let mut resolved = Vec::new();
-                for assign in assignments {
-                    let col_name = extract_assignment_target(&assign.target)?;
-                    let col_idx = table_def
-                        .get_column_index(&col_name)
-                        .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-                    let value = self.resolve_expr(&assign.value, &scope)?;
-                    resolved.push((col_idx, value));
-                }
-                resolved
+        // Resolve ON DUPLICATE KEY UPDATE assignments (supporting VALUES(col)
+        // and MySQL 8.0 `AS row_alias [(col_aliases...)]`).
+        let specified_col_indices: Vec<usize> = column_indices.iter().map(|(i, _, _)| *i).collect();
+        let on_duplicate = self.resolve_odku_assignments(
+            insert,
+            &table,
+            table_def,
+            if insert.columns.is_empty() {
+                None
             } else {
-                Vec::new()
-            };
+                Some(&specified_col_indices)
+            },
+        )?;
 
         Ok(ResolvedStatement::Insert {
             table,
             columns: resolved_columns,
             values: resolved_values,
             ignore: insert.ignore,
+            replace: insert.replace_into,
             on_duplicate,
         })
     }
 
-    /// Resolve INSERT ... SET syntax (MySQL-specific)
+    /// Resolve `ON DUPLICATE KEY UPDATE` assignments for `INSERT ... VALUES`,
+    /// `INSERT ... SET`, and `INSERT ... SELECT`.
+    ///
+    /// References to the existing row resolve to column indices `0..N` while
+    /// `VALUES(col)` and MySQL 8.0 row/column aliases (`AS new [(c1, ...)]`)
+    /// resolve to `N..2*N` (where `N = table_def.columns.len()`).
+    fn resolve_odku_assignments(
+        &self,
+        insert: &sp::Insert,
+        table: &TableName,
+        table_def: &crate::catalog::TableDef,
+        specified_col_indices: Option<&[usize]>,
+    ) -> SqlResult<Vec<(usize, ResolvedExpr)>> {
+        let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on else {
+            return Ok(Vec::new());
+        };
+
+        let mut odku_scope = Scope::single_table(&table.table, table_def);
+        let offset = table_def.columns.len();
+
+        let mut values_cols = HashMap::with_capacity(offset);
+        for (idx, col_def) in table_def.columns.iter().enumerate() {
+            values_cols.insert(
+                col_def.name.to_lowercase(),
+                (
+                    col_def.name.clone(),
+                    idx,
+                    col_def.data_type.clone(),
+                    col_def.nullable || col_def.auto_increment,
+                ),
+            );
+        }
+
+        let (row_alias, alias_cols, allow_bare_col_alias) = if let Some(ref ia) =
+            insert.insert_alias
+        {
+            let alias_name = match ia.row_alias.0.last() {
+                Some(sp::ObjectNamePart::Identifier(id)) => id.value.clone(),
+                _ => ia.row_alias.to_string(),
+            };
+            if alias_name.eq_ignore_ascii_case(&table.table) {
+                return Err(SqlError::InvalidOperation(format!(
+                    "Not unique table/alias: '{}'",
+                    alias_name
+                )));
+            }
+            let explicit_col_aliases = ia.col_aliases.as_deref().filter(|cols| !cols.is_empty());
+            if let Some(col_aliases) = explicit_col_aliases {
+                let target_indices: Vec<usize> = match specified_col_indices {
+                    Some(indices) => indices.to_vec(),
+                    None => (0..table_def.columns.len()).collect(),
+                };
+                if col_aliases.len() != target_indices.len() {
+                    return Err(SqlError::InvalidOperation(format!(
+                            "Column count doesn't match value count for alias '{}' (expected {}, got {})",
+                            alias_name,
+                            target_indices.len(),
+                            col_aliases.len()
+                        )));
+                }
+                let mut map = HashMap::with_capacity(col_aliases.len());
+                for (alias_ident, &target_idx) in col_aliases.iter().zip(&target_indices) {
+                    let key = alias_ident.value.to_lowercase();
+                    if map.contains_key(&key) {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Duplicate column name '{}'",
+                            alias_ident.value
+                        )));
+                    }
+                    let col_def = &table_def.columns[target_idx];
+                    map.insert(
+                        key,
+                        (
+                            alias_ident.value.clone(),
+                            target_idx,
+                            col_def.data_type.clone(),
+                            col_def.nullable || col_def.auto_increment,
+                        ),
+                    );
+                }
+                (Some(alias_name.to_lowercase()), map, true)
+            } else {
+                (Some(alias_name.to_lowercase()), values_cols.clone(), false)
+            }
+        } else {
+            (None, HashMap::new(), false)
+        };
+
+        odku_scope.odku_new = Some(OdkuNewRow {
+            offset,
+            row_alias,
+            alias_cols,
+            allow_bare_col_alias,
+            values_cols,
+        });
+
+        let mut resolved = Vec::with_capacity(assignments.len());
+        for assign in assignments {
+            let col_name = extract_assignment_target(&assign.target)?;
+            let col_idx = table_def
+                .get_column_index(&col_name)
+                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let value = if let sp::Expr::Identifier(ident) = &assign.value {
+                if ident.value == "__ROODB_DEFAULT__" {
+                    let col_def = &table_def.columns[col_idx];
+                    if let Some(ref default_expr) = col_def.default {
+                        ResolvedExpr::Literal(parse_default_value(default_expr))
+                    } else {
+                        ResolvedExpr::Literal(Literal::Null)
+                    }
+                } else {
+                    self.resolve_expr(&assign.value, &odku_scope)?
+                }
+            } else {
+                self.resolve_expr(&assign.value, &odku_scope)?
+            };
+            resolved.push((col_idx, value));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve INSERT/REPLACE ... SET syntax (MySQL-specific)
     /// Converts SET a=1, b=2 to equivalent VALUES form
     fn resolve_insert_set(
         &self,
@@ -719,7 +1467,7 @@ impl<'a> Resolver<'a> {
         let mut resolved_columns = Vec::new();
         for (idx, col_def) in table_def.columns.iter().enumerate() {
             resolved_columns.push(ResolvedColumn {
-                table: table.to_string(),
+                table: table.table.clone(),
                 name: col_def.name.clone(),
                 index: idx,
                 data_type: col_def.data_type.clone(),
@@ -737,38 +1485,92 @@ impl<'a> Resolver<'a> {
             .collect();
 
         // Fill in SET assignments
+        let mut specified_indices = HashSet::new();
         for assign in &insert.assignments {
-            let col_name = match &assign.target {
-                sp::AssignmentTarget::ColumnName(names) => names.to_string(),
-                sp::AssignmentTarget::Tuple(_) => {
-                    return Err(SqlError::Unsupported("Tuple assignment".to_string()))
-                }
-            };
+            let col_name = extract_assignment_target(&assign.target)?;
             let idx = table_def
                 .get_column_index(&col_name)
                 .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            let resolved_expr = self.resolve_expr(&assign.value, &scope)?;
+            let resolved_expr = if let sp::Expr::Identifier(ident) = &assign.value {
+                if ident.value == "__ROODB_DEFAULT__" {
+                    let col_def = &table_def.columns[idx];
+                    if let Some(ref default_expr) = col_def.default {
+                        ResolvedExpr::Literal(parse_default_value(default_expr))
+                    } else {
+                        ResolvedExpr::Literal(Literal::Null)
+                    }
+                } else {
+                    self.resolve_expr(&assign.value, &scope)?
+                }
+            } else {
+                self.resolve_expr(&assign.value, &scope)?
+            };
+            specified_indices.insert(idx);
             full_row[idx] = resolved_expr;
         }
 
-        // Apply defaults for unspecified columns (both nullable and non-nullable)
+        // Apply defaults for unspecified columns
         for (idx, col_def) in table_def.columns.iter().enumerate() {
-            if !col_def.auto_increment
-                && matches!(full_row[idx], ResolvedExpr::Literal(Literal::Null))
-            {
+            if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if let Some(ref default_expr) = col_def.default {
                     full_row[idx] = ResolvedExpr::Literal(parse_default_value(default_expr));
                 }
             }
         }
 
+        let on_duplicate = self.resolve_odku_assignments(insert, table, table_def, None)?;
+
         Ok(ResolvedStatement::Insert {
             table: table.clone(),
             columns: resolved_columns,
             values: vec![full_row],
             ignore: insert.ignore,
-            on_duplicate: Vec::new(),
+            replace: insert.replace_into,
+            on_duplicate,
         })
+    }
+
+    /// Resolve a single `LOAD DATA ... SET col = expr` expression against `table_def`.
+    pub fn resolve_load_data_set_expr(
+        &self,
+        table: &TableName,
+        table_def: &crate::catalog::TableDef,
+        target_col_idx: usize,
+        raw_expr: &str,
+    ) -> SqlResult<ResolvedExpr> {
+        if raw_expr.trim().eq_ignore_ascii_case("DEFAULT") {
+            let col_def = &table_def.columns[target_col_idx];
+            return Ok(match col_def.default {
+                Some(ref d) => ResolvedExpr::Literal(parse_default_value(d)),
+                None => ResolvedExpr::Literal(Literal::Null),
+            });
+        }
+        let select_sql = format!("SELECT {raw_expr}");
+        let parsed = crate::sql::Parser::parse_one(&select_sql)?;
+        let expr = match parsed {
+            sp::Statement::Query(q) => match *q.body {
+                sp::SetExpr::Select(sel) if sel.projection.len() == 1 => match &sel.projection[0] {
+                    sp::SelectItem::UnnamedExpr(e) => e.clone(),
+                    _ => {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(SqlError::InvalidOperation(format!(
+                        "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                    )));
+                }
+            },
+            _ => {
+                return Err(SqlError::InvalidOperation(format!(
+                    "Invalid expression in LOAD DATA SET clause: {raw_expr}"
+                )));
+            }
+        };
+        let scope = Scope::single_table(&table.table, table_def);
+        self.resolve_expr(&expr, &scope)
     }
 
     /// Resolve UPDATE statement
@@ -780,14 +1582,18 @@ impl<'a> Resolver<'a> {
         order_by: &[sp::OrderByExpr],
         limit: &Option<sp::Expr>,
     ) -> SqlResult<ResolvedStatement> {
-        let table_name = match &table.relation {
-            sp::TableFactor::Table { name, .. } => self.canonical(name)?,
+        let (table_name, target_hints) = match &table.relation {
+            sp::TableFactor::Table {
+                name, index_hints, ..
+            } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex UPDATE table".to_string())),
         };
+        reject_info_schema_write(&table_name)?;
 
         let table_def = self
             .table(&table_name)
             .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+        let resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
 
         // Handle UPDATE with JOIN: rewrite JOIN ON condition to IN-subquery filter
         let join_filter = if !table.joins.is_empty() {
@@ -854,6 +1660,7 @@ impl<'a> Resolver<'a> {
                                 alias: None,
                                 columns: joined_cols.clone(),
                                 inner_query: None,
+                                index_hints: Vec::new(),
                             }],
                             joins: vec![],
                             filter: None,
@@ -981,6 +1788,7 @@ impl<'a> Resolver<'a> {
             filter: resolved_filter,
             order_by: resolved_order_by,
             limit: resolved_limit,
+            index_hints: resolved_hints,
         })
     }
 
@@ -993,10 +1801,13 @@ impl<'a> Resolver<'a> {
             _ => return Err(SqlError::Parse("DELETE requires a table".to_string())),
         };
 
-        let table_name = match &from_tables[0].relation {
-            sp::TableFactor::Table { name, .. } => self.canonical(name)?,
+        let (table_name, from_hints) = match &from_tables[0].relation {
+            sp::TableFactor::Table {
+                name, index_hints, ..
+            } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex DELETE table".to_string())),
         };
+        reject_info_schema_write(&table_name)?;
 
         // Multi-table DELETE: DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a
         // Rewrite join condition into an IN-subquery filter that only references
@@ -1080,6 +1891,7 @@ impl<'a> Resolver<'a> {
                                 alias: None,
                                 columns: joined_cols.clone(),
                                 inner_query: None,
+                                index_hints: Vec::new(),
                             }],
                             joins: vec![],
                             filter: None,
@@ -1122,6 +1934,19 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&target_table)
             .ok_or_else(|| SqlError::TableNotFound(target_table.to_string()))?;
+        let resolved_hints = if !from_hints.is_empty() {
+            let from_def = self
+                .table(&table_name)
+                .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+            let hints = self.resolve_index_hints(from_def, from_hints)?;
+            if target_table == table_name {
+                hints
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let scope = Scope::single_table(&target_table.table, table_def);
 
@@ -1178,6 +2003,7 @@ impl<'a> Resolver<'a> {
             filter: resolved_filter,
             order_by: resolved_order_by,
             limit: resolved_limit,
+            index_hints: resolved_hints,
         })
     }
 
@@ -1320,7 +2146,11 @@ impl<'a> Resolver<'a> {
                     .alias
                     .clone()
                     .unwrap_or_else(|| table_ref.name.clone());
-                if table_ref.inner_query.is_some() {
+                if table_ref.inner_query.is_some()
+                    || table_ref.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
                     scope.add_derived_table(&alias, &table_ref.columns);
                 } else if let Some(table_def) = self.table_of(table_ref) {
                     scope.add_table(&alias, &table_ref.name, table_def);
@@ -1332,7 +2162,11 @@ impl<'a> Resolver<'a> {
                     .alias
                     .clone()
                     .unwrap_or_else(|| join.table.name.clone());
-                if join.table.inner_query.is_some() {
+                if join.table.inner_query.is_some()
+                    || join.table.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
                     scope.add_derived_table(&alias, &join.table.columns);
                 } else if let Some(table_def) = self.table_of(&join.table) {
                     scope.add_table(&alias, &join.table.name, table_def);
@@ -1522,8 +2356,12 @@ impl<'a> Resolver<'a> {
                         continue;
                     }
 
-                    if table_ref.inner_query.is_some() {
-                        // Derived table or view — add columns directly to scope
+                    if table_ref.inner_query.is_some()
+                        || table_ref.table.as_ref().is_some_and(|t| {
+                            crate::catalog::info_schema::is_info_schema_db(&t.database)
+                        })
+                    {
+                        // Derived table, view, or virtual information_schema table
                         scope.add_derived_table(&alias, &table_ref.columns);
                     } else {
                         let table_def = self
@@ -1554,8 +2392,12 @@ impl<'a> Resolver<'a> {
                             .clone()
                             .unwrap_or_else(|| table_ref.name.clone());
 
-                        // For views (inner_query set), use derived table columns
-                        if table_ref.inner_query.is_some() {
+                        // For views (inner_query set) or virtual information_schema tables, use columns directly
+                        if table_ref.inner_query.is_some()
+                            || table_ref.table.as_ref().is_some_and(|t| {
+                                crate::catalog::info_schema::is_info_schema_db(&t.database)
+                            })
+                        {
                             scope.add_derived_table(&alias, &table_ref.columns);
                         } else {
                             let table_def = self
@@ -1708,9 +2550,113 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve table factor to table reference
+    /// Resolve MySQL `USE`/`FORCE`/`IGNORE {INDEX | KEY} [FOR ...] (...)`
+    /// hints against a physical table's `PRIMARY` and public visible indexes.
+    fn resolve_index_hints(
+        &self,
+        table_def: &TableDef,
+        hints: &[sp::TableIndexHints],
+    ) -> SqlResult<Vec<ResolvedIndexHint>> {
+        let mut resolved = Vec::with_capacity(hints.len());
+        for hint in hints {
+            let kind = match hint.hint_type {
+                sp::TableIndexHintType::Use => IndexHintKind::Use,
+                sp::TableIndexHintType::Force => IndexHintKind::Force,
+                sp::TableIndexHintType::Ignore => IndexHintKind::Ignore,
+            };
+            if matches!(kind, IndexHintKind::Force | IndexHintKind::Ignore)
+                && hint.index_names.is_empty()
+            {
+                return Err(SqlError::Parse(format!(
+                    "{} INDEX requires at least one index name",
+                    hint.hint_type
+                )));
+            }
+            let scope = match hint.for_clause {
+                None => IndexHintScope::All,
+                Some(sp::TableIndexHintForClause::Join) => IndexHintScope::Join,
+                Some(sp::TableIndexHintForClause::OrderBy) => IndexHintScope::OrderBy,
+                Some(sp::TableIndexHintForClause::GroupBy) => IndexHintScope::GroupBy,
+            };
+            let mut indexes = Vec::with_capacity(hint.index_names.len());
+            for ident in &hint.index_names {
+                let raw = ident.value.as_str();
+                if raw.eq_ignore_ascii_case("PRIMARY") {
+                    if table_def.primary_key().is_none_or(|pk| pk.is_empty()) {
+                        return Err(SqlError::mysql(
+                            1176,
+                            "42000",
+                            format!(
+                                "Key 'PRIMARY' doesn't exist in table '{}'",
+                                table_def.name.table
+                            ),
+                        ));
+                    }
+                    indexes.push(ROWS);
+                } else if let Some(idx) = table_def.indexes.iter().find(|i| {
+                    i.state == IndexState::Public && i.visible && i.name.eq_ignore_ascii_case(raw)
+                }) {
+                    indexes.push(idx.id);
+                } else {
+                    return Err(SqlError::mysql(
+                        1176,
+                        "42000",
+                        format!(
+                            "Key '{}' doesn't exist in table '{}'",
+                            raw, table_def.name.table
+                        ),
+                    ));
+                }
+            }
+            resolved.push(ResolvedIndexHint {
+                kind,
+                scope,
+                indexes,
+            });
+        }
+        Ok(resolved)
+    }
+
+    /// Reject index hints attached to a non-table object (DUAL, CTE, view).
+    fn reject_index_hints_on_non_table(
+        &self,
+        target_name: &str,
+        hints: &[sp::TableIndexHints],
+    ) -> SqlResult<()> {
+        for hint in hints {
+            if matches!(
+                hint.hint_type,
+                sp::TableIndexHintType::Force | sp::TableIndexHintType::Ignore
+            ) && hint.index_names.is_empty()
+            {
+                return Err(SqlError::Parse(format!(
+                    "{} INDEX requires at least one index name",
+                    hint.hint_type
+                )));
+            }
+            if let Some(ident) = hint.index_names.first() {
+                return Err(SqlError::mysql(
+                    1176,
+                    "42000",
+                    format!(
+                        "Key '{}' doesn't exist in table '{}'",
+                        ident.value, target_name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a TableFactor (physical table, view, or derived table)
     fn resolve_table_factor(&self, table: &sp::TableFactor) -> SqlResult<ResolvedTableRef> {
         match table {
-            sp::TableFactor::Table { name, alias, .. } => {
+            sp::TableFactor::Table {
+                name,
+                alias,
+                index_hints,
+                ..
+            } => {
                 // A name written without a database may be DUAL or a CTE;
                 // otherwise it is a table or view of the current database.
                 let written = match name.0.as_slice() {
@@ -1727,12 +2673,14 @@ impl<'a> Resolver<'a> {
                     .as_deref()
                     .is_some_and(|w| w.eq_ignore_ascii_case("dual"))
                 {
+                    self.reject_index_hints_on_non_table("dual", index_hints)?;
                     return Ok(ResolvedTableRef {
                         name: "dual".to_string(),
                         table: None,
                         alias: alias_name,
                         columns: vec![],
                         inner_query: None,
+                        index_hints: Vec::new(),
                     });
                 }
 
@@ -1743,6 +2691,7 @@ impl<'a> Resolver<'a> {
                         .as_ref()
                         .and_then(|w| ctes.get(&w.to_lowercase()).or_else(|| ctes.get(w)));
                     if let (Some(cte_select), Some(written)) = (cte_select, written.as_ref()) {
+                        self.reject_index_hints_on_non_table(written, index_hints)?;
                         let columns: Vec<_> = cte_select
                             .columns
                             .iter()
@@ -1767,14 +2716,34 @@ impl<'a> Resolver<'a> {
                             alias: alias_name,
                             columns,
                             inner_query: Some(Box::new(cte_select.clone())),
+                            index_hints: Vec::new(),
                         });
                     }
                 }
 
                 let table_name = self.canonical(name)?;
 
+                // Virtual `information_schema` tables backed by the live catalog.
+                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                    if let Some(info_tbl) =
+                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                    {
+                        self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
+                        return Ok(ResolvedTableRef {
+                            name: table_name.table.clone(),
+                            table: Some(table_name),
+                            alias: alias_name,
+                            columns: info_tbl.columns(),
+                            inner_query: None,
+                            index_hints: Vec::new(),
+                        });
+                    }
+                    return Err(SqlError::TableNotFound(table_name.to_string()));
+                }
+
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {
+                    let resolved_hints = self.resolve_index_hints(table_def, index_hints)?;
                     return Ok(ResolvedTableRef {
                         name: table_name.table.clone(),
                         table: Some(table_name),
@@ -1785,11 +2754,13 @@ impl<'a> Resolver<'a> {
                             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
                             .collect(),
                         inner_query: None,
+                        index_hints: resolved_hints,
                     });
                 }
 
                 // Fall back to view — expand view query as a derived table
                 if let Some(view_def) = self.catalog.get_view(&table_name) {
+                    self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
                     let depth = self.view_depth.get();
                     if depth >= 32 {
                         return Err(SqlError::InvalidOperation(format!(
@@ -1800,15 +2771,18 @@ impl<'a> Resolver<'a> {
                     // The view's query is read in the view's database,
                     // whatever the session's: the names in it mean what
                     // they meant when the view was made. The query's own
-                    // WITH names are not the view's to see.
+                    // WITH names and session temporary tables are not the
+                    // view's to see.
                     let within = Resolver {
                         catalog: self.catalog,
                         placeholder_mode: self.placeholder_mode,
                         placeholder_counter: Cell::new(self.placeholder_counter.get()),
                         view_depth: Cell::new(depth + 1),
                         ctes: Default::default(),
+                        for_session: self.for_session,
                         database: Some(view_def.name.database.clone()),
-                        session_temp_tables: self.session_temp_tables.clone(),
+                        temp_tables: None,
+                        used_temp: Cell::new(false),
                         used: Default::default(),
                     };
                     // The view is used, and through it whatever its query
@@ -1851,6 +2825,7 @@ impl<'a> Resolver<'a> {
                             alias: Some(effective_alias),
                             columns,
                             inner_query: Some(Box::new(inner_select)),
+                            index_hints: Vec::new(),
                         });
                     }
                 }
@@ -1896,6 +2871,7 @@ impl<'a> Resolver<'a> {
                     alias: Some(alias_name),
                     columns,
                     inner_query: Some(Box::new(inner_select)),
+                    index_hints: Vec::new(),
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),
@@ -2185,6 +3161,57 @@ impl<'a> Resolver<'a> {
                     ),
                     _ => func.name.to_string().to_uppercase(),
                 };
+                // VALUES(col) inside ON DUPLICATE KEY UPDATE refers to the
+                // proposed ("new") row's column value at `odku_new.offset + col_idx`.
+                if name == "VALUES" {
+                    if let Some(ref odku_new) = scope.odku_new {
+                        let col_expr = match &func.args {
+                            sp::FunctionArguments::List(list) if list.args.len() == 1 => {
+                                match &list.args[0] {
+                                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => e,
+                                    _ => {
+                                        return Err(SqlError::InvalidOperation(
+                                            "VALUES() requires a column name argument".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(SqlError::InvalidOperation(
+                                    "VALUES() requires exactly 1 argument".to_string(),
+                                ));
+                            }
+                        };
+                        let col_name = match col_expr {
+                            sp::Expr::Identifier(id) => id.value.clone(),
+                            sp::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                                let tbl = &parts[0].value;
+                                if !scope.tables.contains_key(&tbl.to_lowercase()) {
+                                    return Err(SqlError::TableNotFound(tbl.clone()));
+                                }
+                                parts[1].value.clone()
+                            }
+                            _ => {
+                                return Err(SqlError::InvalidOperation(
+                                    "VALUES() argument must be a column name".to_string(),
+                                ));
+                            }
+                        };
+                        let (display_name, col_idx, data_type, nullable) = odku_new
+                            .values_cols
+                            .get(&col_name.to_lowercase())
+                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+                        return Ok(ResolvedExpr::Column(ResolvedColumn {
+                            table: "VALUES".to_string(),
+                            name: display_name.clone(),
+                            index: odku_new.offset + *col_idx,
+                            data_type: data_type.clone(),
+                            nullable: *nullable,
+                            default_value: None,
+                            is_outer_ref: false,
+                        }));
+                    }
+                }
                 let distinct = matches!(
                     func.args,
                     sp::FunctionArguments::List(sp::FunctionArgumentList {
@@ -2747,6 +3774,23 @@ impl<'a> Resolver<'a> {
     ) -> SqlResult<ResolvedExpr> {
         if let Some(table_name) = table {
             let table_key = table_name.to_lowercase();
+            if let Some(ref odku_new) = scope.odku_new {
+                if odku_new.row_alias.as_deref() == Some(table_key.as_str()) {
+                    let (display_name, col_idx, data_type, nullable) = odku_new
+                        .alias_cols
+                        .get(&name.to_lowercase())
+                        .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
+                    return Ok(ResolvedExpr::Column(ResolvedColumn {
+                        table: table_name.to_string(),
+                        name: display_name.clone(),
+                        index: odku_new.offset + *col_idx,
+                        data_type: data_type.clone(),
+                        nullable: *nullable,
+                        default_value: None,
+                        is_outer_ref: is_outer,
+                    }));
+                }
+            }
             let table_info = scope
                 .tables
                 .get(&table_key)
@@ -2786,6 +3830,26 @@ impl<'a> Resolver<'a> {
                         col_info.1.clone(),
                         col_info.2,
                     ));
+                }
+            }
+            if let Some(ref odku_new) = scope.odku_new {
+                if odku_new.allow_bare_col_alias {
+                    if let Some((display_name, col_idx, data_type, nullable)) =
+                        odku_new.alias_cols.get(&name.to_lowercase())
+                    {
+                        if found.is_some() {
+                            return Err(SqlError::AmbiguousColumn(name.to_string()));
+                        }
+                        found = Some((
+                            odku_new
+                                .row_alias
+                                .clone()
+                                .unwrap_or_else(|| display_name.clone()),
+                            odku_new.offset + *col_idx,
+                            data_type.clone(),
+                            *nullable,
+                        ));
+                    }
                 }
             }
             match found {
@@ -3090,12 +4154,23 @@ fn database_name(name: &sp::ObjectName) -> String {
 // ============ Scope ============
 
 /// Scope for name resolution. Has optional outer scope for correlated subqueries.
+#[derive(Clone)]
+struct OdkuNewRow {
+    offset: usize,
+    row_alias: Option<String>,
+    alias_cols: HashMap<String, (String, usize, DataType, bool)>,
+    allow_bare_col_alias: bool,
+    values_cols: HashMap<String, (String, usize, DataType, bool)>,
+}
+
 struct Scope {
     tables: HashMap<String, TableInfo>,
     table_order: Vec<(String, usize)>, // (alias, column_offset)
     total_columns: usize,
     /// Outer scope for correlated subquery column resolution
     outer: Option<Box<Scope>>,
+    /// Candidate ("new") row binding for `ON DUPLICATE KEY UPDATE`
+    odku_new: Option<OdkuNewRow>,
 }
 
 #[derive(Clone)]
@@ -3111,6 +4186,7 @@ impl Scope {
             table_order: Vec::new(),
             total_columns: 0,
             outer: None,
+            odku_new: None,
         }
     }
 
@@ -3131,7 +4207,9 @@ impl Scope {
                 table_order: outer.table_order.clone(),
                 total_columns: outer.total_columns,
                 outer: None, // Only one level of nesting for now
+                odku_new: outer.odku_new.clone(),
             })),
+            odku_new: None,
         }
     }
 
@@ -3523,6 +4601,646 @@ fn extract_varchar_length(len: &Option<sp::CharacterLength>) -> Option<u32> {
     })
 }
 
+/// Maximum number of indexes allowed on a single table (MySQL `MAX_INDEXES`).
+pub const MAX_INDEXES_PER_TABLE: usize = 64;
+/// Maximum number of key parts allowed in a single index (MySQL `MAX_REF_PARTS`).
+pub const MAX_KEY_PARTS: usize = 16;
+/// Maximum estimated index key length in bytes (MySQL InnoDB utf8mb4 limit).
+pub const MAX_KEY_LENGTH_BYTES: u32 = 3072;
+
+enum RawIndexSpec {
+    Inline {
+        is_primary: bool,
+        column: String,
+        unique: bool,
+    },
+    Table {
+        is_primary: bool,
+        name: Option<String>,
+        columns: Vec<sp::IndexColumn>,
+        unique: bool,
+        options: Vec<sp::IndexOption>,
+    },
+}
+
+fn key_part_max_bytes(data_type: &DataType, prefix_len: Option<u32>) -> u32 {
+    match data_type {
+        DataType::Boolean | DataType::TinyInt => 1,
+        DataType::SmallInt => 2,
+        DataType::Int | DataType::Float => 4,
+        DataType::BigInt | DataType::BigIntUnsigned | DataType::Double | DataType::Timestamp => 8,
+        DataType::Bit(w) => (*w as u32).div_ceil(8),
+        DataType::Decimal { precision, .. } => ((*precision as u32) + 2) / 2,
+        // utf8mb4: up to 4 bytes per character
+        DataType::Varchar(n) => prefix_len.unwrap_or(*n).saturating_mul(4),
+        DataType::Text => prefix_len.unwrap_or(0).saturating_mul(4),
+        DataType::Blob => prefix_len.unwrap_or(0),
+        DataType::Json | DataType::Geometry => 0,
+    }
+}
+
+fn wrong_sub_key_error() -> SqlError {
+    SqlError::mysql(
+        1089,
+        "HY000",
+        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+    )
+}
+
+/// Parse an index definition into an [`IndexSpec`] before binding against
+/// column definitions (used by `ALTER TABLE ADD INDEX/UNIQUE/PRIMARY KEY`,
+/// where columns may be added in an earlier op of the same statement).
+fn parse_raw_index_spec(
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+) -> SqlResult<crate::catalog::IndexSpec> {
+    use crate::catalog::{IndexPartSpec, IndexSpec};
+    use crate::sql::parser::{INDEX_INVISIBLE_SENTINEL, INDEX_VISIBLE_SENTINEL};
+
+    if !is_primary {
+        if let Some(ref n) = name {
+            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::mysql(
+                    1280,
+                    "42000",
+                    format!("Incorrect index name '{n}'"),
+                ));
+            }
+        }
+    }
+    if index_cols.is_empty() {
+        return Err(SqlError::Parse(
+            "Index must specify at least one column".to_string(),
+        ));
+    }
+    if index_cols.len() > MAX_KEY_PARTS {
+        return Err(SqlError::mysql(
+            1070,
+            "42000",
+            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
+        ));
+    }
+
+    let mut visible = true;
+    let mut comment = String::new();
+    for opt in index_options {
+        match opt {
+            sp::IndexOption::Comment(s) => {
+                if s == INDEX_INVISIBLE_SENTINEL {
+                    visible = false;
+                } else if s == INDEX_VISIBLE_SENTINEL {
+                    visible = true;
+                } else {
+                    comment = s.clone();
+                }
+            }
+            sp::IndexOption::Using(_) => {}
+        }
+    }
+    if is_primary && !visible {
+        return Err(SqlError::mysql(
+            3522,
+            "HY000",
+            "A primary key index cannot be invisible",
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(index_cols.len());
+    for idx_col in index_cols {
+        let descending = idx_col.column.options.asc == Some(false);
+        let (col_name, prefix_len) = extract_index_column_part(&idx_col.column.expr)?;
+        parts.push(IndexPartSpec {
+            column: col_name,
+            descending,
+            prefix_len,
+        });
+    }
+
+    Ok(IndexSpec {
+        is_primary,
+        name: if is_primary {
+            Some("PRIMARY".to_string())
+        } else {
+            name
+        },
+        parts,
+        unique: is_primary || unique,
+        visible,
+        comment,
+    })
+}
+
+/// Validate an [`IndexSpec`] against a table's current `columns`, enforcing
+/// MySQL limits and error codes (1060, 1070, 1071, 1072, 1089, 1170, 1280, 3522, 1235).
+pub fn validate_index_spec_against_columns(
+    columns: &[ColumnDef],
+    spec: &crate::catalog::IndexSpec,
+) -> SqlResult<()> {
+    validate_index_spec_with_binary_bounds(columns, spec, None)
+}
+
+fn validate_index_spec_with_binary_bounds(
+    columns: &[ColumnDef],
+    spec: &crate::catalog::IndexSpec,
+    bounded_binary: Option<&std::collections::HashMap<String, u32>>,
+) -> SqlResult<()> {
+    if !spec.is_primary {
+        if let Some(ref n) = spec.name {
+            if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
+                return Err(SqlError::mysql(
+                    1280,
+                    "42000",
+                    format!("Incorrect index name '{n}'"),
+                ));
+            }
+        }
+    }
+    if spec.is_primary && !spec.visible {
+        return Err(SqlError::mysql(
+            3522,
+            "HY000",
+            "A primary key index cannot be invisible",
+        ));
+    }
+    if spec.parts.is_empty() {
+        return Err(SqlError::Parse(
+            "Index must specify at least one column".to_string(),
+        ));
+    }
+    if spec.parts.len() > MAX_KEY_PARTS {
+        return Err(SqlError::mysql(
+            1070,
+            "42000",
+            format!("Too many key parts specified; max {MAX_KEY_PARTS} parts allowed"),
+        ));
+    }
+
+    let mut seen_part_cols = std::collections::HashSet::new();
+    let mut total_bytes: u32 = 0;
+
+    for part in &spec.parts {
+        if spec.is_primary {
+            if part.prefix_len.is_some() {
+                return Err(SqlError::mysql(
+                    1235,
+                    "42000",
+                    "This version of RooDB doesn't yet support 'prefix length on PRIMARY KEY'",
+                ));
+            }
+            if part.descending {
+                return Err(SqlError::mysql(
+                    1235,
+                    "42000",
+                    "This version of RooDB doesn't yet support 'DESC key part on PRIMARY KEY'",
+                ));
+            }
+        }
+        let col_def = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+            .ok_or_else(|| {
+                SqlError::mysql(
+                    1072,
+                    "42000",
+                    format!("Key column '{}' doesn't exist in table", part.column),
+                )
+            })?;
+
+        let lower = col_def.name.to_ascii_lowercase();
+        if !seen_part_cols.insert(lower) {
+            return Err(SqlError::mysql(
+                1060,
+                "42S21",
+                format!("Duplicate column name '{}'", col_def.name),
+            ));
+        }
+
+        let mut bounded_len: Option<u32> = None;
+        match &col_def.data_type {
+            DataType::Text | DataType::Blob => {
+                if let Some(&max_col_len) =
+                    bounded_binary.and_then(|m| m.get(&col_def.name.to_ascii_lowercase()))
+                {
+                    if let Some(p) = part.prefix_len {
+                        if p == 0 || p > max_col_len {
+                            return Err(wrong_sub_key_error());
+                        }
+                    }
+                    bounded_len = Some(max_col_len);
+                } else {
+                    let Some(p) = part.prefix_len else {
+                        return Err(SqlError::mysql(
+                            1170,
+                            "42000",
+                            format!(
+                                "BLOB/TEXT column '{}' used in key specification without a key length",
+                                col_def.name
+                            ),
+                        ));
+                    };
+                    if p == 0 {
+                        return Err(wrong_sub_key_error());
+                    }
+                }
+            }
+            DataType::Varchar(max_len) => {
+                if let Some(p) = part.prefix_len {
+                    if p == 0 || p > *max_len {
+                        return Err(wrong_sub_key_error());
+                    }
+                }
+            }
+            DataType::Json | DataType::Geometry => {
+                return Err(SqlError::NotSupportedYet(
+                    "indexing JSON or GEOMETRY columns".to_string(),
+                ));
+            }
+            _ => {
+                if part.prefix_len.is_some() {
+                    return Err(wrong_sub_key_error());
+                }
+            }
+        }
+
+        let part_bytes = if let Some(max_bin_len) = bounded_len {
+            part.prefix_len.unwrap_or(max_bin_len)
+        } else {
+            key_part_max_bytes(&col_def.data_type, part.prefix_len)
+        };
+        total_bytes = total_bytes.saturating_add(part_bytes);
+        if total_bytes > MAX_KEY_LENGTH_BYTES {
+            return Err(SqlError::mysql(
+                1071,
+                "42000",
+                format!(
+                    "Specified key was too long; max key length is {MAX_KEY_LENGTH_BYTES} bytes"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+struct AlterColOptions {
+    nullable: bool,
+    default: Option<String>,
+    auto_increment: bool,
+    inline_primary_key: bool,
+    inline_unique: bool,
+}
+
+fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
+    let mut out = AlterColOptions {
+        nullable: true,
+        default: None,
+        auto_increment: false,
+        inline_primary_key: false,
+        inline_unique: false,
+    };
+    for option in options {
+        match option {
+            sp::ColumnOption::Null => out.nullable = true,
+            sp::ColumnOption::NotNull => out.nullable = false,
+            sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
+            sp::ColumnOption::PrimaryKey(_) => {
+                out.nullable = false;
+                out.inline_primary_key = true;
+            }
+            sp::ColumnOption::Unique(_) => {
+                out.inline_unique = true;
+            }
+            sp::ColumnOption::DialectSpecific(tokens) => {
+                let token_str: String = tokens
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<String>()
+                    .to_uppercase();
+                if token_str.contains("AUTO_INCREMENT") || token_str.contains("AUTOINCREMENT") {
+                    out.auto_increment = true;
+                    out.nullable = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn convert_column_place(position: Option<&sp::MySQLColumnPosition>) -> crate::catalog::ColumnPlace {
+    use crate::catalog::ColumnPlace;
+    match position {
+        None => ColumnPlace::Last,
+        Some(sp::MySQLColumnPosition::First) => ColumnPlace::First,
+        Some(sp::MySQLColumnPosition::After(col)) => ColumnPlace::After(col.value.clone()),
+    }
+}
+
+fn encode_missing_default(col: &ColumnDef) -> SqlResult<Option<Vec<u8>>> {
+    use crate::executor::Datum;
+    let datum = match &col.default {
+        Some(default) => {
+            let literal = parse_default_value(default);
+            crate::executor::eval::coerce_to_column_type(
+                Datum::from_literal(&literal),
+                &col.data_type,
+            )
+            .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
+        }
+        None if col.nullable => Datum::Null,
+        None => Datum::default_for_type(&col.data_type),
+    };
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let mut encoded = Vec::new();
+    crate::executor::encoding::encode_value(&mut encoded, &datum);
+    Ok(Some(encoded))
+}
+
+fn convert_alter_algorithm(
+    alg: sp::AlterTableAlgorithm,
+) -> crate::planner::logical::AlterAlgorithm {
+    use crate::planner::logical::AlterAlgorithm;
+    match alg {
+        sp::AlterTableAlgorithm::Default => AlterAlgorithm::Default,
+        sp::AlterTableAlgorithm::Instant => AlterAlgorithm::Instant,
+        sp::AlterTableAlgorithm::Inplace => AlterAlgorithm::Inplace,
+        sp::AlterTableAlgorithm::Copy => AlterAlgorithm::Copy,
+    }
+}
+
+fn convert_alter_lock(lock: sp::AlterTableLock) -> crate::planner::logical::AlterLock {
+    use crate::planner::logical::AlterLock;
+    match lock {
+        sp::AlterTableLock::Default => AlterLock::Default,
+        sp::AlterTableLock::None => AlterLock::None,
+        sp::AlterTableLock::Shared => AlterLock::Shared,
+        sp::AlterTableLock::Exclusive => AlterLock::Exclusive,
+    }
+}
+
+fn parse_algorithm_str(s: &str) -> SqlResult<crate::planner::logical::AlterAlgorithm> {
+    use crate::planner::logical::AlterAlgorithm;
+    match s.to_ascii_uppercase().as_str() {
+        "DEFAULT" => Ok(AlterAlgorithm::Default),
+        "INSTANT" => Ok(AlterAlgorithm::Instant),
+        "INPLACE" => Ok(AlterAlgorithm::Inplace),
+        "COPY" => Ok(AlterAlgorithm::Copy),
+        other => Err(SqlError::Parse(format!("Unknown ALGORITHM '{other}'"))),
+    }
+}
+
+fn parse_lock_str(s: &str) -> SqlResult<crate::planner::logical::AlterLock> {
+    use crate::planner::logical::AlterLock;
+    match s.to_ascii_uppercase().as_str() {
+        "DEFAULT" => Ok(AlterLock::Default),
+        "NONE" => Ok(AlterLock::None),
+        "SHARED" => Ok(AlterLock::Shared),
+        "EXCLUSIVE" => Ok(AlterLock::Exclusive),
+        other => Err(SqlError::Parse(format!("Unknown LOCK '{other}'"))),
+    }
+}
+
+fn parse_auto_increment_value(val: &sp::Value) -> SqlResult<u64> {
+    match val {
+        sp::Value::Number(s, _) => s
+            .parse::<u64>()
+            .map_err(|_| SqlError::Parse(format!("Invalid AUTO_INCREMENT value '{s}'"))),
+        other => Err(SqlError::Parse(format!(
+            "Invalid AUTO_INCREMENT value '{other}'"
+        ))),
+    }
+}
+
+fn extract_create_table_auto_increment(opts: &sp::CreateTableOptions) -> SqlResult<Option<u64>> {
+    let list = match opts {
+        sp::CreateTableOptions::Plain(v)
+        | sp::CreateTableOptions::With(v)
+        | sp::CreateTableOptions::Options(v)
+        | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+        sp::CreateTableOptions::None => return Ok(None),
+    };
+    let mut found = None;
+    for opt in list {
+        if let sp::SqlOption::KeyValue { key, value } = opt {
+            if key.value.eq_ignore_ascii_case("AUTO_INCREMENT") {
+                if let sp::Expr::Value(val_with_span) = value {
+                    found = Some(parse_auto_increment_value(&val_with_span.value)?);
+                } else {
+                    return Err(SqlError::Parse(format!(
+                        "Invalid AUTO_INCREMENT value '{value}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Resolve and validate a single index definition against `columns`, enforcing
+/// MySQL limits and error codes (1060, 1070, 1071, 1072, 1089, 1170, 1280, 3522, 1235).
+pub fn resolve_index_spec(
+    columns: &[ColumnDef],
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+) -> SqlResult<crate::catalog::IndexSpec> {
+    resolve_index_spec_with_bounds(
+        columns,
+        index_cols,
+        is_primary,
+        name,
+        unique,
+        index_options,
+        None,
+    )
+}
+
+fn resolve_index_spec_with_bounds(
+    columns: &[ColumnDef],
+    index_cols: &[sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_options: &[sp::IndexOption],
+    bounded_binary: Option<&std::collections::HashMap<String, u32>>,
+) -> SqlResult<crate::catalog::IndexSpec> {
+    let mut spec = parse_raw_index_spec(index_cols, is_primary, name, unique, index_options)?;
+    validate_index_spec_with_binary_bounds(columns, &spec, bounded_binary)?;
+    // Canonicalize part column names to match the column's declared casing.
+    for part in &mut spec.parts {
+        if let Some(col_def) = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+        {
+            part.column = col_def.name.clone();
+        }
+    }
+    Ok(spec)
+}
+
+/// Extract `(column_name, optional_prefix_len)` from an index key-part expression.
+/// Rejects functional index expressions with MySQL error 1235 (`NotSupportedYet`).
+fn extract_index_column_part(expr: &sp::Expr) -> SqlResult<(String, Option<u32>)> {
+    match expr {
+        sp::Expr::Identifier(ident) => Ok((ident.value.clone(), None)),
+        sp::Expr::Function(func) => {
+            if func.name.0.len() != 1 {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            }
+            let Some(ident) = func.name.0[0].as_ident() else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            let sp::FunctionArguments::List(ref arg_list) = func.args else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            if arg_list.args.len() != 1 {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            }
+            let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(ref arg_expr)) =
+                arg_list.args[0]
+            else {
+                return Err(SqlError::NotSupportedYet("functional indexes".to_string()));
+            };
+            match arg_expr {
+                sp::Expr::Value(val_with_span) => match &val_with_span.value {
+                    sp::Value::Number(n, _) => {
+                        let parsed: u32 = n.parse().map_err(|_| wrong_sub_key_error())?;
+                        if parsed == 0 {
+                            return Err(wrong_sub_key_error());
+                        }
+                        Ok((ident.value.clone(), Some(parsed)))
+                    }
+                    _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+                },
+                sp::Expr::UnaryOp {
+                    op: sp::UnaryOperator::Minus,
+                    expr: inner,
+                } if matches!(
+                    inner.as_ref(),
+                    sp::Expr::Value(v) if matches!(v.value, sp::Value::Number(_, _))
+                ) =>
+                {
+                    Err(wrong_sub_key_error())
+                }
+                _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+            }
+        }
+        _ => Err(SqlError::NotSupportedYet("functional indexes".to_string())),
+    }
+}
+
+fn resolve_create_table_indexes(
+    columns: &mut [ColumnDef],
+    raw_indexes: Vec<RawIndexSpec>,
+    bounded_binary: &std::collections::HashMap<String, u32>,
+) -> SqlResult<Vec<crate::catalog::IndexSpec>> {
+    if raw_indexes.len() > MAX_INDEXES_PER_TABLE {
+        return Err(SqlError::mysql(
+            1069,
+            "42000",
+            format!("Too many keys specified; max {MAX_INDEXES_PER_TABLE} keys allowed"),
+        ));
+    }
+
+    let mut resolved = Vec::with_capacity(raw_indexes.len());
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for raw in raw_indexes {
+        let mut spec = match raw {
+            RawIndexSpec::Inline {
+                is_primary,
+                column,
+                unique,
+            } => {
+                let idx_col = sp::IndexColumn {
+                    column: sp::OrderByExpr::from(sp::Ident::new(column)),
+                    operator_class: None,
+                };
+                resolve_index_spec_with_bounds(
+                    columns,
+                    &[idx_col],
+                    is_primary,
+                    None,
+                    unique,
+                    &[],
+                    Some(bounded_binary),
+                )?
+            }
+            RawIndexSpec::Table {
+                is_primary,
+                name,
+                columns: idx_cols,
+                unique,
+                options,
+            } => resolve_index_spec_with_bounds(
+                columns,
+                &idx_cols,
+                is_primary,
+                name,
+                unique,
+                &options,
+                Some(bounded_binary),
+            )?,
+        };
+
+        if spec.is_primary {
+            for part in &spec.parts {
+                if let Some(col) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&part.column))
+                {
+                    col.nullable = false;
+                }
+            }
+            used_names.insert("primary".to_string());
+        } else {
+            let final_name = match spec.name.take() {
+                Some(explicit) => {
+                    let lower = explicit.to_ascii_lowercase();
+                    if !used_names.insert(lower) {
+                        return Err(SqlError::mysql(
+                            1061,
+                            "42000",
+                            format!("Duplicate key name '{explicit}'"),
+                        ));
+                    }
+                    explicit
+                }
+                None => {
+                    let first = spec.parts[0].column.clone();
+                    let lower_first = first.to_ascii_lowercase();
+                    if lower_first != "primary" && !used_names.contains(&lower_first) {
+                        used_names.insert(lower_first);
+                        first
+                    } else {
+                        let mut suffix = 2u32;
+                        loop {
+                            let candidate = format!("{first}_{suffix}");
+                            let lower_cand = candidate.to_ascii_lowercase();
+                            if used_names.insert(lower_cand) {
+                                break candidate;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                }
+            };
+            spec.name = Some(final_name);
+        }
+
+        resolved.push(spec);
+    }
+
+    Ok(resolved)
+}
+
 /// Convert table constraint. `qualify` gives the catalog name of a table
 /// the constraint refers to.
 fn convert_table_constraint(
@@ -3569,12 +5287,15 @@ fn convert_table_constraint(
 fn extract_assignment_target(target: &sp::AssignmentTarget) -> SqlResult<String> {
     match target {
         sp::AssignmentTarget::ColumnName(names) => {
-            // For table-qualified names (t1.b), use only the column part
-            let s = names.to_string();
-            if let Some(dot_pos) = s.rfind('.') {
-                Ok(s[dot_pos + 1..].to_string())
+            if let Some(sp::ObjectNamePart::Identifier(ident)) = names.0.last() {
+                Ok(ident.value.clone())
             } else {
-                Ok(s)
+                let s = names.to_string();
+                if let Some(dot_pos) = s.rfind('.') {
+                    Ok(s[dot_pos + 1..].to_string())
+                } else {
+                    Ok(s)
+                }
             }
         }
         sp::AssignmentTarget::Tuple(_) => {
@@ -3660,6 +5381,17 @@ fn extract_table_column(expr: &sp::Expr) -> Option<(String, String)> {
         }
         _ => None,
     }
+}
+
+fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
+    if crate::catalog::info_schema::is_info_schema_db(&name.database) {
+        return Err(SqlError::mysql(
+            1044,
+            "42000",
+            "Access denied for user to database 'information_schema'",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a static default value expression string into a Literal.

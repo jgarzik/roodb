@@ -29,6 +29,9 @@ pub struct CachedPlan {
     pub required_privileges: Arc<[RequiredPrivilege]>,
     /// Schema version when this plan was cached (invalidate on DDL)
     pub schema_version: u64,
+    /// Session temporary-table schema version when this plan was cached
+    /// (invalidate when this session creates, alters, or drops a temp table)
+    pub temp_version: u64,
     /// The stored tables and the views the statement uses, each as it was
     /// when the plan was made: what it locks before it runs, and checks.
     pub used: Arc<[(crate::catalog::TableName, crate::catalog::ObjectStamp)]>,

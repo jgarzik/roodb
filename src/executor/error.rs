@@ -83,8 +83,29 @@ pub enum ExecutorError {
     /// (MySQL error 1317 when killed).
     QueryInterrupted,
 
+    /// DDL or forbidden access on a built-in system table (MySQL error 3554).
+    NoSystemTableAccess(String),
+
+    /// A specific MySQL error code, SQLSTATE, and message.
+    Mysql {
+        code: u16,
+        state: &'static str,
+        message: String,
+    },
+
     /// Internal executor error
     Internal(String),
+}
+
+impl ExecutorError {
+    /// Construct a typed MySQL executor error with exact code, SQLSTATE, and message.
+    pub fn mysql(code: u16, state: &'static str, message: impl Into<String>) -> Self {
+        Self::Mysql {
+            code,
+            state,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for ExecutorError {
@@ -145,6 +166,10 @@ impl fmt::Display for ExecutorError {
                 "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
             ),
             ExecutorError::QueryInterrupted => write!(f, "Query execution was interrupted"),
+            ExecutorError::NoSystemTableAccess(name) => {
+                write!(f, "Access to system table '{}' is rejected.", name)
+            }
+            ExecutorError::Mysql { message, .. } => write!(f, "{}", message),
             ExecutorError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
     }

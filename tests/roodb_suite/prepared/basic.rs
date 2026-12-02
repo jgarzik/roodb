@@ -397,3 +397,102 @@ async fn test_sysbench_patterns() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_prepare_composite_and_dynamic_key_spans() {
+    let server = TestServer::start("prep_key_spans").await;
+    let mut conn = server.connect().await;
+
+    // Composite PK: (a, b)
+    conn.query_drop("CREATE TABLE cp (a INT, b INT, v VARCHAR(32), PRIMARY KEY (a, b))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO cp VALUES (1, 10, 'x1'), (1, 20, 'x2'), (1, 30, 'x3'), (2, 10, 'y1'), (2, 20, 'y2')",
+    )
+    .await
+    .unwrap();
+
+    // Prepared composite point lookup: a = ? AND b = ?
+    let rows: Vec<(String,)> = conn
+        .exec("SELECT v FROM cp WHERE a = ? AND b = ?", (1, 20))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![("x2".to_string(),)]);
+
+    // Prepared composite prefix + range: a = ? AND b >= ? AND b < ?
+    let rows: Vec<(i32, String)> = conn
+        .exec(
+            "SELECT b, v FROM cp WHERE a = ? AND b >= ? AND b < ? ORDER BY b",
+            (1, 10, 30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(10, "x1".to_string()), (20, "x2".to_string())]);
+
+    // Inverted runtime bounds return empty set
+    let empty: Vec<(i32,)> = conn
+        .exec(
+            "SELECT b FROM cp WHERE a = ? AND b >= ? AND b < ?",
+            (1, 30, 10),
+        )
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+
+    // Repeated placeholder bounds: id > ? AND id > ?
+    conn.query_drop("CREATE TABLE sp (id INT PRIMARY KEY, name VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO sp VALUES (1, 'alpha'), (2, 'beta'), (3, 'alpaca'), (4, 'gamma'), (5, 'alps')",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM sp WHERE id > ? AND id > ? ORDER BY id",
+            (1, 3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4,), (5,)]);
+    let rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM sp WHERE id > ? AND id > ? ORDER BY id",
+            (4, 2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(5,)]);
+
+    // Prepared IN with NULL parameter skips NULL cleanly
+    let rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM sp WHERE id IN (?, ?) ORDER BY id",
+            (mysql_async::Value::NULL, 3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(3,)]);
+
+    // String PK with LIKE 'prefix%'
+    conn.query_drop("CREATE TABLE sk (k VARCHAR(32) PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO sk VALUES ('abc', 1), ('abcdef', 2), ('abd', 3), ('ab_x', 4)")
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = conn
+        .query("SELECT k, v FROM sk WHERE k LIKE 'abc%' ORDER BY k")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![("abc".to_string(), 1), ("abcdef".to_string(), 2)]
+    );
+
+    conn.query_drop("DROP TABLE cp, sp, sk").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

@@ -83,3 +83,216 @@ async fn test_drop_table_with_data() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_truncate_table_schema_change_semantics() {
+    let server = TestServer::start("truncate_schema_change").await;
+    let mut conn = server.connect().await;
+
+    // 1. Resets AUTO_INCREMENT back to 1 (unlike DELETE).
+    conn.query_drop("CREATE TABLE trunc_ai (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO trunc_ai (label) VALUES ('a'), ('b'), ('c')")
+        .await
+        .unwrap();
+    let before: Vec<(i32, String)> = conn
+        .query("SELECT id, label FROM trunc_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        before,
+        vec![
+            (1, "a".to_string()),
+            (2, "b".to_string()),
+            (3, "c".to_string()),
+        ]
+    );
+
+    conn.query_drop("TRUNCATE TABLE trunc_ai").await.unwrap();
+    let count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM trunc_ai")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0);
+
+    conn.query_drop("INSERT INTO trunc_ai (label) VALUES ('x'), ('y')")
+        .await
+        .unwrap();
+    let after: Vec<(i32, String)> = conn
+        .query("SELECT id, label FROM trunc_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        vec![(1, "x".to_string()), (2, "y".to_string())],
+        "TRUNCATE must reset AUTO_INCREMENT to 1"
+    );
+
+    // 2. Implicitly commits an open explicit transaction (subsequent ROLLBACK
+    //    cannot undo writes made before TRUNCATE, nor the TRUNCATE itself).
+    conn.query_drop("CREATE TABLE trunc_other (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO trunc_other VALUES (10)")
+        .await
+        .unwrap();
+    conn.query_drop("TRUNCATE TABLE trunc_ai").await.unwrap();
+    conn.query_drop("ROLLBACK").await.unwrap();
+
+    let other_rows: Vec<(i32,)> = conn.query("SELECT id FROM trunc_other").await.unwrap();
+    assert_eq!(
+        other_rows,
+        vec![(10,)],
+        "TRUNCATE must implicitly commit open transaction"
+    );
+    let ai_count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM trunc_ai")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ai_count, 0, "TRUNCATE cannot be rolled back");
+
+    // 3. Truncating a view returns MySQL error 1146 (ER_NO_SUCH_TABLE).
+    conn.query_drop("CREATE VIEW trunc_view AS SELECT id FROM trunc_other")
+        .await
+        .unwrap();
+    let view_err = conn
+        .query_drop("TRUNCATE TABLE trunc_view")
+        .await
+        .expect_err("TRUNCATE on view must fail");
+    match view_err {
+        mysql_async::Error::Server(ref e) => assert_eq!(e.code, 1146, "unexpected error: {e:?}"),
+        other => panic!("expected server error 1146, got {other:?}"),
+    }
+
+    // 4. Truncating a temporary table clears rows, resets AUTO_INCREMENT, and
+    //    does NOT implicitly commit an open transaction on permanent tables.
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE trunc_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(16))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO trunc_tmp (v) VALUES ('t1'), ('t2')")
+        .await
+        .unwrap();
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO trunc_other VALUES (20)")
+        .await
+        .unwrap();
+    conn.query_drop("TRUNCATE TABLE trunc_tmp").await.unwrap();
+    conn.query_drop("ROLLBACK").await.unwrap();
+
+    let other_after: Vec<(i32,)> = conn
+        .query("SELECT id FROM trunc_other ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        other_after,
+        vec![(10,)],
+        "TRUNCATE on temporary table must not commit open transaction"
+    );
+    let tmp_count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM trunc_tmp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tmp_count, 0);
+    conn.query_drop("INSERT INTO trunc_tmp (v) VALUES ('fresh')")
+        .await
+        .unwrap();
+    let tmp_rows: Vec<(i32, String)> = conn.query("SELECT id, v FROM trunc_tmp").await.unwrap();
+    assert_eq!(tmp_rows, vec![(1, "fresh".to_string())]);
+
+    // 5. Exclusive MDL blocks TRUNCATE while another session holds a shared
+    //    MDL on the table in an open transaction, then completes once it commits.
+    let mut conn2 = server.connect().await;
+    conn.query_drop("INSERT INTO trunc_ai (label) VALUES ('hold')")
+        .await
+        .unwrap();
+    conn2.query_drop("BEGIN").await.unwrap();
+    let _: Vec<(i32,)> = conn2.query("SELECT id FROM trunc_ai").await.unwrap();
+
+    let trunc_task = tokio::spawn(async move {
+        conn.query_drop("TRUNCATE TABLE trunc_ai").await.unwrap();
+        conn
+    });
+    let still_there: i64 = conn2
+        .query_first("SELECT COUNT(*) FROM trunc_ai")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_there, 1);
+    conn2.query_drop("COMMIT").await.unwrap();
+
+    let mut conn = trunc_task.await.unwrap();
+    let after_mdl: i64 = conn
+        .query_first("SELECT COUNT(*) FROM trunc_ai")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_mdl, 0);
+
+    drop(conn2);
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_system_tables_protected_with_3554_while_mysql_user_tables_work() {
+    let server = TestServer::start("sys_table_by_id").await;
+    let mut conn = server.connect().await;
+
+    // Built-in system tables reject DDL with MySQL error 3554 (ER_NO_SYSTEM_TABLE_ACCESS).
+    for stmt in [
+        "CREATE TABLE mysql.users (id INT)",
+        "DROP TABLE mysql.users",
+        "TRUNCATE TABLE mysql.users",
+        "ALTER TABLE mysql.users ADD COLUMN extra INT",
+        "CREATE INDEX idx_sys ON mysql.users (username)",
+    ] {
+        let err = conn
+            .query_drop(stmt)
+            .await
+            .expect_err(&format!("DDL on system table must fail: {stmt}"));
+        match err {
+            mysql_async::Error::Server(ref e) => {
+                assert_eq!(e.code, 3554, "expected 3554 for `{stmt}`, got {e:?}");
+            }
+            other => panic!("expected server error 3554 for `{stmt}`, got {other:?}"),
+        }
+    }
+
+    // User-created tables inside database `mysql` work normally for all DDL/DML.
+    conn.query_drop("CREATE TABLE mysql.user_app_tbl (id INT PRIMARY KEY, v VARCHAR(32))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mysql.user_app_tbl VALUES (1, 'ok')")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE mysql.user_app_tbl ADD COLUMN extra INT DEFAULT 7")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, String, i32)> = conn
+        .query("SELECT id, v, extra FROM mysql.user_app_tbl")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, "ok".to_string(), 7)]);
+    conn.query_drop("TRUNCATE TABLE mysql.user_app_tbl")
+        .await
+        .unwrap();
+    let count: i64 = conn
+        .query_first("SELECT COUNT(*) FROM mysql.user_app_tbl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0);
+    conn.query_drop("DROP TABLE mysql.user_app_tbl")
+        .await
+        .unwrap();
+
+    drop(conn);
+    server.shutdown().await;
+}

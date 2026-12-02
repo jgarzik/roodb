@@ -9,15 +9,17 @@
 //! fall in one of the session's temporary tables are served from memory;
 //! everything else goes to the shared engine.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::TableName;
+use crate::catalog::{IndexDef, TableDef, TableName};
 use crate::executor::encoding::{table_range, TableId};
+use crate::executor::error::ExecutorResult;
+use crate::executor::rowcodec::TableLayout;
 use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
 use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan, WriteOp};
@@ -27,10 +29,17 @@ use crate::storage::StorageEngine;
 /// server's memory, so without a limit one session could exhaust it.
 pub const TEMP_TABLE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
+struct TempTableEntry {
+    def: TableDef,
+    layout: TableLayout,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
 #[derive(Default)]
 struct TempState {
-    /// Key range of each temporary table: `[prefix, end)`.
-    tables: Vec<(TableName, Vec<u8>, Vec<u8>)>,
+    /// Session-local catalog and key range `[start, end)` of each temporary table.
+    tables: HashMap<TableName, TempTableEntry>,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Bytes of keys and values in `rows`.
     bytes: usize,
@@ -49,32 +58,33 @@ impl TempState {
             self.bytes -= key.len() + old.len();
         }
     }
-}
 
-impl TempState {
     /// The name of the temporary table a key belongs to, for messages.
     fn table_of(&self, key: &[u8]) -> &str {
         self.tables
             .iter()
-            .find(|(_, prefix, end)| key >= prefix.as_slice() && key < end.as_slice())
-            .map_or("?", |(name, _, _)| name.table.as_str())
+            .find(|(_, entry)| key >= entry.start.as_slice() && key < entry.end.as_slice())
+            .map_or("?", |(name, _)| name.table.as_str())
     }
 
     fn owns(&self, key: &[u8]) -> bool {
         self.tables
-            .iter()
-            .any(|(_, prefix, end)| key >= prefix.as_slice() && key < end.as_slice())
+            .values()
+            .any(|entry| key >= entry.start.as_slice() && key < entry.end.as_slice())
     }
 }
 
-/// A session's view of storage: its temporary tables in memory, the rest in
-/// the shared engine.
+/// A session's view of storage and temporary schema: its temporary table
+/// definitions and rows in memory, the rest in the shared catalog and engine.
 pub struct SessionStorage {
     shared: Arc<dyn StorageEngine>,
     temp: RwLock<TempState>,
     /// Whether this session has any temporary table. Most never do, and then
     /// every operation goes straight to the shared engine.
     has_temp: AtomicBool,
+    /// Monotonic version bumped whenever this session creates, alters, or drops
+    /// a temporary table (invalidates prepared-statement cached plans).
+    schema_version: AtomicU64,
 }
 
 impl SessionStorage {
@@ -83,53 +93,713 @@ impl SessionStorage {
             shared,
             temp: RwLock::new(TempState::default()),
             has_temp: AtomicBool::new(false),
+            schema_version: AtomicU64::new(0),
         }
     }
 
-    fn owns(&self, key: &[u8]) -> bool {
-        self.has_temp.load(Ordering::Relaxed) && self.temp.read().owns(key)
+    /// Session-local temporary schema version (bumped on temp DDL).
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(Ordering::Acquire)
     }
 
-    /// Start keeping `table`'s rows in this session.
-    pub fn add_table(&self, table: &TableName, id: TableId) {
+    /// Whether this session currently owns any temporary table.
+    pub fn has_tables(&self) -> bool {
+        self.has_temp.load(Ordering::Acquire)
+    }
+
+    fn owns(&self, key: &[u8]) -> bool {
+        self.has_temp.load(Ordering::Acquire) && self.temp.read().owns(key)
+    }
+
+    /// Register a temporary table's definition, row layout, and key range in
+    /// this session.
+    pub fn add_table(&self, def: TableDef) -> ExecutorResult<()> {
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let (start, end) = table_range(def.id);
+        let name = def.name.clone();
         let mut temp = self.temp.write();
-        // Everything stored under the table's ID: its rows and its indexes.
-        let (start, end) = table_range(id);
-        temp.tables.push((table.clone(), start, end));
-        self.has_temp.store(true, Ordering::Relaxed);
+        temp.tables.insert(
+            name,
+            TempTableEntry {
+                def,
+                layout,
+                start,
+                end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Replace a temporary table's definition (for `ALTER TABLE`, `CREATE INDEX`,
+    /// `DROP INDEX` on a temporary table). Supports renaming from `old_name` to
+    /// `def.name` while keeping all rows under `def.id`.
+    pub fn replace_table(&self, old_name: &TableName, def: TableDef) -> ExecutorResult<()> {
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let (start, end) = table_range(def.id);
+        let new_name = def.name.clone();
+        let mut temp = self.temp.write();
+        if old_name != &new_name {
+            temp.tables.remove(old_name);
+        }
+        temp.tables.insert(
+            new_name,
+            TempTableEntry {
+                def,
+                layout,
+                start,
+                end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Look up one of this session's temporary table definitions.
+    pub fn get_table(&self, table: &TableName) -> Option<TableDef> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        self.temp.read().tables.get(table).map(|e| e.def.clone())
+    }
+
+    /// Look up one of this session's temporary table layouts.
+    pub fn table_layout(&self, table: &TableName) -> Option<TableLayout> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        self.temp.read().tables.get(table).map(|e| e.layout.clone())
+    }
+
+    /// Snapshot of this session's temporary table definitions for resolution
+    /// and physical planning. Fast-path returns `None` without locking when
+    /// the session has no temporary tables.
+    pub fn table_defs_snapshot(&self) -> Option<HashMap<TableName, TableDef>> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        let temp = self.temp.read();
+        if temp.tables.is_empty() {
+            return None;
+        }
+        Some(
+            temp.tables
+                .iter()
+                .map(|(k, v)| (k.clone(), v.def.clone()))
+                .collect(),
+        )
+    }
+
+    /// Find a secondary index by name across this session's temporary tables.
+    pub fn find_index_by_name(&self, name: &str) -> Option<(TableName, IndexDef)> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
+        let temp = self.temp.read();
+        temp.tables.iter().find_map(|(table, entry)| {
+            entry
+                .def
+                .indexes
+                .iter()
+                .find(|idx| !idx.is_primary() && idx.name.eq_ignore_ascii_case(name))
+                .map(|idx| (table.clone(), idx.clone()))
+        })
     }
 
     /// Names of this session's temporary tables.
     pub fn table_names(&self) -> Vec<TableName> {
-        if !self.has_temp.load(Ordering::Relaxed) {
+        if !self.has_temp.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.temp
-            .read()
-            .tables
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect()
+        self.temp.read().tables.keys().cloned().collect()
     }
 
     /// Whether `table` is one of this session's temporary tables.
     pub fn is_temp_table(&self, table: &TableName) -> bool {
-        self.has_temp.load(Ordering::Relaxed)
-            && self
-                .temp
-                .read()
-                .tables
-                .iter()
-                .any(|(name, _, _)| name == table)
+        self.has_temp.load(Ordering::Acquire) && self.temp.read().tables.contains_key(table)
     }
 
-    /// Drop a temporary table and its rows. Returns false if it was not one.
-    pub fn remove_table(&self, table: &TableName) -> bool {
+    /// Remove all stored entries for a single secondary index of a temporary
+    /// table (called when an index is dropped).
+    pub fn drop_index_keys(&self, table_id: TableId, index_id: crate::executor::encoding::IndexId) {
+        let start = crate::executor::encoding::index_key_prefix(table_id, index_id);
+        let end = crate::executor::encoding::index_key_end(table_id, index_id);
         let mut temp = self.temp.write();
-        let Some(position) = temp.tables.iter().position(|(name, _, _)| name == table) else {
-            return false;
+        let keys: Vec<Vec<u8>> = temp
+            .rows
+            .range(start..end)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            temp.remove(&key);
+        }
+    }
+
+    /// Synchronously backfill newly added secondary indexes on a temporary
+    /// table from its live clustered rows.
+    ///
+    /// Enforces `UNIQUE` (returning MySQL 1062 without mutating storage) and
+    /// `TEMP_TABLE_LIMIT_BYTES` (returning MySQL 1114 without mutating storage)
+    /// before inserting any index keys.
+    pub fn backfill_indexes(
+        &self,
+        def: &TableDef,
+        index_ids: &[crate::executor::encoding::IndexId],
+    ) -> ExecutorResult<()> {
+        use crate::executor::encoding::{index_key_end, index_key_prefix, ROWS};
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
         };
-        let (_, prefix, end) = temp.tables.remove(position);
+        use crate::raft::MVCC_HEADER_SIZE;
+        use std::collections::HashSet;
+
+        if index_ids.is_empty() {
+            return Ok(());
+        }
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let all_indexes = TableIndexes::from_table_def(def);
+        let target_indexes: Vec<_> = all_indexes
+            .indexes
+            .into_iter()
+            .filter(|idx| index_ids.contains(&idx.id))
+            .collect();
+        if target_indexes.is_empty() {
+            return Ok(());
+        }
+
+        let row_start = index_key_prefix(def.id, ROWS);
+        let row_end = index_key_end(def.id, ROWS);
+        let mut temp = self.temp.write();
+
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> =
+            target_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut added_bytes: usize = 0;
+
+        for (rk, mvcc_val) in temp.rows.range(row_start..row_end) {
+            if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
+                continue;
+            }
+            let payload = &mvcc_val[MVCC_HEADER_SIZE..];
+            let row = layout.decode(payload)?;
+            for (pos, idx) in target_indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(def.id, idx, &row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(def.id, idx, &row, rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                added_bytes += idx_key.len() + idx_val.len();
+                new_entries.push((idx_key, idx_val));
+            }
+        }
+
+        if temp.bytes + added_bytes > TEMP_TABLE_LIMIT_BYTES && added_bytes > 0 {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+
+        for (k, v) in new_entries {
+            temp.insert(k, v);
+        }
+        Ok(())
+    }
+
+    /// Synchronously rebuild a temporary table under a new `TableId` (for
+    /// `ALTER TABLE` operations that change the primary key, convert column
+    /// types, or rewrite row payloads).
+    ///
+    /// Returns the highest `AUTO_INCREMENT` value observed/assigned during the
+    /// rebuild. If any conversion, `NOT NULL`, `PRIMARY KEY`/`UNIQUE` duplicate,
+    /// or memory-limit check fails, the original temporary table and rows are
+    /// left completely untouched.
+    pub fn rebuild_table(
+        &self,
+        old_name: &TableName,
+        old_def: &TableDef,
+        mut new_def: TableDef,
+        strict: bool,
+    ) -> ExecutorResult<u64> {
+        use crate::catalog::IndexState;
+        use crate::executor::datum::Datum;
+        use crate::executor::ddl::convert_datum_for_rebuild;
+        use crate::executor::encoding::{
+            decode_datum, encode_pk_key, encode_row_key, index_key_end, index_key_prefix, ROWS,
+        };
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
+        };
+        use crate::executor::row::Row;
+        use crate::raft::MVCC_HEADER_SIZE;
+        use std::collections::HashSet;
+
+        enum ColumnSource {
+            Existing(usize),
+            NewAutoInc,
+            NewDefault(Datum),
+        }
+
+        let mut sources = Vec::with_capacity(new_def.columns.len());
+        for col in &new_def.columns {
+            if let Some(old_pos) = old_def.get_column_index_by_id(col.id) {
+                sources.push(ColumnSource::Existing(old_pos));
+            } else if col.auto_increment {
+                sources.push(ColumnSource::NewAutoInc);
+            } else if let Some(ref encoded) = col.missing {
+                let (d, _) = decode_datum(encoded)?;
+                sources.push(ColumnSource::NewDefault(d));
+            } else if !col.nullable {
+                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
+                    &col.data_type,
+                )));
+            } else {
+                sources.push(ColumnSource::NewDefault(Datum::Null));
+            }
+        }
+
+        for col in &mut new_def.columns {
+            col.missing = None;
+        }
+        for idx in &mut new_def.indexes {
+            idx.state = IndexState::Public;
+        }
+        new_def.is_temporary = true;
+
+        let old_layout = TableLayout::new(old_def.id, old_def.row_shape()?);
+        let new_layout = TableLayout::new(new_def.id, new_def.row_shape()?);
+        let pk_col_indices: Vec<usize> = new_def
+            .primary_index()
+            .map(|pk| new_def.index_column_indices(pk))
+            .unwrap_or_default();
+        let table_indexes = TableIndexes::from_table_def(&new_def);
+
+        let old_row_start = index_key_prefix(old_def.id, ROWS);
+        let old_row_end = index_key_end(old_def.id, ROWS);
+        let (old_tbl_start, old_tbl_end) = table_range(old_def.id);
+        let (new_tbl_start, new_tbl_end) = table_range(new_def.id);
+
+        let mut temp = self.temp.write();
+
+        // Compute bytes currently held by `old_def` so limit check uses net size.
+        let mut old_bytes: usize = 0;
+        let mut old_keys: Vec<Vec<u8>> = Vec::new();
+        for (k, v) in temp.rows.range(old_tbl_start..old_tbl_end) {
+            old_bytes += k.len() + v.len();
+            old_keys.push(k.clone());
+        }
+
+        let live_rows: Vec<Row> = {
+            let mut out = Vec::new();
+            for (_, mvcc_val) in temp.rows.range(old_row_start..old_row_end) {
+                if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
+                    continue;
+                }
+                out.push(old_layout.decode(&mvcc_val[MVCC_HEADER_SIZE..])?);
+            }
+            out
+        };
+
+        let mut next_row_id: u64 = if pk_col_indices.is_empty() && !live_rows.is_empty() {
+            crate::storage::row_id::allocate_row_id_batch(live_rows.len() as u64)
+        } else {
+            0
+        };
+        let mut next_auto_inc: u64 = 1;
+        let mut max_auto_inc: u64 = 0;
+
+        let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> = table_indexes
+            .indexes
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(live_rows.len() * (1 + table_indexes.indexes.len()));
+        let mut new_bytes: usize = 0;
+
+        for (i, old_row) in live_rows.iter().enumerate() {
+            let row_num = (i + 1) as u64;
+            let mut datums = Vec::with_capacity(new_def.columns.len());
+            for (col_idx, col) in new_def.columns.iter().enumerate() {
+                let raw_val = match &sources[col_idx] {
+                    ColumnSource::Existing(pos) => {
+                        old_row.get(*pos).cloned().unwrap_or(Datum::Null)
+                    }
+                    ColumnSource::NewAutoInc => Datum::Null,
+                    ColumnSource::NewDefault(d) => d.clone(),
+                };
+                let datum = if col.auto_increment
+                    && (raw_val.is_null()
+                        || matches!(raw_val, Datum::Int(0) | Datum::UnsignedInt(0)))
+                {
+                    let assigned = next_auto_inc;
+                    next_auto_inc = next_auto_inc.saturating_add(1);
+                    max_auto_inc = max_auto_inc.max(assigned);
+                    let raw_assigned = match col.data_type {
+                        crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(assigned),
+                        _ => Datum::Int(assigned as i64),
+                    };
+                    convert_datum_for_rebuild(raw_assigned, col, row_num, strict)?
+                } else {
+                    let converted = convert_datum_for_rebuild(raw_val, col, row_num, strict)?;
+                    if col.auto_increment {
+                        match converted {
+                            Datum::Int(v) if v > 0 => {
+                                let vu = v as u64;
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            Datum::UnsignedInt(vu) if vu > 0 => {
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                    converted
+                };
+                datums.push(datum);
+            }
+
+            let new_row = Row::new(datums);
+            let new_rk = if !pk_col_indices.is_empty() {
+                let mut pk_vals = Vec::with_capacity(pk_col_indices.len());
+                for &idx in &pk_col_indices {
+                    let v = new_row.get(idx).cloned().unwrap_or(Datum::Null);
+                    if v.is_null() {
+                        return Err(ExecutorError::mysql(
+                            1138,
+                            "22004",
+                            "Invalid use of NULL value",
+                        ));
+                    }
+                    pk_vals.push(v);
+                }
+                let rk = encode_pk_key(new_def.id, &pk_vals);
+                if !seen_pks.insert(rk.clone()) {
+                    let dup_val = pk_vals
+                        .iter()
+                        .map(|d| d.to_display_string())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    return Err(ExecutorError::mysql(
+                        1062,
+                        "23000",
+                        format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            dup_val, new_def.name.table
+                        ),
+                    ));
+                }
+                rk
+            } else {
+                let rid = next_row_id;
+                next_row_id += 1;
+                encode_row_key(new_def.id, rid)
+            };
+
+            let payload = new_layout.encode(&new_row)?;
+            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            new_bytes += new_rk.len() + mvcc_row.len();
+            new_entries.push((new_rk.clone(), mvcc_row));
+
+            for (pos, idx) in table_indexes.indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(new_def.id, idx, &new_row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &new_row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, new_def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(new_def.id, idx, &new_row, &new_rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                new_bytes += idx_key.len() + idx_val.len();
+                new_entries.push((idx_key, idx_val));
+            }
+        }
+
+        let after_bytes = temp.bytes.saturating_sub(old_bytes) + new_bytes;
+        if after_bytes > TEMP_TABLE_LIMIT_BYTES && after_bytes > temp.bytes {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    new_def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+
+        // Atomically commit the rebuilt table definition and rows.
+        for key in old_keys {
+            temp.remove(&key);
+        }
+        for (k, v) in new_entries {
+            temp.insert(k, v);
+        }
+        let new_name = new_def.name.clone();
+        if old_name != &new_name {
+            temp.tables.remove(old_name);
+        }
+        temp.tables.insert(
+            new_name,
+            TempTableEntry {
+                def: new_def,
+                layout: new_layout,
+                start: new_tbl_start,
+                end: new_tbl_end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(max_auto_inc)
+    }
+
+    /// Populate a newly created temporary table with rows from
+    /// `CREATE TEMPORARY TABLE ... AS SELECT ...`, enforcing column conversion,
+    /// `AUTO_INCREMENT`, `PRIMARY KEY` and `UNIQUE` constraints, secondary index
+    /// maintenance, and `TEMP_TABLE_LIMIT_BYTES` atomically.
+    ///
+    /// Returns `(rows_inserted, max_auto_inc)`.
+    pub fn populate_rows(
+        &self,
+        def: &TableDef,
+        source_rows: Vec<crate::executor::row::Row>,
+        start_auto_inc: u64,
+        strict: bool,
+    ) -> ExecutorResult<(u64, u64)> {
+        use crate::executor::datum::Datum;
+        use crate::executor::ddl::convert_datum_for_rebuild;
+        use crate::executor::encoding::{encode_pk_key, encode_row_key};
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
+        };
+        use crate::executor::row::Row;
+        use std::collections::HashSet;
+
+        if source_rows.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let layout = TableLayout::new(def.id, def.row_shape()?);
+        let pk_col_indices: Vec<usize> = def
+            .primary_index()
+            .map(|pk| def.index_column_indices(pk))
+            .unwrap_or_default();
+        let table_indexes = TableIndexes::from_table_def(def);
+
+        let mut next_row_id: u64 = if pk_col_indices.is_empty() {
+            crate::storage::row_id::allocate_row_id_batch(source_rows.len() as u64)
+        } else {
+            0
+        };
+        let mut next_auto_inc: u64 = start_auto_inc.max(1);
+        let mut max_auto_inc: u64 = 0;
+
+        // Pre-parse explicit column DEFAULT expressions for columns preceding the
+        // SELECT output (e.g. `CREATE TEMPORARY TABLE t (tag VARCHAR(16) DEFAULT 'init', id INT) AS SELECT id ...`).
+        let col_defaults: Vec<Datum> = def
+            .columns
+            .iter()
+            .map(|col| {
+                if let Some(ref def_str) = col.default {
+                    Datum::from_literal(&crate::sql::resolver::parse_default_value(def_str))
+                } else if !col.nullable {
+                    Datum::default_for_type(&col.data_type)
+                } else {
+                    Datum::Null
+                }
+            })
+            .collect();
+
+        let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> = table_indexes
+            .indexes
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(source_rows.len() * (1 + table_indexes.indexes.len()));
+        let mut added_bytes: usize = 0;
+
+        for (i, src_row) in source_rows.into_iter().enumerate() {
+            let row_num = (i + 1) as u64;
+            let src_len = src_row.len();
+            let dst_len = def.columns.len();
+            // When explicit columns precede derived SELECT columns, the SELECT
+            // values align to the trailing `src_len` columns of `def`.
+            let src_offset = dst_len.saturating_sub(src_len);
+
+            let mut datums = Vec::with_capacity(dst_len);
+            for (col_idx, col) in def.columns.iter().enumerate() {
+                let raw_val = if col_idx >= src_offset {
+                    src_row
+                        .get(col_idx - src_offset)
+                        .cloned()
+                        .unwrap_or(Datum::Null)
+                } else if col.auto_increment {
+                    Datum::Null
+                } else {
+                    col_defaults[col_idx].clone()
+                };
+
+                let datum = if col.auto_increment
+                    && (raw_val.is_null()
+                        || matches!(raw_val, Datum::Int(0) | Datum::UnsignedInt(0)))
+                {
+                    let assigned = next_auto_inc;
+                    next_auto_inc = next_auto_inc.saturating_add(1);
+                    max_auto_inc = max_auto_inc.max(assigned);
+                    let raw_assigned = match col.data_type {
+                        crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(assigned),
+                        _ => Datum::Int(assigned as i64),
+                    };
+                    convert_datum_for_rebuild(raw_assigned, col, row_num, strict)?
+                } else {
+                    let converted = convert_datum_for_rebuild(raw_val, col, row_num, strict)?;
+                    if col.auto_increment {
+                        match converted {
+                            Datum::Int(v) if v > 0 => {
+                                let vu = v as u64;
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            Datum::UnsignedInt(vu) if vu > 0 => {
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                    converted
+                };
+                datums.push(datum);
+            }
+
+            let new_row = Row::new(datums);
+            let rk = if !pk_col_indices.is_empty() {
+                let mut pk_vals = Vec::with_capacity(pk_col_indices.len());
+                for &idx in &pk_col_indices {
+                    let v = new_row.get(idx).cloned().unwrap_or(Datum::Null);
+                    if v.is_null() {
+                        return Err(ExecutorError::mysql(
+                            1138,
+                            "22004",
+                            "Invalid use of NULL value",
+                        ));
+                    }
+                    pk_vals.push(v);
+                }
+                let rk = encode_pk_key(def.id, &pk_vals);
+                if !seen_pks.insert(rk.clone()) {
+                    let dup_val = pk_vals
+                        .iter()
+                        .map(|d| d.to_display_string())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    return Err(ExecutorError::mysql(
+                        1062,
+                        "23000",
+                        format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            dup_val, def.name.table
+                        ),
+                    ));
+                }
+                rk
+            } else {
+                let rid = next_row_id;
+                next_row_id += 1;
+                encode_row_key(def.id, rid)
+            };
+
+            let payload = layout.encode(&new_row)?;
+            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            added_bytes += rk.len() + mvcc_row.len();
+            entries.push((rk.clone(), mvcc_row));
+
+            for (pos, idx) in table_indexes.indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(def.id, idx, &new_row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &new_row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(def.id, idx, &new_row, &rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                added_bytes += idx_key.len() + idx_val.len();
+                entries.push((idx_key, idx_val));
+            }
+        }
+
+        let count = entries.len() as u64 / (1 + table_indexes.indexes.len() as u64);
+        let mut temp = self.temp.write();
+        if temp.bytes + added_bytes > TEMP_TABLE_LIMIT_BYTES && added_bytes > 0 {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+        for (k, v) in entries {
+            temp.insert(k, v);
+        }
+        Ok((count, max_auto_inc))
+    }
+
+    /// Remove all rows of one of this session's temporary tables while keeping
+    /// the table definition registered. Returns its `TableId` if it existed.
+    pub fn truncate_table(&self, table: &TableName) -> Option<TableId> {
+        let mut temp = self.temp.write();
+        let (id, prefix, end) = {
+            let entry = temp.tables.get(table)?;
+            (entry.def.id, entry.start.clone(), entry.end.clone())
+        };
         let keys: Vec<Vec<u8>> = temp
             .rows
             .range(prefix..end)
@@ -138,24 +808,44 @@ impl SessionStorage {
         for key in keys {
             temp.remove(&key);
         }
-        self.has_temp
-            .store(!temp.tables.is_empty(), Ordering::Relaxed);
-        true
+        Some(id)
     }
 
-    /// Drop every temporary table. Returns their names.
-    pub fn clear(&self) -> Vec<TableName> {
+    /// Drop a temporary table and its rows. Returns its `TableId` if it existed.
+    pub fn remove_table(&self, table: &TableName) -> Option<TableId> {
         let mut temp = self.temp.write();
-        self.has_temp.store(false, Ordering::Relaxed);
+        let entry = temp.tables.remove(table)?;
+        let keys: Vec<Vec<u8>> = temp
+            .rows
+            .range(entry.start..entry.end)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            temp.remove(&key);
+        }
+        self.has_temp
+            .store(!temp.tables.is_empty(), Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Some(entry.def.id)
+    }
+
+    /// Drop every temporary table. Returns their names and IDs.
+    pub fn clear(&self) -> Vec<(TableName, TableId)> {
+        let mut temp = self.temp.write();
+        self.has_temp.store(false, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
         temp.rows.clear();
         temp.bytes = 0;
-        temp.tables.drain(..).map(|(name, _, _)| name).collect()
+        temp.tables
+            .drain()
+            .map(|(name, entry)| (name, entry.def.id))
+            .collect()
     }
 
     /// Separate changes to this session's temporary tables from the rest:
     /// `(temporary, shared)`.
     pub fn split(&self, changes: Vec<RowChange>) -> (Vec<RowChange>, Vec<RowChange>) {
-        if !self.has_temp.load(Ordering::Relaxed) {
+        if !self.has_temp.load(Ordering::Acquire) {
             return (Vec::new(), changes);
         }
         let temp = self.temp.read();
@@ -167,12 +857,14 @@ impl SessionStorage {
     /// The key range `[start, end)` of one of this session's temporary
     /// tables, or `None` if `table` is not one.
     pub fn key_range(&self, table: &TableName) -> Option<(Vec<u8>, Vec<u8>)> {
+        if !self.has_temp.load(Ordering::Acquire) {
+            return None;
+        }
         self.temp
             .read()
             .tables
-            .iter()
-            .find(|(name, _, _)| name == table)
-            .map(|(_, start, end)| (start.clone(), end.clone()))
+            .get(table)
+            .map(|entry| (entry.start.clone(), entry.end.clone()))
     }
 
     /// Check that committing these temporary-table changes would not insert a
@@ -215,7 +907,7 @@ impl SessionStorage {
         if ignore_duplicates {
             return Ok(());
         }
-        let mut live: std::collections::HashMap<&[u8], bool> = std::collections::HashMap::new();
+        let mut live: std::collections::BTreeMap<&[u8], bool> = std::collections::BTreeMap::new();
         for change in changes {
             match change.op {
                 ChangeOp::Insert => {
@@ -232,9 +924,56 @@ impl SessionStorage {
                             temp.table_of(&change.key)
                         ));
                     }
+                    if let Some((tid, idx_id)) =
+                        crate::executor::encoding::parse_table_index_key(&change.key)
+                    {
+                        if idx_id != crate::executor::encoding::ROWS {
+                            if let Some(entry) = temp.tables.values().find(|e| e.def.id == tid) {
+                                if let Some(idx) = entry.def.get_index_by_id(idx_id) {
+                                    if idx.unique && idx.is_public() {
+                                        if let Some((prefix_len, false)) =
+                                            crate::executor::index_maint::split_index_prefix(
+                                                &entry.def,
+                                                idx,
+                                                &change.key,
+                                            )
+                                        {
+                                            let prefix = &change.key[..prefix_len];
+                                            let end =
+                                                crate::executor::index_maint::prefix_end(prefix);
+                                            use std::ops::Bound::{Excluded, Included};
+                                            let dup_live = live
+                                                .range::<[u8], _>((
+                                                    Included(prefix),
+                                                    Excluded(end.as_slice()),
+                                                ))
+                                                .any(|(_, &is_live)| is_live);
+                                            let dup_stored = !dup_live
+                                                && temp
+                                                    .rows
+                                                    .range::<[u8], _>((
+                                                        Included(prefix),
+                                                        Excluded(end.as_slice()),
+                                                    ))
+                                                    .any(|(k, v)| {
+                                                        live.get(k.as_slice()) != Some(&false)
+                                                            && !is_mvcc_tombstone(v)
+                                                    });
+                                            if dup_live || dup_stored {
+                                                return Err(format!(
+                                                    "Duplicate entry for key '{}.{}'",
+                                                    entry.def.name.table, idx.name
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     live.insert(change.key.as_slice(), true);
                 }
-                ChangeOp::Update => {
+                ChangeOp::Update | ChangeOp::SwitchTable { .. } => {
                     live.insert(change.key.as_slice(), true);
                 }
                 ChangeOp::Delete => {
@@ -252,9 +991,123 @@ impl SessionStorage {
             return;
         }
         let mut temp = self.temp.write();
+        struct TempRowUndo {
+            table_id: TableId,
+            suffix: Vec<u8>,
+            undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        }
+        let mut active: Option<TempRowUndo> = None;
+        let mut skipped: Option<(TableId, Vec<u8>)> = None;
+
         for change in changes {
             match (change.op, change.value) {
                 (ChangeOp::Insert, Some(value)) => {
+                    if ignore_duplicates {
+                        if let Some((tid, idx_id)) =
+                            crate::executor::encoding::parse_table_index_key(&change.key)
+                        {
+                            if idx_id == crate::executor::encoding::ROWS
+                                && change.key.len()
+                                    >= crate::executor::index_maint::INDEX_KEY_PREFIX_LEN
+                            {
+                                let suffix = change.key
+                                    [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..]
+                                    .to_vec();
+                                skipped = None;
+                                let exists = temp
+                                    .rows
+                                    .get(&change.key)
+                                    .is_some_and(|row| !is_mvcc_tombstone(row));
+                                if exists {
+                                    active = None;
+                                    skipped = Some((tid, suffix));
+                                    continue;
+                                }
+                                let prev = temp.rows.get(&change.key).cloned();
+                                temp.insert(
+                                    change.key.clone(),
+                                    encode_mvcc_row(txn_id, false, &value),
+                                );
+                                active = Some(TempRowUndo {
+                                    table_id: tid,
+                                    suffix,
+                                    undo: vec![(change.key, prev)],
+                                });
+                                continue;
+                            } else if idx_id != crate::executor::encoding::ROWS {
+                                let sec =
+                                    temp.tables
+                                        .values()
+                                        .find(|e| e.def.id == tid)
+                                        .and_then(|e| {
+                                            let idx = e.def.get_index_by_id(idx_id)?;
+                                            let (prefix_len, has_null) =
+                                                crate::executor::index_maint::split_index_prefix(
+                                                    &e.def,
+                                                    idx,
+                                                    &change.key,
+                                                )?;
+                                            Some((
+                                                idx.unique && idx.is_public(),
+                                                prefix_len,
+                                                has_null,
+                                            ))
+                                        });
+                                if let Some((is_pub_unique, prefix_len, has_null)) = sec {
+                                    let idx_suffix = &change.key[prefix_len..];
+                                    if skipped.as_ref().is_some_and(|(st, ss)| {
+                                        *st == tid && ss.as_slice() == idx_suffix
+                                    }) {
+                                        continue;
+                                    }
+                                    let mut dup = temp
+                                        .rows
+                                        .get(&change.key)
+                                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                                    if !dup && is_pub_unique && !has_null {
+                                        let prefix = &change.key[..prefix_len];
+                                        let end = crate::executor::index_maint::prefix_end(prefix);
+                                        use std::ops::Bound::{Excluded, Included};
+                                        dup = temp
+                                            .rows
+                                            .range::<[u8], _>((
+                                                Included(prefix),
+                                                Excluded(end.as_slice()),
+                                            ))
+                                            .any(|(_, v)| !is_mvcc_tombstone(v));
+                                    }
+                                    if dup {
+                                        if let Some(cp) = active.take() {
+                                            if cp.table_id == tid
+                                                && cp.suffix.as_slice() == idx_suffix
+                                            {
+                                                for (k, prev) in cp.undo.into_iter().rev() {
+                                                    match prev {
+                                                        Some(v) => temp.insert(k, v),
+                                                        None => temp.remove(&k),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        skipped = Some((tid, idx_suffix.to_vec()));
+                                        continue;
+                                    }
+                                    let prev = temp.rows.get(&change.key).cloned();
+                                    temp.insert(
+                                        change.key.clone(),
+                                        encode_mvcc_row(txn_id, false, &value),
+                                    );
+                                    if let Some(cp) = active.as_mut() {
+                                        if cp.table_id == tid && cp.suffix.as_slice() == idx_suffix
+                                        {
+                                            cp.undo.push((change.key, prev));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let exists = temp
                         .rows
                         .get(&change.key)
@@ -264,13 +1117,19 @@ impl SessionStorage {
                     }
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
-                (ChangeOp::Update, Some(value)) => {
+                (ChangeOp::Update | ChangeOp::SwitchTable { .. }, Some(value)) => {
+                    active = None;
+                    skipped = None;
                     temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
                 }
-                (ChangeOp::Insert | ChangeOp::Update, None) => {}
+                (ChangeOp::Insert | ChangeOp::Update | ChangeOp::SwitchTable { .. }, None) => {}
                 // No other session reads these rows, so no one needs to be
                 // told that a row was deleted: it is simply removed.
-                (ChangeOp::Delete, _) => temp.remove(&change.key),
+                (ChangeOp::Delete, _) => {
+                    active = None;
+                    skipped = None;
+                    temp.remove(&change.key);
+                }
             }
         }
     }
@@ -388,6 +1247,21 @@ impl StorageEngine for SessionStorage {
         self.shared.open_scan(start, end).await
     }
 
+    async fn open_reverse_scan(
+        &self,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        if let Some(ref start_key) = start {
+            if self.owns(start_key) {
+                let mut entries = self.scan(start.as_deref(), end.as_deref()).await?;
+                entries.reverse();
+                return Ok(Box::new(crate::storage::traits::VecScan::new(entries)));
+            }
+        }
+        self.shared.open_reverse_scan(start, end).await
+    }
+
     async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
         if !self.has_temp.load(Ordering::Relaxed) {
             return self.shared.multi_get(keys).await;
@@ -435,6 +1309,34 @@ impl StorageEngine for SessionStorage {
                 self.scan(range.start.as_deref(), range.end.as_deref())
                     .await?,
             );
+        }
+        Ok(Box::new(crate::storage::traits::VecScan::new(all)))
+    }
+
+    async fn open_reverse_multi_range(
+        &self,
+        ranges: Vec<KeyRange>,
+    ) -> StorageResult<Box<dyn StorageScan>> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.open_reverse_multi_range(ranges).await;
+        }
+        let merged = merge_key_ranges(ranges);
+        if merged.is_empty() {
+            return Ok(Box::new(crate::storage::traits::VecScan::new(Vec::new())));
+        }
+        let any_temp = merged
+            .iter()
+            .any(|r| r.start.as_deref().is_some_and(|s| self.owns(s)));
+        if !any_temp {
+            return self.shared.open_reverse_multi_range(merged).await;
+        }
+        let mut all = Vec::new();
+        for range in merged.into_iter().rev() {
+            let mut entries = self
+                .scan(range.start.as_deref(), range.end.as_deref())
+                .await?;
+            entries.reverse();
+            all.extend(entries);
         }
         Ok(Box::new(crate::storage::traits::VecScan::new(all)))
     }
@@ -528,6 +1430,18 @@ mod tests {
         }
     }
 
+    fn temp_def(name: &str) -> TableDef {
+        let mut def =
+            TableDef::new(name)
+                .with_id(tid(name))
+                .column(crate::catalog::ColumnDef::new(
+                    "id",
+                    crate::catalog::DataType::Int,
+                ));
+        def.is_temporary = true;
+        def
+    }
+
     fn key(table: &str, id: u8) -> Vec<u8> {
         let mut key = table_key_prefix(tid(table));
         key.push(id);
@@ -543,7 +1457,7 @@ mod tests {
             Some(b"shared".to_vec())
         );
 
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         assert!(storage.is_temp_table(&"tmp".into()));
         assert_eq!(storage.get(&key("tmp", 1)).await.unwrap(), None);
 
@@ -585,7 +1499,7 @@ mod tests {
     #[tokio::test]
     async fn duplicates_are_refused_and_deletes_free_the_key() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(
             1,
             vec![RowChange::insert(key("tmp", 1), b"a".to_vec())],
@@ -622,7 +1536,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_cannot_hold_unlimited_temporary_rows() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         // 64 MiB at a time: four fit, the fifth does not.
         for round in 0..5u8 {
             let big = vec![RowChange::insert(
@@ -639,8 +1553,8 @@ mod tests {
             }
         }
         // Dropping the table gives the room back.
-        assert!(storage.remove_table(&"tmp".into()));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        assert_eq!(storage.remove_table(&"tmp".into()), Some(tid("tmp")));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage
             .check(
                 &[RowChange::insert(key("tmp", 9), vec![0u8; 1 << 20])],
@@ -652,7 +1566,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_table_can_still_be_changed_and_emptied() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         // Three rows of 64 MiB: an update of all three would not fit if it
         // were counted as growth.
         let rows = |value: u8| -> Vec<RowChange> {
@@ -686,7 +1600,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_or_inverted_range_holds_nothing() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"tmp".into(), tid("tmp"));
+        storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(1, vec![RowChange::insert(key("tmp", 5), vec![1])], false);
         let high = key("tmp", 9);
         let low = key("tmp", 1);
@@ -709,8 +1623,8 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_table_drops_its_rows_only() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
-        storage.add_table(&"b".into(), tid("b"));
+        storage.add_table(temp_def("a")).unwrap();
+        storage.add_table(temp_def("b")).unwrap();
         storage.apply(
             1,
             vec![
@@ -719,8 +1633,8 @@ mod tests {
             ],
             false,
         );
-        assert!(storage.remove_table(&"a".into()));
-        assert!(!storage.remove_table(&"a".into()));
+        assert_eq!(storage.remove_table(&"a".into()), Some(tid("a")));
+        assert_eq!(storage.remove_table(&"a".into()), None);
         assert!(!storage.is_temp_table(&"a".into()));
         assert!(storage.get(&key("b", 1)).await.unwrap().is_some());
         // `a` is an ordinary name again.
@@ -729,7 +1643,7 @@ mod tests {
             Some(b"shared".to_vec())
         );
 
-        assert_eq!(storage.clear(), [TableName::from("b")]);
+        assert_eq!(storage.clear(), vec![(TableName::from("b"), tid("b"))]);
         assert_eq!(
             storage.get(&key("b", 1)).await.unwrap(),
             Some(b"shared".to_vec())
@@ -739,8 +1653,8 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_range_of_a_temporary_table_stays_in_the_session() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
-        storage.add_table(&"b".into(), tid("b"));
+        storage.add_table(temp_def("a")).unwrap();
+        storage.add_table(temp_def("b")).unwrap();
         storage.apply(
             1,
             vec![
@@ -795,7 +1709,7 @@ mod tests {
     #[should_panic(expected = "range dropped from shared storage")]
     async fn a_dropped_range_elsewhere_goes_to_the_shared_engine() {
         let storage = SessionStorage::new(Arc::new(Untouched));
-        storage.add_table(&"a".into(), tid("a"));
+        storage.add_table(temp_def("a")).unwrap();
         let _ = storage
             .write_batch(vec![WriteOp::forget(
                 &table_key_prefix(tid("other")),

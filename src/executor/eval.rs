@@ -37,6 +37,7 @@ thread_local! {
 pub struct SubqueryContext {
     pub mvcc: Arc<crate::txn::MvccStorage>,
     pub catalog: Arc<parking_lot::RwLock<crate::catalog::Catalog>>,
+    pub temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     pub user_variables: UserVariables,
     pub params: Arc<[Datum]>,
 }
@@ -7037,21 +7038,29 @@ async fn execute_inline_subquery_values(
         .map_err(|e| ExecutorError::Internal(format!("Subquery plan error: {}", e)))?;
     let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
     let physical = {
+        let temp_map = ctx.temp.as_ref().and_then(|t| t.table_defs_snapshot());
         let catalog_guard = ctx.catalog.read();
-        crate::planner::physical::PhysicalPlanner::plan(optimized, &catalog_guard)
-            .map_err(|e| ExecutorError::Internal(format!("Subquery physical plan error: {}", e)))?
+        crate::planner::physical::PhysicalPlanner::plan_with_temp(
+            optimized,
+            &catalog_guard,
+            temp_map.as_ref(),
+        )
+        .map_err(|e| ExecutorError::Internal(format!("Subquery physical plan error: {}", e)))?
     };
 
     // Create a read-everything transaction context
     let read_view = crate::txn::ReadView::new(0, std::collections::HashSet::new(), u64::MAX);
     let txn_ctx = super::context::TransactionContext::new(0, read_view);
 
-    let engine = super::engine::ExecutorEngine::with_raft_and_txn(
+    let mut engine = super::engine::ExecutorEngine::with_raft_and_txn(
         ctx.mvcc.clone(),
         ctx.catalog.clone(),
         Some(txn_ctx),
         ctx.user_variables.clone(),
     );
+    if let Some(ref temp) = ctx.temp {
+        engine = engine.with_temp_storage(Arc::clone(temp));
+    }
     let compiled = super::exec_expr::CompiledPlan::compile(physical);
     let mut executor = engine.build_compiled(&compiled, ctx.params.clone())?;
     executor.open().await?;

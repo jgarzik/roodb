@@ -22,8 +22,9 @@ use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
 use super::ddl::{
-    CreateDatabase, CreateIndex, CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase,
-    DropIndex, DropTable, Materialize,
+    AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex, CreateTable,
+    CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize,
+    RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -32,6 +33,7 @@ use super::exec_expr::{empty_params, CompiledPlan, ExecExpr, PreparedInSet};
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
 use super::hash_join::HashJoin;
+use super::info_schema::InfoSchemaScan;
 use super::insert::Insert;
 use super::insert_select::InsertSelect;
 use super::join::NestedLoopJoin;
@@ -104,6 +106,8 @@ pub struct ExecutorEngine {
     mvcc: Arc<MvccStorage>,
     /// Catalog
     catalog: Arc<RwLock<Catalog>>,
+    /// Session-local temporary tables (shadows `catalog` when present)
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -123,6 +127,7 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -140,6 +145,7 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -156,10 +162,22 @@ impl ExecutorEngine {
         ExecutorEngine {
             mvcc,
             catalog,
+            temp: None,
             txn_context,
             raft_node: None,
             user_variables,
         }
+    }
+
+    /// Attach a session's temporary table store so temporary table layouts
+    /// shadow permanent tables during execution and subquery planning.
+    #[must_use]
+    pub fn with_temp_storage(
+        mut self,
+        temp: Arc<crate::server::temp_store::SessionStorage>,
+    ) -> Self {
+        self.temp = Some(temp);
+        self
     }
 
     /// Build an executor tree from a physical plan
@@ -211,6 +229,7 @@ impl ExecutorEngine {
         super::eval::set_subquery_context(super::eval::SubqueryContext {
             mvcc: self.mvcc.clone(),
             catalog: self.catalog.clone(),
+            temp: self.temp.clone(),
             user_variables: self.user_variables.clone(),
             params: Arc::clone(&params),
         });
@@ -529,10 +548,12 @@ impl ExecutorEngine {
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
         let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
+        let temp_map = self.temp.as_ref().and_then(|t| t.table_defs_snapshot());
         let catalog_read = self.catalog.read();
-        let physical = PhysicalPlanner::plan(optimized, &catalog_read).map_err(|e| {
-            ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
-        })?;
+        let physical = PhysicalPlanner::plan_with_temp(optimized, &catalog_read, temp_map.as_ref())
+            .map_err(|e| {
+                ExecutorError::Internal(format!("Subquery physical planning failed: {}", e))
+            })?;
         Ok(physical)
     }
 
@@ -635,16 +656,69 @@ impl ExecutorEngine {
     }
 
     /// How a table the plan names is stored: the ID its keys begin with
-    /// and the shape of its rows.
+    /// and the shape of its rows. Session temporary tables shadow permanent
+    /// tables of the same name.
     fn table_layout(
         &self,
         table: &crate::catalog::TableName,
     ) -> ExecutorResult<super::rowcodec::TableLayout> {
+        if let Some(ref temp) = self.temp {
+            if let Some(layout) = temp.table_layout(table) {
+                return Ok(layout);
+            }
+        }
         self.catalog
             .read()
             .table_layout(table)
             .cloned()
             .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))
+    }
+
+    /// Primary key column specs for `table` (used by covering secondary index
+    /// scans to decode PK columns from the clustered key suffix). Empty for
+    /// keyless tables.
+    fn pk_key_parts(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> Vec<crate::planner::key_span::KeyColumnSpec> {
+        let def_opt = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(table))
+            .or_else(|| self.catalog.read().get_table(table).cloned());
+        let Some(def) = def_opt else {
+            return Vec::new();
+        };
+        let Some(pk_cols) = def.primary_key() else {
+            return Vec::new();
+        };
+        pk_cols
+            .iter()
+            .filter_map(|name| {
+                let idx = def.get_column_index(name)?;
+                let col = &def.columns[idx];
+                Some(crate::planner::key_span::KeyColumnSpec::plain(
+                    idx,
+                    col.data_type.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    fn table_indexes(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> ExecutorResult<super::index_maint::TableIndexes> {
+        if let Some(ref temp) = self.temp {
+            if let Some(def) = temp.get_table(table) {
+                return Ok(super::index_maint::TableIndexes::from_table_def(&def));
+            }
+        }
+        let catalog = self.catalog.read();
+        let def = catalog
+            .get_table(table)
+            .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+        Ok(super::index_maint::TableIndexes::from_table_def(def))
     }
 
     fn take_expr(exprs: &[Arc<ExecExpr>], cursor: &mut usize) -> Arc<ExecExpr> {
@@ -672,6 +746,19 @@ impl ExecutorEngine {
                 required_cols,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                if crate::catalog::info_schema::is_info_schema_db(&table.database) {
+                    if let Some(info_tbl) =
+                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table.table)
+                    {
+                        return Ok(Box::new(InfoSchemaScan::new(
+                            info_tbl,
+                            self.catalog.clone(),
+                            compiled_filter,
+                            Arc::clone(params),
+                            self.user_variables.clone(),
+                        )));
+                    }
+                }
                 let schema_types: Vec<_> = columns.iter().map(|c| c.data_type.clone()).collect();
                 Ok(Box::new(TableScan::from_compiled(
                     table.clone(),
@@ -689,6 +776,10 @@ impl ExecutorEngine {
             PhysicalPlan::PointGet {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering,
+                key_col_index,
                 key_value: _,
                 key_type,
                 remaining_filter,
@@ -698,23 +789,46 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(PointGet::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    key_expr,
-                    Arc::clone(params),
-                    Some(key_type.clone()),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    rem_filter,
-                    required_cols.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        vec![crate::planner::key_span::KeyColumnSpec::plain(
+                            *key_col_index,
+                            key_type.clone(),
+                        )],
+                        true,
+                    )
+                });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    PointGet::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        key_expr,
+                        Arc::clone(params),
+                        Some(key_type.clone()),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        rem_filter,
+                        required_cols.clone(),
+                    )
+                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                ))
             }
 
             PhysicalPlan::MultiGet {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering,
+                key_col_indices,
                 keys,
                 key_types,
                 remaining_filter,
@@ -731,23 +845,51 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(MultiGet::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    compiled_keys,
-                    key_types.clone(),
-                    rem_filter,
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    required_cols.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    let parts = key_col_indices
+                        .iter()
+                        .zip(key_types.iter())
+                        .map(|(&ci, dt)| {
+                            crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
+                        })
+                        .collect();
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        parts,
+                        true,
+                    )
+                });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    MultiGet::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        compiled_keys,
+                        key_types.clone(),
+                        rem_filter,
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        required_cols.clone(),
+                    )
+                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                ))
             }
 
             PhysicalPlan::RangeScan {
                 table,
                 columns: _,
+                index,
+                index_name,
+                covering,
+                reverse,
+                key_col_index,
                 start_key,
                 end_key,
                 inclusive_start,
@@ -761,48 +903,82 @@ impl ExecutorEngine {
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(RangeScan::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    CompiledRangeScanBounds {
-                        start_expr,
-                        end_expr,
-                        inclusive_start: *inclusive_start,
-                        inclusive_end: *inclusive_end,
-                        remaining_filter: rem_filter,
-                        key_type: Some(key_type.clone()),
-                        required_cols: required_cols.clone(),
-                    },
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                )))
+                let sec_schema = (*index != super::encoding::ROWS).then(|| {
+                    crate::planner::key_span::KeySchema::for_index(
+                        *index,
+                        index_name.clone(),
+                        vec![crate::planner::key_span::KeyColumnSpec::plain(
+                            *key_col_index,
+                            key_type.clone(),
+                        )],
+                        false,
+                    )
+                });
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    RangeScan::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        CompiledRangeScanBounds {
+                            start_expr,
+                            end_expr,
+                            inclusive_start: *inclusive_start,
+                            inclusive_end: *inclusive_end,
+                            remaining_filter: rem_filter,
+                            key_type: Some(key_type.clone()),
+                            required_cols: required_cols.clone(),
+                        },
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                    )
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_reverse(*reverse),
+                ))
             }
 
             PhysicalPlan::MultiRange {
                 table,
                 columns: _,
-                range_set,
+                index: _,
+                covering,
+                reverse,
+                range_source,
                 key_schema,
                 remaining_filter,
                 required_cols,
             } => {
+                let compiled_source =
+                    range_source.take_compiled(&mut || Self::take_expr(exprs, cursor));
                 let rem_filter = remaining_filter
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
-                Ok(Box::new(MultiRange::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    range_set.clone(),
-                    key_schema.clone(),
-                    rem_filter,
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    required_cols.clone(),
-                )))
+                let pk_parts = if *covering {
+                    self.pk_key_parts(table)
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(
+                    MultiRange::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        compiled_source,
+                        key_schema.clone(),
+                        rem_filter,
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        required_cols.clone(),
+                    )
+                    .with_covering(pk_parts, *covering)
+                    .with_reverse(*reverse),
+                ))
             }
 
             PhysicalPlan::Filter {
@@ -941,18 +1117,25 @@ impl ExecutorEngine {
                 )))
             }
 
-            PhysicalPlan::Sort { input, order_by } => {
+            PhysicalPlan::Sort {
+                input,
+                order_by,
+                limit,
+            } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Sort::from_compiled(
-                    input_exec,
-                    compiled,
-                    Arc::clone(params),
-                    self.user_variables.clone(),
-                )))
+                Ok(Box::new(
+                    Sort::from_compiled(
+                        input_exec,
+                        compiled,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
+                    .with_limit(*limit),
+                ))
             }
 
             PhysicalPlan::Limit {
@@ -1016,6 +1199,7 @@ impl ExecutorEngine {
                 auto_increment_indices,
                 pk_column_indices,
                 ignore,
+                replace,
                 on_duplicate,
             } => {
                 let mut compiled_values = Vec::with_capacity(values.len());
@@ -1030,20 +1214,24 @@ impl ExecutorEngine {
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
                 }
-                Ok(Box::new(Insert::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    columns.clone(),
-                    compiled_values,
-                    Arc::clone(params),
-                    self.txn_context.clone(),
-                    auto_increment_indices.clone(),
-                    pk_column_indices.clone(),
-                    self.user_variables.clone(),
-                    *ignore,
-                    compiled_on_dup,
-                    Some(self.mvcc.clone()),
-                )))
+                Ok(Box::new(
+                    Insert::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        columns.clone(),
+                        compiled_values,
+                        Arc::clone(params),
+                        self.txn_context.clone(),
+                        auto_increment_indices.clone(),
+                        pk_column_indices.clone(),
+                        self.user_variables.clone(),
+                        *ignore,
+                        compiled_on_dup,
+                        Some(self.mvcc.clone()),
+                    )
+                    .with_replace(*replace)
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::InsertSelect {
@@ -1054,20 +1242,35 @@ impl ExecutorEngine {
                 pk_column_indices,
                 column_map,
                 ignore,
+                replace,
+                on_duplicate,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
-                Ok(Box::new(InsertSelect::new(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    columns.clone(),
-                    source_exec,
-                    self.txn_context.clone(),
-                    auto_increment_indices.clone(),
-                    pk_column_indices.clone(),
-                    column_map.clone(),
-                    *ignore,
-                    Some(self.mvcc.clone()),
-                )))
+                let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
+                for (col_idx, _) in on_duplicate {
+                    compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                Ok(Box::new(
+                    InsertSelect::new(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        columns.clone(),
+                        source_exec,
+                        self.txn_context.clone(),
+                        auto_increment_indices.clone(),
+                        pk_column_indices.clone(),
+                        column_map.clone(),
+                        *ignore,
+                        Some(self.mvcc.clone()),
+                    )
+                    .with_replace(*replace)
+                    .with_on_duplicate(
+                        compiled_on_dup,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::Update {
@@ -1078,6 +1281,7 @@ impl ExecutorEngine {
                 key_type,
                 multi_keys,
                 multi_key_types,
+                index_scan,
                 order_by,
                 limit,
                 pk_column_indices,
@@ -1096,27 +1300,41 @@ impl ExecutorEngine {
                     }
                     compiled_multi.push(ct);
                 }
+                let compiled_index_scan =
+                    index_scan
+                        .as_ref()
+                        .map(|scan| super::index_scan::CompiledDmlIndexScan {
+                            schema: scan.schema.clone(),
+                            range_source: scan
+                                .range_source
+                                .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                            reverse: scan.reverse,
+                        });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Update::from_compiled(CompiledUpdateParams {
-                    layout: self.table_layout(table)?,
-                    table: table.clone(),
-                    assignments: compiled_assigns,
-                    filter: compiled_filter,
-                    key_value: compiled_kv,
-                    key_type: key_type.clone(),
-                    multi_keys: compiled_multi,
-                    multi_key_types: multi_key_types.clone(),
-                    order_by: compiled_order,
-                    limit: *limit,
-                    pk_column_indices: pk_column_indices.clone(),
-                    params: Arc::clone(params),
-                    mvcc: self.mvcc.clone(),
-                    txn_context: self.txn_context.clone(),
-                    user_variables: self.user_variables.clone(),
-                })))
+                Ok(Box::new(
+                    Update::from_compiled(CompiledUpdateParams {
+                        layout: self.table_layout(table)?,
+                        table: table.clone(),
+                        assignments: compiled_assigns,
+                        filter: compiled_filter,
+                        key_value: compiled_kv,
+                        key_type: key_type.clone(),
+                        multi_keys: compiled_multi,
+                        multi_key_types: multi_key_types.clone(),
+                        index_scan: compiled_index_scan,
+                        order_by: compiled_order,
+                        limit: *limit,
+                        pk_column_indices: pk_column_indices.clone(),
+                        params: Arc::clone(params),
+                        mvcc: self.mvcc.clone(),
+                        txn_context: self.txn_context.clone(),
+                        user_variables: self.user_variables.clone(),
+                    })
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::Delete {
@@ -1126,6 +1344,7 @@ impl ExecutorEngine {
                 key_type,
                 multi_keys,
                 multi_key_types,
+                index_scan,
                 order_by,
                 limit,
             } => {
@@ -1139,57 +1358,104 @@ impl ExecutorEngine {
                     }
                     compiled_multi.push(ct);
                 }
+                let compiled_index_scan =
+                    index_scan
+                        .as_ref()
+                        .map(|scan| super::index_scan::CompiledDmlIndexScan {
+                            schema: scan.schema.clone(),
+                            range_source: scan
+                                .range_source
+                                .take_compiled(&mut || Self::take_expr(exprs, cursor)),
+                            reverse: scan.reverse,
+                        });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
                 for (_, asc) in order_by {
                     compiled_order.push((Self::take_expr(exprs, cursor), *asc));
                 }
-                Ok(Box::new(Delete::from_compiled(CompiledDeleteParams {
-                    layout: self.table_layout(table)?,
-                    table: table.clone(),
-                    filter: compiled_filter,
-                    key_value: compiled_kv,
-                    key_type: key_type.clone(),
-                    multi_keys: compiled_multi,
-                    multi_key_types: multi_key_types.clone(),
-                    order_by: compiled_order,
-                    limit: *limit,
-                    params: Arc::clone(params),
-                    mvcc: self.mvcc.clone(),
-                    txn_context: self.txn_context.clone(),
-                    user_variables: self.user_variables.clone(),
-                })))
+                Ok(Box::new(
+                    Delete::from_compiled(CompiledDeleteParams {
+                        layout: self.table_layout(table)?,
+                        table: table.clone(),
+                        filter: compiled_filter,
+                        key_value: compiled_kv,
+                        key_type: key_type.clone(),
+                        multi_keys: compiled_multi,
+                        multi_key_types: multi_key_types.clone(),
+                        index_scan: compiled_index_scan,
+                        order_by: compiled_order,
+                        limit: *limit,
+                        params: Arc::clone(params),
+                        mvcc: self.mvcc.clone(),
+                        txn_context: self.txn_context.clone(),
+                        user_variables: self.user_variables.clone(),
+                    })
+                    .with_indexes(self.table_indexes(table)?),
+                ))
             }
 
             PhysicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(CreateTable::with_raft(
-                        name.clone(),
-                        columns.clone(),
-                        constraints.clone(),
-                        *if_not_exists,
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                    )))
+                    Ok(Box::new(
+                        CreateTable::with_raft(
+                            name.clone(),
+                            columns.clone(),
+                            constraints.clone(),
+                            *if_not_exists,
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                        )
+                        .with_indexes(indexes.clone())
+                        .with_auto_increment(*auto_increment),
+                    ))
                 } else {
-                    Ok(Box::new(CreateTable::new(
-                        name.clone(),
-                        columns.clone(),
-                        constraints.clone(),
-                        *if_not_exists,
-                        self.catalog.clone(),
-                    )))
+                    Ok(Box::new(
+                        CreateTable::new(
+                            name.clone(),
+                            columns.clone(),
+                            constraints.clone(),
+                            *if_not_exists,
+                            self.catalog.clone(),
+                        )
+                        .with_indexes(indexes.clone())
+                        .with_auto_increment(*auto_increment),
+                    ))
                 }
             }
+
+            PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } => Ok(Box::new(AlterTable::new(AlterTableParams {
+                table: table.clone(),
+                ops: ops.clone(),
+                algorithm: *algorithm,
+                lock: *lock,
+                catalog: self.catalog.clone(),
+                mvcc: self.mvcc.clone(),
+                raft_node: self.raft_node.clone(),
+            }))),
+
+            PhysicalPlan::RenameTable { pairs } => Ok(Box::new(RenameTable::new(
+                pairs.clone(),
+                self.catalog.clone(),
+                self.raft_node.clone(),
+            ))),
 
             PhysicalPlan::CreateTableAs {
                 name,
                 columns,
                 constraints,
+                indexes,
+                auto_increment,
                 if_not_exists,
                 source,
             } => {
@@ -1198,6 +1464,8 @@ impl ExecutorEngine {
                     name: name.clone(),
                     columns: columns.clone(),
                     constraints: constraints.clone(),
+                    indexes: indexes.clone(),
+                    auto_increment: *auto_increment,
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
@@ -1219,7 +1487,9 @@ impl ExecutorEngine {
                 ))
             }
 
-            PhysicalPlan::DropTable { name, if_exists } => {
+            PhysicalPlan::DropTable {
+                name, if_exists, ..
+            } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropTable::with_raft(
                         name.clone(),
@@ -1237,7 +1507,29 @@ impl ExecutorEngine {
                 }
             }
 
-            PhysicalPlan::DropMultipleTables { names, if_exists } => {
+            PhysicalPlan::DropMultipleTables {
+                names, if_exists, ..
+            } => {
+                // Validate all targets before dropping any table (atomic check
+                // matching MySQL 8.0: missing or protected tables abort the
+                // whole statement before any drop runs).
+                {
+                    let catalog = self.catalog.read();
+                    for name in names {
+                        match catalog.get_table(name) {
+                            Some(def)
+                                if crate::catalog::system_tables::is_system_table_id(def.id) =>
+                            {
+                                return Err(ExecutorError::NoSystemTableAccess(name.to_string()));
+                            }
+                            Some(_) => {}
+                            None if !*if_exists => {
+                                return Err(ExecutorError::TableNotFound(name.to_string()));
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 let mut executors: Vec<Box<dyn Executor>> = Vec::new();
                 for name in names {
                     if let Some(ref raft_node) = self.raft_node {
@@ -1259,41 +1551,73 @@ impl ExecutorEngine {
                 Ok(Box::new(super::multi_exec::MultiExecutor::new(executors)))
             }
 
-            PhysicalPlan::CreateIndex {
-                name,
-                table,
-                columns,
-                unique,
-            } => {
+            PhysicalPlan::TruncateTable { table } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(CreateIndex::with_raft(
-                        name.clone(),
+                    Ok(Box::new(TruncateTable::with_raft(
                         table.clone(),
-                        columns.clone(),
-                        *unique,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
-                    Ok(Box::new(CreateIndex::new(
-                        name.clone(),
+                    Ok(Box::new(TruncateTable::new(
                         table.clone(),
-                        columns.clone(),
-                        *unique,
                         self.catalog.clone(),
+                        self.mvcc.clone(),
                     )))
                 }
             }
 
-            PhysicalPlan::DropIndex { name } => {
+            PhysicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } => {
+                if let Some(ref raft_node) = self.raft_node {
+                    Ok(Box::new(CreateIndex::with_raft(
+                        table.clone(),
+                        spec.clone(),
+                        *algorithm,
+                        *lock,
+                        self.catalog.clone(),
+                        self.mvcc.clone(),
+                        raft_node.clone(),
+                    )))
+                } else {
+                    Ok(Box::new(CreateIndex::new(
+                        table.clone(),
+                        spec.clone(),
+                        *algorithm,
+                        *lock,
+                        self.catalog.clone(),
+                        self.mvcc.clone(),
+                    )))
+                }
+            }
+
+            PhysicalPlan::DropIndex {
+                name,
+                table,
+                algorithm,
+                lock,
+            } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(DropIndex::with_raft(
                         name.clone(),
+                        table.clone(),
+                        *algorithm,
+                        *lock,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
                 } else {
-                    Ok(Box::new(DropIndex::new(name.clone(), self.catalog.clone())))
+                    Ok(Box::new(DropIndex::new(
+                        name.clone(),
+                        table.clone(),
+                        *algorithm,
+                        *lock,
+                        self.catalog.clone(),
+                    )))
                 }
             }
 
@@ -1416,6 +1740,19 @@ impl ExecutorEngine {
                 self.mvcc.inner().clone(),
             ))),
 
+            PhysicalPlan::ShowIndex { table } => Ok(Box::new(ShowIndex::new(
+                table.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+            ))),
+
+            PhysicalPlan::ShowCreateTable { table, .. } => Ok(Box::new(ShowCreateTable::new(
+                table.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+                self.mvcc.clone(),
+            ))),
+
             PhysicalPlan::AlterUser {
                 username,
                 host,
@@ -1458,13 +1795,24 @@ impl ExecutorEngine {
                     table.clone(),
                     self.mvcc.clone(),
                     self.catalog.clone(),
+                    self.temp.clone(),
                     raft_node,
                 )))
             }
 
-            PhysicalPlan::Explain { inner } => {
-                Ok(Box::new(ExplainExecutor::new((**inner).clone())))
-            }
+            PhysicalPlan::CheckTable { tables } => Ok(Box::new(CheckTable::new(
+                tables.clone(),
+                self.catalog.clone(),
+                self.temp.clone(),
+                self.mvcc.clone(),
+            ))),
+
+            PhysicalPlan::Explain { inner, format } => Ok(Box::new(ExplainExecutor::new(
+                (**inner).clone(),
+                *format,
+                self.catalog.clone(),
+                self.temp.clone(),
+            ))),
         }
     }
 }

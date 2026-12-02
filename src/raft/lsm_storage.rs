@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 
 use crate::catalog::store::{decode_table, table_of_key, TableRecord};
 use crate::catalog::system_tables::{
-    is_system_table, row_to_procedure_def, row_to_trigger_def, row_to_view_def, system_table_id,
+    is_system_table_id, row_to_procedure_def, row_to_trigger_def, row_to_view_def, system_table_id,
     SYSTEM_DATABASES, SYSTEM_PROCEDURES, SYSTEM_TABLES, SYSTEM_TRIGGERS, SYSTEM_VIEWS,
 };
 use crate::catalog::{Catalog, TableName};
@@ -36,7 +36,7 @@ use super::types::{encode_mvcc_row, is_mvcc_tombstone, MVCC_HEADER_SIZE};
 /// Extract txn_id (version) from a stored row with MVCC header
 ///
 /// Returns None if the row doesn't exist or is too short to have a header.
-fn extract_row_version(encoded: &[u8]) -> Option<u64> {
+pub fn extract_row_version(encoded: &[u8]) -> Option<u64> {
     if encoded.len() < MVCC_HEADER_SIZE {
         return None;
     }
@@ -44,6 +44,10 @@ fn extract_row_version(encoded: &[u8]) -> Option<u64> {
         encoded[0..8].try_into().expect("slice is exactly 8 bytes"),
     ))
 }
+
+/// Rejection message returned by `plan_changeset` when a `ChangeSet.expect`
+/// precondition does not match current storage (retriable by online DDL).
+pub const EXPECT_FAILED: &str = "Conditional expectation failed";
 
 // Key prefixes for Raft state in LSM
 const LAST_APPLIED_KEY: &[u8] = b"_raft:sm:last_applied";
@@ -142,6 +146,20 @@ struct TrackedChange {
 }
 
 /// What an accepted changeset does.
+/// Deferred in-memory `auto_increment` mutation applied only after storage write succeeds.
+enum AutoIncOp {
+    Forget(TableId),
+    Set(TableId, u64),
+    Raise(TableId, u64),
+}
+
+/// Deferred in-memory `TableStats` / index-stats mutation applied only after storage write succeeds.
+enum StatsOp {
+    Forget(TableId),
+    ForgetIndex(TableId, crate::executor::encoding::IndexId),
+    Set(TableId, crate::catalog::TableStats),
+}
+
 #[derive(Default)]
 struct ChangesetPlan {
     writes: Vec<WriteOp>,
@@ -154,12 +172,21 @@ struct ChangesetPlan {
     /// The IDs of the tables whose records it removes (a renamed table's
     /// record is removed and stored again under the new name).
     unset_ids: Vec<TableId>,
+    /// In-memory `auto_increment` updates to apply after `storage.write_batch`.
+    auto_inc_ops: Vec<AutoIncOp>,
+    /// In-memory `TableStats` updates to apply after `storage.write_batch`.
+    stats_ops: Vec<StatsOp>,
 }
 
 /// A change to a table as the catalog sees it.
 enum CatalogOp {
     /// The table is now this.
     Set(Box<TableRecord>),
+    /// The table switched from `old_id` to `record.def.id` (TRUNCATE / rebuild).
+    Switch {
+        old_id: TableId,
+        record: Box<TableRecord>,
+    },
     /// The table is gone.
     Unset(TableName),
 }
@@ -381,15 +408,59 @@ impl LsmRaftStorage {
                 .iter()
                 .filter_map(|stored| row_to_trigger_def(&stored.row))
                 .collect();
+        let index_stat_rows: Vec<_> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_index_stats(&stored.row))
+        .collect();
+
+        // Load persisted per-table live statistics (`stats:<tid>`) before acquiring
+        // the catalog write lock so no lock guard crosses an `.await` point.
+        let mut loaded_stats = std::collections::HashMap::new();
+        {
+            let mut stats_scan = self
+                .storage
+                .open_scan(
+                    Some(crate::catalog::stats::STATS_KEY_PREFIX.to_vec()),
+                    Some(crate::catalog::stats::STATS_KEY_END.to_vec()),
+                )
+                .await
+                .map_err(read_err)?;
+            loop {
+                let chunk = stats_scan
+                    .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                    .await
+                    .map_err(read_err)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (key, value) in chunk {
+                    if let (Some(tid), Some(st)) = (
+                        crate::catalog::stats::decode_key(&key),
+                        crate::catalog::stats::decode(&value),
+                    ) {
+                        loaded_stats.insert(tid, st);
+                    }
+                }
+            }
+        }
 
         // Update catalog (clear and rebuild)
         let mut catalog = self.catalog.write();
 
-        // Clear existing user tables/indexes (keep system tables)
+        // Clear existing user tables/indexes (keep system tables by ID)
         let existing_tables: Vec<TableName> = catalog
             .list_tables()
             .into_iter()
-            .filter(|t| !is_system_table(t))
+            .filter(|t| {
+                catalog
+                    .get_table(t)
+                    .is_some_and(|def| !is_system_table_id(def.id))
+            })
             .cloned()
             .collect();
         for table_name in existing_tables {
@@ -403,7 +474,7 @@ impl LsmRaftStorage {
             .collect();
         for record in records {
             tracing::debug!(table = %record.def.name, "Rebuilding table from storage");
-            catalog.set_table(record.def, record.indexes);
+            catalog.set_table(record.def);
         }
 
         // Rebuild databases
@@ -431,6 +502,30 @@ impl LsmRaftStorage {
             tracing::debug!(view = %view_def.name, "Rebuilding view from snapshot");
             catalog.register_view(view_def);
         }
+
+        // Apply loaded per-table live statistics (`stats:<tid>`)
+        catalog.replace_table_stats(loaded_stats);
+
+        // Apply loaded per-index distinct-prefix cardinality (`mysql.index_statistics`),
+        // skipping any orphaned entries whose table or index no longer exists.
+        let mut loaded_index_stats: std::collections::HashMap<
+            (TableId, crate::executor::encoding::IndexId),
+            Vec<u64>,
+        > = std::collections::HashMap::new();
+        for (tid, idx_id, prefix_len, n_diff) in index_stat_rows {
+            let still_live = catalog
+                .table_by_id(tid)
+                .is_some_and(|td| td.get_index_by_id(idx_id).is_some());
+            if !still_live {
+                continue;
+            }
+            let entry = loaded_index_stats.entry((tid, idx_id)).or_default();
+            if entry.len() < prefix_len {
+                entry.resize(prefix_len, 0);
+            }
+            entry[prefix_len - 1] = n_diff;
+        }
+        catalog.replace_index_stats(loaded_index_stats);
 
         tracing::info!("Rebuilt catalog from system tables");
         Ok(())
@@ -485,6 +580,28 @@ impl LsmRaftStorage {
             }
         }
 
+        // Conditional key expectations (used by online DDL backfill chunks to
+        // ensure concurrent DML has not moved or deleted a backfilled row).
+        for exp in &changeset.expect {
+            match exp {
+                crate::raft::KeyExpectation::LiveVersion { key, version } => {
+                    match self.storage.get(key).await.map_err(read_err)? {
+                        Some(raw)
+                            if !is_mvcc_tombstone(&raw)
+                                && extract_row_version(&raw) == Some(*version) => {}
+                        _ => return Ok(Err(EXPECT_FAILED.to_string())),
+                    }
+                }
+                crate::raft::KeyExpectation::Absent { key } => {
+                    if let Some(raw) = self.storage.get(key).await.map_err(read_err)? {
+                        if !is_mvcc_tombstone(&raw) {
+                            return Ok(Err(EXPECT_FAILED.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
         // Version checks see storage as it was before this changeset, which
         // is what the executors saw when they read the rows.
         for change in &changeset.changes {
@@ -519,9 +636,26 @@ impl LsmRaftStorage {
             }
         }
 
+        struct RowInsertCheckpoint<'a> {
+            table_id: TableId,
+            suffix: &'a [u8],
+            writes_len: usize,
+            live_undo: Vec<(&'a [u8], Option<bool>)>,
+        }
+
         let mut plan = ChangesetPlan::default();
         // Whether each key touched so far holds a live row after those changes.
-        let mut live: std::collections::HashMap<&[u8], bool> = std::collections::HashMap::new();
+        let mut live: std::collections::BTreeMap<&[u8], bool> = std::collections::BTreeMap::new();
+        // Track keys verified absent in storage on Insert (so stats delta avoids
+        // redundant storage lookups on the common pure-INSERT path).
+        let mut known_absent: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        // Track the currently executing row insert (clustered row + its
+        // immediately following secondary index inserts sharing `(table_id,
+        // clustered_suffix)`) so `ignore_duplicates` skips or rolls back the
+        // entire logical row atomically without leaving orphan index entries.
+        let mut active_insert: Option<RowInsertCheckpoint<'_>> = None;
+        let mut skipped_insert: Option<(TableId, &[u8])> = None;
+
         for change in &changeset.changes {
             match (&change.op, &change.value) {
                 (ChangeOp::Insert | ChangeOp::Update, Some(value)) => {
@@ -531,7 +665,179 @@ impl LsmRaftStorage {
                     // creating the same account, view or database at once).
                     let table = change.table();
                     let is_table_record = table == Some(system_table_id(SYSTEM_TABLES));
+                    let mut track_row_insert_write = false;
                     if change.op == ChangeOp::Insert {
+                        let parsed = crate::executor::encoding::parse_table_index_key(&change.key);
+                        if let Some((tid, idx_id)) = parsed {
+                            if idx_id == crate::executor::encoding::ROWS
+                                && change.key.len()
+                                    >= crate::executor::index_maint::INDEX_KEY_PREFIX_LEN
+                            {
+                                let suffix = &change.key
+                                    [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..];
+                                skipped_insert = None;
+                                active_insert = Some(RowInsertCheckpoint {
+                                    table_id: tid,
+                                    suffix,
+                                    writes_len: plan.writes.len(),
+                                    live_undo: Vec::new(),
+                                });
+                                track_row_insert_write = true;
+                            } else if idx_id != crate::executor::encoding::ROWS {
+                                // Inspect the secondary index entry's clustered suffix and
+                                // unique metadata so skipped rows skip all secondary writes
+                                // and UNIQUE conflicts roll back the active row under
+                                // `ignore_duplicates`.
+                                let sec_info = {
+                                    let catalog = self.catalog.read();
+                                    let td = plan
+                                        .catalog
+                                        .iter()
+                                        .rev()
+                                        .find_map(|op| match op {
+                                            CatalogOp::Set(r)
+                                            | CatalogOp::Switch { record: r, .. }
+                                                if r.def.id == tid =>
+                                            {
+                                                Some(&r.def)
+                                            }
+                                            _ => None,
+                                        })
+                                        .or_else(|| catalog.table_by_id(tid));
+                                    td.and_then(|td| {
+                                        let idx = td.get_index_by_id(idx_id)?;
+                                        let (prefix_len, has_null) =
+                                            crate::executor::index_maint::split_index_prefix(
+                                                td,
+                                                idx,
+                                                &change.key,
+                                            )?;
+                                        Some((
+                                            td.name.table.clone(),
+                                            idx.name.clone(),
+                                            idx.unique && idx.is_public(),
+                                            prefix_len,
+                                            has_null,
+                                        ))
+                                    })
+                                };
+
+                                if let Some((
+                                    table_name,
+                                    idx_name,
+                                    is_pub_unique,
+                                    prefix_len,
+                                    has_null,
+                                )) = sec_info
+                                {
+                                    let idx_suffix = &change.key[prefix_len..];
+                                    if skipped_insert == Some((tid, idx_suffix)) {
+                                        continue;
+                                    }
+                                    if active_insert.as_ref().is_some_and(|cp| {
+                                        cp.table_id == tid && cp.suffix == idx_suffix
+                                    }) {
+                                        track_row_insert_write = true;
+                                    }
+
+                                    let key_exists = match live.get(change.key.as_slice()) {
+                                        Some(l) => *l,
+                                        None => self
+                                            .storage
+                                            .get(&change.key)
+                                            .await
+                                            .map_err(read_err)?
+                                            .is_some_and(|row| !is_mvcc_tombstone(&row)),
+                                    };
+                                    if key_exists && changeset.idempotent_index_puts {
+                                        // Online backfill: a concurrent WriteOnly DML writer
+                                        // already inserted this exact (prefix, clustered_suffix)
+                                        // secondary index key. Treat as an idempotent no-op.
+                                        continue;
+                                    }
+                                    let mut unique_dup = key_exists;
+                                    if !unique_dup && is_pub_unique && !has_null {
+                                        let prefix = &change.key[..prefix_len];
+                                        let end = crate::executor::index_maint::prefix_end(prefix);
+                                        use std::ops::Bound::{Excluded, Included};
+                                        unique_dup = live
+                                            .range::<[u8], _>((
+                                                Included(prefix),
+                                                Excluded(end.as_slice()),
+                                            ))
+                                            .any(|(_, &is_live)| is_live);
+                                        if !unique_dup {
+                                            let existing = self
+                                                .storage
+                                                .scan(Some(prefix), Some(&end))
+                                                .await
+                                                .map_err(read_err)?;
+                                            for (k, v) in existing {
+                                                if live.get(k.as_slice()) == Some(&false) {
+                                                    continue;
+                                                }
+                                                if !is_mvcc_tombstone(&v) {
+                                                    unique_dup = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if unique_dup {
+                                        if changeset.ignore_duplicates {
+                                            if let Some(cp) = active_insert.take() {
+                                                if cp.table_id == tid && cp.suffix == idx_suffix {
+                                                    plan.writes.truncate(cp.writes_len);
+                                                    for (k, prev) in cp.live_undo.into_iter().rev()
+                                                    {
+                                                        match prev {
+                                                            Some(v) => {
+                                                                live.insert(k, v);
+                                                            }
+                                                            None => {
+                                                                live.remove(k);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            skipped_insert = Some((tid, idx_suffix));
+                                            continue;
+                                        }
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            index = %idx_name,
+                                            "INSERT conflict: UNIQUE secondary index entry already exists"
+                                        );
+                                        return Ok(Err(format!(
+                                            "Duplicate entry for key '{table_name}.{idx_name}'"
+                                        )));
+                                    }
+                                    // Secondary key validated; proceed directly to write.
+                                    if !changeset.idempotent_index_puts
+                                        && !live.contains_key(change.key.as_slice())
+                                    {
+                                        known_absent.insert(change.key.as_slice());
+                                    }
+                                    plan.writes.push(WriteOp::Put(
+                                        change.key.clone(),
+                                        encode_mvcc_row(changeset.txn_id, false, value),
+                                    ));
+                                    let prev = live.insert(change.key.as_slice(), true);
+                                    if track_row_insert_write {
+                                        if let Some(cp) = active_insert.as_mut() {
+                                            cp.live_undo.push((change.key.as_slice(), prev));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            active_insert = None;
+                            skipped_insert = None;
+                        }
+
                         let exists = match live.get(change.key.as_slice()) {
                             Some(live) => *live,
                             None => self
@@ -554,7 +860,11 @@ impl LsmRaftStorage {
                                 )));
                             }
                             if changeset.ignore_duplicates {
-                                // INSERT IGNORE: skip this row.
+                                // INSERT IGNORE: skip this row AND its following
+                                // secondary index inserts.
+                                if let Some(cp) = active_insert.take() {
+                                    skipped_insert = Some((cp.table_id, cp.suffix));
+                                }
                                 continue;
                             }
                             tracing::warn!(
@@ -566,6 +876,12 @@ impl LsmRaftStorage {
                                 self.table_label(change)
                             )));
                         }
+                        if !live.contains_key(change.key.as_slice()) {
+                            known_absent.insert(change.key.as_slice());
+                        }
+                    } else {
+                        active_insert = None;
+                        skipped_insert = None;
                     }
 
                     if is_table_record {
@@ -618,7 +934,12 @@ impl LsmRaftStorage {
                         change.key.clone(),
                         encode_mvcc_row(changeset.txn_id, false, value),
                     ));
-                    live.insert(change.key.as_slice(), true);
+                    let prev = live.insert(change.key.as_slice(), true);
+                    if track_row_insert_write {
+                        if let Some(cp) = active_insert.as_mut() {
+                            cp.live_undo.push((change.key.as_slice(), prev));
+                        }
+                    }
                     if let (false, Some(table)) = (is_table_record, table) {
                         plan.tracked.push(TrackedChange {
                             table,
@@ -629,7 +950,49 @@ impl LsmRaftStorage {
                 }
                 // An insert or update with no value changes nothing.
                 (ChangeOp::Insert | ChangeOp::Update, None) => {}
+                (ChangeOp::SwitchTable { old_id }, Some(value)) => {
+                    active_insert = None;
+                    skipped_insert = None;
+                    if change.table() != Some(system_table_id(SYSTEM_TABLES)) {
+                        return Ok(Err(
+                            "SwitchTable change is only valid for a table record".to_string()
+                        ));
+                    }
+                    let meant = decode_table(value);
+                    let there = self.stored_table(&change.key).await?;
+                    let valid = match (&meant, &there) {
+                        (Some(meant), Some(there)) => {
+                            !meant.def.is_temporary
+                                && there.def.id == *old_id
+                                && meant.def.id != *old_id
+                                && meant.def.version == there.def.version + 1
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return Ok(Err(format!(
+                            "Table '{}' was changed, dropped or replaced by another statement",
+                            record_label(&change.key)
+                        )));
+                    }
+                    let record = meant.expect("validated above");
+                    plan.dropped_tables.push(*old_id);
+                    plan.catalog.push(CatalogOp::Switch {
+                        old_id: *old_id,
+                        record: Box::new(record),
+                    });
+                    plan.writes.push(WriteOp::Put(
+                        change.key.clone(),
+                        encode_mvcc_row(changeset.txn_id, false, value),
+                    ));
+                    live.insert(change.key.as_slice(), true);
+                }
+                (ChangeOp::SwitchTable { .. }, None) => {
+                    return Ok(Err("SwitchTable change requires a table record".to_string()));
+                }
                 (ChangeOp::Delete, value) => {
+                    active_insert = None;
+                    skipped_insert = None;
                     plan.writes.push(WriteOp::Put(
                         change.key.clone(),
                         encode_mvcc_row(changeset.txn_id, true, &[]),
@@ -672,13 +1035,308 @@ impl LsmRaftStorage {
         // record moves; the table stays).
         let mut kept: Vec<TableId> = Vec::new();
         for op in &plan.catalog {
-            if let CatalogOp::Set(record) = op {
-                kept.push(record.def.id);
+            match op {
+                CatalogOp::Set(record) | CatalogOp::Switch { record, .. } => {
+                    kept.push(record.def.id);
+                }
+                CatalogOp::Unset(_) => {}
             }
         }
         for id in std::mem::take(&mut plan.unset_ids) {
             if !kept.contains(&id) && !plan.dropped_tables.contains(&id) {
                 plan.dropped_tables.push(id);
+            }
+        }
+        // Validate and emit forgotten ranges.
+        // - `Forget::Table(id)` is permitted only when this changeset drops or
+        //   switches away from `id`, and nothing writes to `id`.
+        // - `Forget::StagedTable(id)` is permitted only for an unattached rebuild
+        //   staging ID (not in catalog or table_versions, and not attached here)
+        //   when this changeset deletes a `mysql.schema_jobs` row.
+        // - `Forget::Index { table, index }` is permitted for secondary indexes
+        //   (`index != ROWS`) when `table` is dropped or `index` is no longer in
+        //   `table`'s post-changeset definition, and nothing writes to `(table, index)`.
+        let mut forgotten_index_bytes: Vec<(TableId, i64)> = Vec::new();
+        if !changeset.forget.is_empty() {
+            let deletes_schema_job = changeset.changes.iter().any(|c| {
+                c.op == ChangeOp::Delete
+                    && c.table()
+                        == Some(system_table_id(
+                            crate::catalog::system_tables::SYSTEM_SCHEMA_JOBS,
+                        ))
+            });
+            let mut forgotten_tables: Vec<TableId> = Vec::new();
+            let mut forgotten_indexes: Vec<(TableId, crate::executor::encoding::IndexId)> =
+                Vec::new();
+            for forget in &changeset.forget {
+                match *forget {
+                    crate::raft::Forget::Table(id) => {
+                        if !plan.dropped_tables.contains(&id) {
+                            return Ok(Err(format!(
+                                "cannot forget table {id}: not dropped or replaced by this changeset"
+                            )));
+                        }
+                        if !forgotten_tables.contains(&id) {
+                            forgotten_tables.push(id);
+                        }
+                    }
+                    crate::raft::Forget::StagedTable(id) => {
+                        let attached = kept.contains(&id)
+                            || self.catalog.read().table_by_id(id).is_some()
+                            || self.table_versions.lock().contains_key(&id);
+                        if attached || !deletes_schema_job {
+                            return Ok(Err(format!(
+                                "cannot forget staged table {id}: attached to catalog or missing schema_jobs cleanup"
+                            )));
+                        }
+                        if !forgotten_tables.contains(&id) {
+                            forgotten_tables.push(id);
+                        }
+                    }
+                    crate::raft::Forget::Index { table, index } => {
+                        if index == crate::executor::encoding::ROWS {
+                            return Ok(Err(format!(
+                                "cannot forget primary/clustered rows of table {table} via Forget::Index"
+                            )));
+                        }
+                        let table_dropped = plan.dropped_tables.contains(&table);
+                        let index_still_present = if table_dropped {
+                            false
+                        } else {
+                            let catalog = self.catalog.read();
+                            let resulting_def = plan
+                                .catalog
+                                .iter()
+                                .rev()
+                                .find_map(|op| match op {
+                                    CatalogOp::Set(r) | CatalogOp::Switch { record: r, .. }
+                                        if r.def.id == table =>
+                                    {
+                                        Some(&r.def)
+                                    }
+                                    _ => None,
+                                })
+                                .or_else(|| catalog.table_by_id(table));
+                            resulting_def.is_some_and(|def| def.get_index_by_id(index).is_some())
+                        };
+                        if index_still_present {
+                            return Ok(Err(format!(
+                                "cannot forget index {index} of table {table}: index is still defined"
+                            )));
+                        }
+                        if !forgotten_indexes.contains(&(table, index)) {
+                            forgotten_indexes.push((table, index));
+                        }
+                    }
+                }
+            }
+            for change in &changeset.changes {
+                if matches!(change.op, ChangeOp::Insert | ChangeOp::Update)
+                    && change.value.is_some()
+                {
+                    if change
+                        .table()
+                        .is_some_and(|id| forgotten_tables.contains(&id))
+                    {
+                        return Ok(Err(format!(
+                            "cannot write to table {} in the same changeset that forgets it",
+                            change.table().unwrap()
+                        )));
+                    }
+                    if let Some((tid, idx_id)) =
+                        crate::executor::encoding::parse_table_index_key(&change.key)
+                    {
+                        if forgotten_indexes.contains(&(tid, idx_id)) {
+                            return Ok(Err(format!(
+                                "cannot write to index {idx_id} of table {tid} in the same changeset that forgets it"
+                            )));
+                        }
+                    }
+                }
+            }
+            let idx_stats_tid =
+                system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS);
+            for id in &forgotten_tables {
+                let (start, end) = crate::executor::encoding::table_range(*id);
+                plan.writes.push(WriteOp::ForgetRange { start, end });
+                plan.writes
+                    .push(WriteOp::Delete(crate::catalog::stats::storage_key(*id)));
+                let stat_prefix = crate::executor::encoding::encode_pk_key(
+                    idx_stats_tid,
+                    &[crate::executor::Datum::Int(id.0 as i64)],
+                );
+                let stat_end = crate::executor::index_maint::prefix_end(&stat_prefix);
+                for (sk, _) in self
+                    .storage
+                    .scan(Some(&stat_prefix), Some(&stat_end))
+                    .await
+                    .map_err(read_err)?
+                {
+                    plan.writes.push(WriteOp::Delete(sk));
+                }
+                plan.stats_ops.push(StatsOp::Forget(*id));
+            }
+            for (table, index) in forgotten_indexes {
+                let start = crate::executor::encoding::index_key_prefix(table, index);
+                let end = crate::executor::encoding::index_key_end(table, index);
+                // Reclaim live index byte count in `stats:<tid>` before forgetting.
+                let mut reclaimed: i64 = 0;
+                let mut scan = self
+                    .storage
+                    .open_scan(Some(start.clone()), Some(end.clone()))
+                    .await
+                    .map_err(read_err)?;
+                loop {
+                    let chunk = scan
+                        .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                        .await
+                        .map_err(read_err)?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    for (k, v) in chunk {
+                        if v.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&v) {
+                            reclaimed += (k.len() + v.len() - MVCC_HEADER_SIZE) as i64;
+                        }
+                    }
+                }
+                if reclaimed > 0 {
+                    forgotten_index_bytes.push((table, reclaimed));
+                }
+                let stat_prefix = crate::executor::encoding::encode_pk_key(
+                    idx_stats_tid,
+                    &[
+                        crate::executor::Datum::Int(table.0 as i64),
+                        crate::executor::Datum::Int(i64::from(index)),
+                    ],
+                );
+                let stat_end = crate::executor::index_maint::prefix_end(&stat_prefix);
+                for (sk, _) in self
+                    .storage
+                    .scan(Some(&stat_prefix), Some(&stat_end))
+                    .await
+                    .map_err(read_err)?
+                {
+                    plan.writes.push(WriteOp::Delete(sk));
+                }
+                plan.writes.push(WriteOp::ForgetRange { start, end });
+                plan.stats_ops.push(StatsOp::ForgetIndex(table, index));
+            }
+        }
+        // Per-table live row count & data/index byte stats (`stats:<tid>`).
+        {
+            let mut dropped_or_forgotten: Vec<TableId> = plan.dropped_tables.clone();
+            for op in &plan.stats_ops {
+                if let StatsOp::Forget(id) = *op {
+                    if !dropped_or_forgotten.contains(&id) {
+                        dropped_or_forgotten.push(id);
+                    }
+                }
+            }
+            for &id in &plan.dropped_tables {
+                if !plan
+                    .stats_ops
+                    .iter()
+                    .any(|op| matches!(op, StatsOp::Forget(x) if *x == id))
+                {
+                    plan.writes
+                        .push(WriteOp::Delete(crate::catalog::stats::storage_key(id)));
+                    plan.stats_ops.push(StatsOp::Forget(id));
+                }
+            }
+
+            // (row_delta, data_bytes_delta, index_bytes_delta)
+            let mut deltas: std::collections::BTreeMap<TableId, (i64, i64, i64)> =
+                std::collections::BTreeMap::new();
+            let mut seen_in_batch: std::collections::HashMap<Vec<u8>, Option<u64>> =
+                std::collections::HashMap::new();
+
+            for write in &plan.writes {
+                let WriteOp::Put(key, mvcc_bytes) = write else {
+                    continue;
+                };
+                let Some((tid, idx_id)) = crate::executor::encoding::parse_table_index_key(key)
+                else {
+                    continue;
+                };
+                if crate::catalog::system_tables::is_system_table_id(tid)
+                    || dropped_or_forgotten.contains(&tid)
+                {
+                    continue;
+                }
+                let prev_size: Option<u64> = if let Some(&prev) = seen_in_batch.get(key) {
+                    prev
+                } else if known_absent.contains(key.as_slice()) {
+                    None
+                } else {
+                    match self.storage.get(key).await.map_err(read_err)? {
+                        Some(raw) if raw.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&raw) => {
+                            Some((key.len() + raw.len() - MVCC_HEADER_SIZE) as u64)
+                        }
+                        _ => None,
+                    }
+                };
+                let new_size: Option<u64> =
+                    if mvcc_bytes.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_bytes) {
+                        None
+                    } else {
+                        Some((key.len() + mvcc_bytes.len() - MVCC_HEADER_SIZE) as u64)
+                    };
+                seen_in_batch.insert(key.clone(), new_size);
+
+                let entry = deltas.entry(tid).or_insert((0, 0, 0));
+                if idx_id == crate::executor::encoding::ROWS {
+                    match (prev_size, new_size) {
+                        (None, Some(ns)) => {
+                            entry.0 += 1;
+                            entry.1 += ns as i64;
+                        }
+                        (Some(os), None) => {
+                            entry.0 -= 1;
+                            entry.1 -= os as i64;
+                        }
+                        (Some(os), Some(ns)) => {
+                            entry.1 += ns as i64 - os as i64;
+                        }
+                        (None, None) => {}
+                    }
+                } else {
+                    match (prev_size, new_size) {
+                        (None, Some(ns)) => entry.2 += ns as i64,
+                        (Some(os), None) => entry.2 -= os as i64,
+                        (Some(os), Some(ns)) => entry.2 += ns as i64 - os as i64,
+                        (None, None) => {}
+                    }
+                }
+            }
+
+            for (tid, bytes) in forgotten_index_bytes {
+                if !dropped_or_forgotten.contains(&tid) {
+                    deltas.entry(tid).or_insert((0, 0, 0)).2 -= bytes;
+                }
+            }
+
+            if !deltas.is_empty() {
+                let current_stats: Vec<(TableId, crate::catalog::TableStats, (i64, i64, i64))> = {
+                    let catalog = self.catalog.read();
+                    deltas
+                        .into_iter()
+                        .filter(|(_, d)| *d != (0, 0, 0))
+                        .map(|(tid, d)| (tid, catalog.table_stats(tid), d))
+                        .collect()
+                };
+                for (tid, cur, (dr, dd, di)) in current_stats {
+                    let updated = crate::catalog::TableStats {
+                        row_count: (i128::from(cur.row_count) + i128::from(dr)).max(0) as u64,
+                        data_bytes: (i128::from(cur.data_bytes) + i128::from(dd)).max(0) as u64,
+                        index_bytes: (i128::from(cur.index_bytes) + i128::from(di)).max(0) as u64,
+                    };
+                    plan.writes.push(WriteOp::Put(
+                        crate::catalog::stats::storage_key(tid),
+                        crate::catalog::stats::encode(&updated),
+                    ));
+                    plan.stats_ops.push(StatsOp::Set(tid, updated));
+                }
             }
         }
         // AUTO_INCREMENT counters. A dropped table's counter goes with it;
@@ -687,15 +1345,30 @@ impl LsmRaftStorage {
         for table in &plan.dropped_tables {
             plan.writes
                 .push(WriteOp::Delete(crate::txn::auto_inc::storage_key(*table)));
-            self.auto_increment.forget(*table);
+            plan.auto_inc_ops.push(AutoIncOp::Forget(*table));
         }
         let mut counters: std::collections::BTreeMap<TableId, u64> =
             std::collections::BTreeMap::new();
+        let mut explicit_counters: std::collections::BTreeMap<TableId, u64> =
+            std::collections::BTreeMap::new();
         for change in &changeset.changes {
-            if let (Some(next), Some(table)) = (change.auto_inc, table_of_row_key(&change.key)) {
+            let Some(next) = change.auto_inc else {
+                continue;
+            };
+            if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
+                if let Some(record) = change.value.as_deref().and_then(decode_table) {
+                    explicit_counters.insert(record.def.id, next.max(1));
+                }
+            } else if let Some(table) = table_of_row_key(&change.key) {
                 let counter = counters.entry(table).or_insert(0);
                 *counter = (*counter).max(next);
             }
+        }
+        for (table, next) in explicit_counters {
+            let key = crate::txn::auto_inc::storage_key(table);
+            plan.writes
+                .push(WriteOp::Put(key, next.to_le_bytes().to_vec()));
+            plan.auto_inc_ops.push(AutoIncOp::Set(table, next));
         }
         for (table, next) in counters {
             let key = crate::txn::auto_inc::storage_key(table);
@@ -711,7 +1384,7 @@ impl LsmRaftStorage {
             if stored.is_none_or(|stored| next > stored) {
                 plan.writes
                     .push(WriteOp::Put(key, next.to_le_bytes().to_vec()));
-                self.auto_increment.raise(table, next);
+                plan.auto_inc_ops.push(AutoIncOp::Raise(table, next));
             }
         }
         // An entry the storage engine cannot hold is a reason to reject the
@@ -788,6 +1461,17 @@ impl LsmRaftStorage {
                     }
                 }
             }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if let Some((tid, idx_id, prefix_len, n_diff)) =
+                    crate::catalog::system_tables::row_to_index_stats(&row)
+                {
+                    let mut catalog = self.catalog.write();
+                    if !is_delete {
+                        catalog.set_index_prefix_stat(tid, idx_id, prefix_len, n_diff);
+                    }
+                }
+            }
         }
     }
 }
@@ -832,6 +1516,8 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let mut tracked: Vec<TrackedChange> = Vec::new();
             let mut catalog_ops: Vec<CatalogOp> = Vec::new();
             let mut dropped_tables: Vec<TableId> = Vec::new();
+            let mut auto_inc_ops: Vec<AutoIncOp> = Vec::new();
+            let mut stats_ops: Vec<StatsOp> = Vec::new();
             let mut membership_change = None;
             let mut new_txn_id = None;
             let mut reserved_row_ids = None;
@@ -863,6 +1549,24 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 }
                 EntryPayload::Normal(Command::Seed(entries)) => {
                     for (key, value) in entries {
+                        if key.as_slice() == crate::storage::schema_version::SCHEMA_VERSION_KEY {
+                            let expected = crate::storage::schema_version::CURRENT_SCHEMA_VERSION;
+                            let stored = value
+                                .as_slice()
+                                .try_into()
+                                .map(u32::from_le_bytes)
+                                .map_err(|_| {
+                                    read_err(format!(
+                                        "Seed carries malformed schema_version ({} bytes)",
+                                        value.len()
+                                    ))
+                                })?;
+                            if stored != expected {
+                                return Err(read_err(format!(
+                                    "Seed schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                                )));
+                            }
+                        }
                         batch.push(WriteOp::Put(key.clone(), value.clone()));
                     }
                     batch.push(WriteOp::Put(SEEDED_KEY.to_vec(), vec![1]));
@@ -918,6 +1622,8 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                             tracked = plan.tracked;
                             catalog_ops = plan.catalog;
                             dropped_tables = plan.dropped_tables;
+                            auto_inc_ops = plan.auto_inc_ops;
+                            stats_ops = plan.stats_ops;
                             CommandResponse::Ok(None)
                         }
                         Err(message) => {
@@ -955,6 +1661,25 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let position = bincode::serialize(&log_id).map_err(write_err)?;
             batch.push(WriteOp::Put(LAST_APPLIED_KEY.to_vec(), position));
             self.storage.write_batch(batch).await.map_err(write_err)?;
+            for op in auto_inc_ops {
+                match op {
+                    AutoIncOp::Forget(table) => self.auto_increment.forget(table),
+                    AutoIncOp::Set(table, next) => self.auto_increment.set(table, next),
+                    AutoIncOp::Raise(table, next) => self.auto_increment.raise(table, next),
+                }
+            }
+            if !stats_ops.is_empty() {
+                let mut catalog = self.catalog.write();
+                for op in stats_ops {
+                    match op {
+                        StatsOp::Forget(table) => catalog.remove_table_stats(table),
+                        StatsOp::ForgetIndex(table, index) => {
+                            catalog.remove_index_stats(table, index);
+                        }
+                        StatsOp::Set(table, stats) => catalog.set_table_stats(table, stats),
+                    }
+                }
+            }
             if let Some(txn_id) = new_txn_id {
                 self.applied_txn_floor.fetch_max(txn_id, Ordering::SeqCst);
             }
@@ -982,15 +1707,24 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                         versions.remove(table);
                     }
                     for op in &catalog_ops {
-                        if let CatalogOp::Set(record) = op {
-                            versions.insert(record.def.id, record.def.version);
+                        match op {
+                            CatalogOp::Set(record) => {
+                                versions.insert(record.def.id, record.def.version);
+                            }
+                            CatalogOp::Switch { old_id, record } => {
+                                versions.remove(old_id);
+                                versions.insert(record.def.id, record.def.version);
+                            }
+                            CatalogOp::Unset(_) => {}
                         }
                     }
                 }
                 let mut catalog = self.catalog.write();
                 for op in catalog_ops {
                     match op {
-                        CatalogOp::Set(record) => catalog.set_table(record.def, record.indexes),
+                        CatalogOp::Set(record) | CatalogOp::Switch { record, .. } => {
+                            catalog.set_table(record.def);
+                        }
                         CatalogOp::Unset(name) => catalog.unset_table(&name),
                     }
                 }
@@ -1029,6 +1763,26 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             SnapshotData::Received(ingest) => {
                 ingest.commit().await.map_err(write_err)?;
                 tracing::info!(?meta, "Installing snapshot data");
+                match crate::storage::schema_version::check_schema_version(&self.storage)
+                    .await
+                    .map_err(read_err)?
+                {
+                    crate::storage::schema_version::SchemaVersionStatus::Current
+                    | crate::storage::schema_version::SchemaVersionStatus::Uninitialized => {}
+                    crate::storage::schema_version::SchemaVersionStatus::Mismatch {
+                        stored,
+                        expected,
+                    } => {
+                        return Err(read_err(format!(
+                            "Installed snapshot schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                        )));
+                    }
+                    crate::storage::schema_version::SchemaVersionStatus::Malformed { len } => {
+                        return Err(read_err(format!(
+                            "Installed snapshot has malformed schema_version ({len} bytes)"
+                        )));
+                    }
+                }
             }
             // Only a position: there is nothing to replace.
             SnapshotData::None => {}
@@ -1128,5 +1882,310 @@ impl RaftSnapshotBuilder<TypeConfig> for LsmRaftStorage {
             meta,
             snapshot: SnapshotData::None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::store::{create_table, drop_table, TableRecord};
+    use crate::catalog::{ColumnDef, DataType, TableDef};
+    use crate::executor::encoding::{encode_row_key, table_range};
+    use crate::io::{IoBackend, IoEngine};
+    use crate::raft::RowChange;
+    use crate::storage::{LsmConfig, LsmEngine};
+
+    async fn test_state_machine() -> (LsmRaftStorage, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let storage: Arc<dyn StorageEngine> = Arc::new(
+            LsmEngine::open(
+                io,
+                LsmConfig {
+                    dir: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let catalog = Arc::new(RwLock::new(Catalog::with_system_tables()));
+        let sm = LsmRaftStorage::new(storage, catalog).await.unwrap();
+        (sm, dir)
+    }
+
+    fn sample_record(name: &str, id: TableId) -> TableRecord {
+        TableRecord {
+            def: TableDef::new(name)
+                .with_id(id)
+                .column(ColumnDef::new("a", DataType::Int)),
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_forgets_dropped_table_and_refuses_live_table() {
+        let (sm, _dir) = test_state_machine().await;
+        let id = TableId(5001);
+        let rec = sample_record("t_forget", id);
+
+        // Create the table directly via plan_changeset + write_batch so stored_table sees it.
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(create_plan.writes).await.unwrap();
+
+        // Refused: forgetting a live table whose record is not dropped.
+        let mut bad_cs = ChangeSet::new(2);
+        bad_cs.forget_table(id);
+        let err = sm
+            .plan_changeset(&bad_cs)
+            .await
+            .unwrap()
+            .err()
+            .expect("forgetting a live table must be rejected");
+        assert!(err.contains("not dropped or replaced"), "unexpected: {err}");
+
+        // Refused: dropping and forgetting a table while also inserting into it.
+        let mut mixed_cs = ChangeSet::new_with_changes(
+            3,
+            vec![
+                drop_table(&"t_forget".into(), id),
+                RowChange::insert(encode_row_key(id, 1), vec![1, 2, 3]),
+            ],
+        );
+        mixed_cs.forget_table(id);
+        let err = sm
+            .plan_changeset(&mixed_cs)
+            .await
+            .unwrap()
+            .err()
+            .expect("writing to a table forgotten in the same changeset must be rejected");
+        assert!(err.contains("cannot write to table"), "unexpected: {err}");
+
+        // Accepted: dropping the table record and forgetting its key range.
+        let mut drop_cs = ChangeSet::new_with_changes(4, vec![drop_table(&"t_forget".into(), id)]);
+        drop_cs.forget_table(id);
+        let plan = sm.plan_changeset(&drop_cs).await.unwrap().unwrap();
+        let (start, end) = table_range(id);
+        assert!(
+            plan.writes.iter().any(
+                |w| matches!(w, WriteOp::ForgetRange { start: s, end: e } if *s == start && *e == end)
+            ),
+            "planned writes must include WriteOp::ForgetRange for dropped table"
+        );
+        sm.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_switch_table_forgets_old_id_and_rejects_stale_version() {
+        let (sm, _dir) = test_state_machine().await;
+        let old_id = TableId(5010);
+        let new_id = TableId(5011);
+        let rec = sample_record("t_trunc", old_id);
+
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(create_plan.writes).await.unwrap();
+
+        // Refused: switching with wrong old_id.
+        let mut wrong_new = rec.clone();
+        wrong_new.def.id = new_id;
+        let mut bad_cs = ChangeSet::new_with_changes(
+            2,
+            vec![crate::catalog::store::switch_table(
+                TableId(9999),
+                &wrong_new,
+            )],
+        );
+        bad_cs.forget_table(TableId(9999));
+        assert!(sm.plan_changeset(&bad_cs).await.unwrap().is_err());
+
+        // Refused: switching to same ID.
+        let same_id_cs =
+            ChangeSet::new_with_changes(3, vec![crate::catalog::store::switch_table(old_id, &rec)]);
+        assert!(sm.plan_changeset(&same_id_cs).await.unwrap().is_err());
+
+        // Accepted: switch old_id -> new_id and forget old_id range.
+        let mut switched = rec.clone();
+        switched.def.id = new_id;
+        let mut ok_cs = ChangeSet::new_with_changes(
+            4,
+            vec![crate::catalog::store::switch_table(old_id, &switched)],
+        );
+        ok_cs.forget_table(old_id);
+        let plan = sm.plan_changeset(&ok_cs).await.unwrap().unwrap();
+        assert!(plan.dropped_tables.contains(&old_id));
+        let (start, end) = table_range(old_id);
+        assert!(plan.writes.iter().any(
+            |w| matches!(w, WriteOp::ForgetRange { start: s, end: e } if *s == start && *e == end)
+        ));
+        sm.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebuild_catalog_does_not_affect_session_temporary_tables() {
+        use crate::server::temp_store::SessionStorage;
+
+        let (sm, _dir) = test_state_machine().await;
+        // Create a permanent table `t` in storage.
+        let perm = sample_record("t", TableId(5100));
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&perm)]);
+        let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(plan.writes).await.unwrap();
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+        assert_eq!(
+            sm.catalog.read().get_table(&"t".into()).unwrap().id,
+            TableId(5100)
+        );
+
+        // A live session holds a temporary table shadowing `t` plus a temp-only table `tmp_only`.
+        let session = SessionStorage::new(sm.storage.clone());
+        let mut tmp_shadow = TableDef::new("t")
+            .with_id(crate::executor::encoding::local_table_id())
+            .column(ColumnDef::new("x", DataType::Int));
+        tmp_shadow.is_temporary = true;
+        let mut tmp_only = TableDef::new("tmp_only")
+            .with_id(crate::executor::encoding::local_table_id())
+            .column(ColumnDef::new("y", DataType::Int));
+        tmp_only.is_temporary = true;
+        session.add_table(tmp_shadow.clone()).unwrap();
+        session.add_table(tmp_only.clone()).unwrap();
+
+        // Shared catalog must never contain session temporary tables.
+        assert!(sm.catalog.read().get_table(&"tmp_only".into()).is_none());
+
+        // Simulating a Raft snapshot install rebuilds the shared catalog from
+        // system tables; the session's temporary tables must remain intact.
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+        assert_eq!(
+            sm.catalog.read().get_table(&"t".into()).unwrap().id,
+            TableId(5100)
+        );
+        assert_eq!(session.get_table(&"t".into()).unwrap().id, tmp_shadow.id);
+        assert_eq!(
+            session.get_table(&"tmp_only".into()).unwrap().id,
+            tmp_only.id
+        );
+        sm.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_expect_and_forget_index_and_idempotent_backfill() {
+        use crate::catalog::{IndexDef, IndexPart, IndexState};
+        use crate::executor::encoding::{encode_pk_key, index_key_end, index_key_prefix};
+        use crate::executor::index_maint::{encode_index_key, TableIndexes};
+        use crate::executor::row::Row;
+        use crate::executor::Datum;
+        use crate::raft::KeyExpectation;
+
+        let (sm, _dir) = test_state_machine().await;
+        let tid = TableId(5200);
+        let mut rec = sample_record("t_h1", tid);
+        let idx_id = rec.def.allocate_index_id();
+        rec.def.indexes.push(IndexDef {
+            id: idx_id,
+            name: "u_id".to_string(),
+            parts: vec![IndexPart {
+                column_id: rec.def.columns[0].id,
+                descending: false,
+                prefix_len: None,
+            }],
+            unique: true,
+            visible: true,
+            comment: String::new(),
+            state: IndexState::Public,
+        });
+
+        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(plan.writes).await.unwrap();
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+
+        let rk1 = encode_pk_key(tid, &[Datum::Int(1)]);
+        let rk2 = encode_pk_key(tid, &[Datum::Int(2)]);
+        let row1 = Row::new(vec![Datum::Int(1)]);
+        let row2 = Row::new(vec![Datum::Int(2)]);
+        let indexes = TableIndexes::from_table_def(&rec.def);
+        let ik1 = encode_index_key(tid, &indexes.indexes[0], &row1, &rk1);
+
+        // Insert row 1 with txn_id = 10.
+        let ins_cs = ChangeSet::new_with_changes(
+            10,
+            vec![
+                RowChange::insert(rk1.clone(), vec![1, 2, 3]),
+                RowChange::insert(ik1.clone(), Vec::new()),
+            ],
+        );
+        let plan = sm.plan_changeset(&ins_cs).await.unwrap().unwrap();
+        sm.storage.write_batch(plan.writes).await.unwrap();
+
+        // KeyExpectation::LiveVersion mismatch -> EXPECT_FAILED.
+        let bad_exp = ChangeSet::new_with_changes(11, vec![]).with_expect(vec![
+            KeyExpectation::LiveVersion {
+                key: rk1.clone(),
+                version: 99,
+            },
+        ]);
+        match sm.plan_changeset(&bad_exp).await.unwrap() {
+            Err(e) => assert_eq!(e, EXPECT_FAILED),
+            Ok(_) => panic!("expected EXPECT_FAILED for mismatched LiveVersion"),
+        }
+
+        // KeyExpectation::Absent on live key -> EXPECT_FAILED.
+        let bad_abs = ChangeSet::new_with_changes(12, vec![])
+            .with_expect(vec![KeyExpectation::Absent { key: rk1.clone() }]);
+        match sm.plan_changeset(&bad_abs).await.unwrap() {
+            Err(e) => assert_eq!(e, EXPECT_FAILED),
+            Ok(_) => panic!("expected EXPECT_FAILED for Absent on live key"),
+        }
+
+        // Idempotent backfill put of exact same (prefix, suffix) key succeeds when
+        // expectation matches.
+        let idem_cs =
+            ChangeSet::new_with_changes(13, vec![RowChange::insert(ik1.clone(), Vec::new())])
+                .with_expect(vec![
+                    KeyExpectation::LiveVersion {
+                        key: rk1.clone(),
+                        version: 10,
+                    },
+                    KeyExpectation::Absent { key: rk2.clone() },
+                ])
+                .with_idempotent_index_puts(true);
+        let plan = sm.plan_changeset(&idem_cs).await.unwrap().unwrap();
+        assert!(
+            plan.writes.is_empty(),
+            "idempotent existing key emits no put"
+        );
+
+        // Same UNIQUE prefix with a DIFFERENT clustered suffix MUST still fail!
+        let conflicting_ik = encode_index_key(tid, &indexes.indexes[0], &row1, &rk2);
+        let dup_cs =
+            ChangeSet::new_with_changes(14, vec![RowChange::insert(conflicting_ik, Vec::new())])
+                .with_idempotent_index_puts(true);
+        assert!(sm.plan_changeset(&dup_cs).await.unwrap().is_err());
+        let _ = row2;
+
+        // Forget::Index refused while index is still defined or for ROWS.
+        let mut bad_forget = ChangeSet::new(15);
+        bad_forget.forget_index(tid, idx_id);
+        assert!(sm.plan_changeset(&bad_forget).await.unwrap().is_err());
+
+        let mut bad_rows_forget = ChangeSet::new(16);
+        bad_rows_forget.forget_index(tid, crate::executor::encoding::ROWS);
+        assert!(sm.plan_changeset(&bad_rows_forget).await.unwrap().is_err());
+
+        // Removing the index from TableDef and forgetting it in the same changeset succeeds.
+        let mut updated = rec.clone();
+        updated.def.indexes.retain(|i| i.id != idx_id);
+        let mut ok_forget =
+            ChangeSet::new_with_changes(17, vec![crate::catalog::store::replace_table(&updated)]);
+        ok_forget.forget_index(tid, idx_id);
+        let plan = sm.plan_changeset(&ok_forget).await.unwrap().unwrap();
+        let exp_start = index_key_prefix(tid, idx_id);
+        let exp_end = index_key_end(tid, idx_id);
+        assert!(plan.writes.iter().any(|w| matches!(
+            w,
+            WriteOp::ForgetRange { start, end } if *start == exp_start && *end == exp_end
+        )));
+        sm.storage.close().await.unwrap();
     }
 }

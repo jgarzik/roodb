@@ -1,28 +1,51 @@
-//! EXPLAIN executor — produces MySQL-format EXPLAIN output
+//! EXPLAIN executor — produces MySQL-compatible traditional 12-column EXPLAIN output
 //!
-//! Walks the physical plan tree and produces rows matching MySQL's 12-column
-//! EXPLAIN format: id, select_type, table, partitions, type, possible_keys,
-//! key, key_len, ref, rows, filtered, Extra.
+//! Walks the physical plan tree with access to the live Catalog (and session
+//! temp tables) to compute real `id`, `select_type`, `table`, `partitions`,
+//! `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, and
+//! `Extra` columns.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::RwLock;
 
+use crate::catalog::{Catalog, DataType, IndexDef, SchemaView, TableDef, TableName};
+use crate::executor::datum::Datum;
+use crate::planner::cost::CostEstimator;
+use crate::planner::key_span::{
+    extract_access_path, AccessExtraction, KeyColumnSpec, KeySchema, RangeSource,
+};
+use crate::planner::logical::{ExplainFormat, ResolvedExpr};
 use crate::planner::physical::PhysicalPlan;
+use crate::server::temp_store::SessionStorage;
 
-use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::row::Row;
 use super::Executor;
 
 pub struct ExplainExecutor {
     inner: PhysicalPlan,
+    format: ExplainFormat,
+    catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<SessionStorage>>,
     rows: Vec<Row>,
     cursor: usize,
 }
 
 impl ExplainExecutor {
-    pub fn new(inner: PhysicalPlan) -> Self {
+    pub fn new(
+        inner: PhysicalPlan,
+        format: ExplainFormat,
+        catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<SessionStorage>>,
+    ) -> Self {
         Self {
             inner,
+            format,
+            catalog,
+            temp,
             rows: Vec::new(),
             cursor: 0,
         }
@@ -32,23 +55,38 @@ impl ExplainExecutor {
 #[async_trait]
 impl Executor for ExplainExecutor {
     async fn open(&mut self) -> ExecutorResult<()> {
-        self.rows = walk_plan(&self.inner);
-        if self.rows.is_empty() {
-            // Expression-only queries (e.g., SELECT 1) get a single row
-            self.rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "NULL",
-                "No tables used",
-            ]));
+        let temp_map = self.temp.as_ref().and_then(|t| t.table_defs_snapshot());
+        let catalog_guard = self.catalog.read();
+        let view = SchemaView::with_temp(&catalog_guard, temp_map.as_ref());
+
+        match self.format {
+            ExplainFormat::Traditional => {
+                self.rows = walk_plan(&self.inner, view);
+                if self.rows.is_empty() {
+                    self.rows.push(make_explain_row([
+                        "1",
+                        "SIMPLE",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "NULL",
+                        "No tables used",
+                    ]));
+                }
+            }
+            ExplainFormat::Tree => {
+                let mut tree = String::new();
+                format_tree_node(&self.inner, view, 0, &mut tree);
+                if tree.ends_with('\n') {
+                    tree.pop();
+                }
+                self.rows = vec![Row::new(vec![Datum::String(tree)])];
+            }
         }
         self.cursor = 0;
         Ok(())
@@ -69,7 +107,7 @@ impl Executor for ExplainExecutor {
 }
 
 /// Build an EXPLAIN row from 12 column values.
-/// "NULL" string is converted to Datum::Null, everything else to Datum::String.
+/// `"NULL"` is converted to `Datum::Null`; everything else to `Datum::String`.
 fn make_explain_row(cols: [&str; 12]) -> Row {
     Row::new(
         cols.iter()
@@ -84,11 +122,22 @@ fn make_explain_row(cols: [&str; 12]) -> Row {
     )
 }
 
+struct ExplainCtx<'a> {
+    view: SchemaView<'a>,
+    query_id: usize,
+    select_type: &'static str,
+}
+
 /// Walk the physical plan tree and produce MySQL-format EXPLAIN rows.
-fn walk_plan(plan: &PhysicalPlan) -> Vec<Row> {
+fn walk_plan(plan: &PhysicalPlan, view: SchemaView<'_>) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut extra_parts: Vec<String> = Vec::new();
-    collect_explain_rows(plan, &mut rows, &mut extra_parts);
+    let mut ctx = ExplainCtx {
+        view,
+        query_id: 1,
+        select_type: "SIMPLE",
+    };
+    collect_explain_rows(plan, &mut ctx, &mut rows, &mut extra_parts);
     rows
 }
 
@@ -111,98 +160,368 @@ fn push_extra(extra: &mut Vec<String>, value: &str) -> bool {
     }
 }
 
-fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Vec<String>) {
+/// MySQL-style byte width for a single index key part (`key_len`).
+fn column_key_len(data_type: &DataType, nullable: bool, prefix_len: Option<u32>) -> usize {
+    let base = match data_type {
+        DataType::Boolean | DataType::TinyInt => 1,
+        DataType::SmallInt => 2,
+        DataType::Int | DataType::Float => 4,
+        DataType::BigInt
+        | DataType::BigIntUnsigned
+        | DataType::Double
+        | DataType::Timestamp
+        | DataType::Bit(_) => 8,
+        DataType::Decimal { precision, .. } => (*precision as usize).div_ceil(2) + 1,
+        DataType::Varchar(len) => {
+            let chars = prefix_len.unwrap_or(*len) as usize;
+            chars * 4 + 2
+        }
+        DataType::Text | DataType::Blob | DataType::Json | DataType::Geometry => {
+            let chars = prefix_len.unwrap_or(0) as usize;
+            chars * 4 + 2
+        }
+    };
+    base + usize::from(nullable)
+}
+
+/// Sum `key_len` bytes over the first `used_parts` columns of `idx` on `def`.
+fn index_key_len(def: &TableDef, idx: &IndexDef, used_parts: usize) -> Option<usize> {
+    if used_parts == 0 || idx.parts.is_empty() {
+        return None;
+    }
+    let mut total = 0usize;
+    for part in idx.parts.iter().take(used_parts) {
+        let col = def.get_column_by_id(part.column_id)?;
+        total += column_key_len(&col.data_type, col.nullable, part.prefix_len);
+    }
+    Some(total)
+}
+
+/// Sum `key_len` bytes directly from a `KeySchema` + `TableDef` (for `used_parts`).
+fn schema_key_len(def: &TableDef, schema: &KeySchema, used_parts: usize) -> Option<usize> {
+    if let Some(idx) = def.get_index_by_id(schema.index_id) {
+        return index_key_len(def, idx, used_parts);
+    }
+    if used_parts == 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    for part in schema.parts.iter().take(used_parts) {
+        let nullable = def.columns.get(part.col_index).is_some_and(|c| c.nullable);
+        total += column_key_len(&part.data_type, nullable, part.prefix.map(|n| n as u32));
+    }
+    Some(total)
+}
+
+/// Build a `KeySchema` for every public visible index on `def` to compute `possible_keys`.
+fn public_visible_schemas(def: &TableDef) -> Vec<KeySchema> {
+    let mut out = Vec::new();
+    for idx in def
+        .indexes
+        .iter()
+        .filter(|i| i.is_public() && i.visible && i.is_primary())
+        .chain(
+            def.indexes
+                .iter()
+                .filter(|i| i.is_public() && i.visible && !i.is_primary()),
+        )
+    {
+        let mut parts = Vec::with_capacity(idx.parts.len());
+        let mut valid = true;
+        for part in &idx.parts {
+            if let Some(col_idx) = def.get_column_index_by_id(part.column_id) {
+                let col = &def.columns[col_idx];
+                parts.push(
+                    KeyColumnSpec::plain(col_idx, col.data_type.clone())
+                        .with_nullable(col.nullable)
+                        .with_descending(part.descending)
+                        .with_prefix(part.prefix_len.map(|n| n as usize)),
+                );
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid && !parts.is_empty() {
+            out.push(KeySchema {
+                index_id: idx.id,
+                index_name: idx.name.clone(),
+                unique: idx.unique,
+                parts,
+            });
+        }
+    }
+    out
+}
+
+/// Compute comma-separated `possible_keys` for a table access given the chosen
+/// `key_name` (if any) and any remaining/table filter.
+fn compute_possible_keys(
+    table: &TableName,
+    chosen_key: Option<&str>,
+    filter: Option<&ResolvedExpr>,
+    view: SchemaView<'_>,
+) -> String {
+    let mut names: Vec<String> = Vec::new();
+    if let Some(def) = view.get_table(table) {
+        for schema in public_visible_schemas(def) {
+            let is_chosen = chosen_key.is_some_and(|k| k == schema.index_name);
+            let narrowed = filter.is_some_and(|f| extract_access_path(f, &schema).narrowed);
+            if (is_chosen || narrowed) && !names.contains(&schema.index_name) {
+                names.push(schema.index_name);
+            }
+        }
+    } else if let Some(k) = chosen_key {
+        names.push(k.to_string());
+    }
+    if names.is_empty() {
+        "NULL".to_string()
+    } else {
+        names.join(",")
+    }
+}
+
+/// Live table row count (or `1` when empty, matching MySQL `EXPLAIN` rows floor).
+fn table_row_estimate(table: &TableName, view: SchemaView<'_>) -> u64 {
+    let Some(def) = view.get_table(table) else {
+        return CostEstimator::DEFAULT_TABLE_ROWS as u64;
+    };
+    if def.is_temporary {
+        return 1;
+    }
+    view.catalog.table_stats(def.id).row_count.max(1)
+}
+
+/// Estimate `filtered` percentage (`"100.00"` when no residual filter; reduced
+/// per top-level AND conjunct otherwise).
+fn filtered_pct(filter: Option<&ResolvedExpr>) -> String {
+    let Some(f) = filter else {
+        return "100.00".to_string();
+    };
+    fn count_and(expr: &ResolvedExpr) -> usize {
+        if let ResolvedExpr::BinaryOp {
+            op: crate::planner::logical::BinaryOp::And,
+            left,
+            right,
+            ..
+        } = expr
+        {
+            count_and(left) + count_and(right)
+        } else {
+            1
+        }
+    }
+    let n = count_and(f).min(4) as i32;
+    let pct = (100.0 * 0.1_f64.powi(n)).clamp(1.0, 100.0);
+    format!("{pct:.2}")
+}
+
+/// Estimate scanned rows for a `MultiRange` or DML `IndexScan` using `CostEstimator`.
+fn estimate_range_rows(
+    table: &TableName,
+    schema: &KeySchema,
+    range_source: &RangeSource,
+    covering: bool,
+    view: SchemaView<'_>,
+) -> u64 {
+    let Some(def) = view.get_table(table) else {
+        return (range_source.span_count_hint().max(1) * 10) as u64;
+    };
+    let live_rows = view.catalog.table_stats(def.id).row_count;
+    if live_rows == 0 && !def.is_temporary {
+        return 1;
+    }
+    let ext = AccessExtraction {
+        source: range_source.clone(),
+        residual: Vec::new(),
+        narrowed: true,
+    };
+    let est =
+        CostEstimator::estimate_access_path(def.id, schema, &ext, covering, view.catalog).est_rows;
+    (est.round() as u64).max(1)
+}
+
+/// Determine `(access_type, used_parts, ref_str)` for a `RangeSource` on `schema`.
+fn classify_range_source(
+    schema: &KeySchema,
+    range_source: &RangeSource,
+) -> (&'static str, usize, String) {
+    match range_source {
+        RangeSource::Static(rs) => {
+            if rs.spans.len() == 1 {
+                let s = &rs.spans[0];
+                if !s.prefix_eq.is_empty() && s.tail.is_none() {
+                    let k = s.prefix_eq.len();
+                    let has_null = s.prefix_eq.iter().any(Datum::is_null);
+                    let ty = if schema.unique && k == schema.len() && !has_null {
+                        "const"
+                    } else {
+                        "ref"
+                    };
+                    let ref_str = vec!["const"; k].join(",");
+                    return (ty, k, ref_str);
+                }
+                if s.prefix_eq.is_empty() && s.tail.is_none() {
+                    return ("index", schema.len(), "NULL".to_string());
+                }
+            }
+            let max_parts = rs
+                .spans
+                .iter()
+                .map(|s| s.prefix_eq.len() + usize::from(s.tail.is_some()))
+                .max()
+                .unwrap_or(1)
+                .min(schema.len());
+            ("range", max_parts, "NULL".to_string())
+        }
+        RangeSource::Dynamic(dyn_expr) => {
+            if dyn_expr.as_single_point(schema).is_some() {
+                let ty = if schema.unique { "const" } else { "ref" };
+                let ref_str = vec!["const"; schema.len()].join(",");
+                return (ty, schema.len(), ref_str);
+            }
+            ("range", schema.len(), "NULL".to_string())
+        }
+    }
+}
+
+fn collect_explain_rows(
+    plan: &PhysicalPlan,
+    ctx: &mut ExplainCtx<'_>,
+    rows: &mut Vec<Row>,
+    extra: &mut Vec<String>,
+) {
+    let qid = ctx.query_id.to_string();
+    let sel_type = ctx.select_type;
+
     match plan {
         PhysicalPlan::TableScan { table, filter, .. } => {
             let mut e = extra.clone();
             if filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
-            let filtered = if filter.is_some() { "10.00" } else { "100.00" };
+            let possible = compute_possible_keys(table, None, filter.as_ref(), ctx.view);
+            let rows_est = table_row_estimate(table, ctx.view).to_string();
+            let filtered = filtered_pct(filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 &table.table,
                 "NULL",
                 "ALL",
+                &possible,
                 "NULL",
                 "NULL",
                 "NULL",
-                "NULL",
-                "1000",
-                filtered,
+                &rows_est,
+                &filtered,
                 &extra_str(&e),
             ]));
         }
 
         PhysicalPlan::PointGet {
             table,
+            index,
+            index_name,
+            covering,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
-            let filtered = if remaining_filter.is_some() {
-                "10.00"
-            } else {
-                "100.00"
-            };
+            let possible =
+                compute_possible_keys(table, Some(index_name), remaining_filter.as_ref(), ctx.view);
+            let key_len = ctx
+                .view
+                .get_table(table)
+                .and_then(|def| {
+                    def.get_index_by_id(*index)
+                        .and_then(|idx| index_key_len(def, idx, idx.parts.len()))
+                })
+                .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+            let filtered = filtered_pct(remaining_filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 &table.table,
                 "NULL",
                 "const",
-                "PRIMARY",
-                "PRIMARY",
-                "NULL",
+                &possible,
+                index_name,
+                &key_len,
                 "const",
                 "1",
-                filtered,
+                &filtered,
                 &extra_str(&e),
             ]));
         }
 
         PhysicalPlan::MultiGet {
             table,
+            index,
+            index_name,
+            covering,
             keys,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
-            let rows_est = keys.len().max(1).to_string();
-            let filtered = if remaining_filter.is_some() {
-                "10.00"
-            } else {
-                "100.00"
-            };
+            let possible =
+                compute_possible_keys(table, Some(index_name), remaining_filter.as_ref(), ctx.view);
+            let key_len = ctx
+                .view
+                .get_table(table)
+                .and_then(|def| {
+                    def.get_index_by_id(*index)
+                        .and_then(|idx| index_key_len(def, idx, idx.parts.len()))
+                })
+                .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+            let table_rows = table_row_estimate(table, ctx.view);
+            let rows_est = (keys.len() as u64).min(table_rows).max(1).to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 &table.table,
                 "NULL",
                 "range",
-                "PRIMARY",
-                "PRIMARY",
-                "NULL",
+                &possible,
+                index_name,
+                &key_len,
                 "NULL",
                 &rows_est,
-                filtered,
+                &filtered,
                 &extra_str(&e),
             ]));
         }
 
         PhysicalPlan::RangeScan {
             table,
+            index,
+            index_name,
+            covering,
+            reverse,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
+            if *reverse {
+                push_extra(&mut e, "Backward index scan");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -211,34 +530,54 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             } else {
                 e.join("; ")
             };
-            let filtered = if remaining_filter.is_some() {
-                "10.00"
-            } else {
-                "100.00"
-            };
+            let possible =
+                compute_possible_keys(table, Some(index_name), remaining_filter.as_ref(), ctx.view);
+            let key_len = ctx
+                .view
+                .get_table(table)
+                .and_then(|def| {
+                    def.get_index_by_id(*index)
+                        .and_then(|idx| index_key_len(def, idx, 1))
+                })
+                .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+            let table_rows = table_row_estimate(table, ctx.view);
+            let rows_est = ((table_rows as f64 * 0.25).round() as u64)
+                .max(1)
+                .min(table_rows)
+                .to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 &table.table,
                 "NULL",
                 "range",
-                "PRIMARY",
-                "PRIMARY",
+                &possible,
+                index_name,
+                &key_len,
                 "NULL",
-                "NULL",
-                "100",
-                filtered,
+                &rows_est,
+                &filtered,
                 &es,
             ]));
         }
 
         PhysicalPlan::MultiRange {
             table,
-            range_set,
+            key_schema,
+            covering,
+            reverse,
+            range_source,
             remaining_filter,
             ..
         } => {
             let mut e = extra.clone();
+            if *covering {
+                push_extra(&mut e, "Using index");
+            }
+            if *reverse {
+                push_extra(&mut e, "Backward index scan");
+            }
             if remaining_filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
@@ -247,32 +586,43 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             } else {
                 e.join("; ")
             };
-            let rows_est = (range_set.spans.len().max(1) * 10).to_string();
-            let filtered = if remaining_filter.is_some() {
-                "10.00"
-            } else {
-                "100.00"
-            };
+            let (access_type, used_parts, ref_str) =
+                classify_range_source(key_schema, range_source);
+            let possible = compute_possible_keys(
+                table,
+                Some(&key_schema.index_name),
+                remaining_filter.as_ref(),
+                ctx.view,
+            );
+            let key_len = ctx
+                .view
+                .get_table(table)
+                .and_then(|def| schema_key_len(def, key_schema, used_parts))
+                .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+            let rows_est =
+                estimate_range_rows(table, key_schema, range_source, *covering, ctx.view)
+                    .to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 &table.table,
                 "NULL",
-                "range",
-                "PRIMARY",
-                "PRIMARY",
-                "NULL",
-                "NULL",
+                access_type,
+                &possible,
+                &key_schema.index_name,
+                &key_len,
+                &ref_str,
                 &rows_est,
-                filtered,
+                &filtered,
                 &es,
             ]));
         }
 
         PhysicalPlan::Empty { .. } => {
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 "NULL",
                 "NULL",
                 "NULL",
@@ -288,54 +638,71 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
 
         PhysicalPlan::Filter { input, .. } => {
             let pushed = push_extra(extra, "Using where");
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
             if pushed {
                 extra.pop();
             }
         }
 
         PhysicalPlan::Project { input, .. } => {
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
         }
 
         PhysicalPlan::Sort { input, .. } => {
             let pushed = push_extra(extra, "Using filesort");
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
             if pushed {
                 extra.pop();
             }
         }
 
         PhysicalPlan::Limit { input, .. } => {
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
         }
 
         PhysicalPlan::HashDistinct { input } => {
             let pushed = push_extra(extra, "Using temporary");
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
             if pushed {
                 extra.pop();
             }
         }
 
-        PhysicalPlan::HashAggregate { input, .. } => {
-            let pushed = push_extra(extra, "Using temporary");
-            collect_explain_rows(input, rows, extra);
+        PhysicalPlan::HashAggregate {
+            input, group_by, ..
+        } => {
+            let label = if group_by.is_empty()
+                && matches!(input.as_ref(), PhysicalPlan::Limit { limit: Some(1), .. })
+            {
+                "Select tables optimized away"
+            } else {
+                "Using temporary"
+            };
+            let pushed = push_extra(extra, label);
+            collect_explain_rows(input, ctx, rows, extra);
             if pushed {
                 extra.pop();
             }
         }
 
-        PhysicalPlan::NestedLoopJoin { left, right, .. }
-        | PhysicalPlan::HashJoin { left, right, .. } => {
-            collect_explain_rows(left, rows, extra);
-            collect_explain_rows(right, rows, extra);
+        PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            collect_explain_rows(left, ctx, rows, extra);
+            collect_explain_rows(right, ctx, rows, extra);
+        }
+
+        PhysicalPlan::HashJoin { left, right, .. } => {
+            collect_explain_rows(left, ctx, rows, extra);
+            let pushed = push_extra(extra, "Using join buffer (hash join)");
+            collect_explain_rows(right, ctx, rows, extra);
+            if pushed {
+                extra.pop();
+            }
         }
 
         PhysicalPlan::SingleRow => {
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                sel_type,
                 "NULL",
                 "NULL",
                 "NULL",
@@ -350,13 +717,13 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         }
 
         PhysicalPlan::Materialize { input } => {
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
         }
 
         PhysicalPlan::Insert { table, .. } | PhysicalPlan::InsertSelect { table, .. } => {
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                "INSERT",
                 &table.table,
                 "NULL",
                 "ALL",
@@ -375,6 +742,8 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             filter,
             key_value,
             multi_keys,
+            index_scan,
+            order_by,
             ..
         }
         | PhysicalPlan::Delete {
@@ -382,55 +751,126 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
             filter,
             key_value,
             multi_keys,
+            index_scan,
+            order_by,
             ..
         } => {
-            let mut e = Vec::new();
-            let (access_type, key, rows_est) = if key_value.is_some() {
-                ("range", "PRIMARY", "1".to_string())
-            } else if !multi_keys.is_empty() {
-                ("range", "PRIMARY", multi_keys.len().to_string())
+            let dml_type = if matches!(plan, PhysicalPlan::Update { .. }) {
+                "UPDATE"
             } else {
-                ("ALL", "NULL", "NULL".to_string())
+                "DELETE"
             };
+            let mut e = Vec::new();
+            let (access_type, key_opt, key_len, ref_str, rows_est) = if key_value.is_some() {
+                let kl = ctx
+                    .view
+                    .get_table(table)
+                    .and_then(|def| {
+                        def.primary_index()
+                            .and_then(|pk| index_key_len(def, pk, pk.parts.len()))
+                    })
+                    .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+                (
+                    "range",
+                    Some("PRIMARY"),
+                    kl,
+                    "const".to_string(),
+                    "1".to_string(),
+                )
+            } else if !multi_keys.is_empty() {
+                let kl = ctx
+                    .view
+                    .get_table(table)
+                    .and_then(|def| {
+                        def.primary_index()
+                            .and_then(|pk| index_key_len(def, pk, pk.parts.len()))
+                    })
+                    .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+                (
+                    "range",
+                    Some("PRIMARY"),
+                    kl,
+                    "NULL".to_string(),
+                    multi_keys.len().max(1).to_string(),
+                )
+            } else if let Some(scan) = index_scan {
+                let (ty, used_parts, rstr) =
+                    classify_range_source(&scan.schema, &scan.range_source);
+                let kl = ctx
+                    .view
+                    .get_table(table)
+                    .and_then(|def| schema_key_len(def, &scan.schema, used_parts))
+                    .map_or_else(|| "NULL".to_string(), |n| n.to_string());
+                let est =
+                    estimate_range_rows(table, &scan.schema, &scan.range_source, false, ctx.view)
+                        .to_string();
+                if scan.reverse {
+                    push_extra(&mut e, "Backward index scan");
+                }
+                (ty, Some(scan.schema.index_name.as_str()), kl, rstr, est)
+            } else {
+                (
+                    "ALL",
+                    None,
+                    "NULL".to_string(),
+                    "NULL".to_string(),
+                    table_row_estimate(table, ctx.view).to_string(),
+                )
+            };
+            let possible = compute_possible_keys(table, key_opt, filter.as_ref(), ctx.view);
             if filter.is_some() {
                 push_extra(&mut e, "Using where");
             }
+            if !order_by.is_empty() {
+                push_extra(&mut e, "Using filesort");
+            }
+            let filtered = filtered_pct(filter.as_ref());
             rows.push(make_explain_row([
-                "1",
-                "SIMPLE",
+                &qid,
+                dml_type,
                 &table.table,
                 "NULL",
                 access_type,
-                key,
-                key,
-                "NULL",
-                "NULL",
+                &possible,
+                key_opt.unwrap_or("NULL"),
+                &key_len,
+                &ref_str,
                 &rows_est,
-                "100.00",
+                &filtered,
                 &extra_str(&e),
             ]));
         }
 
-        PhysicalPlan::Explain { inner } => {
-            collect_explain_rows(inner, rows, extra);
+        PhysicalPlan::Explain { inner, .. } => {
+            collect_explain_rows(inner, ctx, rows, extra);
         }
 
         PhysicalPlan::Union { left, right, .. } => {
-            collect_explain_rows(left, rows, extra);
-            collect_explain_rows(right, rows, extra);
+            let saved_type = ctx.select_type;
+            if ctx.select_type == "SIMPLE" {
+                ctx.select_type = "PRIMARY";
+            }
+            collect_explain_rows(left, ctx, rows, extra);
+            ctx.query_id += 1;
+            ctx.select_type = "UNION";
+            collect_explain_rows(right, ctx, rows, extra);
+            ctx.select_type = saved_type;
         }
 
         PhysicalPlan::Window { input, .. } => {
-            collect_explain_rows(input, rows, extra);
+            collect_explain_rows(input, ctx, rows, extra);
         }
 
         // DDL, Auth, Analyze — no EXPLAIN rows
         PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateTableAs { .. }
+        | PhysicalPlan::AlterTable { .. }
+        | PhysicalPlan::RenameTable { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }
         | PhysicalPlan::DropTable { .. }
         | PhysicalPlan::DropMultipleTables { .. }
+        | PhysicalPlan::TruncateTable { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }
@@ -442,6 +882,402 @@ fn collect_explain_rows(plan: &PhysicalPlan, rows: &mut Vec<Row>, extra: &mut Ve
         | PhysicalPlan::Grant { .. }
         | PhysicalPlan::Revoke { .. }
         | PhysicalPlan::ShowGrants { .. }
-        | PhysicalPlan::AnalyzeTable { .. } => {}
+        | PhysicalPlan::ShowIndex { .. }
+        | PhysicalPlan::ShowCreateTable { .. }
+        | PhysicalPlan::AnalyzeTable { .. }
+        | PhysicalPlan::CheckTable { .. } => {}
+    }
+}
+
+/// Format a physical plan as a MySQL 8.0-style `EXPLAIN FORMAT=TREE` string
+/// showing RooDB operators with estimated costs and rows.
+fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, out: &mut String) {
+    let pad = "    ".repeat(indent);
+    let cost = CostEstimator::estimate(plan, view.catalog);
+
+    match plan {
+        PhysicalPlan::TableScan { table, filter, .. } => {
+            let rows = table_row_estimate(table, view);
+            if filter.is_some() {
+                let filtered = ((rows as f64) * 0.1).max(1.0);
+                let _ = writeln!(
+                    out,
+                    "{pad}-> Filter (cost={:.2} rows={:.0})",
+                    cost.total(),
+                    filtered
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}    -> Table scan on {} (cost={:.2} rows={rows})",
+                    table.table,
+                    CostEstimator::table_scan_cost(rows as f64, 0)
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}-> Table scan on {} (cost={:.2} rows={rows})",
+                    table.table,
+                    CostEstimator::table_scan_cost(rows as f64, 0)
+                );
+            }
+        }
+
+        PhysicalPlan::PointGet {
+            table,
+            index_name,
+            covering,
+            remaining_filter,
+            ..
+        } => {
+            let cov = if *covering { "covering " } else { "" };
+            let child_indent = if remaining_filter.is_some() {
+                let _ = writeln!(out, "{pad}-> Filter (cost={:.2} rows=1)", cost.total());
+                indent + 1
+            } else {
+                indent
+            };
+            let cpad = "    ".repeat(child_indent);
+            let _ = writeln!(
+                out,
+                "{cpad}-> Single-row {cov}index lookup on {} using {index_name} (cost=1.00 rows=1)",
+                table.table
+            );
+        }
+
+        PhysicalPlan::MultiGet {
+            table,
+            index_name,
+            covering,
+            keys,
+            remaining_filter,
+            ..
+        } => {
+            let cov = if *covering { "covering " } else { "" };
+            let est_rows = (keys.len() as u64)
+                .min(table_row_estimate(table, view))
+                .max(1);
+            let child_indent = if remaining_filter.is_some() {
+                let _ = writeln!(
+                    out,
+                    "{pad}-> Filter (cost={:.2} rows={est_rows})",
+                    cost.total()
+                );
+                indent + 1
+            } else {
+                indent
+            };
+            let cpad = "    ".repeat(child_indent);
+            let _ = writeln!(
+                out,
+                "{cpad}-> Multi-key {cov}index lookup on {} using {index_name} (keys={}) (cost={:.2} rows={est_rows})",
+                table.table,
+                keys.len(),
+                cost.total()
+            );
+        }
+
+        PhysicalPlan::RangeScan {
+            table,
+            index_name,
+            covering,
+            reverse,
+            remaining_filter,
+            ..
+        } => {
+            let cov = if *covering { "Covering " } else { "" };
+            let rev = if *reverse { " (reverse)" } else { "" };
+            let rows = ((table_row_estimate(table, view) as f64 * 0.25).round() as u64).max(1);
+            let child_indent = if remaining_filter.is_some() {
+                let _ = writeln!(out, "{pad}-> Filter (cost={:.2} rows={rows})", cost.total());
+                indent + 1
+            } else {
+                indent
+            };
+            let cpad = "    ".repeat(child_indent);
+            let _ = writeln!(
+                out,
+                "{cpad}-> {cov}index range scan on {} using {index_name}{rev} (cost={:.2} rows={rows})",
+                table.table,
+                cost.total()
+            );
+        }
+
+        PhysicalPlan::MultiRange {
+            table,
+            key_schema,
+            covering,
+            reverse,
+            range_source,
+            remaining_filter,
+            ..
+        } => {
+            let (ty, _, _) = classify_range_source(key_schema, range_source);
+            let op = match ty {
+                "const" | "ref" => "index lookup",
+                "index" => "index scan",
+                _ => "index range scan",
+            };
+            let cov = if *covering { "Covering " } else { "" };
+            let rev = if *reverse { " (reverse)" } else { "" };
+            let rows = estimate_range_rows(table, key_schema, range_source, *covering, view);
+            let child_indent = if remaining_filter.is_some() {
+                let _ = writeln!(out, "{pad}-> Filter (cost={:.2} rows={rows})", cost.total());
+                indent + 1
+            } else {
+                indent
+            };
+            let cpad = "    ".repeat(child_indent);
+            let _ = writeln!(
+                out,
+                "{cpad}-> {cov}{op} on {} using {}{rev} (spans={}) (cost={:.2} rows={rows})",
+                table.table,
+                key_schema.index_name,
+                range_source.span_count_hint().max(1),
+                cost.total()
+            );
+        }
+
+        PhysicalPlan::Empty { .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Zero rows (Impossible WHERE) (cost=0.00 rows=0)"
+            );
+        }
+
+        PhysicalPlan::SingleRow => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Rows fetched before execution (cost=0.00 rows=1)"
+            );
+        }
+
+        PhysicalPlan::Filter { input, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Filter (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Project { input, expressions } => {
+            let aliases: Vec<&str> = expressions.iter().map(|(_, a)| a.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "{pad}-> Project [{}] (cost={:.2} rows={:.0})",
+                aliases.join(", "),
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Sort {
+            input,
+            order_by,
+            limit,
+        } => {
+            let dirs: Vec<&str> = order_by
+                .iter()
+                .map(|(_, asc)| if *asc { "ASC" } else { "DESC" })
+                .collect();
+            let top_k = match limit {
+                Some(k) => format!(" (top-k={k})"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "{pad}-> Sort{top_k} [{}] (cost={:.2} rows={:.0})",
+                dirs.join(", "),
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            let mut desc = String::new();
+            if let Some(l) = limit {
+                let _ = write!(desc, "{l} row(s)");
+            }
+            if let Some(o) = offset {
+                if !desc.is_empty() {
+                    desc.push_str(", ");
+                }
+                let _ = write!(desc, "offset {o}");
+            }
+            let _ = writeln!(
+                out,
+                "{pad}-> Limit: {desc} (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::HashDistinct { input } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Hash distinct (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::HashAggregate {
+            input,
+            group_by,
+            aggregates,
+        } => {
+            let agg_names: Vec<&str> = aggregates.iter().map(|(a, _)| a.name.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "{pad}-> Hash aggregate (group_by={}, aggs=[{}]) (cost={:.2} rows={:.0})",
+                group_by.len(),
+                agg_names.join(", "),
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Nested loop {:?} join (cost={:.2} rows={:.0})",
+                join_type,
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(left, view, indent + 1, out);
+            format_tree_node(right, view, indent + 1, out);
+        }
+
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Hash {:?} join (cost={:.2} rows={:.0})",
+                join_type,
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(left, view, indent + 1, out);
+            format_tree_node(right, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Union {
+            left, right, all, ..
+        } => {
+            let kind = if *all { "Union all" } else { "Union distinct" };
+            let _ = writeln!(
+                out,
+                "{pad}-> {kind} (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(left, view, indent + 1, out);
+            format_tree_node(right, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Window { input, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Window aggregate (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Materialize { input } => {
+            let _ = writeln!(out, "{pad}-> Materialize (cost={:.2})", cost.total());
+            format_tree_node(input, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Update {
+            table,
+            key_value,
+            multi_keys,
+            index_scan,
+            ..
+        }
+        | PhysicalPlan::Delete {
+            table,
+            key_value,
+            multi_keys,
+            index_scan,
+            ..
+        } => {
+            let verb = if matches!(plan, PhysicalPlan::Update { .. }) {
+                "Update"
+            } else {
+                "Delete"
+            };
+            let (via, rows) = if key_value.is_some() {
+                ("using PRIMARY (point lookup)".to_string(), 1)
+            } else if !multi_keys.is_empty() {
+                (
+                    format!("using PRIMARY (multi-key, keys={})", multi_keys.len()),
+                    multi_keys.len().max(1) as u64,
+                )
+            } else if let Some(scan) = index_scan {
+                let est = estimate_range_rows(table, &scan.schema, &scan.range_source, false, view);
+                let rev = if scan.reverse { " (reverse)" } else { "" };
+                (format!("using {}{rev}", scan.schema.index_name), est)
+            } else {
+                (
+                    "via table scan".to_string(),
+                    table_row_estimate(table, view),
+                )
+            };
+            let _ = writeln!(
+                out,
+                "{pad}-> {verb} on {} {via} (cost={:.2} rows={rows})",
+                table.table,
+                cost.total()
+            );
+        }
+
+        PhysicalPlan::Insert { table, values, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Insert into {} (rows={})",
+                table.table,
+                values.len()
+            );
+        }
+
+        PhysicalPlan::InsertSelect { table, source, .. } => {
+            let _ = writeln!(out, "{pad}-> Insert into {}", table.table);
+            format_tree_node(source, view, indent + 1, out);
+        }
+
+        PhysicalPlan::Explain { inner, .. } => {
+            format_tree_node(inner, view, indent, out);
+        }
+
+        other => {
+            let _ = writeln!(
+                out,
+                "{pad}-> {}",
+                crate::planner::explain::ExplainOutput::format(other).trim()
+            );
+        }
     }
 }

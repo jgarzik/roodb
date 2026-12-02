@@ -385,3 +385,572 @@ async fn an_index_on_a_temporary_table_stays_in_its_session() {
     owner.query_drop("DROP TABLE tt_idx").await.unwrap();
     server.shutdown().await;
 }
+
+/// Two sessions can create temporary tables with the same name simultaneously,
+/// a temporary table can shadow a permanent table of the same name (and
+/// unshadow it when dropped, including for prepared statements), and SHOW
+/// TABLES never lists temporary tables.
+#[tokio::test]
+async fn test_temporary_tables_isolated_per_session_and_shadow_permanent() {
+    let server = TestServer::start("temp_isolation").await;
+    let mut s1 = server.connect().await;
+    let mut s2 = server.connect().await;
+
+    // 1. Permanent table + prepared statement on s1.
+    s1.query_drop("CREATE TABLE tt_shadow (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_shadow VALUES (1, 'perm')")
+        .await
+        .unwrap();
+    let stmt = s1
+        .prep("SELECT v FROM tt_shadow WHERE id = ?")
+        .await
+        .unwrap();
+    let before: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(before, vec!["perm"]);
+
+    // 2. Both sessions create a temporary table with the same name, and s1 also
+    //    shadows the permanent table `tt_shadow`.
+    s1.query_drop("CREATE TEMPORARY TABLE tt_same (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    s2.query_drop("CREATE TEMPORARY TABLE tt_same (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_same VALUES (1, 100)")
+        .await
+        .unwrap();
+    s2.query_drop("INSERT INTO tt_same VALUES (1, 200)")
+        .await
+        .unwrap();
+    let r1: Vec<(i32, i32)> = s1.query("SELECT id, v FROM tt_same").await.unwrap();
+    let r2: Vec<(i32, i32)> = s2.query("SELECT id, v FROM tt_same").await.unwrap();
+    assert_eq!(r1, vec![(1, 100)]);
+    assert_eq!(r2, vec![(1, 200)]);
+
+    // 3. SHOW TABLES must not list temporary tables.
+    let tables_s1: Vec<String> = s1.query("SHOW TABLES").await.unwrap();
+    assert!(
+        !tables_s1.iter().any(|t| t == "tt_same"),
+        "SHOW TABLES must not list temporary tables: {tables_s1:?}"
+    );
+    let tables_s2: Vec<String> = s2.query("SHOW TABLES").await.unwrap();
+    assert!(
+        !tables_s2.iter().any(|t| t == "tt_same"),
+        "SHOW TABLES must not list temporary tables: {tables_s2:?}"
+    );
+
+    // 4. Shadowing permanent table `tt_shadow` on s1 while s2 still sees permanent rows.
+    s1.query_drop("CREATE TEMPORARY TABLE tt_shadow (id INT PRIMARY KEY, v VARCHAR(20))")
+        .await
+        .unwrap();
+    s1.query_drop("INSERT INTO tt_shadow VALUES (1, 'temp')")
+        .await
+        .unwrap();
+    let shadowed_s1: Vec<String> = s1.query("SELECT v FROM tt_shadow").await.unwrap();
+    let perm_s2: Vec<String> = s2.query("SELECT v FROM tt_shadow").await.unwrap();
+    assert_eq!(shadowed_s1, vec!["temp"]);
+    assert_eq!(perm_s2, vec!["perm"]);
+
+    // Prepared statement on s1 picks up the shadowing temporary table.
+    let ps_shadowed: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(ps_shadowed, vec!["temp"]);
+
+    // Dropping on s1 drops the temporary table and unshadows the permanent one.
+    s1.query_drop("DROP TABLE tt_shadow").await.unwrap();
+    let unshadowed_s1: Vec<String> = s1.query("SELECT v FROM tt_shadow").await.unwrap();
+    assert_eq!(unshadowed_s1, vec!["perm"]);
+    let ps_unshadowed: Vec<String> = s1.exec(&stmt, (1,)).await.unwrap();
+    assert_eq!(ps_unshadowed, vec!["perm"]);
+
+    s1.close(stmt).await.unwrap();
+    s1.query_drop("DROP TABLE tt_same").await.unwrap();
+    s2.query_drop("DROP TABLE tt_same").await.unwrap();
+    s1.query_drop("DROP TABLE tt_shadow").await.unwrap();
+    server.shutdown().await;
+}
+
+/// `DROP TEMPORARY TABLE` must never drop permanent tables, and a mixed
+/// `DROP TABLE tmp, perm` must leave `tmp` intact if dropping `perm` fails
+/// (e.g. protected system table).
+#[tokio::test]
+async fn test_drop_temporary_table_isolation_and_mixed_drop_atomicity() {
+    let server = TestServer::start("temp_drop_iso").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE perm_keep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO perm_keep VALUES (1)")
+        .await
+        .unwrap();
+
+    // 1. DROP TEMPORARY TABLE IF EXISTS on a permanent table is a no-op; permanent table survives
+    conn.query_drop("DROP TEMPORARY TABLE IF EXISTS perm_keep")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+
+    // 2. DROP TEMPORARY TABLE (without IF EXISTS) on a permanent table fails 1051 and keeps it
+    let err = conn
+        .query_drop("DROP TEMPORARY TABLE perm_keep")
+        .await
+        .expect_err("DROP TEMPORARY TABLE on permanent table must fail");
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1051, "{se:?}"),
+        other => panic!("expected server error 1051, got {other:?}"),
+    }
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+
+    // 3. Multi-table DROP TEMPORARY TABLE IF EXISTS perm_keep, tmp_drop drops only tmp_drop
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_drop (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE IF EXISTS perm_keep, tmp_drop")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn.query("SELECT id FROM perm_keep").await.unwrap();
+    assert_eq!(rows, vec![(1,)]);
+    assert!(conn.query_drop("SELECT * FROM tmp_drop").await.is_err());
+
+    // 4. Mixed DROP TABLE tmp_keep, mysql.tables fails (system table) and must NOT drop tmp_keep
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_keep (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_keep VALUES (42)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("DROP TABLE tmp_keep, mysql.tables")
+        .await
+        .expect_err("dropping system table must fail");
+    assert!(matches!(err, mysql_async::Error::Server(_)));
+    let kept: Vec<(i32,)> = conn.query("SELECT id FROM tmp_keep").await.unwrap();
+    assert_eq!(kept, vec![(42,)]);
+
+    conn.query_drop("DROP TEMPORARY TABLE tmp_keep")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE perm_keep").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// Temporary tables support secondary indexes, UNIQUE constraints, CREATE/DROP
+/// INDEX on populated tables, ALTER TABLE (including rebuilds and RENAME TO),
+/// and CHECK TABLE — all strictly session-local.
+#[tokio::test]
+async fn test_temporary_table_indexes_alter_rebuild_and_rename() {
+    let server = TestServer::start("temp_idx_alter").await;
+    let mut conn = server.connect().await;
+    let mut other = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tt_idx (
+            id INT PRIMARY KEY,
+            a INT,
+            u VARCHAR(32),
+            val VARCHAR(32),
+            KEY idx_a (a),
+            UNIQUE KEY uq_u (u)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Insert + UNIQUE enforcement + NULLs allowed in UNIQUE
+    conn.query_drop(
+        "INSERT INTO tt_idx VALUES
+            (1, 10, 'u1', '100'),
+            (2, 20, NULL, '200'),
+            (3, 10, NULL, '300'),
+            (4, 30, 'u4', '400')",
+    )
+    .await
+    .unwrap();
+
+    // Duplicate on UNIQUE secondary index fails with 1062
+    let err = conn
+        .query_drop("INSERT INTO tt_idx VALUES (5, 50, 'u1', '500')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+
+    // INSERT IGNORE skips duplicate UNIQUE without corrupting indexes
+    conn.query_drop("INSERT IGNORE INTO tt_idx VALUES (5, 50, 'u1', '500'), (6, 20, 'u6', '600')")
+        .await
+        .unwrap();
+
+    // UPDATE, ODKU, DELETE maintain secondary indexes cleanly
+    conn.query_drop("UPDATE tt_idx SET a = 25, u = 'u2' WHERE id = 2")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO tt_idx VALUES (99, 77, 'u4', '999') ON DUPLICATE KEY UPDATE a = 35",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("DELETE FROM tt_idx WHERE id = 6")
+        .await
+        .unwrap();
+
+    // EXPLAIN uses secondary index on temporary table
+    let exp: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT id FROM tt_idx WHERE a = 25")
+        .await
+        .unwrap();
+    let key: Option<String> = exp[0].get("key").unwrap();
+    assert_eq!(key.as_deref(), Some("idx_a"));
+
+    // CREATE INDEX on populated temp table backfills existing rows
+    conn.query_drop("CREATE INDEX idx_val ON tt_idx (val)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tt_idx WHERE val = '400'")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4,)]);
+
+    // ADD UNIQUE on a column with duplicates fails 1062 and leaves table untouched
+    conn.query_drop("INSERT INTO tt_idx VALUES (7, 10, 'u7', '100')")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE tt_idx ADD UNIQUE KEY uq_val (val)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+    // After removing duplicate, ADD UNIQUE succeeds
+    conn.query_drop("DELETE FROM tt_idx WHERE id = 7")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE tt_idx ADD UNIQUE KEY uq_val (val)")
+        .await
+        .unwrap();
+
+    // DROP INDEX cleans up index keys and passes CHECK TABLE
+    conn.query_drop("DROP INDEX idx_val ON tt_idx")
+        .await
+        .unwrap();
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // ALTER TABLE rebuild (type conversion VARCHAR -> INT + ADD COLUMN NOT NULL)
+    conn.query_drop(
+        "ALTER TABLE tt_idx MODIFY COLUMN val INT, ADD COLUMN extra INT NOT NULL DEFAULT 7",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT id, val, extra FROM tt_idx ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(1, 100, 7), (2, 200, 7), (3, 300, 7), (4, 400, 7)]
+    );
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // ALTER TABLE RENAME TO renames inside session storage and stays invisible to other sessions
+    conn.query_drop("ALTER TABLE tt_idx RENAME TO tt_idx_renamed")
+        .await
+        .unwrap();
+    assert!(conn.query_drop("SELECT * FROM tt_idx").await.is_err());
+    assert!(other
+        .query_drop("SELECT * FROM tt_idx_renamed")
+        .await
+        .is_err());
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, a FROM tt_idx_renamed WHERE a = 35")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4, 35)]);
+
+    // Renaming onto an already-existing temporary table fails with 1050
+    conn.query_drop("CREATE TEMPORARY TABLE tt_taken (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE tt_idx_renamed RENAME TO tt_taken")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1050, "{se:?}"),
+        other => panic!("expected 1050, got {other:?}"),
+    }
+
+    // CREATE INDEX inside an active BEGIN sees uncommitted temp inserts
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO tt_idx_renamed VALUES (8, 88, 'u8', 800, 9)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE INDEX idx_extra ON tt_idx_renamed (extra)")
+        .await
+        .unwrap();
+    conn.query_drop("COMMIT").await.unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tt_idx_renamed WHERE extra = 9")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(8,)]);
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx_renamed").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    conn.query_drop("DROP TEMPORARY TABLE tt_idx_renamed, tt_taken")
+        .await
+        .unwrap();
+    drop(other);
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// `CREATE TEMPORARY TABLE ... AS SELECT` copies rows with indexes/UNIQUE/PK,
+/// supports self-shadowing (`CREATE TEMPORARY TABLE t AS SELECT * FROM t`),
+/// and rolls back cleanly on duplicate errors; `CREATE [TEMPORARY] TABLE ... LIKE`
+/// copies columns, constraints, and all public indexes from permanent or temp tables.
+#[tokio::test]
+async fn test_create_temporary_table_as_select_and_like() {
+    let server = TestServer::start("temp_ctas_like").await;
+    let mut conn = server.connect().await;
+    let mut other = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE src_perm (
+            id INT PRIMARY KEY,
+            grp INT NOT NULL,
+            code VARCHAR(16),
+            note VARCHAR(32),
+            UNIQUE KEY uq_code (code),
+            KEY idx_grp_desc (grp DESC),
+            KEY idx_note_pfx (note(4)) INVISIBLE
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO src_perm VALUES
+            (1, 10, 'c1', 'alpha1'),
+            (2, 20, 'c2', 'beta2'),
+            (3, 10, 'c3', 'gamma3')",
+    )
+    .await
+    .unwrap();
+
+    // 1. CREATE TEMPORARY TABLE ... AS SELECT copies rows & stays session-local
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tmp_ctas (id INT PRIMARY KEY, grp INT, KEY idx_g (grp)) AS SELECT id, grp FROM src_perm WHERE id >= 2",
+    )
+    .await
+    .unwrap();
+    assert!(other.query_drop("SELECT * FROM tmp_ctas").await.is_err());
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, grp FROM tmp_ctas ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(2, 20), (3, 10)]);
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tmp_ctas").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // 2. Self-shadowing: CREATE TEMPORARY TABLE src_perm AS SELECT ... FROM src_perm
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE src_perm AS SELECT id, code FROM src_perm WHERE id = 1",
+    )
+    .await
+    .unwrap();
+    let shadowed: Vec<(i32, String)> = conn.query("SELECT id, code FROM src_perm").await.unwrap();
+    assert_eq!(shadowed, vec![(1, "c1".to_string())]);
+    // Other session still sees all 3 permanent rows
+    let perm_cnt: Vec<(i64,)> = other.query("SELECT COUNT(*) FROM src_perm").await.unwrap();
+    assert_eq!(perm_cnt[0].0, 3);
+    conn.query_drop("DROP TEMPORARY TABLE src_perm")
+        .await
+        .unwrap();
+
+    // 3. Duplicate UNIQUE error during CTAS rolls back temporary table creation
+    let err = conn
+        .query_drop(
+            "CREATE TEMPORARY TABLE tmp_dup (id INT, grp INT, UNIQUE KEY uq_g (grp)) AS SELECT id, grp FROM src_perm",
+        )
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+    assert!(conn.query_drop("SELECT * FROM tmp_dup").await.is_err());
+
+    // 4. CREATE TEMPORARY TABLE ... LIKE copies columns, PK, UNIQUE, secondary, DESC, prefix, visibility
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_like LIKE src_perm")
+        .await
+        .unwrap();
+    let like_cnt: Vec<(i64,)> = conn.query("SELECT COUNT(*) FROM tmp_like").await.unwrap();
+    assert_eq!(like_cnt[0].0, 0, "LIKE must not copy rows");
+
+    let show_idx: Vec<mysql_async::Row> = conn.query("SHOW INDEX FROM tmp_like").await.unwrap();
+    let idx_names: Vec<String> = show_idx
+        .iter()
+        .map(|r| r.get::<String, _>("Key_name").unwrap())
+        .collect();
+    assert!(idx_names.contains(&"PRIMARY".to_string()), "{idx_names:?}");
+    assert!(idx_names.contains(&"uq_code".to_string()), "{idx_names:?}");
+    assert!(
+        idx_names.contains(&"idx_grp_desc".to_string()),
+        "{idx_names:?}"
+    );
+    assert!(
+        idx_names.contains(&"idx_note_pfx".to_string()),
+        "{idx_names:?}"
+    );
+
+    // Copied UNIQUE constraint is enforced on tmp_like
+    conn.query_drop("INSERT INTO tmp_like VALUES (1, 5, 'k1', 'hello')")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("INSERT INTO tmp_like VALUES (2, 6, 'k1', 'world')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+
+    // 5. CREATE TEMPORARY TABLE ... LIKE another temporary table
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_like2 (LIKE tmp_like)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_like2 VALUES (10, 99, 'x', 'y')")
+        .await
+        .unwrap();
+    let rows2: Vec<(i32, i32)> = conn
+        .query("SELECT id, grp FROM tmp_like2 WHERE grp = 99")
+        .await
+        .unwrap();
+    assert_eq!(rows2, vec![(10, 99)]);
+
+    // 6. Permanent CREATE TABLE ... LIKE works too, and LIKE view fails with 1347
+    conn.query_drop("CREATE TABLE perm_like LIKE src_perm")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO perm_like VALUES (1, 1, 'z', 'zz')")
+        .await
+        .unwrap();
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE perm_like").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    conn.query_drop("CREATE VIEW v_src_perm AS SELECT id FROM src_perm")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("CREATE TEMPORARY TABLE tmp_bad LIKE v_src_perm")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1347, "{se:?}"),
+        other => panic!("expected 1347, got {other:?}"),
+    }
+
+    conn.query_drop("DROP VIEW v_src_perm").await.unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE tmp_ctas, tmp_like, tmp_like2")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE perm_like, src_perm")
+        .await
+        .unwrap();
+    drop(other);
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// Verify PK-less temporary tables populated via `AS SELECT` or rebuilt via
+/// `DROP PRIMARY KEY` allocate unique row IDs that never collide with
+/// subsequent `INSERT`s, honor explicit column `DEFAULT` values in CTAS, and
+/// reject unknown databases with 1049.
+#[tokio::test]
+async fn test_temp_table_pkless_row_ids_defaults_and_bad_db() {
+    let server = TestServer::start("temp_pkless_defaults").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE pkless_src (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO pkless_src VALUES (1, 10), (2, 20), (3, 30)")
+        .await
+        .unwrap();
+
+    // 1. PK-less CTAS + explicit DEFAULT on leading column + subsequent INSERTs
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tmp_def (tag VARCHAR(16) DEFAULT 'init', v INT) \
+         AS SELECT v FROM pkless_src ORDER BY id",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO tmp_def VALUES ('added', 40)")
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = conn
+        .query("SELECT tag, v FROM tmp_def ORDER BY v")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("init".to_string(), 10),
+            ("init".to_string(), 20),
+            ("init".to_string(), 30),
+            ("added".to_string(), 40),
+        ]
+    );
+
+    // 2. Temp table with PK -> DROP PRIMARY KEY rebuild -> subsequent INSERTs
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_drop_pk (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_drop_pk VALUES (1, 100), (2, 200)")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE tmp_drop_pk DROP PRIMARY KEY")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tmp_drop_pk VALUES (1, 300), (3, 400)")
+        .await
+        .unwrap();
+    let rows2: Vec<(i32, i32)> = conn
+        .query("SELECT id, v FROM tmp_drop_pk ORDER BY v")
+        .await
+        .unwrap();
+    assert_eq!(rows2, vec![(1, 100), (2, 200), (1, 300), (3, 400)]);
+
+    // 3. Unknown database in CREATE TEMPORARY TABLE returns 1049
+    let err = conn
+        .query_drop("CREATE TEMPORARY TABLE no_such_temp_db.t (id INT)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1049, "{se:?}"),
+        other => panic!("expected 1049, got {other:?}"),
+    }
+
+    conn.query_drop("DROP TEMPORARY TABLE tmp_def, tmp_drop_pk")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TABLE pkless_src").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

@@ -339,6 +339,7 @@ async fn test_sort_descending() {
             }),
             false, // descending
         )],
+        limit: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -471,6 +472,7 @@ async fn test_insert() {
         auto_increment_indices: vec![],
         pk_column_indices: vec![0], // id is PK
         ignore: false,
+        replace: false,
         on_duplicate: vec![],
     };
 
@@ -521,6 +523,7 @@ async fn test_delete_with_filter() {
         key_type: None,
         multi_keys: vec![],
         multi_key_types: vec![],
+        index_scan: None,
         order_by: vec![],
         limit: None,
     };
@@ -559,6 +562,8 @@ async fn test_create_and_drop_table() {
         name: "test".into(),
         columns: vec![ColumnDef::new("id", DataType::Int)],
         constraints: vec![],
+        indexes: vec![],
+        auto_increment: None,
         if_not_exists: false,
     };
 
@@ -579,6 +584,7 @@ async fn test_create_and_drop_table() {
     let drop_plan = PhysicalPlan::DropTable {
         name: "test".into(),
         if_exists: false,
+        temporary: false,
     };
 
     let mut exec = engine.build(drop_plan).unwrap();
@@ -727,6 +733,7 @@ async fn test_full_query_pipeline() {
             }),
             false, // descending
         )],
+        limit: None,
     };
 
     let plan = PhysicalPlan::Limit {
