@@ -95,8 +95,13 @@ pub fn resolve_secure_file_path(
         return Err(SecureFileError::PreventedByOption);
     };
     if priv_dir.is_empty() {
-        let p = PathBuf::from(file_path);
-        return std::fs::canonicalize(&p).map_err(SecureFileError::Io);
+        let canon = std::fs::canonicalize(file_path).map_err(SecureFileError::Io)?;
+        if !canon.is_file() {
+            return Err(SecureFileError::Io(std::io::Error::other(
+                "Not a regular file",
+            )));
+        }
+        return Ok(canon);
     }
 
     let canon_base =
@@ -112,23 +117,34 @@ pub fn resolve_secure_file_path(
         canon_base.join(requested)
     };
 
-    // Lexical containment check BEFORE hitting the filesystem so paths outside
-    // `secure_file_priv` always report 1290 rather than leaking file existence.
+    // Normalize lexically and canonicalize the deepest existing ancestor so
+    // macOS `/var` -> `/private/var`, Windows `C:\...` -> `\\?\C:\...`, and
+    // symlinked `secure_file_priv` ancestors match `canon_base` while paths
+    // outside `canon_base` always report 1290 without leaking file existence.
     let normalized = normalize_lexical(&candidate);
-    if !normalized.starts_with(&canon_base) {
+    let resolved_lexical =
+        canonicalize_existing_ancestor(&normalized).ok_or(SecureFileError::PreventedByOption)?;
+    if !resolved_lexical.starts_with(&canon_base) {
         return Err(SecureFileError::PreventedByOption);
     }
 
-    // Canonicalize to resolve any symlinks and re-verify containment.
+    // Canonicalize the full candidate to resolve any final symlinks and re-verify containment.
     let canon_file = match std::fs::canonicalize(&candidate) {
         Ok(p) => p,
         Err(e) => {
-            // Check whether the parent symlink itself escapes `canon_base`.
-            if let Some(parent) = candidate.parent() {
-                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                    if !canon_parent.starts_with(&canon_base) {
-                        return Err(SecureFileError::PreventedByOption);
-                    }
+            // If `candidate` itself is a dangling symlink pointing outside `canon_base`,
+            // refuse with 1290 instead of leaking ENOENT.
+            if let Ok(target) = std::fs::read_link(&candidate) {
+                let target_path = if target.is_absolute() {
+                    target
+                } else {
+                    candidate.parent().unwrap_or(&canon_base).join(target)
+                };
+                let target_norm = normalize_lexical(&target_path);
+                let target_ok = canonicalize_existing_ancestor(&target_norm)
+                    .is_some_and(|p| p.starts_with(&canon_base));
+                if !target_ok {
+                    return Err(SecureFileError::PreventedByOption);
                 }
             }
             return Err(SecureFileError::Io(e));
@@ -146,6 +162,24 @@ pub fn resolve_secure_file_path(
     }
 
     Ok(canon_file)
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-attach any
+/// remaining non-existent trailing components.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return Some(canon);
+        }
+        let name = cur.file_name()?;
+        tail.push(name);
+        cur = cur.parent()?;
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -1159,6 +1193,30 @@ mod tests {
             assert!(matches!(
                 resolve_secure_file_path(Some(allow_str), "escape.csv"),
                 Err(SecureFileError::PreventedByOption)
+            ));
+
+            // Symlinked ancestor directory (mirrors macOS /var -> /private/var
+            // and Windows non-verbatim C:\... vs canonical \\?\C:\...):
+            // an absolute file path through the uncanonicalized alias of
+            // `secure_file_priv` must succeed, and missing files inside it must
+            // return Io (29) rather than 1290.
+            let dir_alias = dir.path().join("allowed_alias");
+            std::os::unix::fs::symlink(&allowed, &dir_alias).unwrap();
+            let alias_file = dir_alias.join("good.csv");
+            assert_eq!(
+                resolve_secure_file_path(
+                    Some(dir_alias.to_str().unwrap()),
+                    alias_file.to_str().unwrap()
+                )
+                .unwrap(),
+                std::fs::canonicalize(&ok_file).unwrap()
+            );
+            assert!(matches!(
+                resolve_secure_file_path(
+                    Some(dir_alias.to_str().unwrap()),
+                    dir_alias.join("missing.csv").to_str().unwrap()
+                ),
+                Err(SecureFileError::Io(_))
             ));
         }
     }
