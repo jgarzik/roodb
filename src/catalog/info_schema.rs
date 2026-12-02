@@ -5,7 +5,7 @@
 //! `LIMIT`, projections, joins, aggregates, expressions, and subqueries all
 //! work uniformly).
 
-use crate::catalog::{Catalog, ColumnDef, DataType, TableDef};
+use crate::catalog::{Catalog, ColumnDef, Constraint, DataType, TableDef};
 use crate::executor::datum::Datum;
 use crate::executor::row::Row;
 
@@ -25,6 +25,8 @@ pub enum InfoSchemaTable {
     Tables,
     Columns,
     Statistics,
+    TableConstraints,
+    KeyColumnUsage,
 }
 
 impl InfoSchemaTable {
@@ -35,6 +37,8 @@ impl InfoSchemaTable {
             "TABLES" => Some(Self::Tables),
             "COLUMNS" => Some(Self::Columns),
             "STATISTICS" => Some(Self::Statistics),
+            "TABLE_CONSTRAINTS" => Some(Self::TableConstraints),
+            "KEY_COLUMN_USAGE" => Some(Self::KeyColumnUsage),
             _ => None,
         }
     }
@@ -46,6 +50,8 @@ impl InfoSchemaTable {
             Self::Tables => "TABLES",
             Self::Columns => "COLUMNS",
             Self::Statistics => "STATISTICS",
+            Self::TableConstraints => "TABLE_CONSTRAINTS",
+            Self::KeyColumnUsage => "KEY_COLUMN_USAGE",
         }
     }
 
@@ -56,6 +62,8 @@ impl InfoSchemaTable {
             Self::Tables,
             Self::Columns,
             Self::Statistics,
+            Self::TableConstraints,
+            Self::KeyColumnUsage,
         ]
     }
 
@@ -143,6 +151,29 @@ impl InfoSchemaTable {
                 s("IS_VISIBLE", 3, false),
                 t("EXPRESSION", true),
             ],
+            Self::TableConstraints => vec![
+                s("CONSTRAINT_CATALOG", 64, false),
+                s("CONSTRAINT_SCHEMA", 64, false),
+                s("CONSTRAINT_NAME", 64, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+                s("CONSTRAINT_TYPE", 16, false),
+                s("ENFORCED", 3, false),
+            ],
+            Self::KeyColumnUsage => vec![
+                s("CONSTRAINT_CATALOG", 64, false),
+                s("CONSTRAINT_SCHEMA", 64, false),
+                s("CONSTRAINT_NAME", 64, false),
+                s("TABLE_CATALOG", 64, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+                s("COLUMN_NAME", 64, false),
+                i("ORDINAL_POSITION", false),
+                i("POSITION_IN_UNIQUE_CONSTRAINT", true),
+                s("REFERENCED_TABLE_SCHEMA", 64, true),
+                s("REFERENCED_TABLE_NAME", 64, true),
+                s("REFERENCED_COLUMN_NAME", 64, true),
+            ],
         }
     }
 
@@ -153,6 +184,8 @@ impl InfoSchemaTable {
             Self::Tables => materialize_tables(catalog),
             Self::Columns => materialize_columns(catalog),
             Self::Statistics => materialize_statistics(catalog),
+            Self::TableConstraints => materialize_table_constraints(catalog),
+            Self::KeyColumnUsage => materialize_key_column_usage(catalog),
         }
     }
 }
@@ -644,6 +677,148 @@ fn materialize_statistics(catalog: &Catalog) -> Vec<Row> {
                     s(if idx.visible { "YES" } else { "NO" }),
                     Datum::Null,
                 ]));
+            }
+        }
+    }
+    rows
+}
+
+fn materialize_table_constraints(catalog: &Catalog) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for def in sorted_tables(catalog) {
+        // PRIMARY KEY and UNIQUE constraints backed by public indexes
+        for idx in def
+            .indexes
+            .iter()
+            .filter(|i| i.is_public() && i.is_primary())
+            .chain(
+                def.indexes
+                    .iter()
+                    .filter(|i| i.is_public() && !i.is_primary() && i.unique),
+            )
+        {
+            let ctype = if idx.is_primary() {
+                "PRIMARY KEY"
+            } else {
+                "UNIQUE"
+            };
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&def.name.database),
+                s(&idx.name),
+                s(&def.name.database),
+                s(&def.name.table),
+                s(ctype),
+                s("YES"),
+            ]));
+        }
+
+        // FOREIGN KEY and CHECK constraints
+        let mut fk_ord = 0usize;
+        let mut chk_ord = 0usize;
+        for c in &def.constraints {
+            match c {
+                Constraint::ForeignKey { name, .. } => {
+                    fk_ord += 1;
+                    let cname = name
+                        .clone()
+                        .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
+                    rows.push(Row::new(vec![
+                        s("def"),
+                        s(&def.name.database),
+                        s(cname),
+                        s(&def.name.database),
+                        s(&def.name.table),
+                        s("FOREIGN KEY"),
+                        s("YES"),
+                    ]));
+                }
+                Constraint::Check(_) => {
+                    chk_ord += 1;
+                    let cname = format!("{}_chk_{}", def.name.table, chk_ord);
+                    rows.push(Row::new(vec![
+                        s("def"),
+                        s(&def.name.database),
+                        s(cname),
+                        s(&def.name.database),
+                        s(&def.name.table),
+                        s("CHECK"),
+                        s("YES"),
+                    ]));
+                }
+                Constraint::PrimaryKey(_) | Constraint::Unique(_) => {}
+            }
+        }
+    }
+    rows
+}
+
+fn materialize_key_column_usage(catalog: &Catalog) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for def in sorted_tables(catalog) {
+        // PRIMARY KEY and UNIQUE index columns
+        for idx in def
+            .indexes
+            .iter()
+            .filter(|i| i.is_public() && i.is_primary())
+            .chain(
+                def.indexes
+                    .iter()
+                    .filter(|i| i.is_public() && !i.is_primary() && i.unique),
+            )
+        {
+            for (pos, part) in idx.parts.iter().enumerate() {
+                let Some(col) = def.get_column_by_id(part.column_id) else {
+                    continue;
+                };
+                rows.push(Row::new(vec![
+                    s("def"),
+                    s(&def.name.database),
+                    s(&idx.name),
+                    s("def"),
+                    s(&def.name.database),
+                    s(&def.name.table),
+                    s(&col.name),
+                    Datum::Int((pos + 1) as i64),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                ]));
+            }
+        }
+
+        // FOREIGN KEY columns
+        let mut fk_ord = 0usize;
+        for c in &def.constraints {
+            if let Constraint::ForeignKey {
+                name,
+                columns,
+                ref_table,
+                ref_columns,
+            } = c
+            {
+                fk_ord += 1;
+                let cname = name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
+                for (pos, col_name) in columns.iter().enumerate() {
+                    let ref_col = ref_columns.get(pos).map_or(Datum::Null, s);
+                    rows.push(Row::new(vec![
+                        s("def"),
+                        s(&def.name.database),
+                        s(&cname),
+                        s("def"),
+                        s(&def.name.database),
+                        s(&def.name.table),
+                        s(col_name),
+                        Datum::Int((pos + 1) as i64),
+                        Datum::Int((pos + 1) as i64),
+                        s(&ref_table.database),
+                        s(&ref_table.table),
+                        ref_col,
+                    ]));
+                }
             }
         }
     }

@@ -232,3 +232,146 @@ async fn test_information_schema_schemata_tables_columns_statistics() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_information_schema_table_constraints_and_key_column_usage() {
+    let server = TestServer::start("info_schema_constraints").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE DATABASE IF NOT EXISTS is_cons_db")
+        .await
+        .unwrap();
+    conn.query_drop("USE is_cons_db").await.unwrap();
+    conn.query_drop(
+        "CREATE TABLE is_parent (
+            pid INT PRIMARY KEY,
+            code VARCHAR(16),
+            UNIQUE KEY uq_parent_code (code)
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE TABLE is_child (
+            cid INT,
+            seq INT,
+            pid INT,
+            val INT,
+            PRIMARY KEY (cid, seq),
+            CONSTRAINT fk_child_parent FOREIGN KEY (pid) REFERENCES is_parent (pid),
+            CHECK (val >= 0)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // TABLE_CONSTRAINTS for is_child
+    let tc: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE, ENFORCED
+             FROM information_schema.TABLE_CONSTRAINTS
+             WHERE TABLE_SCHEMA = 'is_cons_db' AND TABLE_NAME = 'is_child'
+             ORDER BY CONSTRAINT_TYPE, CONSTRAINT_NAME",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tc,
+        vec![
+            (
+                "is_child_chk_1".to_string(),
+                "CHECK".to_string(),
+                "YES".to_string()
+            ),
+            (
+                "fk_child_parent".to_string(),
+                "FOREIGN KEY".to_string(),
+                "YES".to_string()
+            ),
+            (
+                "PRIMARY".to_string(),
+                "PRIMARY KEY".to_string(),
+                "YES".to_string()
+            ),
+        ]
+    );
+
+    // TABLE_CONSTRAINTS for is_parent includes PRIMARY KEY and UNIQUE
+    let tp: Vec<(String, String)> = conn
+        .query(
+            "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE
+             FROM information_schema.TABLE_CONSTRAINTS
+             WHERE TABLE_SCHEMA = 'is_cons_db' AND TABLE_NAME = 'is_parent'
+             ORDER BY CONSTRAINT_NAME",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tp,
+        vec![
+            ("PRIMARY".to_string(), "PRIMARY KEY".to_string()),
+            ("uq_parent_code".to_string(), "UNIQUE".to_string()),
+        ]
+    );
+
+    // KEY_COLUMN_USAGE for is_child (composite PK + FK referencing is_parent.pid)
+    type KcuRow = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let kcu: Vec<KcuRow> = conn
+        .query(
+            "SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION,
+                    POSITION_IN_UNIQUE_CONSTRAINT, REFERENCED_TABLE_SCHEMA,
+                    REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+             FROM information_schema.KEY_COLUMN_USAGE
+             WHERE TABLE_SCHEMA = 'is_cons_db' AND TABLE_NAME = 'is_child'
+             ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kcu,
+        vec![
+            (
+                "PRIMARY".to_string(),
+                "cid".to_string(),
+                1,
+                None,
+                None,
+                None,
+                None
+            ),
+            (
+                "PRIMARY".to_string(),
+                "seq".to_string(),
+                2,
+                None,
+                None,
+                None,
+                None
+            ),
+            (
+                "fk_child_parent".to_string(),
+                "pid".to_string(),
+                1,
+                Some(1),
+                Some("is_cons_db".to_string()),
+                Some("is_parent".to_string()),
+                Some("pid".to_string()),
+            ),
+        ]
+    );
+
+    conn.query_drop("DROP TABLE is_child, is_parent")
+        .await
+        .unwrap();
+    conn.query_drop("DROP DATABASE is_cons_db").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
