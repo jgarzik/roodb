@@ -1795,6 +1795,7 @@ impl ExecutorEngine {
                     table.clone(),
                     self.mvcc.clone(),
                     self.catalog.clone(),
+                    self.temp.clone(),
                     raft_node,
                 )))
             }

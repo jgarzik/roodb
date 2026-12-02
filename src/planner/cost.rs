@@ -206,7 +206,20 @@ impl CostEstimator {
                         )
                     }
                 } else {
-                    ((table_rows * 0.25).max(1.0), 1, false, false)
+                    let (eq_prefix, has_range) = dyn_expr.prefix_shape();
+                    let est = if eq_prefix > 0 {
+                        let nd =
+                            Self::prefix_n_diff(table_id, schema, eq_prefix, table_rows, catalog);
+                        let base = (table_rows / nd).max(1.0);
+                        if has_range {
+                            (base * 0.25).max(1.0)
+                        } else {
+                            base
+                        }
+                    } else {
+                        (table_rows * 0.25).max(1.0)
+                    };
+                    (est, 1, false, false)
                 }
             }
         };

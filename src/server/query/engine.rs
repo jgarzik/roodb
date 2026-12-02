@@ -2474,22 +2474,24 @@ impl QueryEngine {
         };
 
         let like_pattern = {
-            let up = after_db.to_uppercase();
-            if let Some(idx) = up.find("LIKE ") {
-                let pat = after_db[idx + 5..]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string();
-                Some(pat)
-            } else {
-                None
-            }
+            let bytes = after_db.as_bytes();
+            bytes
+                .windows(5)
+                .position(|w| w.eq_ignore_ascii_case(b"LIKE "))
+                .map(|idx| {
+                    after_db[idx + 5..]
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
+                        .to_string()
+                })
         };
 
         let db = match db_override {
             Some(d) => {
-                if !self.catalog.read().database_exists(&d) {
+                if !crate::catalog::info_schema::is_info_schema_db(&d)
+                    && !self.catalog.read().database_exists(&d)
+                {
                     self.send_error(
                         codes::ER_BAD_DB_ERROR,
                         states::SYNTAX_ERROR,
@@ -2510,10 +2512,21 @@ impl QueryEngine {
             },
         };
 
-        let (tables_snapshot, views_snapshot) = {
-            let catalog = self.catalog.read();
-            let mut tables: Vec<(String, crate::catalog::TableDef, crate::catalog::TableStats)> =
-                catalog
+        let (tables_snapshot, views_snapshot) =
+            if crate::catalog::info_schema::is_info_schema_db(&db) {
+                let mut vts: Vec<String> = crate::catalog::info_schema::InfoSchemaTable::all()
+                    .iter()
+                    .map(|vt| vt.sql_name().to_string())
+                    .collect();
+                vts.sort();
+                (Vec::new(), vts)
+            } else {
+                let catalog = self.catalog.read();
+                let mut tables: Vec<(
+                    String,
+                    crate::catalog::TableDef,
+                    crate::catalog::TableStats,
+                )> = catalog
                     .list_tables()
                     .into_iter()
                     .filter(|name| name.is_in(&db))
@@ -2523,17 +2536,17 @@ impl QueryEngine {
                         Some((name.table.clone(), def.clone(), st))
                     })
                     .collect();
-            tables.sort_by(|a, b| a.0.cmp(&b.0));
+                tables.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let mut views: Vec<String> = catalog
-                .get_view_names()
-                .into_iter()
-                .filter(|v| v.is_in(&db))
-                .map(|v| v.table)
-                .collect();
-            views.sort();
-            (tables, views)
-        };
+                let mut views: Vec<String> = catalog
+                    .get_view_names()
+                    .into_iter()
+                    .filter(|v| v.is_in(&db))
+                    .map(|v| v.table)
+                    .collect();
+                views.sort();
+                (tables, views)
+            };
 
         let matches_like = |name: &str| {
             like_pattern.as_deref().is_none_or(|pat| {
@@ -7758,64 +7771,77 @@ impl QueryEngine {
             }
         }
 
-        // Parse and execute through the pipeline
-        let stmt = match crate::sql::Parser::parse_one(sql) {
-            Ok(s) => s,
-            Err(e) => return Err(e.to_string()),
-        };
+        // Parse, plan, and acquire MDL, re-planning if a concurrent schema
+        // change landed between planning and locking (while holding the newly
+        // acquired MDL so the retry cannot race again).
+        let mut replans = 0u8;
+        let (plan, sp_deferred_temps, is_ddl) = loop {
+            let stmt = match crate::sql::Parser::parse_one(sql) {
+                Ok(s) => s,
+                Err(e) => return Err(e.to_string()),
+            };
 
-        let (plan, plan_use) = {
-            let temp_map = self.temp.table_defs_snapshot();
-            let catalog_guard = self.catalog.read();
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-            let optimized = Optimizer::new().optimize(logical);
-            let plan =
-                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+            let (plan, plan_use) = {
+                let temp_map = self.temp.table_defs_snapshot();
+                let catalog_guard = self.catalog.read();
+                let resolver = crate::sql::Resolver::new(&catalog_guard)
+                    .for_session(temp_map.as_ref(), self.session.database.clone());
+                let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
+                let plan_use = PlanUse::of(&resolver, &catalog_guard);
+                crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
+                let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
+                let optimized = Optimizer::new().optimize(logical);
+                let plan =
+                    PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                        .map_err(|e| e.to_string())?;
+                (plan, plan_use)
+            };
+
+            let mut sp_deferred_temps = Vec::new();
+            let plan = match self.drop_temp_tables(plan).await {
+                TempDrop::Plan(plan) => *plan,
+                TempDrop::PlanWithDeferredTemps { plan, temps } => {
+                    sp_deferred_temps = temps;
+                    *plan
+                }
+                TempDrop::Done => return Ok(0),
+                TempDrop::Error(err) => return Err(err.to_string()),
+            };
+            let is_ddl = plan.is_ddl();
+            // A schema change commits the open transaction and takes the names
+            // it changes; anything else takes what it uses shared.
+            if is_ddl {
+                let mut names = self.schema_change_names(&plan);
+                for (_, mode) in &mut names {
+                    if *mode == crate::txn::MdlMode::SharedNoWrite {
+                        *mode = crate::txn::MdlMode::Exclusive;
+                    }
+                }
+                self.commit_open_transaction().await?;
+                self.lock_schema_change(&names)
+                    .await
                     .map_err(|e| e.to_string())?;
-            (plan, plan_use)
-        };
-
-        let mut sp_deferred_temps = Vec::new();
-        let plan = match self.drop_temp_tables(plan).await {
-            TempDrop::Plan(plan) => *plan,
-            TempDrop::PlanWithDeferredTemps { plan, temps } => {
-                sp_deferred_temps = temps;
-                *plan
-            }
-            TempDrop::Done => return Ok(0),
-            TempDrop::Error(err) => return Err(err.to_string()),
-        };
-        let is_ddl = plan.is_ddl();
-        // A schema change commits the open transaction and takes the names
-        // it changes; anything else takes what it uses shared.
-        if is_ddl {
-            let mut names = self.schema_change_names(&plan);
-            for (_, mode) in &mut names {
-                if *mode == crate::txn::MdlMode::SharedNoWrite {
-                    *mode = crate::txn::MdlMode::Exclusive;
+                break (plan, sp_deferred_temps, is_ddl);
+            } else {
+                let write_target = match &plan {
+                    PhysicalPlan::Insert { table, .. }
+                    | PhysicalPlan::InsertSelect { table, .. }
+                    | PhysicalPlan::Update { table, .. }
+                    | PhysicalPlan::Delete { table, .. } => Some(table),
+                    _ => None,
+                };
+                match self.lock_used_now(&plan_use, write_target).await {
+                    Ok(()) => break (plan, sp_deferred_temps, is_ddl),
+                    Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
+                        if replans < MAX_REPLANS =>
+                    {
+                        replans += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
                 }
             }
-            self.commit_open_transaction().await?;
-            self.lock_schema_change(&names)
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            let write_target = match &plan {
-                PhysicalPlan::Insert { table, .. }
-                | PhysicalPlan::InsertSelect { table, .. }
-                | PhysicalPlan::Update { table, .. }
-                | PhysicalPlan::Delete { table, .. } => Some(table),
-                _ => None,
-            };
-            self.lock_used_now(&plan_use, write_target)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        };
         if !is_ddl {
             self.ensure_transaction().map_err(|e| e.to_string())?;
         }

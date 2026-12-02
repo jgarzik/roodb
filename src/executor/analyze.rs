@@ -87,6 +87,7 @@ pub struct AnalyzeTable {
     table: crate::catalog::TableName,
     mvcc: Arc<MvccStorage>,
     catalog: Arc<RwLock<Catalog>>,
+    temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     raft_node: Arc<RaftNode>,
     done: bool,
     result_row: Option<Row>,
@@ -97,12 +98,14 @@ impl AnalyzeTable {
         table: crate::catalog::TableName,
         mvcc: Arc<MvccStorage>,
         catalog: Arc<RwLock<Catalog>>,
+        temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         AnalyzeTable {
             table,
             mvcc,
             catalog,
+            temp,
             raft_node,
             done: false,
             result_row: None,
@@ -114,6 +117,23 @@ impl AnalyzeTable {
 impl Executor for AnalyzeTable {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.done = false;
+
+        // Temporary tables live solely in session storage: return MySQL-format
+        // status OK without mutating the shared catalog or Raft log.
+        if self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(&self.table))
+            .is_some()
+        {
+            self.result_row = Some(Row::new(vec![
+                Datum::String(self.table.to_string()),
+                Datum::String("analyze".to_string()),
+                Datum::String("status".to_string()),
+                Datum::String("OK".to_string()),
+            ]));
+            return Ok(());
+        }
 
         let table_def = self
             .catalog

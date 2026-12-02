@@ -1344,6 +1344,15 @@ impl Catalog {
         self.index_stats.retain(|&(tid, _), _| tid != table_id);
     }
 
+    /// Remove cached index statistics for a dropped or forgotten `(table_id, index_id)`.
+    pub fn remove_index_stats(
+        &mut self,
+        table_id: crate::executor::encoding::TableId,
+        index_id: crate::executor::encoding::IndexId,
+    ) {
+        self.index_stats.remove(&(table_id, index_id));
+    }
+
     /// Replace all cached table statistics (used on startup / snapshot install).
     pub fn replace_table_stats(
         &mut self,

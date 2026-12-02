@@ -1384,6 +1384,27 @@ impl DynamicRangeExpr {
         }
     }
 
+    /// Return `(eq_prefix_len, has_trailing_range)` for dynamic cost estimation.
+    pub fn prefix_shape(&self) -> (usize, bool) {
+        let DynamicRangeExpr::And { per_part, .. } = self else {
+            return (0, true);
+        };
+        let mut eq_prefix = 0usize;
+        let mut has_range = false;
+        for (part_idx, preds) in per_part {
+            if *part_idx != eq_prefix {
+                break;
+            }
+            if preds.iter().any(DynamicPartPred::guarantees_point) {
+                eq_prefix += 1;
+            } else {
+                has_range = true;
+                break;
+            }
+        }
+        (eq_prefix, has_range)
+    }
+
     /// If this dynamic expression is a single equality `col = expr` on a
     /// single-column unique key (and not `<=>`), return `Some(expr)` for `PointGet`.
     pub fn as_single_point(&self, schema: &KeySchema) -> Option<ResolvedExpr> {

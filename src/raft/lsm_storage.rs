@@ -153,9 +153,10 @@ enum AutoIncOp {
     Raise(TableId, u64),
 }
 
-/// Deferred in-memory `TableStats` mutation applied only after storage write succeeds.
+/// Deferred in-memory `TableStats` / index-stats mutation applied only after storage write succeeds.
 enum StatsOp {
     Forget(TableId),
+    ForgetIndex(TableId, crate::executor::encoding::IndexId),
     Set(TableId, crate::catalog::TableStats),
 }
 
@@ -505,12 +506,19 @@ impl LsmRaftStorage {
         // Apply loaded per-table live statistics (`stats:<tid>`)
         catalog.replace_table_stats(loaded_stats);
 
-        // Apply loaded per-index distinct-prefix cardinality (`mysql.index_statistics`)
+        // Apply loaded per-index distinct-prefix cardinality (`mysql.index_statistics`),
+        // skipping any orphaned entries whose table or index no longer exists.
         let mut loaded_index_stats: std::collections::HashMap<
             (TableId, crate::executor::encoding::IndexId),
             Vec<u64>,
         > = std::collections::HashMap::new();
         for (tid, idx_id, prefix_len, n_diff) in index_stat_rows {
+            let still_live = catalog
+                .table_by_id(tid)
+                .is_some_and(|td| td.get_index_by_id(idx_id).is_some());
+            if !still_live {
+                continue;
+            }
             let entry = loaded_index_stats.entry((tid, idx_id)).or_default();
             if entry.len() < prefix_len {
                 entry.resize(prefix_len, 0);
@@ -1048,6 +1056,7 @@ impl LsmRaftStorage {
         // - `Forget::Index { table, index }` is permitted for secondary indexes
         //   (`index != ROWS`) when `table` is dropped or `index` is no longer in
         //   `table`'s post-changeset definition, and nothing writes to `(table, index)`.
+        let mut forgotten_index_bytes: Vec<(TableId, i64)> = Vec::new();
         if !changeset.forget.is_empty() {
             let deletes_schema_job = changeset.changes.iter().any(|c| {
                 c.op == ChangeOp::Delete
@@ -1145,17 +1154,73 @@ impl LsmRaftStorage {
                     }
                 }
             }
+            let idx_stats_tid =
+                system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS);
             for id in &forgotten_tables {
                 let (start, end) = crate::executor::encoding::table_range(*id);
                 plan.writes.push(WriteOp::ForgetRange { start, end });
                 plan.writes
                     .push(WriteOp::Delete(crate::catalog::stats::storage_key(*id)));
+                let stat_prefix = crate::executor::encoding::encode_pk_key(
+                    idx_stats_tid,
+                    &[crate::executor::Datum::Int(id.0 as i64)],
+                );
+                let stat_end = crate::executor::index_maint::prefix_end(&stat_prefix);
+                for (sk, _) in self
+                    .storage
+                    .scan(Some(&stat_prefix), Some(&stat_end))
+                    .await
+                    .map_err(read_err)?
+                {
+                    plan.writes.push(WriteOp::Delete(sk));
+                }
                 plan.stats_ops.push(StatsOp::Forget(*id));
             }
             for (table, index) in forgotten_indexes {
                 let start = crate::executor::encoding::index_key_prefix(table, index);
                 let end = crate::executor::encoding::index_key_end(table, index);
+                // Reclaim live index byte count in `stats:<tid>` before forgetting.
+                let mut reclaimed: i64 = 0;
+                let mut scan = self
+                    .storage
+                    .open_scan(Some(start.clone()), Some(end.clone()))
+                    .await
+                    .map_err(read_err)?;
+                loop {
+                    let chunk = scan
+                        .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                        .await
+                        .map_err(read_err)?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    for (k, v) in chunk {
+                        if v.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&v) {
+                            reclaimed += (k.len() + v.len() - MVCC_HEADER_SIZE) as i64;
+                        }
+                    }
+                }
+                if reclaimed > 0 {
+                    forgotten_index_bytes.push((table, reclaimed));
+                }
+                let stat_prefix = crate::executor::encoding::encode_pk_key(
+                    idx_stats_tid,
+                    &[
+                        crate::executor::Datum::Int(table.0 as i64),
+                        crate::executor::Datum::Int(i64::from(index)),
+                    ],
+                );
+                let stat_end = crate::executor::index_maint::prefix_end(&stat_prefix);
+                for (sk, _) in self
+                    .storage
+                    .scan(Some(&stat_prefix), Some(&stat_end))
+                    .await
+                    .map_err(read_err)?
+                {
+                    plan.writes.push(WriteOp::Delete(sk));
+                }
                 plan.writes.push(WriteOp::ForgetRange { start, end });
+                plan.stats_ops.push(StatsOp::ForgetIndex(table, index));
             }
         }
         // Per-table live row count & data/index byte stats (`stats:<tid>`).
@@ -1242,6 +1307,12 @@ impl LsmRaftStorage {
                         (Some(os), Some(ns)) => entry.2 += ns as i64 - os as i64,
                         (None, None) => {}
                     }
+                }
+            }
+
+            for (tid, bytes) in forgotten_index_bytes {
+                if !dropped_or_forgotten.contains(&tid) {
+                    deltas.entry(tid).or_insert((0, 0, 0)).2 -= bytes;
                 }
             }
 
@@ -1602,6 +1673,9 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 for op in stats_ops {
                     match op {
                         StatsOp::Forget(table) => catalog.remove_table_stats(table),
+                        StatsOp::ForgetIndex(table, index) => {
+                            catalog.remove_index_stats(table, index);
+                        }
                         StatsOp::Set(table, stats) => catalog.set_table_stats(table, stats),
                     }
                 }

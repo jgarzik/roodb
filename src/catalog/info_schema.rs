@@ -1010,7 +1010,7 @@ fn materialize_engines() -> Vec<Row> {
         s("DEFAULT"),
         s("RooDB distributed LSM storage engine"),
         s("YES"),
-        s("YES"),
+        s("NO"),
         s("NO"),
     ])]
 }
@@ -1107,11 +1107,15 @@ fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
         a.table_name
             .database
             .cmp(&b.table_name.database)
+            .then_with(|| a.table_name.table.cmp(&b.table_name.table))
             .then_with(|| a.name.cmp(&b.name))
     });
+    let mut order_counters: std::collections::HashMap<
+        (String, String, &'static str, &'static str),
+        i64,
+    > = std::collections::HashMap::new();
     trgs.into_iter()
-        .enumerate()
-        .map(|(idx, t)| {
+        .map(|t| {
             let event = match t.event {
                 TriggerEvent::Insert => "INSERT",
                 TriggerEvent::Update => "UPDATE",
@@ -1121,6 +1125,16 @@ fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
                 TriggerTiming::Before => "BEFORE",
                 TriggerTiming::After => "AFTER",
             };
+            let counter = order_counters
+                .entry((
+                    t.table_name.database.clone(),
+                    t.table_name.table.clone(),
+                    timing,
+                    event,
+                ))
+                .or_insert(0);
+            *counter += 1;
+            let action_order = *counter;
             Row::new(vec![
                 s("def"),
                 s(&t.table_name.database),
@@ -1129,9 +1143,9 @@ fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
                 s("def"),
                 s(&t.table_name.database),
                 s(&t.table_name.table),
-                Datum::Int((idx + 1) as i64),
+                Datum::Int(action_order),
                 Datum::Null,
-                s(&t.create_sql),
+                s(t.body.to_string()),
                 s("ROW"),
                 s(timing),
                 Datum::Null,

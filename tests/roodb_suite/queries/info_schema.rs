@@ -407,11 +407,23 @@ async fn test_information_schema_engines_views_routines_triggers_plugins() {
     .unwrap();
 
     // ENGINES (through the real planner: custom projection + WHERE)
-    let eng: Vec<(String, String)> = conn
-        .query("SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE TRANSACTIONS = 'YES'")
+    let eng: Vec<(String, String, String, String)> = conn
+        .query(
+            "SELECT ENGINE, SUPPORT, TRANSACTIONS, XA
+             FROM information_schema.ENGINES
+             WHERE TRANSACTIONS = 'YES'",
+        )
         .await
         .unwrap();
-    assert_eq!(eng, vec![("RooDB".to_string(), "DEFAULT".to_string())]);
+    assert_eq!(
+        eng,
+        vec![(
+            "RooDB".to_string(),
+            "DEFAULT".to_string(),
+            "YES".to_string(),
+            "NO".to_string(),
+        )]
+    );
 
     // VIEWS
     let views: Vec<(String, String, String)> = conn
@@ -445,24 +457,72 @@ async fn test_information_schema_engines_views_routines_triggers_plugins() {
         ]
     );
 
-    // TRIGGERS
-    let triggers: Vec<(String, String, String, String)> = conn
+    // TRIGGERS (per-(db,table,timing,event) ACTION_ORDER and body-only ACTION_STATEMENT)
+    let triggers: Vec<(String, String, String, String, i64, String)> = conn
         .query(
-            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE
+            "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE,
+                    ACTION_ORDER, ACTION_STATEMENT
              FROM information_schema.TRIGGERS
              WHERE TRIGGER_SCHEMA = 'is_misc_db'",
         )
         .await
         .unwrap();
-    assert_eq!(
-        triggers,
-        vec![(
-            "is_trg".to_string(),
-            "AFTER".to_string(),
-            "INSERT".to_string(),
-            "is_t".to_string(),
-        )]
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].0, "is_trg");
+    assert_eq!(triggers[0].1, "AFTER");
+    assert_eq!(triggers[0].2, "INSERT");
+    assert_eq!(triggers[0].3, "is_t");
+    assert_eq!(triggers[0].4, 1);
+    assert!(
+        triggers[0]
+            .5
+            .to_ascii_uppercase()
+            .starts_with("INSERT INTO"),
+        "expected trigger body statement, got {}",
+        triggers[0].5
     );
+
+    // SHOW TABLE STATUS FROM information_schema and non-ASCII LIKE safety
+    let ts_is: Vec<mysql_async::Row> = conn
+        .query("SHOW TABLE STATUS FROM information_schema")
+        .await
+        .unwrap();
+    assert!(ts_is.len() >= 12);
+    let ts_unicode: Vec<mysql_async::Row> =
+        conn.query("SHOW TABLE STATUS LIKE 'ß%'").await.unwrap();
+    assert!(ts_unicode.is_empty());
+
+    // Writes/DDL targeting information_schema.* consistently return MySQL 1044
+    for bad_sql in [
+        "INSERT INTO information_schema.TABLES (TABLE_NAME) VALUES ('x')",
+        "UPDATE information_schema.TABLES SET TABLE_NAME = 'x'",
+        "DELETE FROM information_schema.TABLES",
+        "ALTER TABLE information_schema.TABLES ADD COLUMN x INT",
+        "DROP TABLE information_schema.TABLES",
+        "TRUNCATE TABLE information_schema.TABLES",
+    ] {
+        let err = conn
+            .query_drop(bad_sql)
+            .await
+            .expect_err("write to information_schema must fail");
+        match err {
+            mysql_async::Error::Server(se) => {
+                assert_eq!(se.code, 1044, "{bad_sql}: {se:?}");
+            }
+            other => panic!("expected 1044 for {bad_sql}, got {other:?}"),
+        }
+    }
+
+    // ANALYZE TABLE on a temporary table succeeds cleanly with OK
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_an (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let an: Vec<(String, String, String, String)> =
+        conn.query("ANALYZE TABLE tmp_an").await.unwrap();
+    assert_eq!(an[0].3, "OK");
+    conn.query_drop("DROP TEMPORARY TABLE tmp_an")
+        .await
+        .unwrap();
 
     // PLUGINS (empty, planned query)
     let plugins: Vec<(i64,)> = conn

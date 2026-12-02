@@ -389,6 +389,7 @@ impl<'a> Resolver<'a> {
                     Some(target) => self.canonical(&target.name)?,
                     None => return Err(SqlError::Parse("a table name is required".to_string())),
                 };
+                reject_info_schema_write(&table)?;
                 // Verify table exists (views are not in catalog.tables -> 1146).
                 self.table(&table)
                     .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
@@ -703,6 +704,7 @@ impl<'a> Resolver<'a> {
         use crate::sql::parser::{ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX};
 
         let table = self.canonical(&alter.name)?;
+        reject_info_schema_write(&table)?;
         let mut ops = Vec::new();
         let mut algorithm = AlterAlgorithm::Default;
         let mut lock = AlterLock::Default;
@@ -967,7 +969,11 @@ impl<'a> Resolver<'a> {
                     // Multi-table DROP: DROP [TEMPORARY] TABLE t1, t2, t3
                     let table_names: Vec<TableName> = names
                         .iter()
-                        .map(|n| self.canonical(n))
+                        .map(|n| {
+                            let t = self.canonical(n)?;
+                            reject_info_schema_write(&t)?;
+                            Ok(t)
+                        })
                         .collect::<SqlResult<_>>()?;
                     Ok(ResolvedStatement::DropMultipleTables {
                         names: table_names,
@@ -975,8 +981,10 @@ impl<'a> Resolver<'a> {
                         temporary,
                     })
                 } else {
+                    let name = self.canonical(&names[0])?;
+                    reject_info_schema_write(&name)?;
                     Ok(ResolvedStatement::DropTable {
-                        name: self.canonical(&names[0])?,
+                        name,
                         if_exists,
                         temporary,
                     })
@@ -1036,6 +1044,7 @@ impl<'a> Resolver<'a> {
             .ok_or_else(|| SqlError::Parse("CREATE INDEX requires a name".to_string()))?;
 
         let table = self.canonical(&create.table_name)?;
+        reject_info_schema_write(&table)?;
         let table_def = self
             .table(&table)
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
@@ -1092,6 +1101,7 @@ impl<'a> Resolver<'a> {
                 )))
             }
         };
+        reject_info_schema_write(&table)?;
 
         let table_def = self
             .table(&table)
@@ -1578,6 +1588,7 @@ impl<'a> Resolver<'a> {
             } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex UPDATE table".to_string())),
         };
+        reject_info_schema_write(&table_name)?;
 
         let table_def = self
             .table(&table_name)
@@ -1796,6 +1807,7 @@ impl<'a> Resolver<'a> {
             } => (self.canonical(name)?, index_hints.as_slice()),
             _ => return Err(SqlError::Unsupported("Complex DELETE table".to_string())),
         };
+        reject_info_schema_write(&table_name)?;
 
         // Multi-table DELETE: DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a
         // Rewrite join condition into an IN-subquery filter that only references
@@ -5369,6 +5381,17 @@ fn extract_table_column(expr: &sp::Expr) -> Option<(String, String)> {
         }
         _ => None,
     }
+}
+
+fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
+    if crate::catalog::info_schema::is_info_schema_db(&name.database) {
+        return Err(SqlError::mysql(
+            1044,
+            "42000",
+            "Access denied for user to database 'information_schema'",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a static default value expression string into a Literal.
