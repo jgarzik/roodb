@@ -288,11 +288,13 @@ DROP [TEMPORARY] TABLE name
   (unshadowing it when dropped), and `SHOW TABLES` never lists temporary
   tables. To every other session the temporary table does not exist.
 - Temporary tables take part in transactions like other tables (`ROLLBACK`
-  discards uncommitted changes to them), and the primary key is enforced.
+  discards uncommitted changes to them), and primary keys, secondary indexes,
+  and `UNIQUE` constraints are enforced and maintained locally in memory.
 - Triggers and views cannot be created on temporary tables.
-- `ALTER TABLE` on a temporary table changes it for its session only
-  (renaming one is not supported). `DROP TABLE IF EXISTS` naming another
-  session's temporary table succeeds and does nothing.
+- `CREATE INDEX`, `DROP INDEX`, `CHECK TABLE`, and `ALTER TABLE` (including
+  index builds/drops, table rebuilds, and `ALTER TABLE tmp RENAME TO tmp2`)
+  work on temporary tables for the owning session only. `DROP TABLE IF EXISTS`
+  naming another session's temporary table succeeds and does nothing.
 - Dropping a temporary table inside a transaction discards the
   transaction's uncommitted changes to it.
 - `CREATE TEMPORARY TABLE ... AS SELECT` creates the columns but copies no rows.

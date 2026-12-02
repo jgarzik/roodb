@@ -3062,8 +3062,96 @@ impl QueryEngine {
                 algorithm,
                 lock,
             } => {
-                if let Some(mut def) = self.temp.get_table(&table) {
+                if let Some(old_def) = self.temp.get_table(&table) {
+                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                        return TempDrop::Error(e);
+                    }
                     let old_name = table.clone();
+                    let needs_rebuild =
+                        crate::executor::ddl::alter_ops_need_rebuild(&old_def, &ops, algorithm);
+                    if needs_rebuild {
+                        let new_table_id = crate::executor::encoding::local_table_id();
+                        let mut new_def = old_def.clone();
+                        new_def.id = new_table_id;
+                        let requested_auto_inc =
+                            match crate::executor::ddl::apply_alter_table_ops_for_rebuild(
+                                &mut new_def,
+                                &ops,
+                                algorithm,
+                                lock,
+                            ) {
+                                Ok(req) => req,
+                                Err(e) => return TempDrop::Error(e),
+                            };
+                        if new_def.name != old_name {
+                            if crate::catalog::system_tables::is_system_table(&new_def.name) {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::NoSystemTableAccess(
+                                        new_def.name.to_string(),
+                                    ),
+                                );
+                            }
+                            if self.temp.is_temp_table(&new_def.name) {
+                                return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                    1050,
+                                    "42S01",
+                                    format!("Table '{}' already exists", new_def.name),
+                                ));
+                            }
+                        }
+                        new_def.is_temporary = true;
+                        if let Err(e) = self.catalog.read().validate_table(&new_def) {
+                            return TempDrop::Error(crate::executor::ExecutorError::Internal(
+                                e.to_string(),
+                            ));
+                        }
+                        let has_auto_inc = new_def.columns.iter().any(|c| c.auto_increment);
+                        let same_auto_inc = new_def.columns.iter().any(|nc| {
+                            nc.auto_increment
+                                && old_def
+                                    .get_column_by_id(nc.id)
+                                    .is_some_and(|oc| oc.auto_increment)
+                        });
+                        let prev_auto_inc = if same_auto_inc {
+                            self.txn_manager
+                                .auto_increment()
+                                .peek(self.temp.as_ref(), old_def.id)
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        let strict = crate::executor::eval::StrictFlags::from_vars(
+                            &self.session.user_variables(),
+                        )
+                        .strict_trans_tables;
+                        let max_auto_inc = match self.temp.rebuild_table(
+                            &old_name,
+                            &old_def,
+                            new_def.clone(),
+                            strict,
+                        ) {
+                            Ok(m) => m,
+                            Err(e) => return TempDrop::Error(e),
+                        };
+                        self.txn_manager.auto_increment().forget(old_def.id);
+                        if has_auto_inc {
+                            let mut next_val = max_auto_inc.saturating_add(1).max(1);
+                            if let Some(prev) = prev_auto_inc {
+                                next_val = next_val.max(prev);
+                            }
+                            if let Some(req) = requested_auto_inc {
+                                next_val = next_val.max(req);
+                            }
+                            self.txn_manager
+                                .auto_increment()
+                                .set(new_table_id, next_val);
+                        }
+                        return TempDrop::Done;
+                    }
+
+                    let mut def = old_def.clone();
                     let requested_auto_inc = match crate::executor::ddl::apply_alter_table_ops(
                         &mut def, &ops, algorithm, lock,
                     ) {
@@ -3071,25 +3159,19 @@ impl QueryEngine {
                         Err(e) => return TempDrop::Error(e),
                     };
                     if def.name != old_name {
-                        return TempDrop::Error(crate::executor::ExecutorError::mysql(
-                            1235,
-                            "42000",
-                            "This version of RooDB doesn't yet support 'renaming a temporary table'",
-                        ));
-                    }
-                    if crate::executor::ddl::alter_ops_add_index(&ops) {
-                        match crate::executor::ddl::table_has_live_rows(def.id, self.temp.as_ref())
-                            .await
-                        {
-                            Ok(true) => {
-                                return TempDrop::Error(crate::executor::ExecutorError::mysql(
-                                    1235,
-                                    "42000",
-                                    "This version of RooDB doesn't yet support 'adding an index to a non-empty table'",
-                                ));
-                            }
-                            Ok(false) => {}
-                            Err(e) => return TempDrop::Error(e),
+                        if crate::catalog::system_tables::is_system_table(&def.name) {
+                            return TempDrop::Error(
+                                crate::executor::ExecutorError::NoSystemTableAccess(
+                                    def.name.to_string(),
+                                ),
+                            );
+                        }
+                        if self.temp.is_temp_table(&def.name) {
+                            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                                1050,
+                                "42S01",
+                                format!("Table '{}' already exists", def.name),
+                            ));
                         }
                     }
                     def.is_temporary = true;
@@ -3097,6 +3179,35 @@ impl QueryEngine {
                         return TempDrop::Error(crate::executor::ExecutorError::Internal(
                             e.to_string(),
                         ));
+                    }
+
+                    let old_idx_ids: std::collections::HashSet<_> = old_def
+                        .indexes
+                        .iter()
+                        .filter(|i| !i.is_primary())
+                        .map(|i| i.id)
+                        .collect();
+                    let new_idx_ids: std::collections::HashSet<_> = def
+                        .indexes
+                        .iter()
+                        .filter(|i| !i.is_primary())
+                        .map(|i| i.id)
+                        .collect();
+                    let added_ids: Vec<_> = new_idx_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !old_idx_ids.contains(id))
+                        .collect();
+                    let dropped_ids: Vec<_> = old_idx_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !new_idx_ids.contains(id))
+                        .collect();
+
+                    if !added_ids.is_empty() {
+                        if let Err(e) = self.temp.backfill_indexes(&def, &added_ids) {
+                            return TempDrop::Error(e);
+                        }
                     }
                     if let Some(req) = requested_auto_inc {
                         match crate::executor::ddl::compute_effective_auto_increment(
@@ -3113,8 +3224,12 @@ impl QueryEngine {
                             Err(e) => return TempDrop::Error(e),
                         }
                     }
+                    let table_id = def.id;
                     if let Err(e) = self.temp.replace_table(&old_name, def) {
                         return TempDrop::Error(e);
+                    }
+                    for dropped_id in dropped_ids {
+                        self.temp.drop_index_keys(table_id, dropped_id);
                     }
                     TempDrop::Done
                 } else {
@@ -3133,6 +3248,9 @@ impl QueryEngine {
                 lock,
             } => {
                 if let Some(mut def) = self.temp.get_table(&table) {
+                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                        return TempDrop::Error(e);
+                    }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
                         algorithm, lock, false, true, true,
                     ) {
@@ -3163,6 +3281,8 @@ impl QueryEngine {
                         };
                         return TempDrop::Error(err);
                     }
+                    let prev_ids: std::collections::HashSet<_> =
+                        def.indexes.iter().map(|i| i.id).collect();
                     if let Err(e) = def.apply_index_spec(&spec) {
                         let err = match e {
                             crate::catalog::CatalogError::IndexExists(n) => {
@@ -3178,18 +3298,14 @@ impl QueryEngine {
                         };
                         return TempDrop::Error(err);
                     }
-                    match crate::executor::ddl::table_has_live_rows(def.id, self.temp.as_ref())
-                        .await
-                    {
-                        Ok(true) => {
-                            return TempDrop::Error(crate::executor::ExecutorError::mysql(
-                                1235,
-                                "42000",
-                                "This version of RooDB doesn't yet support 'creating an index on a non-empty table'",
-                            ));
-                        }
-                        Ok(false) => {}
-                        Err(e) => return TempDrop::Error(e),
+                    let new_ids: Vec<_> = def
+                        .indexes
+                        .iter()
+                        .map(|i| i.id)
+                        .filter(|id| !prev_ids.contains(id))
+                        .collect();
+                    if let Err(e) = self.temp.backfill_indexes(&def, &new_ids) {
+                        return TempDrop::Error(e);
                     }
                     if let Err(e) = self.temp.replace_table(&table, def) {
                         return TempDrop::Error(e);
@@ -3216,20 +3332,28 @@ impl QueryEngine {
                     None => self.temp.find_index_by_name(&name).map(|(t, _)| t),
                 };
                 if let Some(target) = target_temp {
+                    if let Err(e) = self.flush_temp_pending_changes(&target) {
+                        return TempDrop::Error(e);
+                    }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
                         algorithm, lock, false, true, true,
                     ) {
                         return TempDrop::Error(e);
                     }
                     if let Some(mut def) = self.temp.get_table(&target) {
-                        if def.drop_index(&name).is_err() {
-                            return TempDrop::Error(crate::executor::ExecutorError::CantDropKey(
-                                name,
-                            ));
-                        }
+                        let dropped = match def.drop_index(&name) {
+                            Ok(idx) => idx,
+                            Err(_) => {
+                                return TempDrop::Error(
+                                    crate::executor::ExecutorError::CantDropKey(name),
+                                );
+                            }
+                        };
+                        let table_id = def.id;
                         if let Err(e) = self.temp.replace_table(&target, def) {
                             return TempDrop::Error(e);
                         }
+                        self.temp.drop_index_keys(table_id, dropped.id);
                         return TempDrop::Done;
                     }
                 }
@@ -3249,6 +3373,36 @@ impl QueryEngine {
             }
             other => TempDrop::Plan(Box::new(other)),
         }
+    }
+
+    /// Flush any uncommitted pending changes targeting `table` into `self.temp`
+    /// before executing schema/index DDL on that temporary table, without
+    /// touching pending changes on permanent tables or other temporary tables.
+    fn flush_temp_pending_changes(
+        &mut self,
+        table: &TableName,
+    ) -> crate::executor::ExecutorResult<()> {
+        let Some((start, end)) = self.temp.key_range(table) else {
+            return Ok(());
+        };
+        if !self.session.has_pending_changes() {
+            return Ok(());
+        }
+        let all = self.session.take_pending_changes();
+        let (ours, rest): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|c| start <= c.key && c.key < end);
+        if ours.is_empty() {
+            self.session.add_pending_changes(rest);
+            return Ok(());
+        }
+        if let Err(msg) = self.temp.check(&ours, false) {
+            self.session.add_pending_changes(rest);
+            self.session.add_pending_changes(ours);
+            return Err(crate::executor::ExecutorError::Internal(msg));
+        }
+        self.temp.apply(0, ours, false);
+        self.session.add_pending_changes(rest);
+        Ok(())
     }
 
     /// Drop one of this session's temporary tables: its rows, its definition in

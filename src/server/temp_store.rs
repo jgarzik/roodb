@@ -223,6 +223,366 @@ impl SessionStorage {
         self.has_temp.load(Ordering::Acquire) && self.temp.read().tables.contains_key(table)
     }
 
+    /// Remove all stored entries for a single secondary index of a temporary
+    /// table (called when an index is dropped).
+    pub fn drop_index_keys(&self, table_id: TableId, index_id: crate::executor::encoding::IndexId) {
+        let start = crate::executor::encoding::index_key_prefix(table_id, index_id);
+        let end = crate::executor::encoding::index_key_end(table_id, index_id);
+        let mut temp = self.temp.write();
+        let keys: Vec<Vec<u8>> = temp
+            .rows
+            .range(start..end)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            temp.remove(&key);
+        }
+    }
+
+    /// Synchronously backfill newly added secondary indexes on a temporary
+    /// table from its live clustered rows.
+    ///
+    /// Enforces `UNIQUE` (returning MySQL 1062 without mutating storage) and
+    /// `TEMP_TABLE_LIMIT_BYTES` (returning MySQL 1114 without mutating storage)
+    /// before inserting any index keys.
+    pub fn backfill_indexes(
+        &self,
+        def: &TableDef,
+        index_ids: &[crate::executor::encoding::IndexId],
+    ) -> ExecutorResult<()> {
+        use crate::executor::encoding::{index_key_end, index_key_prefix, ROWS};
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
+        };
+        use crate::raft::MVCC_HEADER_SIZE;
+        use std::collections::HashSet;
+
+        if index_ids.is_empty() {
+            return Ok(());
+        }
+        let shape = def.row_shape()?;
+        let layout = TableLayout::new(def.id, shape);
+        let all_indexes = TableIndexes::from_table_def(def);
+        let target_indexes: Vec<_> = all_indexes
+            .indexes
+            .into_iter()
+            .filter(|idx| index_ids.contains(&idx.id))
+            .collect();
+        if target_indexes.is_empty() {
+            return Ok(());
+        }
+
+        let row_start = index_key_prefix(def.id, ROWS);
+        let row_end = index_key_end(def.id, ROWS);
+        let mut temp = self.temp.write();
+
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> =
+            target_indexes.iter().map(|_| HashSet::new()).collect();
+        let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut added_bytes: usize = 0;
+
+        for (rk, mvcc_val) in temp.rows.range(row_start..row_end) {
+            if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
+                continue;
+            }
+            let payload = &mvcc_val[MVCC_HEADER_SIZE..];
+            let row = layout.decode(payload)?;
+            for (pos, idx) in target_indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(def.id, idx, &row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(def.id, idx, &row, rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                added_bytes += idx_key.len() + idx_val.len();
+                new_entries.push((idx_key, idx_val));
+            }
+        }
+
+        if temp.bytes + added_bytes > TEMP_TABLE_LIMIT_BYTES && added_bytes > 0 {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+
+        for (k, v) in new_entries {
+            temp.insert(k, v);
+        }
+        Ok(())
+    }
+
+    /// Synchronously rebuild a temporary table under a new `TableId` (for
+    /// `ALTER TABLE` operations that change the primary key, convert column
+    /// types, or rewrite row payloads).
+    ///
+    /// Returns the highest `AUTO_INCREMENT` value observed/assigned during the
+    /// rebuild. If any conversion, `NOT NULL`, `PRIMARY KEY`/`UNIQUE` duplicate,
+    /// or memory-limit check fails, the original temporary table and rows are
+    /// left completely untouched.
+    pub fn rebuild_table(
+        &self,
+        old_name: &TableName,
+        old_def: &TableDef,
+        mut new_def: TableDef,
+        strict: bool,
+    ) -> ExecutorResult<u64> {
+        use crate::catalog::IndexState;
+        use crate::executor::datum::Datum;
+        use crate::executor::ddl::convert_datum_for_rebuild;
+        use crate::executor::encoding::{
+            decode_datum, encode_pk_key, encode_row_key, index_key_end, index_key_prefix, ROWS,
+        };
+        use crate::executor::error::ExecutorError;
+        use crate::executor::index_maint::{
+            encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
+        };
+        use crate::executor::row::Row;
+        use crate::raft::MVCC_HEADER_SIZE;
+        use std::collections::HashSet;
+
+        enum ColumnSource {
+            Existing(usize),
+            NewAutoInc,
+            NewDefault(Datum),
+        }
+
+        let mut sources = Vec::with_capacity(new_def.columns.len());
+        for col in &new_def.columns {
+            if let Some(old_pos) = old_def.get_column_index_by_id(col.id) {
+                sources.push(ColumnSource::Existing(old_pos));
+            } else if col.auto_increment {
+                sources.push(ColumnSource::NewAutoInc);
+            } else if let Some(ref encoded) = col.missing {
+                let (d, _) = decode_datum(encoded)?;
+                sources.push(ColumnSource::NewDefault(d));
+            } else if !col.nullable {
+                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
+                    &col.data_type,
+                )));
+            } else {
+                sources.push(ColumnSource::NewDefault(Datum::Null));
+            }
+        }
+
+        for col in &mut new_def.columns {
+            col.missing = None;
+        }
+        for idx in &mut new_def.indexes {
+            idx.state = IndexState::Public;
+        }
+        new_def.is_temporary = true;
+
+        let old_layout = TableLayout::new(old_def.id, old_def.row_shape()?);
+        let new_layout = TableLayout::new(new_def.id, new_def.row_shape()?);
+        let pk_col_indices: Vec<usize> = new_def
+            .primary_index()
+            .map(|pk| new_def.index_column_indices(pk))
+            .unwrap_or_default();
+        let table_indexes = TableIndexes::from_table_def(&new_def);
+
+        let old_row_start = index_key_prefix(old_def.id, ROWS);
+        let old_row_end = index_key_end(old_def.id, ROWS);
+        let (old_tbl_start, old_tbl_end) = table_range(old_def.id);
+        let (new_tbl_start, new_tbl_end) = table_range(new_def.id);
+
+        let mut temp = self.temp.write();
+
+        // Compute bytes currently held by `old_def` so limit check uses net size.
+        let mut old_bytes: usize = 0;
+        let mut old_keys: Vec<Vec<u8>> = Vec::new();
+        for (k, v) in temp.rows.range(old_tbl_start..old_tbl_end) {
+            old_bytes += k.len() + v.len();
+            old_keys.push(k.clone());
+        }
+
+        let live_rows: Vec<Row> = {
+            let mut out = Vec::new();
+            for (_, mvcc_val) in temp.rows.range(old_row_start..old_row_end) {
+                if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
+                    continue;
+                }
+                out.push(old_layout.decode(&mvcc_val[MVCC_HEADER_SIZE..])?);
+            }
+            out
+        };
+
+        let mut next_row_id: u64 = 1;
+        let mut next_auto_inc: u64 = 1;
+        let mut max_auto_inc: u64 = 0;
+
+        let mut seen_pks: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_unique: Vec<HashSet<Vec<u8>>> = table_indexes
+            .indexes
+            .iter()
+            .map(|_| HashSet::new())
+            .collect();
+        let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(live_rows.len() * (1 + table_indexes.indexes.len()));
+        let mut new_bytes: usize = 0;
+
+        for (i, old_row) in live_rows.iter().enumerate() {
+            let row_num = (i + 1) as u64;
+            let mut datums = Vec::with_capacity(new_def.columns.len());
+            for (col_idx, col) in new_def.columns.iter().enumerate() {
+                let raw_val = match &sources[col_idx] {
+                    ColumnSource::Existing(pos) => {
+                        old_row.get(*pos).cloned().unwrap_or(Datum::Null)
+                    }
+                    ColumnSource::NewAutoInc => Datum::Null,
+                    ColumnSource::NewDefault(d) => d.clone(),
+                };
+                let datum = if col.auto_increment
+                    && (raw_val.is_null()
+                        || matches!(raw_val, Datum::Int(0) | Datum::UnsignedInt(0)))
+                {
+                    let assigned = next_auto_inc;
+                    next_auto_inc = next_auto_inc.saturating_add(1);
+                    max_auto_inc = max_auto_inc.max(assigned);
+                    let raw_assigned = match col.data_type {
+                        crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(assigned),
+                        _ => Datum::Int(assigned as i64),
+                    };
+                    convert_datum_for_rebuild(raw_assigned, col, row_num, strict)?
+                } else {
+                    let converted = convert_datum_for_rebuild(raw_val, col, row_num, strict)?;
+                    if col.auto_increment {
+                        match converted {
+                            Datum::Int(v) if v > 0 => {
+                                let vu = v as u64;
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            Datum::UnsignedInt(vu) if vu > 0 => {
+                                max_auto_inc = max_auto_inc.max(vu);
+                                next_auto_inc = next_auto_inc.max(vu.saturating_add(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                    converted
+                };
+                datums.push(datum);
+            }
+
+            let new_row = Row::new(datums);
+            let new_rk = if !pk_col_indices.is_empty() {
+                let mut pk_vals = Vec::with_capacity(pk_col_indices.len());
+                for &idx in &pk_col_indices {
+                    let v = new_row.get(idx).cloned().unwrap_or(Datum::Null);
+                    if v.is_null() {
+                        return Err(ExecutorError::mysql(
+                            1138,
+                            "22004",
+                            "Invalid use of NULL value",
+                        ));
+                    }
+                    pk_vals.push(v);
+                }
+                let rk = encode_pk_key(new_def.id, &pk_vals);
+                if !seen_pks.insert(rk.clone()) {
+                    let dup_val = pk_vals
+                        .iter()
+                        .map(|d| d.to_display_string())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    return Err(ExecutorError::mysql(
+                        1062,
+                        "23000",
+                        format!(
+                            "Duplicate entry '{}' for key '{}.PRIMARY'",
+                            dup_val, new_def.name.table
+                        ),
+                    ));
+                }
+                rk
+            } else {
+                let rid = next_row_id;
+                next_row_id += 1;
+                encode_row_key(new_def.id, rid)
+            };
+
+            let payload = new_layout.encode(&new_row)?;
+            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            new_bytes += new_rk.len() + mvcc_row.len();
+            new_entries.push((new_rk.clone(), mvcc_row));
+
+            for (pos, idx) in table_indexes.indexes.iter().enumerate() {
+                if idx.unique {
+                    let (prefix, has_null) = encode_index_prefix(new_def.id, idx, &new_row);
+                    if !has_null && !seen_unique[pos].insert(prefix) {
+                        let dup_val = format_duplicate_values(idx, &new_row);
+                        return Err(ExecutorError::mysql(
+                            1062,
+                            "23000",
+                            format!(
+                                "Duplicate entry '{}' for key '{}.{}'",
+                                dup_val, new_def.name.table, idx.name
+                            ),
+                        ));
+                    }
+                }
+                let idx_key = encode_index_key(new_def.id, idx, &new_row, &new_rk);
+                let idx_val = encode_mvcc_row(0, false, &[]);
+                new_bytes += idx_key.len() + idx_val.len();
+                new_entries.push((idx_key, idx_val));
+            }
+        }
+
+        let after_bytes = temp.bytes.saturating_sub(old_bytes) + new_bytes;
+        if after_bytes > TEMP_TABLE_LIMIT_BYTES && after_bytes > temp.bytes {
+            return Err(ExecutorError::mysql(
+                1114,
+                "HY000",
+                format!(
+                    "The table '{}' is full: temporary tables of one session may hold {} MiB",
+                    new_def.name.table,
+                    TEMP_TABLE_LIMIT_BYTES >> 20
+                ),
+            ));
+        }
+
+        // Atomically commit the rebuilt table definition and rows.
+        for key in old_keys {
+            temp.remove(&key);
+        }
+        for (k, v) in new_entries {
+            temp.insert(k, v);
+        }
+        let new_name = new_def.name.clone();
+        if old_name != &new_name {
+            temp.tables.remove(old_name);
+        }
+        temp.tables.insert(
+            new_name,
+            TempTableEntry {
+                def: new_def,
+                layout: new_layout,
+                start: new_tbl_start,
+                end: new_tbl_end,
+            },
+        );
+        self.has_temp.store(true, Ordering::Release);
+        self.schema_version.fetch_add(1, Ordering::AcqRel);
+        Ok(max_auto_inc)
+    }
+
     /// Remove all rows of one of this session's temporary tables while keeping
     /// the table definition registered. Returns its `TableId` if it existed.
     pub fn truncate_table(&self, table: &TableName) -> Option<TableId> {

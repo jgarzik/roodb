@@ -600,18 +600,24 @@ async fn test_add_index_on_non_empty_table_online_and_dml() {
         .await
         .unwrap();
 
-    // Populated temporary tables remain refused with 1235 until Sub-phase K.
+    // Populated temporary tables also support synchronous local index backfill.
     conn.query_drop("CREATE TEMPORARY TABLE pop_tmp (id INT PRIMARY KEY, a INT)")
         .await
         .unwrap();
-    conn.query_drop("INSERT INTO pop_tmp VALUES (1, 10)")
+    conn.query_drop("INSERT INTO pop_tmp VALUES (1, 10), (2, 20)")
         .await
         .unwrap();
-    let err = conn
-        .query_drop("CREATE INDEX idx_tmp_a ON pop_tmp (a)")
+    conn.query_drop("CREATE INDEX idx_tmp_a ON pop_tmp (a)")
         .await
-        .unwrap_err();
-    assert_eq!(server_error_code(err), 1235);
+        .unwrap();
+    let tmp_rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, a FROM pop_tmp WHERE a = 20")
+        .await
+        .unwrap();
+    assert_eq!(tmp_rows, vec![(2, 20)]);
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE pop_tmp").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
 
     // Replace existing row and exercise DML across all indexes.
     conn.query_drop("DELETE FROM pop_t").await.unwrap();

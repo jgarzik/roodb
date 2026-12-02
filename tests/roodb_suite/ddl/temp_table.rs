@@ -538,3 +538,182 @@ async fn test_drop_temporary_table_isolation_and_mixed_drop_atomicity() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Temporary tables support secondary indexes, UNIQUE constraints, CREATE/DROP
+/// INDEX on populated tables, ALTER TABLE (including rebuilds and RENAME TO),
+/// and CHECK TABLE — all strictly session-local.
+#[tokio::test]
+async fn test_temporary_table_indexes_alter_rebuild_and_rename() {
+    let server = TestServer::start("temp_idx_alter").await;
+    let mut conn = server.connect().await;
+    let mut other = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE tt_idx (
+            id INT PRIMARY KEY,
+            a INT,
+            u VARCHAR(32),
+            val VARCHAR(32),
+            KEY idx_a (a),
+            UNIQUE KEY uq_u (u)
+        )",
+    )
+    .await
+    .unwrap();
+
+    // Insert + UNIQUE enforcement + NULLs allowed in UNIQUE
+    conn.query_drop(
+        "INSERT INTO tt_idx VALUES
+            (1, 10, 'u1', '100'),
+            (2, 20, NULL, '200'),
+            (3, 10, NULL, '300'),
+            (4, 30, 'u4', '400')",
+    )
+    .await
+    .unwrap();
+
+    // Duplicate on UNIQUE secondary index fails with 1062
+    let err = conn
+        .query_drop("INSERT INTO tt_idx VALUES (5, 50, 'u1', '500')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+
+    // INSERT IGNORE skips duplicate UNIQUE without corrupting indexes
+    conn.query_drop("INSERT IGNORE INTO tt_idx VALUES (5, 50, 'u1', '500'), (6, 20, 'u6', '600')")
+        .await
+        .unwrap();
+
+    // UPDATE, ODKU, DELETE maintain secondary indexes cleanly
+    conn.query_drop("UPDATE tt_idx SET a = 25, u = 'u2' WHERE id = 2")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO tt_idx VALUES (99, 77, 'u4', '999') ON DUPLICATE KEY UPDATE a = 35",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("DELETE FROM tt_idx WHERE id = 6")
+        .await
+        .unwrap();
+
+    // EXPLAIN uses secondary index on temporary table
+    let exp: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT id FROM tt_idx WHERE a = 25")
+        .await
+        .unwrap();
+    let key: Option<String> = exp[0].get("key").unwrap();
+    assert_eq!(key.as_deref(), Some("idx_a"));
+
+    // CREATE INDEX on populated temp table backfills existing rows
+    conn.query_drop("CREATE INDEX idx_val ON tt_idx (val)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tt_idx WHERE val = '400'")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4,)]);
+
+    // ADD UNIQUE on a column with duplicates fails 1062 and leaves table untouched
+    conn.query_drop("INSERT INTO tt_idx VALUES (7, 10, 'u7', '100')")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE tt_idx ADD UNIQUE KEY uq_val (val)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1062, "{se:?}"),
+        other => panic!("expected 1062, got {other:?}"),
+    }
+    // After removing duplicate, ADD UNIQUE succeeds
+    conn.query_drop("DELETE FROM tt_idx WHERE id = 7")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE tt_idx ADD UNIQUE KEY uq_val (val)")
+        .await
+        .unwrap();
+
+    // DROP INDEX cleans up index keys and passes CHECK TABLE
+    conn.query_drop("DROP INDEX idx_val ON tt_idx")
+        .await
+        .unwrap();
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // ALTER TABLE rebuild (type conversion VARCHAR -> INT + ADD COLUMN NOT NULL)
+    conn.query_drop(
+        "ALTER TABLE tt_idx MODIFY COLUMN val INT, ADD COLUMN extra INT NOT NULL DEFAULT 7",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT id, val, extra FROM tt_idx ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(1, 100, 7), (2, 200, 7), (3, 300, 7), (4, 400, 7)]
+    );
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    // ALTER TABLE RENAME TO renames inside session storage and stays invisible to other sessions
+    conn.query_drop("ALTER TABLE tt_idx RENAME TO tt_idx_renamed")
+        .await
+        .unwrap();
+    assert!(conn.query_drop("SELECT * FROM tt_idx").await.is_err());
+    assert!(other
+        .query_drop("SELECT * FROM tt_idx_renamed")
+        .await
+        .is_err());
+    let rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, a FROM tt_idx_renamed WHERE a = 35")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(4, 35)]);
+
+    // Renaming onto an already-existing temporary table fails with 1050
+    conn.query_drop("CREATE TEMPORARY TABLE tt_taken (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("ALTER TABLE tt_idx_renamed RENAME TO tt_taken")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1050, "{se:?}"),
+        other => panic!("expected 1050, got {other:?}"),
+    }
+
+    // CREATE INDEX inside an active BEGIN sees uncommitted temp inserts
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO tt_idx_renamed VALUES (8, 88, 'u8', 800, 9)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE INDEX idx_extra ON tt_idx_renamed (extra)")
+        .await
+        .unwrap();
+    conn.query_drop("COMMIT").await.unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tt_idx_renamed WHERE extra = 9")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(8,)]);
+    let chk: Vec<(String, String, String, String)> =
+        conn.query("CHECK TABLE tt_idx_renamed").await.unwrap();
+    assert_eq!(chk[0].3, "OK");
+
+    conn.query_drop("DROP TEMPORARY TABLE tt_idx_renamed, tt_taken")
+        .await
+        .unwrap();
+    drop(other);
+    drop(conn);
+    server.shutdown().await;
+}
