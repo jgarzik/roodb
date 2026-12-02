@@ -1056,14 +1056,7 @@ impl Inner {
         self.wait_for_flusher().await?;
         let full = {
             let memtable = self.memtable.read();
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => memtable.insert(key, Some(value)),
-                    WriteOp::Delete(key) => memtable.insert(key, None),
-                    WriteOp::ForgetRange { start, end } => memtable.forget_range(&start, &end),
-                }
-            }
-            memtable.size() >= self.memtable_limit()
+            memtable.apply_batch(batch) >= self.memtable_limit()
         };
         if forgets && !full {
             // The memtable may have shrunk.

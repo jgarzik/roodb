@@ -216,11 +216,6 @@ item.
 
 Not yet assigned to a phase.
 
-- Reported by a reading of the code, not verified: two inserts of the same
-  key into a memtable at once can both subtract the old entry's size, and
-  the size counter wraps below zero, which would look like a full
-  memtable. Write the test; fix if it fails.
-
 **Performance** (what the performance pass left; every measurement needs
 runs alternated on the same machine, which is shared)
 - `oltp_read_write` at 64 clients did not clearly gain from connection
