@@ -10,7 +10,6 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| IDX | Indexes, table identity, ALTER TABLE, databases |
 | TXN | Transaction semantics |
 | COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
@@ -20,68 +19,6 @@ multi-core machines.
 | OPT | Deep CPU and adaptive performance |
 
 ---
-
-## IDX — Indexes, table identity, ALTER TABLE, databases
-
-Remaining work to finish Phase IDX (Sub-phases A–I are complete: table/index
-identity, `ForgetRange`, secondary index maintenance/UNIQUE/reading/hints,
-secondary index/DML locking, `REPLACE`/`ODKU`/`LOAD DATA INFILE`, online index
-backfill + `LOCK=SHARED` table rebuilds, and live table stats + `ANALYZE TABLE`
-+ cost-based access-path selection are shipped).
-
-**Design**
-
-- *Identity.* Tables and indexes have numeric IDs that are never
-  reused (`Command::AllocIds`, one replicated counter; IDs below 1024 are
-  the system's). Columns and indexes are numbered within their table.
-  Every table has a schema version, raised by every change to it.
-- *Keys.* `[t][table_id][index_id][columns...]`, no names. Index 0 is the
-  row itself, keyed by the explicit primary key (or a hidden row ID when no
-  primary key is defined). Every other index entry is `[columns][clustered key]`
-  with nothing stored under it, unique or not. All types are encoded so that
-  bytes sort as values do, descending columns inverted, strings through their
-  column's collation (binary only, until COL).
-- *Uniqueness.* The index columns' prefix is locked, then read as it stands
-  now for a live entry; `NULL`s never conflict. Checked by the statement
-  under its lock and again when the change is applied.
-- *Rows.* Values are stored by column ID. Adding, dropping, renaming and
-  reordering columns, and renaming tables, change metadata only; a column
-  added later reads as the default it was added with.
-- *Catalog.* One record per table (columns, indexes and their states,
-  options), in system tables with real primary keys, under database `mysql`;
-  `information_schema` is answered from memory. The catalog is updated as
-  each log entry is applied, by code that cannot fail: everything is
-  validated before it is proposed.
-- *Metadata locks.* A statement holds a shared lock on each table it names
-  until its transaction ends; a change of schema holds it exclusively.
-  Changesets carry the schema versions they were built against, and are
-  refused if those have moved. DDL commits the open transaction first.
-- *Online changes.* A new index is first maintained by writers without
-  being enforced or used, then back-filled in batches through the log by a
-  job the primary runs (each batch conditional on the rows it read), then
-  checked (unique) and made public. The job's record is replicated: a new
-  primary carries on; a client that goes away cancels its job, which is
-  rolled back. A change of primary key, or of a column's type where values
-  must be converted, builds the table again under a new ID the same way
-  and switches.
-- *Dropping.* Dropping a table, index or database, and `TRUNCATE`, change
-  metadata in one log entry. The data is a key range the storage engine is
-  told to forget: it is filtered from reads, snapshots and compaction, and
-  its files are removed.
-- *Locking.* A statement that finds rows through an index locks the index
-  entries it read and the gaps between them, then the rows, as InnoDB does.
-- *Planner.* Chooses among the primary key and the indexes by cost, from
-  statistics `ANALYZE TABLE` stores: equalities on a key prefix plus a
-  range, `IN` lists, index-only reads, order from an index. `UPDATE` and
-  `DELETE` use the same paths.
-
-**Steps, in order** (each is deleted when done)
-
-- **L — Virtual `information_schema` and close-out**
-  - Virtual planner source for `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`,
-    `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `ENGINES`, `VIEWS`, `ROUTINES`,
-    `TRIGGERS` (deleting the text handler); `db.table` support for
-    `CHECK TABLE` and remaining text-handled statements.
 
 ## TXN — Transaction semantics
 
@@ -132,14 +69,11 @@ Only `root` can log in, and `root` bypasses every check.
   - `KILL` of another user's connection: `CONNECTION_ADMIN` or `SUPER`
     (now the name `root`).
 - Enforcement at one choke point for planned statements, and in every
-  statement handled outside the planner (ALTER, views, procedures,
-  functions, triggers, databases, `LOAD DATA`, `SET GLOBAL`).
+  statement handled outside the planner (views, procedures, functions,
+  triggers, `LOAD DATA`, `SET GLOBAL`).
   - Tables read by a subquery inside an expression (`WHERE x IN (SELECT
     ...)`, the select list) are not checked: only those of `FROM`, joins,
     derived tables and source queries are.
-  - `DROP INDEX` of an index that does not exist is checked against the
-    session's database; with index names per table (IDX) it names its
-    table.
   - A statement handled outside the planner that changes the schema
     takes its metadata locks before anything checks who is asking:
     privileges are to be checked first, so that an account without them

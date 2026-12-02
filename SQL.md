@@ -266,9 +266,9 @@ other views. They are read-only: `INSERT`, `UPDATE` and `DELETE` on a view
 fail. The query is only checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
 temporary table (error 1352). A column list
-(`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE TABLE view` shows
-the definition; `DESCRIBE view` and `SHOW CREATE VIEW` do not work. Views
-appear in `SHOW TABLES`.
+(`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE VIEW [db.]view`
+and `SHOW CREATE TABLE [db.]view` show the definition; `DESCRIBE view` does
+not work. Views appear in `SHOW [FULL] TABLES`.
 
 ### Temporary tables
 
@@ -963,29 +963,38 @@ checked.
 |-----------|--------|
 | `SHOW DATABASES`, `SHOW SCHEMAS` | Database names |
 | `SHOW CLUSTER MEMBERS` | The nodes of the cluster: `Node_id`, `Address` (of its Raft port), `Role` (`PRIMARY`, `SECONDARY`, or `LEARNER` for a node still being brought up to date). Works on any node |
-| `SHOW TABLES`, `SHOW FULL TABLES` | All tables and views (one column) |
-| `SHOW TABLES {FROM \| IN} db` | All tables |
+| `SHOW [FULL] TABLES [{FROM \| IN} db]` | All tables and views in the current or named database (and virtual tables for `information_schema`); `SHOW FULL TABLES` adds `Table_type` (`BASE TABLE`, `VIEW`, or `SYSTEM VIEW`) |
 | `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
 | `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, live `AUTO_INCREMENT=n`), or the view definition |
-| `DESCRIBE t`, `DESC t`, `SHOW [FULL] {COLUMNS \| FIELDS} FROM t` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra`; a `LIKE` clause is ignored |
+| `SHOW CREATE VIEW [db.]name` | Reconstructed `CREATE ALGORITHM=UNDEFINED VIEW` definition (error 1347 if `name` is a base table) |
+| `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra` (also supports `information_schema` virtual tables); a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
-| `SHOW CREATE PROCEDURE name`, `SHOW CREATE FUNCTION name` | |
-| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; the list is normally empty |
+| `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
+| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; populated by statements such as `LOAD DATA INFILE` and otherwise empty |
 | `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
-| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | Always empty |
+| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | `VARIABLES` and `PROCESSLIST` are empty; `STATUS` reports live lock counts |
 | `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
 
 Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
-`SHOW CREATE VIEW`, `SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
+`SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
 `SHOW GRANTS`, `SHOW PRIVILEGES`, `SHOW PLUGINS`, `EXPLAIN table`.
 
-A query mentioning `INFORMATION_SCHEMA` or `PERFORMANCE_SCHEMA` is answered
-with a fixed result, for client compatibility: `INFORMATION_SCHEMA.TABLES`
-(all tables; the query's own column list and `WHERE` are ignored),
-`SCHEMATA`, `ENGINES`, empty `COLUMNS` and `PLUGINS`, and an empty result
-for anything in `PERFORMANCE_SCHEMA`. Use the [system tables](#system-tables)
-for real metadata.
+### `information_schema` and `performance_schema`
+
+`information_schema` is served through the real SQL planner and executor
+from live catalog and statistics state (supporting arbitrary `SELECT`
+projections, `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `USE
+information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
+`DESCRIBE information_schema.<table>`). Available virtual tables:
+
+- `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
+- `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
+- `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
+
+Creating tables in `information_schema` is refused (error 1044). Queries
+targeting `performance_schema.*` return an empty result set for client
+compatibility.
 
 ## Variables
 
@@ -1214,8 +1223,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
   ignored. `ONLY_FULL_GROUP_BY` is not enforced. Optimizer comment hints
   (`/*+ ... */`) are not yet supported; table index hints
   (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
-- `UPDATE` and `DELETE` are single-table, without aliases; `UPDATE` has no
-  `ORDER BY`.
+- `UPDATE` and `DELETE` are single-table, without aliases (`ORDER BY` and
+  `LIMIT` are supported on both).
 - `/` is floating-point; division by zero gives `NULL`.
 - One statement per request.
 
@@ -1229,9 +1238,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
 - Views are read-only and are not validated when created.
-- No `CREATE TABLE ... LIKE`, generated columns,
-  `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`, partitioning, `FULLTEXT` or
-  `SPATIAL` indexes, events.
+- No generated columns, `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`,
+  partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes, or events.
 
 **Administration through SQL**
 
@@ -1242,8 +1250,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
   only those variables.
 - `SHOW VARIABLES` and `SHOW PROCESSLIST` are empty; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
-  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`);
-  `INFORMATION_SCHEMA` is a small fixed emulation.
+  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`).
 - `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
   requires `--secure-file-priv` to be configured (default `NULL` refuses loads
   with error 1290).
