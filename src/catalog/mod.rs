@@ -1121,10 +1121,10 @@ impl TriggerDef {
         if tokens.len() < 7 {
             return Err("Invalid CREATE TRIGGER syntax".to_string());
         }
-        let name = tokens[2].trim_matches('`').to_string();
-        // As written (quotes, database and all): whoever creates the
-        // trigger works out which table that is, since the statement's
-        // text does not carry the session's database.
+        // As written (quotes, optional database and all): whoever creates the
+        // trigger validates and splits `[db.]name`, and catalog rebuild takes
+        // the canonical name from the system.triggers row.
+        let name = tokens[2].to_string();
         let table_name = TableName::bare(tokens[6]);
         let timing = match tokens[3].to_uppercase().as_str() {
             "BEFORE" => TriggerTiming::Before,

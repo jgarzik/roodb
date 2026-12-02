@@ -306,6 +306,18 @@ impl InfoSchemaTable {
         }
     }
 
+    /// Build a synthetic `TableDef` describing this virtual table's columns.
+    pub fn to_table_def(self) -> TableDef {
+        let mut td = TableDef::new(crate::catalog::TableName::new(
+            INFO_SCHEMA_DB,
+            self.sql_name(),
+        ));
+        for (name, data_type, nullable) in self.columns() {
+            td = td.column(crate::catalog::ColumnDef::new(name, data_type).nullable(nullable));
+        }
+        td
+    }
+
     /// Materialize all rows of this virtual table from `catalog`.
     pub fn materialize(self, catalog: &Catalog) -> Vec<Row> {
         match self {

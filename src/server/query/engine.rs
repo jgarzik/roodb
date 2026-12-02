@@ -847,9 +847,7 @@ impl QueryEngine {
                 } else {
                     (false, rest)
                 };
-            return self
-                .handle_drop_procedure(&name.to_lowercase(), if_exists)
-                .await;
+            return self.handle_drop_procedure(name, if_exists).await;
         }
         if starts_with_ci("CREATE FUNCTION ") {
             return self.handle_create_function_text(sql).await;
@@ -912,9 +910,6 @@ impl QueryEngine {
         {
             return self.send_ok().await;
         }
-        if starts_with_ci("DROP FUNCTION") && trimmed.to_uppercase().contains("IF EXISTS") {
-            return self.send_ok().await;
-        }
         if starts_with_ci("CREATE TRIGGER ") {
             return self.handle_create_trigger_sql(sql).await;
         }
@@ -929,18 +924,17 @@ impl QueryEngine {
         }
 
         // Handle CHECKSUM TABLE as no-op (CHECK TABLE is resolved and executed)
-        if starts_with_ci("CHECKSUM TABLE") {
-            static CHECK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r"(?i)CHECKSUM\s+TABLE\s+(\w+)").unwrap()
-            });
-            let table_name = CHECK_RE
-                .captures(trimmed)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            let qualified = match self.session.database.as_deref() {
-                Some(db) => format!("{}.{}", db, table_name),
-                None => table_name.clone(),
+        if starts_with_ci("CHECKSUM TABLE ") {
+            let rest = trimmed["CHECKSUM TABLE ".len()..].trim();
+            let (raw_table, _) = extract_object_token(rest);
+            let qualified = if raw_table.is_empty() {
+                "unknown".to_string()
+            } else {
+                match self.table_name(raw_table) {
+                    Ok(t) => t.to_string(),
+                    Err(ProtocolError::Sql(e)) => return self.send_sql_error(&e).await,
+                    Err(e) => return Err(e),
+                }
             };
             return self
                 .send_custom_result_set(
@@ -1090,7 +1084,7 @@ impl QueryEngine {
                 return self.handle_drop_view_raft(&names, if_exists).await;
             }
             Intercept::Call(func) => {
-                let proc_name = func.name.to_string().to_lowercase();
+                let proc_name = func.name.to_string();
                 let call_args: Vec<sqlparser::ast::Expr> = match func.args {
                     sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
                         .args
@@ -4798,101 +4792,128 @@ impl QueryEngine {
                 .await
                 .map(Some)
         }
-        // SHOW TABLES FROM db / SHOW TABLES IN db
-        else if sql_upper.starts_with("SHOW TABLES FROM ")
-            || sql_upper.starts_with("SHOW TABLES IN ")
-        {
-            let db_name = sql_trimmed
-                .split_whitespace()
-                .nth(3)
-                .unwrap_or("")
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-
-            let tables = {
-                let catalog = self.catalog.read();
-                catalog.get_tables_in_database(db_name)
-            };
-            let col_name = format!("Tables_in_{}", db_name);
-            let rows: Vec<Vec<String>> = tables.into_iter().map(|t| vec![t]).collect();
-            self.send_custom_result_set(&[&col_name], &rows)
-                .await
-                .map(Some)
-        }
-        // SHOW TABLES
+        // SHOW [FULL] TABLES [{FROM | IN} db]
         else if sql_upper == "SHOW TABLES"
             || sql_upper.starts_with("SHOW TABLES;")
-            || sql_upper.starts_with("SHOW FULL TABLES")
+            || sql_upper.starts_with("SHOW TABLES ")
+            || sql_upper == "SHOW FULL TABLES"
+            || sql_upper.starts_with("SHOW FULL TABLES;")
+            || sql_upper.starts_with("SHOW FULL TABLES ")
         {
-            let Some(db) = self.session.database.clone() else {
+            let full = sql_upper.starts_with("SHOW FULL TABLES");
+            let prefix_len = if full {
+                "SHOW FULL TABLES".len()
+            } else {
+                "SHOW TABLES".len()
+            };
+            let rest = sql_trimmed[prefix_len..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let rest_upper = rest.to_uppercase();
+            let db = if let Some(after_kw) = rest_upper
+                .strip_prefix("FROM ")
+                .or_else(|| rest_upper.strip_prefix("IN "))
+            {
+                let kw_len = rest.len() - after_kw.len();
+                let (tok, _) = extract_object_token(&rest[kw_len..]);
+                let db_name = tok
+                    .trim_matches('`')
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+                if !crate::catalog::info_schema::is_info_schema_db(&db_name)
+                    && !self.catalog.read().database_exists(&db_name)
+                {
+                    return self
+                        .send_error(
+                            codes::ER_BAD_DB_ERROR,
+                            states::SYNTAX_ERROR,
+                            &format!("Unknown database '{db_name}'"),
+                        )
+                        .await
+                        .map(|_| Some(()));
+                }
+                db_name
+            } else if let Some(db) = self.session.database.clone() {
+                db
+            } else {
                 return Err(ProtocolError::Sql(crate::sql::SqlError::NoDatabaseSelected));
             };
-            let tables = {
-                let catalog = self.catalog.read();
-                let mut tables = catalog.get_tables_in_database(&db);
-                // Include views in SHOW TABLES output
-                tables.extend(catalog.get_views_in_database(&db));
-                tables.sort();
-                tables
-            };
-            let col_name = format!("Tables_in_{}", db);
-            let rows: Vec<Vec<String>> = tables.into_iter().map(|t| vec![t]).collect();
-            self.send_custom_result_set(&[&col_name], &rows)
-                .await
-                .map(Some)
-        }
-        // DESCRIBE / DESC / SHOW COLUMNS FROM / SHOW FULL COLUMNS FROM
-        else if sql_upper.starts_with("DESCRIBE ")
-            || sql_upper.starts_with("DESC ")
-            || sql_upper.starts_with("SHOW COLUMNS FROM ")
-            || sql_upper.starts_with("SHOW FIELDS FROM ")
-            || sql_upper.starts_with("SHOW FULL COLUMNS FROM ")
-            || sql_upper.starts_with("SHOW FULL FIELDS FROM ")
-        {
-            let table_name = if sql_upper.starts_with("SHOW FULL COLUMNS FROM ")
-                || sql_upper.starts_with("SHOW FULL FIELDS FROM ")
-            {
-                sql_trimmed
-                    .split_whitespace()
-                    .nth(4)
-                    .unwrap_or("")
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
-            } else if sql_upper.starts_with("SHOW COLUMNS FROM ")
-                || sql_upper.starts_with("SHOW FIELDS FROM ")
-            {
-                sql_trimmed
-                    .split_whitespace()
-                    .nth(3)
-                    .unwrap_or("")
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
-            } else {
-                // DESCRIBE / DESC
-                let start = if sql_upper.starts_with("DESCRIBE ") {
-                    9
+
+            let mut entries: Vec<(String, &'static str)> =
+                if crate::catalog::info_schema::is_info_schema_db(&db) {
+                    crate::catalog::info_schema::InfoSchemaTable::all()
+                        .iter()
+                        .map(|vt| (vt.sql_name().to_string(), "SYSTEM VIEW"))
+                        .collect()
                 } else {
-                    5
+                    let catalog = self.catalog.read();
+                    let mut list: Vec<(String, &'static str)> = catalog
+                        .get_tables_in_database(&db)
+                        .into_iter()
+                        .map(|t| (t, "BASE TABLE"))
+                        .collect();
+                    list.extend(
+                        catalog
+                            .get_views_in_database(&db)
+                            .into_iter()
+                            .map(|v| (v, "VIEW")),
+                    );
+                    list
                 };
-                sql_trimmed[start..]
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim_matches('`')
-                    .trim_matches('\'')
-                    .trim_matches('"')
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let col_name = format!("Tables_in_{}", db);
+            if full {
+                let rows: Vec<Vec<String>> = entries
+                    .into_iter()
+                    .map(|(t, kind)| vec![t, kind.to_string()])
+                    .collect();
+                self.send_custom_result_set(&[&col_name, "Table_type"], &rows)
+                    .await
+                    .map(Some)
+            } else {
+                let rows: Vec<Vec<String>> = entries.into_iter().map(|(t, _)| vec![t]).collect();
+                self.send_custom_result_set(&[&col_name], &rows)
+                    .await
+                    .map(Some)
+            }
+        }
+        // DESCRIBE / DESC / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
+        else if let Some((raw_table, trailing)) = parse_describe_target(sql_trimmed, &sql_upper) {
+            // Optional trailing `{FROM | IN} db` (for SHOW COLUMNS FROM t FROM db)
+            let trailing_upper = trailing.to_uppercase();
+            let db_override = if let Some(after_kw) = trailing_upper
+                .strip_prefix("FROM ")
+                .or_else(|| trailing_upper.strip_prefix("IN "))
+            {
+                let kw_len = trailing.len() - after_kw.len();
+                let (tok, _) = extract_object_token(&trailing[kw_len..]);
+                let unquoted = tok.trim_matches('`').trim_matches('\'').trim_matches('"');
+                if unquoted.is_empty() {
+                    None
+                } else {
+                    Some(unquoted.to_string())
+                }
+            } else {
+                None
             };
 
-            let table_name = &self.table_name(table_name)?;
-            let result = if let Some(temp_def) = self.temp.get_table(table_name) {
+            let parts = name_parts(raw_table);
+            let table_name = match (parts.as_slice(), db_override) {
+                ([bare], Some(db)) => self.table_name_parts(&[db, bare.clone()])?,
+                _ => self.table_name_parts(&parts)?,
+            };
+
+            let result = if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                    .map(|vt| describe_table(&vt.to_table_def()))
+            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
                 Some(describe_table(&temp_def))
             } else {
                 let catalog = self.catalog.read();
-                catalog.get_table(table_name).map(describe_table)
+                catalog.get_table(&table_name).map(describe_table)
             };
 
             match result {
@@ -5170,23 +5191,25 @@ impl QueryEngine {
             .await
             .map(Some)
         }
-        // SHOW CREATE PROCEDURE proc_name / SHOW CREATE FUNCTION func_name
+        // SHOW CREATE PROCEDURE [db.]proc_name / SHOW CREATE FUNCTION [db.]func_name
         else if sql_upper.starts_with("SHOW CREATE PROCEDURE ")
             || sql_upper.starts_with("SHOW CREATE FUNCTION ")
         {
             let is_function = sql_upper.starts_with("SHOW CREATE FUNCTION");
-            let offset = if is_function { 21 } else { 22 };
-            let proc_name = sql_trimmed[offset..]
-                .trim()
-                .trim_end_matches(';')
-                .trim_matches('`')
-                .trim_matches('\'')
-                .trim_matches('"');
-            let (database, proc_name) = self.routine_name(proc_name)?;
+            let offset = if is_function {
+                "SHOW CREATE FUNCTION ".len()
+            } else {
+                "SHOW CREATE PROCEDURE ".len()
+            };
+            let (raw_name, _) = extract_object_token(&sql_trimmed[offset..]);
+            let (database, proc_name) = self.routine_name(raw_name)?;
             let proc_name = proc_name.as_str();
             let proc_def = {
                 let catalog = self.catalog.read();
-                catalog.get_procedure(&database, proc_name).cloned()
+                catalog
+                    .get_procedure(&database, proc_name)
+                    .filter(|def| def.returns_type.is_some() == is_function)
+                    .cloned()
             };
             match proc_def {
                 Some(def) => {
@@ -5824,6 +5847,29 @@ impl QueryEngine {
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
+        // A trigger is named within its table's database; if qualified, the
+        // database must match the table's database (MySQL 1435).
+        let trg_parts = name_parts(&def.name);
+        def.name = match trg_parts.as_slice() {
+            [bare] => bare.clone(),
+            [db, bare] => {
+                if db != &def.table_name.database {
+                    return self
+                        .send_error(1435, "HY000", "Trigger in wrong schema")
+                        .await;
+                }
+                bare.clone()
+            }
+            _ => {
+                return self
+                    .send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &format!("Invalid trigger name '{}'", def.name),
+                    )
+                    .await;
+            }
+        };
         // A trigger on a system table would run on every schema or account
         // change, for whoever makes it.
         if crate::catalog::system_tables::is_system_table(&def.table_name) {
@@ -8192,6 +8238,114 @@ fn select_privileges(
             (None, None) => {}
         }
     }
+}
+
+/// Split the leading `[db.]name` token (respecting backtick quoting, doubled
+/// backticks, and optional whitespace around `.`) from the remainder of a
+/// statement text.
+fn extract_object_token(input: &str) -> (&str, &str) {
+    let s = input.trim_start();
+    let scan_ident = |start: usize| -> usize {
+        let bytes = s.as_bytes();
+        let mut i = start;
+        let mut in_bt = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => {
+                    if in_bt && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    in_bt = !in_bt;
+                    i += 1;
+                }
+                b';' if !in_bt => break,
+                b if !in_bt && b.is_ascii_whitespace() => break,
+                _ => i += 1,
+            }
+        }
+        i
+    };
+
+    let mut end = scan_ident(0);
+    // Handle `db . tbl` where whitespace surrounds the qualifying dot.
+    let after_first = s[end..].trim_start();
+    if let Some(after_dot) = after_first.strip_prefix('.') {
+        let after_dot_trimmed = after_dot.trim_start();
+        let offset = s.len() - after_dot_trimmed.len();
+        let end2 = scan_ident(offset);
+        if end2 > offset {
+            end = end2;
+        }
+    }
+    (&s[..end], s[end..].trim_start())
+}
+
+/// Match `DESCRIBE`/`DESC` table forms (passing `DESC SELECT ...` and
+/// `DESCRIBE FORMAT=...` through to `EXPLAIN`) and
+/// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]`.
+fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&'a str, &'a str)> {
+    // Strip leading `DESCRIBE ` / `DESC `
+    if let Some(prefix_len) = if sql_upper.starts_with("DESCRIBE ") {
+        Some("DESCRIBE ".len())
+    } else if sql_upper.starts_with("DESC ") {
+        Some("DESC ".len())
+    } else {
+        None
+    } {
+        let rest = sql_trimmed[prefix_len..].trim_start();
+        if rest.starts_with('(') {
+            return None;
+        }
+        let first = rest.split_whitespace().next().unwrap_or("");
+        let first_kw = first.split('=').next().unwrap_or(first);
+        if matches!(
+            first_kw.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "REPLACE"
+                | "WITH"
+                | "FORMAT"
+                | "EXPLAIN"
+                | "TABLE"
+                | "VALUES"
+                | "ANALYZE"
+        ) {
+            return None;
+        }
+        let (tok, trailing) = extract_object_token(rest);
+        if tok.is_empty() {
+            return None;
+        }
+        return Some((tok, trailing));
+    }
+
+    // Match `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} <target> [<trailing>]`
+    let mut rest = sql_trimmed;
+    let strip_kw = |s: &'a str, kw: &str| -> Option<&'a str> {
+        let s = s.trim_start();
+        if s.len() >= kw.len()
+            && s[..kw.len()].eq_ignore_ascii_case(kw)
+            && s[kw.len()..].starts_with(char::is_whitespace)
+        {
+            Some(s[kw.len()..].trim_start())
+        } else {
+            None
+        }
+    };
+    rest = strip_kw(rest, "SHOW")?;
+    if let Some(after_full) = strip_kw(rest, "FULL") {
+        rest = after_full;
+    }
+    rest = strip_kw(rest, "COLUMNS").or_else(|| strip_kw(rest, "FIELDS"))?;
+    rest = strip_kw(rest, "FROM").or_else(|| strip_kw(rest, "IN"))?;
+    let (tok, trailing) = extract_object_token(rest);
+    if tok.is_empty() {
+        return None;
+    }
+    Some((tok, trailing))
 }
 
 /// The parts of a name as written in a statement's text: `t`, `db.t`,

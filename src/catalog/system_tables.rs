@@ -233,14 +233,15 @@ pub fn trigger_def_to_row(def: &crate::catalog::TriggerDef) -> Row {
 
 /// Rebuild a trigger from its system.triggers row.
 pub fn row_to_trigger_def(row: &Row) -> Option<crate::catalog::TriggerDef> {
-    let [Datum::String(database), Datum::String(_), Datum::String(table), Datum::String(create_sql)] =
+    let [Datum::String(database), Datum::String(name), Datum::String(table), Datum::String(create_sql)] =
         row.values()
     else {
         return None;
     };
     let mut def = crate::catalog::TriggerDef::from_create_sql(create_sql).ok()?;
-    // The statement names the table as its author wrote it; the row holds
-    // the table it meant, with its database.
+    // The statement names the trigger and table as its author wrote them;
+    // the row holds the canonical names with their database.
+    def.name = name.clone();
     def.table_name = TableName::new(database.clone(), table.clone());
     Some(def)
 }

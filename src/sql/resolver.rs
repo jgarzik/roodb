@@ -208,6 +208,27 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::ShowCreateTable { table, is_view })
             }
             sp::Statement::ShowCreate {
+                obj_type: sp::ShowCreateObject::View,
+                obj_name,
+            } => {
+                let table = self.canonical(&obj_name)?;
+                if self.catalog.get_view(&table).is_some() {
+                    self.used.borrow_mut().push(table.clone());
+                    Ok(ResolvedStatement::ShowCreateTable {
+                        table,
+                        is_view: true,
+                    })
+                } else if self.table(&table).is_some() {
+                    Err(SqlError::mysql(
+                        1347,
+                        "HY000",
+                        format!("'{table}' is not VIEW"),
+                    ))
+                } else {
+                    Err(SqlError::TableNotFound(table.to_string()))
+                }
+            }
+            sp::Statement::ShowCreate {
                 obj_type: sp::ShowCreateObject::Event,
                 obj_name,
             } if obj_name
