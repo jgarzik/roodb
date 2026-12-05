@@ -101,7 +101,13 @@ locks below).
 | Component | Type | Purpose |
 |-----------|------|---------|
 | `memtable` | parking_lot::RwLock | The active memtable. Writers insert under the read lock; rotation takes the write lock |
-| memtable contents | lock-free skip list + AtomicUsize size | In-memory KV store |
+| memtable contents | parking_lot::RwLock over a BTreeMap of each key's versions, + AtomicUsize size | In-memory KV store |
+| `write_order` | parking_lot::Mutex | A write takes its sequence, is applied to the memtable and published as the visible sequence under it, so writes are published in sequence order |
+| `visible`, `horizon_checked_at` | AtomicU64 | The visible sequence; when the horizon was last worked out for memtable pruning |
+| `fences` | parking_lot::RwLock + AtomicBool `has_fences` | Ranges forgotten or replaced, with the sequence they were at; read after each snapshot read (only when `has_fences`), written to add one or prune those below the horizon |
+| `SnapshotRegistry` stripes | parking_lot::Mutex each (32) | Sequences open snapshots read at, counted; a leaf, one stripe at a time |
+| `SnapshotRegistry` `gc_floor`, `settled` | AtomicU64 (`fetch_max`) | The floor no snapshot may register below; the newest horizon handed out |
+| `tombstone_compactions` | AtomicU64 | Counter for `SHOW STATUS` |
 | `imm_memtables` | parking_lot::RwLock | Frozen memtables waiting to be written out, oldest first |
 | `manifest` | parking_lot::RwLock | Which tables exist at which level (in memory) |
 | `manifest_io` | tokio::sync::Mutex | Held while the manifest is changed and written, so changes reach disk in order |
@@ -116,7 +122,12 @@ locks below).
 
 Lock order where more than one is held: `flush_lock` or `compaction_lock` →
 `manifest_io` → `manifest` (briefly). `memtable` is taken before
-`imm_memtables`.
+`imm_memtables`. A write holds `write_order` → `fences` (write, only for a
+batch that forgets a range) → `memtable` (read) → the memtable's own lock.
+Replacing everything (`replace_all`) swaps the memtables under `manifest`
+(write) → `memtable` / `imm_memtables` (write), and raises the visible
+sequence afterwards under `write_order` alone. The registry stripes and
+`fences` are otherwise taken alone.
 
 **Critical pattern:** A write batch is atomic with respect to rotation.
 

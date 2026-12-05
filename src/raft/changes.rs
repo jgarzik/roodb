@@ -30,11 +30,12 @@ pub struct RowChange {
     pub value: Option<Vec<u8>>,
     /// Type of change
     pub op: ChangeOp,
-    /// Expected version (txn_id) for OCC conflict detection
+    /// Expected version, for conflict detection
     ///
-    /// For UPDATE/DELETE: The txn_id of the row version we read.
-    /// In apply(), if the current row has a different txn_id, the write is rejected
-    /// as a concurrent modification conflict.
+    /// For UPDATE/DELETE: the version of the row that was read - the
+    /// sequence it was written at (its Raft log index). In apply(), if the
+    /// row's current version differs, the write is rejected as a
+    /// concurrent modification conflict.
     #[serde(default)]
     pub expected_version: Option<u64>,
     /// For a row inserted into a table with an AUTO_INCREMENT column: the
@@ -82,8 +83,9 @@ impl RowChange {
 
     /// Create an UPDATE change with OCC version check
     ///
-    /// The expected_version is the txn_id of the row version we read.
-    /// apply() will reject the update if the row has been modified since.
+    /// The expected_version is the version (sequence) of the row that was
+    /// read. apply() will reject the update if the row has been modified
+    /// since.
     pub fn update_with_version(key: Vec<u8>, value: Vec<u8>, expected_version: u64) -> Self {
         Self {
             key,

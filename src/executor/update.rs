@@ -887,7 +887,6 @@ mod tests {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        // Setup initial data with MVCC headers (txn_id=0 = committed)
         let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
         let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
 

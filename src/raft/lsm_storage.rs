@@ -1721,8 +1721,8 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
         }
         *self.cached_membership.write() = meta.last_membership.clone();
 
-        // The snapshot's rows carry transaction IDs and row IDs this node
-        // may never have seen; pick up the bounds that came with them.
+        // The snapshot's rows carry row IDs this node may never have seen;
+        // pick up the bound that came with them.
         self.load_counters().await?;
 
         // Rebuild catalog from system tables after snapshot install

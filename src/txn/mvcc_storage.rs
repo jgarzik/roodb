@@ -194,7 +194,7 @@ impl MvccStorage {
         })
     }
 
-    /// Open a bounded streaming MVCC scan returning `(key, value, txn_id)` triples.
+    /// Open a bounded streaming MVCC scan returning `(key, value, version)` triples.
     pub async fn open_scan_with_versions(
         self: &Arc<Self>,
         start: Option<Vec<u8>>,
