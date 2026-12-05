@@ -221,6 +221,24 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 
 **Expression Eval** (`exec_expr.rs`, `eval.rs`): Plans are compiled once into thin `ExecExpr` trees (`CompiledPlan`), pre-building 3-tier `PreparedInSet` structures (`Single` / `SortedArray <= 32` / `HashSet > 32` with memory cap), compiling constant `REGEXP` patterns once, and reading `?` parameters directly from `&[Datum]` without cloning plans on prepared-statement execution. Iterative `AND`/`OR` short-circuiting prevents stack overflow on wide predicates.
 
+**Expressions that wait**: evaluation is synchronous except for expressions
+that may wait (`ExecExpr::contains_awaiting`): a correlated subquery, or a
+call of `SLEEP`. When the executor tree is built (`ExecutorEngine::build_compiled[_async]`),
+uncorrelated subqueries are run once and replaced by their results,
+correlated ones are bound to a `StatementEnv` (the statement's engine:
+storage, catalog, temporary tables, transaction context, variables; and
+its parameters) as `ExecExpr::Correlated`, and the root of every expression
+that may wait is marked `ExecExpr::Awaits`. Operators evaluate with the
+`eval!` macro, which checks only the root: unmarked expressions take the
+synchronous `evaluate` as a plain call (an `async fn` wrapper cost 3.5% CPU
+on scans), marked ones the boxed `evaluate_awaiting`,
+which mirrors `evaluate` node for node (as lazily) and awaits only the
+parts that wait. A correlated subquery runs inline on the statement's task
+for each row; `SLEEP` awaits `cancel::sleep`. The evaluator of stored
+routine bodies is synchronous and keeps `cancel::wait` for `SLEEP`.
+`SET @a = expr, ...` runs as the query `SELECT @a := expr, ...`, its result
+set reported as an OK (`QueryEngine::rows_as_ok`).
+
 **Accumulators**: Count, Sum, Avg, Min, Max
 
 ### `io/`
@@ -376,9 +394,10 @@ the registry of open connections, `server/connections.rs`, keyed by the
 connection ID both protocols share), and by the client going away. Both
 protocols read requests on a task of their own, so a disconnect is seen
 while a statement runs. The engine checks the interrupt between result
-rows; `SLEEP` waits in slices and checks it through a task-local set for
-the connection (`cancel::scope`); a killed connection's idle loop wakes on
-it and closes without sending the statement's result.
+rows; `SLEEP` is a timer raced against the interrupt, reached through a
+task-local set for the connection (`cancel::scope`, `cancel::sleep`); a
+killed connection's idle loop wakes on it and closes without sending the
+statement's result.
 
 **Additional Files**:
 - `prepared.rs` — Prepared statement lifecycle (prepare, execute, close)

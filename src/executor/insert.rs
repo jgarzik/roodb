@@ -20,7 +20,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::{
     find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
     read_current_row, ConflictingRow, TableIndexes, UniqueCheckOutcome,
@@ -230,7 +231,7 @@ impl Executor for Insert {
             let eval_ctx =
                 EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
             for (col_idx, expr) in value_row.iter().enumerate() {
-                let datum = match evaluate(expr, &eval_ctx) {
+                let datum = match eval!(expr, &eval_ctx) {
                     Ok(d) => d,
                     Err(_) if self.ignore => {
                         skip_row = true;
@@ -615,7 +616,7 @@ pub(crate) async fn execute_odku(
 
     for (col_idx, expr) in on_duplicate {
         let dup_ctx = EvalCtx::with_strict(&eval_row, params, user_variables, strict);
-        let raw_val = match evaluate(expr, &dup_ctx) {
+        let raw_val = match eval!(expr, &dup_ctx) {
             Ok(v) => v,
             Err(_) if ignore => {
                 return Ok(OdkuOutcome {

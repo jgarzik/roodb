@@ -22,7 +22,8 @@ use super::encoding::{
 };
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{EvalCtx, ExecExpr};
 use super::index_maint::prefix_end;
 use super::index_scan::SecondaryIndexScanner;
 use super::key::for_point;
@@ -162,7 +163,7 @@ impl Executor for MultiGet {
                                 ))
                             })?
                         }
-                        _ => evaluate(expr, &ctx)?,
+                        _ => eval!(expr, &ctx)?,
                     };
                     match for_point(d, Some(key_type)) {
                         Some(coerced) => tuple_vals.push(coerced),
@@ -227,7 +228,7 @@ impl Executor for MultiGet {
                             self.params.len()
                         ))
                     })?,
-                    _ => evaluate(expr, &ctx)?,
+                    _ => eval!(expr, &ctx)?,
                 };
                 match for_point(d, Some(key_type)) {
                     Some(coerced) => tuple_vals.push(coerced),
@@ -308,7 +309,7 @@ impl Executor for MultiGet {
                             &self.user_variables,
                             strict,
                         );
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                             continue;
                         }
                         decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
@@ -322,7 +323,7 @@ impl Executor for MultiGet {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
@@ -337,7 +338,7 @@ impl Executor for MultiGet {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }

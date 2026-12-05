@@ -19,7 +19,7 @@ use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::{eval, EvalCtx, ExecExpr};
 use super::index_scan::SecondaryIndexScanner;
 use super::row::Row;
 use super::rowcodec::{decode_into, DecodeMode, SelectiveDecoder, TableLayout};
@@ -229,7 +229,7 @@ impl Executor for MultiRange {
                             &self.user_variables,
                             strict,
                         );
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                             continue;
                         }
                         decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
@@ -243,7 +243,7 @@ impl Executor for MultiRange {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
@@ -258,7 +258,7 @@ impl Executor for MultiRange {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }

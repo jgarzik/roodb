@@ -90,6 +90,10 @@ pub struct QueryEngine {
     /// FOR SHARE, if it did. Set when the statement is parsed, used when it
     /// is executed.
     read_lock: Option<crate::executor::context::ReadLock>,
+    /// The statement being run is a query whose rows nobody receives
+    /// (`SET @x = ...` runs as `SELECT @x := ...`): a result set it makes
+    /// is reported as an OK.
+    rows_as_ok: bool,
     /// Implicit transactions of the autocommit statements now executing
     /// (a trigger body nests inside its statement); rolled back if the
     /// statement fails before committing them
@@ -385,6 +389,7 @@ impl QueryEngine {
             begin_commits_open: true,
             nested_begins: 0,
             read_lock: None,
+            rows_as_ok: false,
             implicit_txns: Vec::new(),
             mdl: ctx.txn_manager.metadata_locks().session(),
             replans: 0,
@@ -695,13 +700,37 @@ impl QueryEngine {
     ///
     /// An executor error part-way through is reported to the client in
     /// place of the end-of-rows marker; the connection stays usable.
+    /// Start a result set (nothing, when its rows go to no one).
+    fn begin_rows(&mut self, columns: &[crate::planner::logical::OutputColumn]) {
+        if !self.rows_as_ok {
+            let schema = self.session.database.as_deref().unwrap_or("");
+            self.out.begin_result_set(columns, schema);
+        }
+    }
+
+    /// One row of the result set being sent.
+    fn put_row(&mut self, row: &crate::executor::row::Row) {
+        if !self.rows_as_ok {
+            self.out.row(row);
+        }
+    }
+
+    /// End the result set being sent; an OK in its place when its rows go to
+    /// no one.
+    fn end_rows(&mut self, status: Status) {
+        if self.rows_as_ok {
+            self.out.ok(OkInfo::default(), status);
+        } else {
+            self.out.end_result_set(status);
+        }
+    }
+
     async fn stream_rows(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
     ) -> ProtocolResult<()> {
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(columns, schema);
+        self.begin_rows(columns);
 
         let mut row_error = None;
         let mut row_count = 0u64;
@@ -724,7 +753,7 @@ impl QueryEngine {
                     Ok(()) if self.interrupt.take_sleep_interrupted() => {
                         for row in &batch {
                             row_count += 1;
-                            self.out.row(row);
+                            self.put_row(row);
                         }
                         continue;
                     }
@@ -740,7 +769,7 @@ impl QueryEngine {
                 Ok(()) => {
                     for row in &batch {
                         row_count += 1;
-                        self.out.row(row);
+                        self.put_row(row);
                         if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
                             self.out.flush().await?;
                         }
@@ -758,9 +787,11 @@ impl QueryEngine {
                 }
             }
         }
-        // Track row count for FOUND_ROWS()
-        self.session
-            .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
+        // Track row count for FOUND_ROWS(); a SET is not a query to it
+        if !self.rows_as_ok {
+            self.session
+                .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
+        }
 
         if killed {
             self.abandon_implicit_txn().await;
@@ -774,7 +805,7 @@ impl QueryEngine {
             self.out.error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
-            self.out.end_result_set(status);
+            self.end_rows(status);
         }
 
         executor.close().await?;
@@ -2716,13 +2747,12 @@ impl QueryEngine {
         columns: &[crate::planner::logical::OutputColumn],
         rows: Vec<crate::executor::row::Row>,
     ) -> ProtocolResult<()> {
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(columns, schema);
+        self.begin_rows(columns);
         for row in &rows {
-            self.out.row(row);
+            self.put_row(row);
         }
         let status = self.status();
-        self.out.end_result_set(status);
+        self.end_rows(status);
         Ok(())
     }
 
@@ -4840,8 +4870,7 @@ impl QueryEngine {
             })
             .collect();
 
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(&columns, schema);
+        self.begin_rows(&columns);
         for row_data in rows {
             let row = crate::executor::row::Row::new(
                 row_data
@@ -4849,10 +4878,10 @@ impl QueryEngine {
                     .map(|v| crate::executor::datum::Datum::String(v.clone()))
                     .collect(),
             );
-            self.out.row(&row);
+            self.put_row(&row);
         }
         let status = self.status();
-        self.out.end_result_set(status);
+        self.end_rows(status);
         Ok(())
     }
 
@@ -5398,129 +5427,56 @@ impl QueryEngine {
     // DATABASE() is handled by the eval pipeline via __sys_database user variable.
     // No special intercept needed.
 
-    /// Handle SET @var = expr (user variable assignment).
-    /// Supports multiple assignments: SET @a = 1, @b = 2, @c = 3
+    /// `SET @a = expr [, @b = expr ...]`: carried out as the query
+    /// `SELECT @a := expr, @b := expr` whose result set is reported as an
+    /// OK. The expressions are evaluated in order, each seeing the
+    /// assignments before it, in the session's transaction and with its
+    /// temporary tables, as any query; an expression that fails fails the
+    /// statement.
     async fn handle_set_user_variable(&mut self, sql: &str) -> ProtocolResult<()> {
-        let trimmed = sql.trim();
-        // Strip the SET keyword
-        let rest = match trimmed
-            .strip_prefix("SET ")
-            .or_else(|| trimmed.strip_prefix("set "))
-        {
-            Some(r) => r.trim(),
-            None => return self.send_ok().await,
+        let Some(query) = Self::user_variable_assignments_as_query(sql) else {
+            return self.send_ok().await;
         };
-
-        // Split into individual assignments at top-level commas
-        // (respecting parentheses and string literals)
-        let assignments = Self::split_set_assignments(rest);
-
-        for assignment in &assignments {
-            let assignment = assignment.trim();
-            // Each assignment should be @var = expr or @var := expr
-            let assignment = match assignment.strip_prefix('@') {
-                Some(r) => r,
-                None => continue,
-            };
-            // Find = or :=
-            let (var_name, val_str) = if let Some(pos) = assignment.find(":=") {
-                (&assignment[..pos], assignment[pos + 2..].trim())
-            } else if let Some(pos) = assignment.find('=') {
-                (&assignment[..pos], assignment[pos + 1..].trim())
-            } else {
-                continue;
-            };
-            let var_name = var_name.trim().to_lowercase();
-
-            // Try to evaluate the value expression by wrapping in SELECT
-            let scope_expr = format!("SELECT {} AS v", val_str);
-
-            // Resolve inside a block so the catalog guard is dropped before await
-            let datum = (|| -> Option<Datum> {
-                let val_stmt = Parser::parse_one(&scope_expr).ok()?;
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog = self.catalog.read();
-                let resolver = Resolver::new(&catalog)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                let resolved = resolver.resolve(val_stmt).ok()?;
-
-                if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
-                    if let Some(crate::planner::logical::ResolvedSelectItem::Expr {
-                        expr: resolved_expr,
-                        ..
-                    }) = sel.columns.first()
-                    {
-                        let empty_row = crate::executor::row::Row::empty();
-                        let vars = self.session.user_variables();
-                        return crate::executor::eval::evaluate(resolved_expr, &empty_row, &vars)
-                            .ok();
-                    }
-                }
-                None
-            })();
-
-            let value = datum.unwrap_or(Datum::String(val_str.to_string()));
-            self.session.set_user_variable(&var_name, value);
-        }
-        self.send_ok().await
+        self.rows_as_ok = true;
+        let result = self.handle_query(&query).await;
+        self.rows_as_ok = false;
+        result
     }
 
-    /// Handle SET @var = expr silently (no client response packets).
-    /// Used within trigger bodies and other internal execution paths.
-    fn execute_set_user_variable_silent(&self, sql: &str) {
-        let trimmed = sql.trim();
-        // Strip "SET " prefix case-insensitively
-        let rest = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("SET ") {
-            trimmed[4..].trim()
-        } else {
-            return;
-        };
+    /// `SET @a = expr, ...` in a procedure or trigger body.
+    async fn execute_set_user_variable_silent(&mut self, sql: &str) -> Result<(), String> {
+        if let Some(query) = Self::user_variable_assignments_as_query(sql) {
+            self.execute_select_buffered(&query).await?;
+        }
+        Ok(())
+    }
 
-        let assignments = Self::split_set_assignments(rest);
-
-        for assignment in &assignments {
-            let assignment = assignment.trim();
-            let assignment = match assignment.strip_prefix('@') {
-                Some(r) => r,
-                None => continue,
-            };
-            let (var_name, val_str) = if let Some(pos) = assignment.find(":=") {
-                (&assignment[..pos], assignment[pos + 2..].trim())
-            } else if let Some(pos) = assignment.find('=') {
-                (&assignment[..pos], assignment[pos + 1..].trim())
-            } else {
+    /// The query that carries out `SET @a = expr, ...`: `SELECT @a :=
+    /// expr, ...`. Assignments to other than user variables in the list are
+    /// left out; `None` if none is left.
+    fn user_variable_assignments_as_query(sql: &str) -> Option<String> {
+        let trimmed = sql.trim().trim_end_matches(';');
+        let rest = trimmed
+            .get(..4)
+            .filter(|set| set.eq_ignore_ascii_case("SET "))
+            .map(|_| trimmed[4..].trim())?;
+        let mut items = Vec::new();
+        for assignment in Self::split_set_assignments(rest) {
+            let Some(assignment) = assignment.trim().strip_prefix('@') else {
                 continue;
             };
-            let var_name = var_name.trim().to_lowercase();
-
-            let scope_expr = format!("SELECT {} AS v", val_str);
-
-            let datum = (|| -> Option<Datum> {
-                let val_stmt = Parser::parse_one(&scope_expr).ok()?;
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog = self.catalog.read();
-                let resolver = Resolver::new(&catalog)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                let resolved = resolver.resolve(val_stmt).ok()?;
-
-                if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
-                    if let Some(crate::planner::logical::ResolvedSelectItem::Expr {
-                        expr: resolved_expr,
-                        ..
-                    }) = sel.columns.first()
-                    {
-                        let empty_row = crate::executor::row::Row::empty();
-                        let vars = self.session.user_variables();
-                        return crate::executor::eval::evaluate(resolved_expr, &empty_row, &vars)
-                            .ok();
-                    }
-                }
-                None
-            })();
-
-            let value = datum.unwrap_or(Datum::String(val_str.to_string()));
-            self.session.set_user_variable(&var_name, value);
+            if assignment.starts_with('@') {
+                continue;
+            }
+            // The first `=` ends the name; a `:` before it makes it `:=`.
+            let Some(eq) = assignment.find('=') else {
+                continue;
+            };
+            let name = assignment[..eq].trim_end_matches(':').trim();
+            let value = assignment[eq + 1..].trim();
+            items.push(format!("@{name} := {value}"));
         }
+        (!items.is_empty()).then(|| format!("SELECT {}", items.join(", ")))
     }
 
     /// Split a SET assignment list at top-level commas, respecting
@@ -7798,7 +7754,7 @@ impl QueryEngine {
         {
             let upper = sql.trim().to_uppercase();
             if upper.starts_with("SET @") && !upper.starts_with("SET @@") {
-                self.execute_set_user_variable_silent(sql);
+                self.execute_set_user_variable_silent(sql).await?;
                 return Ok(0);
             }
         }

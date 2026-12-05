@@ -13,7 +13,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -81,7 +82,7 @@ impl Executor for Project {
             let ctx = EvalCtx::with_strict(&input_row, &self.params, &self.user_variables, strict);
             let mut values = Vec::with_capacity(self.expressions.len());
             for expr in &self.expressions {
-                values.push(evaluate(expr, &ctx)?);
+                values.push(eval!(expr, &ctx)?);
             }
             out.push(Row::new(values));
         }

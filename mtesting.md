@@ -228,7 +228,7 @@ python3 tests/mysql_compat/run_mtr_tests.py --list             # list available 
 | Nested subqueries | Subqueries inside subqueries — recursive materialization |
 | EXISTS/NOT EXISTS | `WHERE [NOT] EXISTS (SELECT ...)` — materialized to boolean |
 | LTRIM/RTRIM custom char | LTRIM/RTRIM accept optional second argument for custom trim character |
-| MySQL RAND(seed) | Deterministic LCG matching MySQL's algorithm; thread-local state |
+| MySQL RAND(seed) | Deterministic LCG matching MySQL's algorithm; per-session state |
 | B'...' bit string literals | `B'10101'` parsed as unsigned integer from binary |
 | CAST signed overflow | CAST(float AS SIGNED) returns ER_DATA_OUT_OF_RANGE when value >= 2^63 |
 | Scalar-wrapping aggregates | `CRC32(SUM(a))`, `FUNC(AGG(...))` in SELECT, HAVING, ORDER BY |
@@ -301,7 +301,7 @@ python3 tests/mysql_compat/run_mtr_tests.py --list             # list available 
 | UPDATE with JOIN | `UPDATE t1 JOIN t2 ON cond SET t1.b = val` — rewrite JOIN to IN-subquery filter |
 | CTEs (WITH...AS) | Common Table Expressions — resolve CTE body, inject as derived table into main query |
 | Window functions | Full pipeline: resolver → planner → executor. ROW_NUMBER, RANK, DENSE_RANK, SUM/COUNT/AVG/MIN/MAX OVER, LEAD, LAG, FIRST_VALUE, LAST_VALUE, NTILE with PARTITION BY and ORDER BY |
-| Correlated subqueries | Outer scope chain in resolver (is_outer_ref), per-row substitution + inline execution via thread-local engine context. EXISTS, NOT EXISTS, scalar subqueries. |
+| Correlated subqueries | Outer scope chain in resolver (is_outer_ref), per-row substitution + inline async execution in the statement's own context (`StatementEnv`). EXISTS, NOT EXISTS, scalar subqueries. |
 | Multi-column IN tuples | `(a,b) IN ((1,2),(3,4))` rewritten to `(a=1 AND b=2) OR (a=3 AND b=4)` |
 | UNION in IN subquery | `a IN (SELECT 1 UNION SELECT 2)` — resolver uses resolve_query for subquery body |
 | JSON in WHERE | JSON type allowed in boolean contexts; JSON_EXTRACT comparison works |

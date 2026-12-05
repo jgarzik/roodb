@@ -26,7 +26,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::{ExecutorError, ExecutorResult};
 use super::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictDmlGuard, StrictFlags};
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::{
     find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
     TableIndexes, UniqueCheckOutcome,
@@ -231,7 +232,7 @@ pub async fn execute_load_data(
                 let mut eval_row = Row::new(datums);
                 for (col_idx, expr) in compiled_sets {
                     let eval_ctx = EvalCtx::with_strict(&eval_row, &params, user_variables, strict);
-                    let raw = match evaluate(expr, &eval_ctx) {
+                    let raw = match eval!(expr, &eval_ctx) {
                         Ok(d) => d,
                         Err(e) if is_ignore => {
                             report.warnings.push((1265, format!("Row {row_num}: {e}")));

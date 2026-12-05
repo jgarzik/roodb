@@ -25,12 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 1: SQL foundation**
-- Expressions that wait (`SLEEP`, `GET_LOCK`, correlated subqueries, stored
-  functions): chosen at compile time and evaluated by an async evaluator,
-  the synchronous one staying the fast path. Correlated subqueries run in
-  the statement's own context (they now take another session's from a
-  thread-local, and a new OS thread per row). `SET @x = expr` through the
-  planner.
 - One transaction write set per session, with positions: statement
   atomicity (a failed statement leaves nothing behind), one Raft proposal
   per autocommit statement with its triggers; `ALTER` / `CREATE INDEX` /
@@ -188,6 +182,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Wrong results**
 - `JOIN ... USING` and `NATURAL JOIN` return a cross join.
 - `UNION DISTINCT` drops its right-hand side.
+- `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
+  `UNION` uses only its first `SELECT`.
 - A decimal inserted into an integer column is stored as 0.
 - No range or length checks on any type, strict mode or not.
 - Any statement containing `@@` is answered as a system-variable query.

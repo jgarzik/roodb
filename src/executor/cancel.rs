@@ -4,9 +4,9 @@
 //!
 //! Each connection has one [`Interrupt`]. Its engine checks it between
 //! result rows; its protocol checks it between statements and while idle;
-//! and a connection runs inside [`scope`], so that work which waits inside
-//! an expression (`SLEEP`) can ask [`requested`]. Without a scope nothing
-//! is ever interrupted.
+//! and a connection runs inside [`scope`], so that work which waits (a
+//! `SLEEP` in an expression) can ask [`requested`] or wait for
+//! [`interrupted`]. Without a scope nothing is ever interrupted.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -41,6 +41,9 @@ pub struct Interrupt {
     sleep_interrupted: AtomicBool,
     /// Wakes the connection when it is idle and is killed.
     wake: Notify,
+    /// Wakes everything of the connection's work that is waiting for an
+    /// interruption ([`interrupted`]).
+    waiters: Notify,
 }
 
 impl Interrupt {
@@ -54,6 +57,23 @@ impl Interrupt {
         // One waiter, the connection itself; a permit is kept if it is not
         // waiting yet.
         self.wake.notify_one();
+        // Any number; each checks the reasons after registering, so none
+        // misses this.
+        self.waiters.notify_waiters();
+    }
+
+    /// Wait until the connection's work is interrupted, for any reason.
+    pub async fn wait_raised(&self) {
+        loop {
+            let notified = self.waiters.notified();
+            tokio::pin!(notified);
+            // Registered before the check: a raise in between still wakes it.
+            notified.as_mut().enable();
+            if self.is_raised() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Whether any of `reasons` is raised.
@@ -102,6 +122,39 @@ pub fn requested() -> bool {
         .unwrap_or(false)
 }
 
+/// Wait until the running connection's work is interrupted; outside a
+/// [`scope`], never.
+pub async fn interrupted() {
+    match CURRENT.try_with(Arc::clone) {
+        Ok(interrupt) => interrupt.wait_raised().await,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Wait for `duration` (forever, if `None`) unless the connection's work is
+/// interrupted first; true if it was. The task yields while it waits: other
+/// connections on its thread carry on, and no thread is held.
+pub async fn sleep(duration: Option<Duration>) -> bool {
+    let timer = async {
+        match duration {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending().await,
+        }
+    };
+    if requested() {
+        note_sleep_interrupted();
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = interrupted() => {
+            note_sleep_interrupted();
+            true
+        }
+        () = timer => false,
+    }
+}
+
 /// Synchronously check whether the current statement has been interrupted.
 pub fn check_cancelled() -> super::error::ExecutorResult<()> {
     if requested() {
@@ -129,10 +182,10 @@ fn note_sleep_interrupted() {
 /// How often a wait looks for an interruption.
 const POLL: Duration = Duration::from_millis(10);
 
-/// Wait for `duration` (forever, if `None`) unless the connection's work is
-/// interrupted first; true if it was. On a multi-threaded runtime the
-/// thread is handed over for the wait, so that other connections on it
-/// carry on.
+/// [`sleep`] for synchronous code: the evaluator of stored routines'
+/// expressions, which cannot await. Waits looking for an interruption every
+/// few milliseconds; on a multi-threaded runtime the thread is handed over
+/// for the wait, so that other connections on it carry on.
 pub fn wait(duration: Option<Duration>) -> bool {
     let deadline = duration.and_then(|d| Instant::now().checked_add(d));
     let wait = || loop {
@@ -186,6 +239,29 @@ mod tests {
         })
         .await;
         assert!(interrupted);
+    }
+
+    #[tokio::test]
+    async fn a_sleep_ends_at_its_time_or_at_an_interrupt() {
+        assert!(!sleep(Some(Duration::ZERO)).await);
+        assert!(!sleep(Some(Duration::from_millis(1))).await);
+        let interrupt = Interrupt::new();
+        let raiser = interrupt.clone();
+        let interrupted = scope(interrupt.clone(), async move {
+            let sleeping = sleep(None);
+            tokio::pin!(sleeping);
+            // Not ended by itself.
+            assert!(futures_util::poll!(&mut sleeping).is_pending());
+            raiser.raise(reason::KILL_QUERY);
+            sleeping.await
+        })
+        .await;
+        assert!(interrupted);
+        assert!(interrupt.take_sleep_interrupted());
+        // Already raised: ends at once.
+        let interrupt = Interrupt::new();
+        interrupt.raise(reason::CLIENT_CANCEL);
+        assert!(scope(interrupt, sleep(None)).await);
     }
 
     #[test]

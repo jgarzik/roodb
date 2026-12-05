@@ -18,7 +18,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::{maintain_indexes, TableIndexes};
 use super::index_scan::{scan_index_for_dml, CompiledDmlIndexScan};
 use super::row::Row;
@@ -153,7 +154,7 @@ impl Delete {
         let key_expr = self.key_value.as_ref().unwrap();
         let empty_row = Row::empty();
         let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
-        let key_datum = evaluate(key_expr, &key_ctx)?;
+        let key_datum = eval!(key_expr, &key_ctx)?;
         // In the key column's type. A value the column cannot hold is the
         // key of no row: nothing to change, and nothing to lock.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
@@ -217,7 +218,7 @@ impl Delete {
             if let (Some(filter), Some(row)) = (&self.filter, &decoded_row) {
                 let eval_ctx =
                     EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
-                let result = evaluate(filter, &eval_ctx)?;
+                let result = eval!(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
                     if new_lock && !ctx.locks_gaps() {
                         ctx.unlock_record(&storage_key);
@@ -253,7 +254,7 @@ impl Delete {
             tuple_vals.clear();
             let mut valid = true;
             for (expr, kt) in tuple_exprs.iter().zip(self.multi_key_types.iter()) {
-                let d = evaluate(expr, &key_ctx)?;
+                let d = eval!(expr, &key_ctx)?;
                 match super::key::for_point(d, Some(kt)) {
                     Some(v) => tuple_vals.push(v),
                     None => {
@@ -289,7 +290,7 @@ impl Delete {
             if let (Some(filter), Some(row)) = (&self.filter, &decoded_row) {
                 let eval_ctx =
                     EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
-                if !evaluate(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
+                if !eval!(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
                     if let Some(ctx) = &self.txn_context {
                         if new_lock && !ctx.locks_gaps() {
                             ctx.unlock_record(&storage_key);
@@ -576,7 +577,7 @@ impl Delete {
                             &self.user_variables,
                             strict,
                         );
-                        let result = evaluate(filter, &eval_ctx)?;
+                        let result = eval!(filter, &eval_ctx)?;
                         if !result.as_bool().unwrap_or(false) {
                             if let Some(ctx) = &self.txn_context {
                                 if new_lock && !ctx.locks_gaps() {
@@ -596,7 +597,7 @@ impl Delete {
                     if let Some(filter) = &self.filter {
                         let eval_ctx =
                             EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                        let result = evaluate(filter, &eval_ctx)?;
+                        let result = eval!(filter, &eval_ctx)?;
                         if !result.as_bool().unwrap_or(false) {
                             // READ COMMITTED keeps locks only on the rows it
                             // changes. (REPEATABLE READ keeps every row it read as
@@ -663,7 +664,7 @@ impl Delete {
                 let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
                 for (expr, _asc) in order_by {
-                    keys.push(evaluate(expr, &eval_ctx)?);
+                    keys.push(eval!(expr, &eval_ctx)?);
                 }
                 sort_keys.push(keys);
             }

@@ -12,7 +12,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -63,7 +64,7 @@ impl Executor for InfoSchemaScan {
                     super::cancel::yield_checkpoint().await?;
                 }
                 let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                if evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                if eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                     filtered.push(row);
                 }
             }

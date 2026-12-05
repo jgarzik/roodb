@@ -15,7 +15,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use super::Executor;
@@ -466,7 +467,7 @@ impl Executor for HashAggregate {
                 // Evaluate group by expressions
                 let mut group_values = Vec::with_capacity(self.group_by.len());
                 for expr in &self.group_by {
-                    group_values.push(evaluate(expr, &ctx)?);
+                    group_values.push(eval!(expr, &ctx)?);
                 }
 
                 let group_key = Self::make_group_key(&group_values);
@@ -494,7 +495,7 @@ impl Executor for HashAggregate {
                         // COUNT(*) case - count every row
                         Datum::Int(1)
                     } else {
-                        evaluate(&agg.args[0], &ctx)?
+                        eval!(&agg.args[0], &ctx)?
                     };
                     accumulators[i].accumulate(&value);
                 }

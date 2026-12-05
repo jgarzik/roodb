@@ -444,10 +444,14 @@ but the join condition is **dropped**, giving a cross join; write the
 condition with `ON`.
 
 **Subqueries:** scalar subqueries, `[NOT] IN (select)` and
-`[NOT] EXISTS (select)`, correlated or not, in the select list and in
-`WHERE`; derived tables in `FROM`. A scalar subquery returning more than
-one row is an error. `ANY` / `ALL` / `SOME` comparisons and row
-constructors (`(a, b) IN (...)`, `(a, b) = (1, 2)`) are not supported.
+`[NOT] EXISTS (select)` in the select list and in `WHERE`; derived tables
+in `FROM`. Scalar and `EXISTS` subqueries may be correlated (refer to the
+outer query); an `IN` subquery may not (error 1146). A correlated subquery
+runs for each outer row, in the statement's transaction: it sees the
+transaction's own changes and the session's temporary tables. A scalar
+subquery returning more than one row is error 1242. `ANY` / `ALL` / `SOME`
+comparisons and row constructors (`(a, b) IN (...)`, `(a, b) = (1, 2)`)
+are not supported.
 
 **Set operations:** `UNION` and `UNION ALL` between top-level `SELECT`s,
 with an optional final `ORDER BY` (by column name or position) and `LIMIT`.
@@ -706,6 +710,9 @@ not the MySQL function of the same name in the obvious way.
 
 `IF(c, a, b)`, `IFNULL(a, b)`, `NULLIF(a, b)`, `COALESCE(a, ...)`,
 `ISNULL(a)`, `GREATEST(a, ...)`, `LEAST(a, ...)`
+
+`IF`, `CASE`, `IFNULL` and `COALESCE` evaluate only the arguments they
+need: `COALESCE` stops at the first that is not `NULL`.
 
 ### String
 
@@ -1008,7 +1015,11 @@ SET @name = expr [, @name2 = expr2 ...]
 SELECT @name, @name := expr
 ```
 
-Per session; an unset variable is `NULL`.
+Per session; an unset variable is `NULL`. `SET` evaluates its
+expressions in order, each seeing the assignments before it, as a query
+does (subqueries read in the session's transaction); an expression that
+fails fails the statement with its error, and later assignments are not
+made.
 
 ### SET
 

@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 
 use crate::catalog::Catalog;
 use crate::planner::logical::builder::LogicalPlanBuilder;
-use crate::planner::logical::{ResolvedExpr, ResolvedStatement};
+use crate::planner::logical::ResolvedStatement;
 use crate::planner::physical::PhysicalPlanner;
 use crate::planner::PhysicalPlan;
 use crate::raft::RaftNode;
@@ -29,7 +29,9 @@ use super::ddl::{
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
 use super::error::{ExecutorError, ExecutorResult};
-use super::exec_expr::{empty_params, CompiledPlan, ExecExpr, PreparedInSet};
+use super::exec_expr::{
+    empty_params, select_has_outer_refs, CompiledPlan, ExecExpr, PreparedInSet, SubqueryTest,
+};
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
 use super::hash_join::HashJoin;
@@ -51,56 +53,69 @@ use super::update::{CompiledUpdateParams, Update};
 use super::window::{CompiledWindowFunc, Window};
 use super::Executor;
 
-/// Check if a ResolvedExpr tree contains any outer-scope column references
-fn has_outer_refs(expr: &ResolvedExpr) -> bool {
-    match expr {
-        ResolvedExpr::Column(col) => col.is_outer_ref,
-        ResolvedExpr::BinaryOp { left, right, .. } => has_outer_refs(left) || has_outer_refs(right),
-        ResolvedExpr::UnaryOp { expr, .. } => has_outer_refs(expr),
-        ResolvedExpr::Function { args, .. } => args.iter().any(has_outer_refs),
-        ResolvedExpr::IsNull { expr, .. } => has_outer_refs(expr),
-        ResolvedExpr::Between {
-            expr, low, high, ..
-        } => has_outer_refs(expr) || has_outer_refs(low) || has_outer_refs(high),
-        ResolvedExpr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            operand.as_ref().is_some_and(|e| has_outer_refs(e))
-                || conditions.iter().any(has_outer_refs)
-                || results.iter().any(has_outer_refs)
-                || else_result.as_ref().is_some_and(|e| has_outer_refs(e))
-        }
-        ResolvedExpr::InList { expr, list, .. } => {
-            has_outer_refs(expr) || list.iter().any(has_outer_refs)
-        }
-        _ => false,
+/// What a statement's correlated subqueries run with: its executor engine
+/// (storage, catalog, temporary tables, transaction, variables) and its
+/// parameters. Each subquery is bound to it when the statement's executor
+/// is built ([`ExecExpr::Correlated`]).
+pub struct StatementEnv {
+    engine: ExecutorEngine,
+    params: Arc<[Datum]>,
+}
+
+impl std::fmt::Debug for StatementEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementEnv").finish_non_exhaustive()
     }
 }
 
-/// Check if a ResolvedSelect contains any outer-scope column references
-fn has_outer_refs_in_select(select: &crate::planner::logical::ResolvedSelect) -> bool {
-    // Check filter
-    if let Some(ref filter) = select.filter {
-        if has_outer_refs(filter) {
-            return true;
-        }
+impl StatementEnv {
+    /// `query` with the outer query's columns taken from `row`.
+    fn for_row(
+        query: &crate::planner::logical::ResolvedSelect,
+        row: &super::row::Row,
+    ) -> crate::planner::logical::ResolvedSelect {
+        let mut bound = query.clone();
+        super::eval::substitute_outer_refs_in_select(&mut bound, row);
+        bound
     }
-    // Check SELECT columns
-    for item in &select.columns {
-        if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
-            if has_outer_refs(expr) {
-                return true;
-            }
-        }
+
+    /// The one value of `query` for the outer row `row`.
+    pub(crate) async fn scalar(
+        &self,
+        query: &crate::planner::logical::ResolvedSelect,
+        row: &super::row::Row,
+    ) -> ExecutorResult<Datum> {
+        let bound = Self::for_row(query, row);
+        self.engine
+            .execute_scalar_subquery(&bound, &self.params)
+            .await
     }
-    false
+
+    /// Whether `query` has rows for the outer row `row`.
+    pub(crate) async fn exists(
+        &self,
+        query: &crate::planner::logical::ResolvedSelect,
+        row: &super::row::Row,
+    ) -> ExecutorResult<bool> {
+        let bound = Self::for_row(query, row);
+        self.engine
+            .execute_exists_subquery(&bound, &self.params)
+            .await
+    }
+
+    /// The values of `query` for the outer row `row`.
+    pub(crate) async fn values(
+        &self,
+        query: &crate::planner::logical::ResolvedSelect,
+        row: &super::row::Row,
+    ) -> ExecutorResult<Vec<Datum>> {
+        let bound = Self::for_row(query, row);
+        self.engine.execute_in_subquery(&bound, &self.params).await
+    }
 }
 
 /// Executor engine - builds executors from physical plans
+#[derive(Clone)]
 pub struct ExecutorEngine {
     /// MVCC-aware storage
     mvcc: Arc<MvccStorage>,
@@ -200,7 +215,7 @@ impl ExecutorEngine {
         compiled: &CompiledPlan,
         params: Arc<[Datum]>,
     ) -> ExecutorResult<Box<dyn Executor>> {
-        if compiled.has_param_in {
+        if compiled.has_param_in || compiled.has_awaiting {
             let bound = self.bind_param_in_exprs(&compiled.exprs, &params)?;
             let mut cursor = 0usize;
             let exec =
@@ -225,18 +240,14 @@ impl ExecutorEngine {
         if !compiled.has_subqueries {
             return self.build_compiled(compiled, params);
         }
-        // Set up thread-local context for correlated subquery execution
-        super::eval::set_subquery_context(super::eval::SubqueryContext {
-            mvcc: self.mvcc.clone(),
-            catalog: self.catalog.clone(),
-            temp: self.temp.clone(),
-            user_variables: self.user_variables.clone(),
+        let env = Arc::new(StatementEnv {
+            engine: self.clone(),
             params: Arc::clone(&params),
         });
         let mut exprs = Vec::with_capacity(compiled.exprs.len());
         for expr in &compiled.exprs {
             let mat = if expr.contains_subquery() {
-                self.materialize_exec_expr(expr, &params).await?
+                Arc::new(Self::materialize_exec_expr_box(expr, &env).await?)
             } else {
                 Arc::clone(expr)
             };
@@ -245,7 +256,7 @@ impl ExecutorEngine {
             } else {
                 mat
             };
-            exprs.push(bound);
+            exprs.push(bound.marked_if_awaiting());
         }
         let mut cursor = 0usize;
         let exec = self.build_compiled_node(&compiled.physical, &exprs, &mut cursor, &params)?;
@@ -260,76 +271,21 @@ impl ExecutorEngine {
     ) -> ExecutorResult<Vec<Arc<ExecExpr>>> {
         let mut out = Vec::with_capacity(exprs.len());
         for expr in exprs {
-            if expr.contains_param_in() {
-                out.push(Arc::new(expr.bind_param_in(params, &self.user_variables)?));
+            let bound = if expr.contains_param_in() {
+                Arc::new(expr.bind_param_in(params, &self.user_variables)?)
             } else {
-                out.push(Arc::clone(expr));
-            }
+                Arc::clone(expr)
+            };
+            out.push(bound.marked_if_awaiting());
         }
         Ok(out)
     }
 
-    /// Recursively materialize uncorrelated subquery nodes inside an [`ExecExpr`].
-    fn materialize_exec_expr<'a>(
-        &'a self,
-        expr: &'a Arc<ExecExpr>,
-        params: &'a Arc<[Datum]>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = ExecutorResult<Arc<ExecExpr>>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            if !expr.contains_subquery() {
-                return Ok(Arc::clone(expr));
-            }
-            let next = match expr.as_ref() {
-                ExecExpr::ScalarSubquery { query } => {
-                    if has_outer_refs_in_select(query) {
-                        return Ok(Arc::clone(expr));
-                    }
-                    let datum = self.execute_scalar_subquery(query, params).await?;
-                    ExecExpr::Literal(datum)
-                }
-                ExecExpr::InSubquery {
-                    expr: inner,
-                    query,
-                    negated,
-                    lhs_is_float,
-                } => {
-                    let mat_inner = self.materialize_exec_expr_box(inner, params).await?;
-                    if has_outer_refs_in_select(query) {
-                        ExecExpr::InSubquery {
-                            expr: Box::new(mat_inner),
-                            query: query.clone(),
-                            negated: *negated,
-                            lhs_is_float: *lhs_is_float,
-                        }
-                    } else {
-                        let values = self.execute_in_subquery(query, params).await?;
-                        ExecExpr::InPrepared {
-                            expr: Box::new(mat_inner),
-                            set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
-                            negated: *negated,
-                        }
-                    }
-                }
-                ExecExpr::ExistsSubquery { query, negated } => {
-                    if has_outer_refs_in_select(query) {
-                        return Ok(Arc::clone(expr));
-                    }
-                    let exists = self.execute_exists_subquery(query, params).await?;
-                    let result = if *negated { !exists } else { exists };
-                    ExecExpr::Literal(Datum::Bool(result))
-                }
-                other => self.materialize_exec_expr_box(other, params).await?,
-            };
-            Ok(Arc::new(next))
-        })
-    }
-
+    /// Materialize the uncorrelated subqueries in `expr` (run once, their
+    /// results put in their place) and bind the correlated ones to `env`.
     fn materialize_exec_expr_box<'a>(
-        &'a self,
         expr: &'a ExecExpr,
-        params: &'a Arc<[Datum]>,
+        env: &'a Arc<StatementEnv>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecutorResult<ExecExpr>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -338,10 +294,17 @@ impl ExecutorEngine {
             }
             match expr {
                 ExecExpr::ScalarSubquery { query } => {
-                    if has_outer_refs_in_select(query) {
-                        return Ok(expr.clone());
+                    if select_has_outer_refs(query) {
+                        return Ok(ExecExpr::Correlated {
+                            test: SubqueryTest::Scalar,
+                            query: query.clone(),
+                            env: Arc::clone(env),
+                        });
                     }
-                    let datum = self.execute_scalar_subquery(query, params).await?;
+                    let datum = env
+                        .engine
+                        .execute_scalar_subquery(query, &env.params)
+                        .await?;
                     Ok(ExecExpr::Literal(datum))
                 }
                 ExecExpr::InSubquery {
@@ -350,16 +313,18 @@ impl ExecutorEngine {
                     negated,
                     lhs_is_float,
                 } => {
-                    let mat_inner = self.materialize_exec_expr_box(inner, params).await?;
-                    if has_outer_refs_in_select(query) {
-                        return Ok(ExecExpr::InSubquery {
-                            expr: Box::new(mat_inner),
+                    let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
+                    if select_has_outer_refs(query) {
+                        return Ok(ExecExpr::Correlated {
+                            test: SubqueryTest::In {
+                                expr: Box::new(mat_inner),
+                                negated: *negated,
+                            },
                             query: query.clone(),
-                            negated: *negated,
-                            lhs_is_float: *lhs_is_float,
+                            env: Arc::clone(env),
                         });
                     }
-                    let values = self.execute_in_subquery(query, params).await?;
+                    let values = env.engine.execute_in_subquery(query, &env.params).await?;
                     Ok(ExecExpr::InPrepared {
                         expr: Box::new(mat_inner),
                         set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
@@ -367,10 +332,17 @@ impl ExecutorEngine {
                     })
                 }
                 ExecExpr::ExistsSubquery { query, negated } => {
-                    if has_outer_refs_in_select(query) {
-                        return Ok(expr.clone());
+                    if select_has_outer_refs(query) {
+                        return Ok(ExecExpr::Correlated {
+                            test: SubqueryTest::Exists { negated: *negated },
+                            query: query.clone(),
+                            env: Arc::clone(env),
+                        });
                     }
-                    let exists = self.execute_exists_subquery(query, params).await?;
+                    let exists = env
+                        .engine
+                        .execute_exists_subquery(query, &env.params)
+                        .await?;
                     Ok(ExecExpr::Literal(Datum::Bool(if *negated {
                         !exists
                     } else {
@@ -380,39 +352,39 @@ impl ExecutorEngine {
                 ExecExpr::And(terms) => {
                     let mut out = Vec::with_capacity(terms.len());
                     for t in terms {
-                        out.push(self.materialize_exec_expr_box(t, params).await?);
+                        out.push(Self::materialize_exec_expr_box(t, env).await?);
                     }
                     Ok(ExecExpr::And(out))
                 }
                 ExecExpr::Or(terms) => {
                     let mut out = Vec::with_capacity(terms.len());
                     for t in terms {
-                        out.push(self.materialize_exec_expr_box(t, params).await?);
+                        out.push(Self::materialize_exec_expr_box(t, env).await?);
                     }
                     Ok(ExecExpr::Or(out))
                 }
                 ExecExpr::Assign { name, expr: inner } => Ok(ExecExpr::Assign {
                     name: name.clone(),
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                 }),
                 ExecExpr::BinaryOp { left, op, right } => Ok(ExecExpr::BinaryOp {
-                    left: Box::new(self.materialize_exec_expr_box(left, params).await?),
+                    left: Box::new(Self::materialize_exec_expr_box(left, env).await?),
                     op: *op,
-                    right: Box::new(self.materialize_exec_expr_box(right, params).await?),
+                    right: Box::new(Self::materialize_exec_expr_box(right, env).await?),
                 }),
                 ExecExpr::UnaryOp { op, expr: inner } => Ok(ExecExpr::UnaryOp {
                     op: *op,
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                 }),
                 ExecExpr::IsNull {
                     expr: inner,
                     negated,
                 } => Ok(ExecExpr::IsNull {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     negated: *negated,
                 }),
                 ExecExpr::BooleanTest { expr: inner, test } => Ok(ExecExpr::BooleanTest {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     test: *test,
                 }),
                 ExecExpr::Between {
@@ -421,9 +393,9 @@ impl ExecutorEngine {
                     high,
                     negated,
                 } => Ok(ExecExpr::Between {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
-                    low: Box::new(self.materialize_exec_expr_box(low, params).await?),
-                    high: Box::new(self.materialize_exec_expr_box(high, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
+                    low: Box::new(Self::materialize_exec_expr_box(low, env).await?),
+                    high: Box::new(Self::materialize_exec_expr_box(high, env).await?),
                     negated: *negated,
                 }),
                 ExecExpr::InPrepared {
@@ -431,7 +403,7 @@ impl ExecutorEngine {
                     set,
                     negated,
                 } => Ok(ExecExpr::InPrepared {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     set: Arc::clone(set),
                     negated: *negated,
                 }),
@@ -443,10 +415,10 @@ impl ExecutorEngine {
                 } => {
                     let mut out = Vec::with_capacity(items.len());
                     for i in items {
-                        out.push(self.materialize_exec_expr_box(i, params).await?);
+                        out.push(Self::materialize_exec_expr_box(i, env).await?);
                     }
                     Ok(ExecExpr::InParameterized {
-                        expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                        expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                         items: out,
                         negated: *negated,
                         lhs_is_float: *lhs_is_float,
@@ -459,10 +431,10 @@ impl ExecutorEngine {
                 } => {
                     let mut out = Vec::with_capacity(list.len());
                     for i in list {
-                        out.push(self.materialize_exec_expr_box(i, params).await?);
+                        out.push(Self::materialize_exec_expr_box(i, env).await?);
                     }
                     Ok(ExecExpr::InDynamic {
-                        expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                        expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                         list: out,
                         negated: *negated,
                     })
@@ -471,7 +443,7 @@ impl ExecutorEngine {
                     expr: inner,
                     compiled,
                 } => Ok(ExecExpr::Regex {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     compiled: compiled.clone(),
                 }),
                 ExecExpr::If {
@@ -479,15 +451,15 @@ impl ExecutorEngine {
                     then_expr,
                     else_expr,
                 } => Ok(ExecExpr::If {
-                    cond: Box::new(self.materialize_exec_expr_box(cond, params).await?),
-                    then_expr: Box::new(self.materialize_exec_expr_box(then_expr, params).await?),
-                    else_expr: Box::new(self.materialize_exec_expr_box(else_expr, params).await?),
+                    cond: Box::new(Self::materialize_exec_expr_box(cond, env).await?),
+                    then_expr: Box::new(Self::materialize_exec_expr_box(then_expr, env).await?),
+                    else_expr: Box::new(Self::materialize_exec_expr_box(else_expr, env).await?),
                 }),
                 ExecExpr::Cast {
                     expr: inner,
                     target_type,
                 } => Ok(ExecExpr::Cast {
-                    expr: Box::new(self.materialize_exec_expr_box(inner, params).await?),
+                    expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     target_type: target_type.clone(),
                 }),
                 ExecExpr::Case {
@@ -497,19 +469,19 @@ impl ExecutorEngine {
                     else_result,
                 } => {
                     let op = match operand {
-                        Some(e) => Some(Box::new(self.materialize_exec_expr_box(e, params).await?)),
+                        Some(e) => Some(Box::new(Self::materialize_exec_expr_box(e, env).await?)),
                         None => None,
                     };
                     let mut conds = Vec::with_capacity(conditions.len());
                     for c in conditions {
-                        conds.push(self.materialize_exec_expr_box(c, params).await?);
+                        conds.push(Self::materialize_exec_expr_box(c, env).await?);
                     }
                     let mut res = Vec::with_capacity(results.len());
                     for r in results {
-                        res.push(self.materialize_exec_expr_box(r, params).await?);
+                        res.push(Self::materialize_exec_expr_box(r, env).await?);
                     }
                     let el = match else_result {
-                        Some(e) => Some(Box::new(self.materialize_exec_expr_box(e, params).await?)),
+                        Some(e) => Some(Box::new(Self::materialize_exec_expr_box(e, env).await?)),
                         None => None,
                     };
                     Ok(ExecExpr::Case {
@@ -526,13 +498,20 @@ impl ExecutorEngine {
                 } => {
                     let mut out = Vec::with_capacity(args.len());
                     for a in args {
-                        out.push(self.materialize_exec_expr_box(a, params).await?);
+                        out.push(Self::materialize_exec_expr_box(a, env).await?);
                     }
                     Ok(ExecExpr::Function {
                         name: name.clone(),
                         name_upper: name_upper.clone(),
                         args: out,
                     })
+                }
+                ExecExpr::Coalesce(args) => {
+                    let mut out = Vec::with_capacity(args.len());
+                    for a in args {
+                        out.push(Self::materialize_exec_expr_box(a, env).await?);
+                    }
+                    Ok(ExecExpr::Coalesce(out))
                 }
                 other => Ok(other.clone()),
             }
@@ -583,9 +562,11 @@ impl ExecutorEngine {
         }
         if too_many {
             executor.close().await?;
-            return Err(ExecutorError::Internal(
-                "Subquery returns more than 1 row".to_string(),
-            ));
+            return Err(ExecutorError::Mysql {
+                code: 1242,
+                state: "21000",
+                message: "Subquery returns more than 1 row".to_string(),
+            });
         }
         let result = match &first_row {
             Some(row) => {

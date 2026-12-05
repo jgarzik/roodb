@@ -18,7 +18,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -151,7 +152,7 @@ impl Sort {
                 let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut keys = Vec::with_capacity(self.order_by.len());
                 for (expr, _) in &self.order_by {
-                    keys.push(evaluate(expr, &ctx)?);
+                    keys.push(eval!(expr, &ctx)?);
                 }
                 let row_seq = seq;
                 seq += 1;
@@ -234,7 +235,7 @@ impl Executor for Sort {
             let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
             let mut keys = Vec::with_capacity(order_by.len());
             for (expr, _) in order_by {
-                keys.push(evaluate(expr, &ctx)?);
+                keys.push(eval!(expr, &ctx)?);
             }
             keyed_rows.push((keys, row));
         }

@@ -19,7 +19,7 @@ use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::{empty_params, eval, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -214,7 +214,7 @@ impl Executor for TableScan {
                             &self.user_variables,
                             strict,
                         );
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                             continue;
                         }
                         decoder.materialize_match(
@@ -237,7 +237,7 @@ impl Executor for TableScan {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
@@ -252,7 +252,7 @@ impl Executor for TableScan {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
