@@ -1157,6 +1157,44 @@ impl Overlay<'_> {
         self.shared.get(key).await
     }
 
+    /// A temporary row has one version, sequence 0.
+    async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+        if self.owns(key) {
+            return Ok(self.temp.read().rows.get(key).map(|row| (row.clone(), 0)));
+        }
+        self.shared.get_versioned(key).await
+    }
+
+    async fn multi_get_versioned(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.multi_get_versioned(keys).await;
+        }
+        let mut results: Vec<Option<(Vec<u8>, u64)>> = vec![None; keys.len()];
+        let mut shared_indices: Vec<usize> = Vec::new();
+        let mut shared_keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let temp = self.temp.read();
+            for (idx, key) in keys.iter().enumerate() {
+                if temp.owns(key) {
+                    results[idx] = temp.rows.get(key).map(|row| (row.clone(), 0));
+                } else {
+                    shared_indices.push(idx);
+                    shared_keys.push(key.clone());
+                }
+            }
+        }
+        if !shared_keys.is_empty() {
+            let shared_results = self.shared.multi_get_versioned(&shared_keys).await?;
+            for (idx, val) in shared_indices.into_iter().zip(shared_results) {
+                results[idx] = val;
+            }
+        }
+        Ok(results)
+    }
+
     /// A scan is served from wherever its start key lives: scans are made
     /// over one table at a time.
     async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<Vec<KeyValue>> {
@@ -1321,6 +1359,19 @@ macro_rules! overlay_reads {
             async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
                 let $s = self;
                 $overlay.get(key).await
+            }
+
+            async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+                let $s = self;
+                $overlay.get_versioned(key).await
+            }
+
+            async fn multi_get_versioned(
+                &self,
+                keys: &[Vec<u8>],
+            ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+                let $s = self;
+                $overlay.multi_get_versioned(keys).await
             }
 
             async fn scan(
@@ -1536,6 +1587,15 @@ mod tests {
     impl StorageRead for Untouched {
         async fn get(&self, _key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
             Ok(Some(b"shared".to_vec()))
+        }
+        async fn get_versioned(&self, _key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+            Ok(Some((b"shared".to_vec(), 0)))
+        }
+        async fn multi_get_versioned(
+            &self,
+            keys: &[Vec<u8>],
+        ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+            Ok(keys.iter().map(|_| Some((b"shared".to_vec(), 0))).collect())
         }
         async fn scan(
             &self,

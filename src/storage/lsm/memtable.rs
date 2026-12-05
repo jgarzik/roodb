@@ -266,12 +266,17 @@ impl Memtable {
     /// - `Some(None)` if key exists but was deleted (tombstone)
     /// - `None` if the memtable has no such version of the key
     pub fn get(&self, key: &[u8], at: u64) -> Option<Option<Vec<u8>>> {
+        self.lookup(key, at).map(|(_, value)| value)
+    }
+
+    /// [`Self::get`], with the version's sequence.
+    pub fn lookup(&self, key: &[u8], at: u64) -> Option<(u64, Option<Vec<u8>>)> {
         self.state
             .read()
             .data
             .get(key)
             .and_then(|versions| versions.visible(at))
-            .map(|(_, value)| value.clone())
+            .map(|(seq, value)| (seq, value.clone()))
     }
 
     /// Insert a version of a key, replacing one at the same sequence.

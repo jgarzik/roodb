@@ -283,8 +283,8 @@ pub fn verify_block(buf: &[u8], offset: u64) -> StorageResult<()> {
 /// What a block says of a key's version.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// The version: a value, or `None` for a tombstone.
-    Found(Option<Vec<u8>>),
+    /// The version: its sequence, and a value or `None` for a tombstone.
+    Found(u64, Option<Vec<u8>>),
     /// The block shows that the key has no such version.
     Absent,
     /// The block ends before showing either: the next block's first entry
@@ -325,11 +325,14 @@ pub fn find_in_block(buf: &[u8], key: &[u8], at: u64) -> StorageResult<Lookup> {
             // A version newer than asked for.
             std::cmp::Ordering::Equal if seq > at => pos = end,
             std::cmp::Ordering::Equal => {
-                return Ok(Lookup::Found(if value_len_raw == TOMBSTONE_MARKER {
-                    None
-                } else {
-                    Some(buf[value_at..end].to_vec())
-                }));
+                return Ok(Lookup::Found(
+                    seq,
+                    if value_len_raw == TOMBSTONE_MARKER {
+                        None
+                    } else {
+                        Some(buf[value_at..end].to_vec())
+                    },
+                ));
             }
             // Entries are sorted: the key is not here.
             std::cmp::Ordering::Greater => return Ok(Lookup::Absent),
@@ -518,10 +521,10 @@ mod tests {
         verify_block(&block, 0).unwrap();
 
         let find = |key: &[u8]| find_in_block(&block, key, u64::MAX).unwrap();
-        assert_eq!(find(b"b"), Lookup::Found(Some(b"1".to_vec())));
-        assert_eq!(find(b"d"), Lookup::Found(None));
-        assert_eq!(find(b"f"), Lookup::Found(Some(Vec::new())));
-        assert_eq!(find(b"h"), Lookup::Found(Some(vec![7u8; 500])));
+        assert_eq!(find(b"b"), Lookup::Found(0, Some(b"1".to_vec())));
+        assert_eq!(find(b"d"), Lookup::Found(0, None));
+        assert_eq!(find(b"f"), Lookup::Found(0, Some(Vec::new())));
+        assert_eq!(find(b"h"), Lookup::Found(0, Some(vec![7u8; 500])));
         for missing in [&b"a"[..], b"c", b"e", b"g"] {
             assert_eq!(find(missing), Lookup::Absent);
         }
@@ -537,10 +540,10 @@ mod tests {
         builder.add(Entry::new(b"m".to_vec(), 4, b"m".to_vec()));
         let block = builder.build();
         let find = |key: &[u8], at| find_in_block(&block, key, at).unwrap();
-        assert_eq!(find(b"k", u64::MAX), Lookup::Found(Some(b"9".to_vec())));
-        assert_eq!(find(b"k", 9), Lookup::Found(Some(b"9".to_vec())));
-        assert_eq!(find(b"k", 8), Lookup::Found(None));
-        assert_eq!(find(b"k", 5), Lookup::Found(Some(b"3".to_vec())));
+        assert_eq!(find(b"k", u64::MAX), Lookup::Found(9, Some(b"9".to_vec())));
+        assert_eq!(find(b"k", 9), Lookup::Found(9, Some(b"9".to_vec())));
+        assert_eq!(find(b"k", 8), Lookup::Found(6, None));
+        assert_eq!(find(b"k", 5), Lookup::Found(3, Some(b"3".to_vec())));
         assert_eq!(find(b"k", 2), Lookup::Absent, "older than every version");
         assert_eq!(find(b"m", 3), Lookup::Beyond, "older versions may follow");
         let reader = BlockReader::parse(&block, 0).unwrap();

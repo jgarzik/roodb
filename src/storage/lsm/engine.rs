@@ -306,7 +306,9 @@ impl Drop for TableView {
 #[async_trait]
 impl SnapshotView for TableView {
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        read_tables(&self.tables, &self.forgotten, key, LATEST).await
+        Ok(read_tables(&self.tables, &self.forgotten, key, LATEST)
+            .await?
+            .map(|(value, _)| value))
     }
 
     async fn next_chunk(
@@ -346,14 +348,18 @@ fn drop_newer(entries: &mut Vec<Versioned>, at: u64) {
     }
 }
 
+/// A live value and the sequence it was written at.
+type Live = (Vec<u8>, u64);
+
 /// Look `key` up in `tables` (newest data first) as a read at `at` sees
-/// them, leaving out what the `forgotten` ranges forget of them.
+/// them, leaving out what the `forgotten` ranges forget of them: its live
+/// value and the value's sequence.
 async fn read_tables(
     tables: &[TableSource],
     forgotten: &[ForgottenRange],
     key: &[u8],
     at: u64,
-) -> StorageResult<Option<Vec<u8>>> {
+) -> StorageResult<Option<(Vec<u8>, u64)>> {
     // At most one listed range holds the key. A table it applies to holds
     // nothing of the key that counts, and need not be read.
     let range = forgotten_range(forgotten, key);
@@ -361,9 +367,9 @@ async fn read_tables(
         if range.is_some_and(|range| range.applies_to(source.filtered_seq)) {
             continue;
         }
-        if let Some(found) = source.table.get_at(key, at).await? {
+        if let Some((seq, value)) = source.table.lookup_at(key, at).await? {
             // A tombstone and a key that was never written read the same.
-            return Ok(found);
+            return Ok(value.map(|value| (value, seq)));
         }
     }
     Ok(None)
@@ -1603,7 +1609,7 @@ impl Inner {
 
     /// Look a key up everywhere, newest data first, as a read at `at` sees
     /// it.
-    async fn read_all(&self, key: &[u8], at: u64) -> StorageResult<Option<Vec<u8>>> {
+    async fn read_all(&self, key: &[u8], at: u64) -> StorageResult<Option<(Vec<u8>, u64)>> {
         // Memtables first, and for most reads of recent data that is all.
         // Capturing them before the tables is safe: data only ever moves from
         // a memtable to a table, and a table is listed before its memtable is
@@ -1616,8 +1622,8 @@ impl Inner {
         };
         for memtable in std::iter::once(&active).chain(frozen.iter().rev()) {
             // A tombstone and a key that was never written read the same.
-            if let Some(result) = memtable.get(key, at) {
-                return Ok(result);
+            if let Some((seq, value)) = memtable.lookup(key, at) {
+                return Ok(value.map(|value| (value, seq)));
             }
             // Forgotten here, and not written since: whatever is older is
             // gone.
@@ -1632,7 +1638,9 @@ impl Inner {
     /// Look a key up in the tables: what has been flushed.
     async fn read_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         let (tables, forgotten) = self.tables_for(key)?;
-        read_tables(&tables, forgotten.as_slice(), key, LATEST).await
+        Ok(read_tables(&tables, forgotten.as_slice(), key, LATEST)
+            .await?
+            .map(|(value, _)| value))
     }
 
     /// The tables whose key range covers `key`, newest data first, and the
@@ -1672,6 +1680,10 @@ impl Inner {
 
 impl Inner {
     async fn get(&self, key: &[u8], at: u64) -> StorageResult<Option<Vec<u8>>> {
+        Ok(self.get_versioned(key, at).await?.map(|(value, _)| value))
+    }
+
+    async fn get_versioned(&self, key: &[u8], at: u64) -> StorageResult<Option<(Vec<u8>, u64)>> {
         self.check_open()?;
         self.read_all(key, at).await
     }
@@ -1772,6 +1784,19 @@ impl Inner {
     }
 
     async fn multi_get(&self, keys: &[Vec<u8>], at: u64) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        Ok(self
+            .multi_get_versioned(keys, at)
+            .await?
+            .into_iter()
+            .map(|found| found.map(|(value, _)| value))
+            .collect())
+    }
+
+    async fn multi_get_versioned(
+        &self,
+        keys: &[Vec<u8>],
+        at: u64,
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
         self.check_open()?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -1794,8 +1819,9 @@ impl Inner {
         }
 
         let sources = self.read_sources()?;
-        // resolved[u] = None (unresolved), Some(None) (absent/tombstone/forgotten), Some(Some(v)) (live)
-        let mut resolved: Vec<Option<Option<Vec<u8>>>> = vec![None; unique_keys.len()];
+        // resolved[u] = None (unresolved), Some(None) (absent/tombstone/forgotten),
+        // Some(Some((v, seq))) (live)
+        let mut resolved: Vec<Option<Option<Live>>> = vec![None; unique_keys.len()];
 
         // 1. Probe active memtable, then frozen memtables newest-to-oldest.
         let memtables = std::iter::once(&sources.active).chain(sources.frozen.iter().rev());
@@ -1805,8 +1831,8 @@ impl Inner {
                 if resolved[u_idx].is_some() {
                     continue;
                 }
-                if let Some(val_opt) = mem.get(key, at) {
-                    resolved[u_idx] = Some(val_opt);
+                if let Some((seq, value)) = mem.lookup(key, at) {
+                    resolved[u_idx] = Some(value.map(|value| (value, seq)));
                 } else if mem.forgets(key) {
                     resolved[u_idx] = Some(None);
                 } else {
@@ -1828,7 +1854,7 @@ impl Inner {
             forgotten: &[ForgottenRange],
             unique_keys: &[&[u8]],
             pending: &mut Vec<usize>,
-            resolved: &mut [Option<Option<Vec<u8>>>],
+            resolved: &mut [Option<Option<Live>>],
             at: u64,
         ) -> StorageResult<()> {
             if pending.is_empty() || tables.is_empty() {
@@ -1873,8 +1899,8 @@ impl Inner {
             for (plan, results) in table_plans.into_iter().zip(batch_results) {
                 for (u_idx, hit) in plan.u_indices.into_iter().zip(results) {
                     if resolved[u_idx].is_none() {
-                        if let Some(val_opt) = hit {
-                            resolved[u_idx] = Some(val_opt);
+                        if let Some((seq, value)) = hit {
+                            resolved[u_idx] = Some(value.map(|value| (value, seq)));
                         }
                     }
                 }
@@ -1909,7 +1935,7 @@ impl Inner {
         }
 
         // 4. Scatter results back to caller's exact input order.
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        let mut out: Vec<Option<(Vec<u8>, u64)>> = vec![None; keys.len()];
         for (res, origs) in resolved.into_iter().zip(orig_groups) {
             let Some(Some(val)) = res else { continue };
             if let Some((last, rest)) = origs.split_last() {
@@ -2478,6 +2504,27 @@ macro_rules! lsm_reads {
                 let $s = self;
                 let found = $inner.get(key, $at).await?;
                 $s.check(&[(Some(key.to_vec()), Some(just_after(key)))])?;
+                Ok(found)
+            }
+
+            async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+                let $s = self;
+                let found = $inner.get_versioned(key, $at).await?;
+                $s.check(&[(Some(key.to_vec()), Some(just_after(key)))])?;
+                Ok(found)
+            }
+
+            async fn multi_get_versioned(
+                &self,
+                keys: &[Vec<u8>],
+            ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+                let $s = self;
+                let found = $inner.multi_get_versioned(keys, $at).await?;
+                let ranges: Vec<KeySpan> = keys
+                    .iter()
+                    .map(|key| (Some(key.clone()), Some(just_after(key))))
+                    .collect();
+                $s.check(&ranges)?;
                 Ok(found)
             }
 

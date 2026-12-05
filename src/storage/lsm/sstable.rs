@@ -100,6 +100,10 @@ pub struct SstableMetadata {
     pub bloom_crc: u32,
 }
 
+/// A version of a key: its sequence, and its value or `None` for a
+/// tombstone.
+pub type Version = (u64, Option<Vec<u8>>);
+
 fn invalid(what: impl Into<String>) -> StorageError {
     StorageError::InvalidSstable(what.into())
 }
@@ -618,6 +622,12 @@ impl SstableReader {
     /// Get the newest version of a key with a sequence at most `at`.
     /// `Some(None)` is a tombstone.
     pub async fn get_at(&self, key: &[u8], at: u64) -> StorageResult<Option<Option<Vec<u8>>>> {
+        Ok(self.lookup_at(key, at).await?.map(|(_, value)| value))
+    }
+
+    /// The newest version of a key with a sequence at most `at`, with its
+    /// sequence. A value of `None` is a tombstone.
+    pub async fn lookup_at(&self, key: &[u8], at: u64) -> StorageResult<Option<Version>> {
         if self.index.is_empty() || !self.may_contain(key) {
             return Ok(None);
         }
@@ -632,7 +642,7 @@ impl SstableReader {
         let block_idx = self.find_block(key, at);
         let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
         match find_in_block(&block, key, at)? {
-            Lookup::Found(value) => Ok(Some(value)),
+            Lookup::Found(seq, value) => Ok(Some((seq, value))),
             Lookup::Absent => Ok(None),
             Lookup::Beyond => self.get_in_next(block_idx, key, at).await,
         }
@@ -646,7 +656,7 @@ impl SstableReader {
         block_idx: usize,
         key: &[u8],
         at: u64,
-    ) -> StorageResult<Option<Option<Vec<u8>>>> {
+    ) -> StorageResult<Option<Version>> {
         let next = block_idx + 1;
         if self
             .index
@@ -657,7 +667,7 @@ impl SstableReader {
         }
         let block = self.fetch_blocks(&[next]).await?.remove(0);
         match find_in_block(&block, key, at)? {
-            Lookup::Found(value) => Ok(Some(value)),
+            Lookup::Found(seq, value) => Ok(Some((seq, value))),
             Lookup::Absent | Lookup::Beyond => Ok(None),
         }
     }
@@ -666,14 +676,14 @@ impl SstableReader {
     ///
     /// Filters by `[min_key, max_key]` and bloom filter, deduplicates block
     /// indices, issues one coalesced [`Self::fetch_blocks`] call, and probes
-    /// each candidate key in its block. Returns one `Option<Option<Vec<u8>>>`
-    /// per input key (`None` = absent, `Some(None)` = tombstone, `Some(Some(v))` = value).
+    /// each candidate key in its block. Returns one [`Version`] per input
+    /// key, if the table has one (its value `None` for a tombstone).
     pub async fn multi_get(
         &self,
         sorted_keys: &[&[u8]],
         at: u64,
-    ) -> StorageResult<Vec<Option<Option<Vec<u8>>>>> {
-        let mut results: Vec<Option<Option<Vec<u8>>>> = vec![None; sorted_keys.len()];
+    ) -> StorageResult<Vec<Option<Version>>> {
+        let mut results: Vec<Option<Version>> = vec![None; sorted_keys.len()];
         if self.index.is_empty() || sorted_keys.is_empty() {
             return Ok(results);
         }
@@ -704,7 +714,7 @@ impl SstableReader {
         let blocks = self.fetch_blocks(&wanted_blocks).await?;
         for (pos, key, block_pos) in candidates {
             results[pos] = match find_in_block(&blocks[block_pos], key, at)? {
-                Lookup::Found(value) => Some(value),
+                Lookup::Found(seq, value) => Some((seq, value)),
                 Lookup::Absent => None,
                 // Rare: the version opens the next block.
                 Lookup::Beyond => self.get_in_next(wanted_blocks[block_pos], key, at).await?,

@@ -2607,3 +2607,52 @@ async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
     assert_eq!(new.get(&key('z', 1)).await.unwrap(), Some(b"new".to_vec()));
     assert_eq!(new.get(&key('a', 5)).await.unwrap(), None);
 }
+
+/// A versioned read gives each live value with the sequence it was
+/// written at - from memory, from tables, and as of a snapshot - and
+/// nothing for a deleted key.
+#[tokio::test]
+async fn versioned_reads_give_the_sequence_of_each_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    let put = |k: &[u8], v: &[u8]| WriteOp::Put(k.to_vec(), v.to_vec());
+    engine
+        .write_batch_at(
+            5,
+            vec![put(b"a", b"a5"), put(b"b", b"b5"), put(b"c", b"c5")],
+        )
+        .await
+        .unwrap();
+    engine.flush().await.unwrap();
+    let at5 = engine.snapshot();
+    engine
+        .write_batch_at(8, vec![put(b"a", b"a8"), WriteOp::Delete(b"b".to_vec())])
+        .await
+        .unwrap();
+
+    let keys: Vec<Vec<u8>> = [&b"a"[..], b"b", b"c", b"d"].map(<[u8]>::to_vec).to_vec();
+    let now = vec![
+        Some((b"a8".to_vec(), 8)),
+        None,
+        Some((b"c5".to_vec(), 5)),
+        None,
+    ];
+    let then = vec![
+        Some((b"a5".to_vec(), 5)),
+        Some((b"b5".to_vec(), 5)),
+        Some((b"c5".to_vec(), 5)),
+        None,
+    ];
+    for (key, want) in keys.iter().zip(&now) {
+        assert_eq!(&engine.get_versioned(key).await.unwrap(), want);
+    }
+    assert_eq!(engine.multi_get_versioned(&keys).await.unwrap(), now);
+    for (key, want) in keys.iter().zip(&then) {
+        assert_eq!(&at5.get_versioned(key).await.unwrap(), want);
+    }
+    assert_eq!(at5.multi_get_versioned(&keys).await.unwrap(), then);
+    // The same from tables alone.
+    engine.flush().await.unwrap();
+    assert_eq!(engine.multi_get_versioned(&keys).await.unwrap(), now);
+    assert_eq!(at5.multi_get_versioned(&keys).await.unwrap(), then);
+}

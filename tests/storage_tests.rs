@@ -225,7 +225,13 @@ async fn versions_of_a_key_span_blocks() {
         .multi_get(&[b"a", b"k", b"z"], u64::MAX)
         .await
         .unwrap();
-    assert_eq!(got, [Some(Some(b"a".to_vec())), Some(None), Some(None)]);
+    let values = |got: Vec<Option<(u64, Option<Vec<u8>>)>>| -> Vec<Option<Option<Vec<u8>>>> {
+        got.into_iter().map(|v| v.map(|(_, value)| value)).collect()
+    };
+    assert_eq!(
+        values(got),
+        [Some(Some(b"a".to_vec())), Some(None), Some(None)]
+    );
 
     // Neighbours are judged by a key's newest version.
     assert_eq!(
@@ -256,9 +262,16 @@ async fn versions_of_a_key_span_blocks() {
         Some((b"k".to_vec(), false))
     );
     let at_150 = reader.multi_get(&[b"a", b"k", b"z"], 150).await.unwrap();
-    assert_eq!(at_150, [Some(Some(b"a".to_vec())), Some(None), Some(None)]);
+    assert_eq!(
+        values(at_150),
+        [Some(Some(b"a".to_vec())), Some(None), Some(None)]
+    );
     let at_151 = reader.multi_get(&[b"k"], 151).await.unwrap();
-    assert_eq!(at_151, [Some(value_of(151))]);
+    assert_eq!(
+        at_151,
+        [Some((151, value_of(151)))],
+        "the version's sequence"
+    );
 
     let all = reader.scan().await.unwrap();
     assert_eq!(all.len(), 302);

@@ -253,6 +253,16 @@ pub trait StorageRead: Send + Sync {
     /// Returns `None` if the key does not exist or was deleted.
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
 
+    /// [`Self::get`], with the sequence the value was written at: the
+    /// version of the row, which a write may require to be unchanged.
+    async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>>;
+
+    /// [`Self::multi_get`], with each value's sequence.
+    async fn multi_get_versioned(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>>;
+
     /// Scan a range of keys
     ///
     /// Returns key-value pairs in sorted order where `start <= key < end`.
