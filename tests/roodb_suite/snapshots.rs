@@ -376,6 +376,58 @@ async fn a_table_changed_after_the_snapshot_cannot_be_read_in_it() {
     a.query_drop("COMMIT").await.unwrap();
 }
 
+/// What does not reach a snapshot's rows (probed on MySQL 8.0.46): a
+/// change to a table's metadata only - a column or index renamed, a
+/// default changed, an index made invisible - leaves it readable through an older snapshot; and
+/// statements that read the catalog (`SHOW CREATE TABLE`, `SHOW INDEX`,
+/// `SHOW COLUMNS`, `DESCRIBE`) show the definition as it is now, whatever
+/// the snapshot.
+#[tokio::test]
+async fn a_metadata_change_leaves_the_snapshot_readable() {
+    let server = TestServer::start("snapshot_meta").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    for t in ["dm1", "dm2", "dm3", "dm4"] {
+        fresh_table(&mut b, t).await;
+    }
+    b.query_drop("CREATE INDEX iv ON dm3 (v)").await.unwrap();
+    a.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dm1 RENAME COLUMN v TO w")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dm2 ALTER COLUMN v SET DEFAULT 7")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dm3 RENAME INDEX iv TO jv")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dm3 ALTER INDEX jv INVISIBLE")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dm4 ADD COLUMN c INT")
+        .await
+        .unwrap();
+    for t in ["dm1", "dm2", "dm3"] {
+        assert_eq!(count(&mut a, t).await, 1, "{t}");
+    }
+    let renamed: Option<i64> = a.query_first("SELECT w FROM dm1").await.unwrap();
+    assert_eq!(renamed, Some(1));
+    // The changed table's definition, as it is now.
+    let create: Option<(String, String)> = a.query_first("SHOW CREATE TABLE dm4").await.unwrap();
+    assert!(create.unwrap().1.contains("`c`"));
+    let columns: Vec<mysql_async::Row> = a.query("SHOW COLUMNS FROM dm4").await.unwrap();
+    assert_eq!(columns.len(), 3);
+    let columns: Vec<mysql_async::Row> = a.query("DESCRIBE dm4").await.unwrap();
+    assert_eq!(columns.len(), 3);
+    let indexes: Vec<mysql_async::Row> = a.query("SHOW INDEX FROM dm4").await.unwrap();
+    assert_eq!(indexes.len(), 1);
+    // Its rows cannot be read through the snapshot.
+    assert_eq!(code(a.query_drop("SELECT * FROM dm4").await), 1412);
+    a.query_drop("COMMIT").await.unwrap();
+}
+
 /// READ UNCOMMITTED reads what other sessions have written and not yet
 /// committed - rows inserted, changed and deleted, through the primary key
 /// and through a secondary index - with the reader's own changes over

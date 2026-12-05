@@ -910,6 +910,10 @@ sets are gone when it ends, and it cannot roll back to one set outside it
   - A table whose definition has changed since the transaction's snapshot
     was taken (`ALTER TABLE`, `TRUNCATE`, `CREATE INDEX`, or a table
     created since) cannot be read through it: error 1412, as in InnoDB.
+    A change of names or defaults only (`RENAME COLUMN`, `ALTER COLUMN
+    ... SET DEFAULT`, `RENAME INDEX`, index visibility, constraints) does
+    not count. `SHOW CREATE TABLE`, `SHOW INDEX`, `CHECK TABLE`, `ANALYZE
+    TABLE` and `EXPLAIN` show the definition as it is now.
     The transaction stays open, and may still change the table. (A table
     the transaction has already used cannot be changed meanwhile: the
     schema change waits for the transaction to end.)

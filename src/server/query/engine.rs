@@ -2147,7 +2147,7 @@ impl QueryEngine {
                 *stale = true;
                 return Ok(());
             }
-            if returns_rows && self.read_lock.is_none() {
+            if returns_rows && self.read_lock.is_none() && !plan.reads_catalog() {
                 if let Some(context) = txn_context.as_mut() {
                     self.consistent_read(context, plan_use).await?;
                 }
@@ -4291,10 +4291,18 @@ impl QueryEngine {
                     .get(&key)
                     .await
                     .map_err(crate::executor::ExecutorError::from)?;
+                // Unchanged, or changed in its metadata only.
                 let unchanged = then
                     .as_deref()
                     .and_then(crate::catalog::store::decode_table)
-                    .is_some_and(|record| record.def.id == *id && record.def.version == *version);
+                    .is_some_and(|record| {
+                        (record.def.id == *id && record.def.version == *version)
+                            || self
+                                .catalog
+                                .read()
+                                .get_table(name)
+                                .is_some_and(|now| record.def.stores_rows_as(now))
+                    });
                 if unchanged {
                     continue;
                 }
@@ -9040,7 +9048,7 @@ impl QueryEngine {
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
-            let plain_read = returns_rows(&plan) && read_lock.is_none();
+            let plain_read = returns_rows(&plan) && read_lock.is_none() && !plan.reads_catalog();
             let (mut context, implicit) = self
                 .begin_statement(!returns_rows(&plan), read_lock)
                 .map_err(|e| e.to_string())?;
