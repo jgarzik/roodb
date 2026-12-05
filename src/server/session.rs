@@ -90,6 +90,16 @@ pub struct Warning {
     pub message: String,
 }
 
+/// A transaction's snapshot (see [`Session::txn_view`]).
+#[derive(Debug, Clone)]
+pub struct TxnView {
+    /// The snapshot.
+    pub view: crate::txn::ReadView,
+    /// The catalog's version, read before the snapshot was taken: while
+    /// the catalog is still at it, no table has changed since.
+    pub catalog_version: u64,
+}
+
 /// Per-connection session state
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -103,6 +113,11 @@ pub struct Session {
     // Transaction state
     /// Active transaction ID (None = autocommit mode, no explicit transaction)
     pub current_txn: Option<u64>,
+    /// The snapshot the open transaction's plain reads go through, once
+    /// it has one: under REPEATABLE READ the first plain read of a table
+    /// takes it, or `START TRANSACTION WITH CONSISTENT SNAPSHOT` does. Dropped when the
+    /// transaction ends.
+    pub txn_view: Option<TxnView>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Transaction isolation level for this session
@@ -166,6 +181,7 @@ impl Session {
             user: String::new(),
             // Transaction defaults
             current_txn: None,
+            txn_view: None,
             autocommit: true,
             isolation_level: IsolationLevel::default(),
             transaction_read_only: false,
@@ -295,6 +311,7 @@ impl Session {
     /// End the current transaction
     pub fn end_transaction(&mut self) {
         self.current_txn = None;
+        self.txn_view = None;
     }
 
     /// Set autocommit mode

@@ -157,3 +157,221 @@ async fn a_statement_reads_as_of_its_start() {
         .unwrap();
     assert_eq!(now, (ROWS - 101 + 1, 100));
 }
+
+async fn count(conn: &mut Conn, table: &str) -> i64 {
+    conn.query_first(format!("SELECT COUNT(*) FROM {table}"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn fresh_table(conn: &mut Conn, table: &str) {
+    conn.query_drop(format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    conn.query_drop(format!("CREATE TABLE {table} (id INT PRIMARY KEY, v INT)"))
+        .await
+        .unwrap();
+    conn.query_drop(format!("INSERT INTO {table} VALUES (1, 1)"))
+        .await
+        .unwrap();
+}
+
+/// The MySQL error code of a failed statement.
+fn code(result: Result<(), mysql_async::Error>) -> u16 {
+    match result {
+        Err(mysql_async::Error::Server(e)) => e.code,
+        other => panic!("expected a server error, got {other:?}"),
+    }
+}
+
+/// Under REPEATABLE READ a transaction's plain reads all see the database
+/// as its first one did: the first statement that reads a table takes the
+/// snapshot (as InnoDB's first consistent read does), whichever table the
+/// later ones read. A statement that reads no table, or only changes rows,
+/// takes none. The transaction's own changes show over the snapshot, rows
+/// it changed that others committed since included. With autocommit off
+/// the same holds for the implicit transaction.
+#[tokio::test]
+async fn repeatable_read_keeps_the_first_reads_snapshot() {
+    let server = TestServer::start("snapshot_rr").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    for t in ["rr1", "rr2", "rr3"] {
+        fresh_table(&mut b, t).await;
+    }
+    a.query_drop("SET SESSION transaction_isolation = 'REPEATABLE-READ'")
+        .await
+        .unwrap();
+
+    // No table read: no snapshot yet.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("SELECT 1").await.unwrap();
+    b.query_drop("INSERT INTO rr1 VALUES (2, 2)").await.unwrap();
+    assert_eq!(count(&mut a, "rr1").await, 2);
+    b.query_drop("INSERT INTO rr1 VALUES (3, 3)").await.unwrap();
+    assert_eq!(
+        count(&mut a, "rr1").await,
+        2,
+        "the snapshot of the first read"
+    );
+    let prepared: Option<i64> = a
+        .exec_first("SELECT COUNT(*) FROM rr1 WHERE id > ?", (0,))
+        .await
+        .unwrap();
+    assert_eq!(prepared, Some(2), "a prepared statement reads the same");
+    // Another table, first read after the snapshot: as of the snapshot.
+    b.query_drop("INSERT INTO rr2 VALUES (2, 2)").await.unwrap();
+    assert_eq!(count(&mut a, "rr2").await, 1);
+    // Own changes over the snapshot; a row others committed since is seen
+    // once this transaction has changed it.
+    a.query_drop("UPDATE rr1 SET v = 99").await.unwrap();
+    let rows: Vec<(i64, i64)> = a.query("SELECT id, v FROM rr1 ORDER BY id").await.unwrap();
+    assert_eq!(rows, vec![(1, 99), (2, 99), (3, 99)]);
+    a.query_drop("COMMIT").await.unwrap();
+    assert_eq!(
+        count(&mut a, "rr2").await,
+        2,
+        "a new transaction, a new view"
+    );
+
+    // A change first: it reads the latest rows and takes no snapshot.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("UPDATE rr3 SET v = 10 WHERE id = 1")
+        .await
+        .unwrap();
+    b.query_drop("INSERT INTO rr3 VALUES (2, 2)").await.unwrap();
+    assert_eq!(count(&mut a, "rr3").await, 2);
+    b.query_drop("INSERT INTO rr3 VALUES (3, 3)").await.unwrap();
+    assert_eq!(count(&mut a, "rr3").await, 2);
+    a.query_drop("COMMIT").await.unwrap();
+
+    // Autocommit off: the implicit transaction keeps its snapshot until
+    // COMMIT.
+    a.query_drop("SET autocommit = 0").await.unwrap();
+    assert_eq!(count(&mut a, "rr2").await, 2);
+    b.query_drop("INSERT INTO rr2 VALUES (3, 3)").await.unwrap();
+    assert_eq!(count(&mut a, "rr2").await, 2);
+    a.query_drop("COMMIT").await.unwrap();
+    assert_eq!(count(&mut a, "rr2").await, 3);
+    a.query_drop("COMMIT").await.unwrap();
+    a.query_drop("SET autocommit = 1").await.unwrap();
+
+    // Reading a temporary table takes the snapshot too.
+    a.query_drop("CREATE TEMPORARY TABLE rr_tmp (id INT)")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    assert_eq!(count(&mut a, "rr_tmp").await, 0);
+    b.query_drop("INSERT INTO rr1 VALUES (4, 4)").await.unwrap();
+    assert_eq!(count(&mut a, "rr1").await, 3);
+    a.query_drop("COMMIT").await.unwrap();
+
+    // READ COMMITTED: every statement reads the latest.
+    a.query_drop("SET SESSION transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    assert_eq!(count(&mut a, "rr1").await, 4);
+    b.query_drop("INSERT INTO rr1 VALUES (5, 5)").await.unwrap();
+    assert_eq!(count(&mut a, "rr1").await, 5);
+    a.query_drop("COMMIT").await.unwrap();
+}
+
+/// `START TRANSACTION WITH CONSISTENT SNAPSHOT` takes the snapshot at once
+/// under REPEATABLE READ. At any other level the phrase is ignored, with
+/// warning 138, as in MySQL.
+#[tokio::test]
+async fn with_consistent_snapshot_takes_the_snapshot_at_once() {
+    let server = TestServer::start("snapshot_consistent").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    fresh_table(&mut b, "cs1").await;
+
+    a.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .await
+        .unwrap();
+    assert_eq!(a.get_warnings(), 0);
+    b.query_drop("INSERT INTO cs1 VALUES (2, 2)").await.unwrap();
+    assert_eq!(count(&mut a, "cs1").await, 1);
+    a.query_drop("COMMIT").await.unwrap();
+
+    for level in ["READ-COMMITTED", "READ-UNCOMMITTED"] {
+        a.query_drop(format!("SET SESSION transaction_isolation = '{level}'"))
+            .await
+            .unwrap();
+        a.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+            .await
+            .unwrap();
+        let warnings: Vec<(String, u16, String)> = a.query("SHOW WARNINGS").await.unwrap();
+        assert_eq!(warnings.len(), 1, "{level}: {warnings:?}");
+        assert_eq!(warnings[0].1, 138, "{level}");
+        assert_eq!(
+            warnings[0].2,
+            "InnoDB: WITH CONSISTENT SNAPSHOT was ignored because this phrase can only be \
+             used with REPEATABLE READ isolation level."
+        );
+        // Diagnostics leave the last statement's warnings in place; the
+        // next statement clears them.
+        let counted: Option<u64> = a.query_first("SHOW COUNT(*) WARNINGS").await.unwrap();
+        assert_eq!(counted, Some(1));
+        a.query_drop("SELECT 1").await.unwrap();
+        let warnings: Vec<(String, u16, String)> = a.query("SHOW WARNINGS").await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        a.query_drop("COMMIT").await.unwrap();
+    }
+}
+
+/// A table whose definition changed after a transaction's snapshot was
+/// taken - altered, truncated, indexed, or created - cannot be read
+/// through that snapshot: error 1412, as InnoDB gives, and the
+/// transaction stays open. Changing rows reads the latest and works.
+#[tokio::test]
+async fn a_table_changed_after_the_snapshot_cannot_be_read_in_it() {
+    let server = TestServer::start("snapshot_ddl").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    for t in ["dd1", "dd2", "dd3", "dd4", "dd_other"] {
+        fresh_table(&mut b, t).await;
+    }
+    b.query_drop("DROP TABLE IF EXISTS dd_new").await.unwrap();
+
+    a.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .await
+        .unwrap();
+    b.query_drop("ALTER TABLE dd1 ADD COLUMN w INT")
+        .await
+        .unwrap();
+    b.query_drop("TRUNCATE TABLE dd2").await.unwrap();
+    b.query_drop("CREATE INDEX iv ON dd3 (v)").await.unwrap();
+    b.query_drop("CREATE TABLE dd_new (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    b.query_drop("INSERT INTO dd_new VALUES (1)").await.unwrap();
+    for t in ["dd1", "dd2", "dd3", "dd_new"] {
+        let sql = format!("SELECT * FROM {t}");
+        assert_eq!(code(a.query_drop(&sql).await), 1412, "{t}");
+        assert_eq!(code(a.query_drop(&sql).await), 1412, "{t}, again");
+    }
+    // Tables left alone read as of the snapshot.
+    assert_eq!(count(&mut a, "dd4").await, 1);
+    // The transaction is still open, and may change the new table.
+    a.query_drop("INSERT INTO dd_new VALUES (2)").await.unwrap();
+    a.query_drop("COMMIT").await.unwrap();
+    assert_eq!(count(&mut a, "dd_new").await, 2);
+    assert_eq!(count(&mut a, "dd2").await, 0);
+
+    // READ COMMITTED reads the latest definition and rows.
+    a.query_drop("SET SESSION transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    assert_eq!(count(&mut a, "dd4").await, 1);
+    // (A table this transaction has read is its until it ends: a schema
+    // change would wait.)
+    b.query_drop("ALTER TABLE dd_other ADD COLUMN w INT")
+        .await
+        .unwrap();
+    assert_eq!(count(&mut a, "dd_other").await, 1);
+    a.query_drop("COMMIT").await.unwrap();
+}

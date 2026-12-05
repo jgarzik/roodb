@@ -25,8 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 3: snapshots and transactions**
-- `REPEATABLE READ`: one snapshot for the whole transaction (today every
-  statement takes a new one); `WITH CONSISTENT SNAPSHOT`.
 - `READ UNCOMMITTED` that reads uncommitted rows.
 - Savepoints, also over TDS (`SAVE TRAN`).
 

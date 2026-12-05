@@ -35,6 +35,8 @@ pub struct CachedPlan {
     /// The stored tables and the views the statement uses, each as it was
     /// when the plan was made: what it locks before it runs, and checks.
     pub used: Arc<[(crate::catalog::TableName, crate::catalog::ObjectStamp)]>,
+    /// Whether the statement uses a temporary table of the session.
+    pub uses_temp: bool,
 }
 
 // ── PreparedStatement ───────────────────────────────────────────────

@@ -133,6 +133,8 @@ pub struct QueryEngine {
 #[derive(Debug, Clone, Default)]
 struct PlanUse {
     used: Arc<[(TableName, crate::catalog::ObjectStamp)]>,
+    /// Whether it uses a temporary table of the session too.
+    uses_temp: bool,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -152,6 +154,7 @@ impl PlanUse {
             .collect();
         PlanUse {
             used,
+            uses_temp: resolver.used_temp_table(),
             planned_at: catalog.schema_version(),
         }
     }
@@ -761,6 +764,7 @@ impl QueryEngine {
                     Arc::clone(&cp.required_privileges),
                     PlanUse {
                         used: Arc::clone(&cp.used),
+                        uses_temp: cp.uses_temp,
                         planned_at: cp.schema_version,
                     },
                 ))
@@ -917,6 +921,7 @@ impl QueryEngine {
                 schema_version,
                 temp_version,
                 used: Arc::clone(&plan_use.used),
+                uses_temp: plan_use.uses_temp,
             });
         }
 
@@ -2045,6 +2050,7 @@ impl QueryEngine {
             let (context, implicit) = self.begin_statement(!returns_rows, read_lock)?;
             (Some(context), implicit)
         };
+        let mut txn_context = txn_context;
 
         // Metadata locks. A schema change commits the open transaction and
         // takes the names it changes for itself. Anything else takes each
@@ -2146,6 +2152,11 @@ impl QueryEngine {
                 self.replans += 1;
                 *stale = true;
                 return Ok(());
+            }
+            if returns_rows && self.read_lock.is_none() {
+                if let Some(context) = txn_context.as_mut() {
+                    self.consistent_read(context, plan_use).await?;
+                }
             }
         }
 
@@ -3187,9 +3198,16 @@ impl QueryEngine {
     ) -> Result<(), QueryError> {
         use crate::sql::txn_stmt::TxnStmt;
         match stmt {
-            // WITH CONSISTENT SNAPSHOT: every statement reads at a snapshot
-            // of its own for now, so there is nothing to take early.
-            TxnStmt::Start { access, .. } => self.start_transaction(access).await,
+            TxnStmt::Start {
+                access,
+                consistent_snapshot,
+            } => {
+                self.start_transaction(access).await?;
+                if consistent_snapshot {
+                    self.take_consistent_snapshot();
+                }
+                Ok(())
+            }
             TxnStmt::Commit(completion) => self.finish_transaction(false, completion).await,
             TxnStmt::Rollback(completion) => self.finish_transaction(true, completion).await,
             TxnStmt::Savepoint(_)
@@ -3262,6 +3280,27 @@ impl QueryEngine {
         }
         let traits = self.next_traits(access);
         self.open_transaction(traits)
+    }
+
+    /// `WITH CONSISTENT SNAPSHOT`: the transaction just started takes its
+    /// snapshot now rather than at its first read. Only REPEATABLE READ
+    /// keeps one, as in InnoDB; at another level the phrase is ignored,
+    /// with a warning.
+    fn take_consistent_snapshot(&mut self) {
+        if self.session.current_txn.is_none() {
+            return;
+        }
+        if self.session.active.isolation == IsolationLevel::RepeatableRead {
+            self.txn_view();
+        } else {
+            self.session.add_warning(
+                "Warning",
+                138,
+                "InnoDB: WITH CONSISTENT SNAPSHOT was ignored because this phrase can only be \
+                 used with REPEATABLE READ isolation level."
+                    .to_string(),
+            );
+        }
     }
 
     /// Open the session's transaction with `traits`.
@@ -4077,6 +4116,100 @@ impl QueryEngine {
     /// reads and the rows DML changes are read as they are now instead.
     fn statement_view(&self) -> crate::txn::ReadView {
         crate::txn::ReadView::at(self.mvcc.inner().snapshot())
+    }
+
+    /// Whether the open transaction's plain reads all go through one
+    /// snapshot: under REPEATABLE READ.
+    fn keeps_snapshot(&self) -> bool {
+        self.session.active.isolation == IsolationLevel::RepeatableRead
+    }
+
+    /// The open transaction's snapshot, taken now if it has none yet.
+    fn txn_view(&mut self) -> crate::server::session::TxnView {
+        if let Some(view) = &self.session.txn_view {
+            return view.clone();
+        }
+        // Read before the snapshot is taken: a schema change the snapshot
+        // misses moves the catalog past it, sooner or later.
+        let catalog_version = self
+            .catalog_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        let view = crate::server::session::TxnView {
+            view: self.statement_view(),
+            catalog_version,
+        };
+        self.session.txn_view = Some(view.clone());
+        view
+    }
+
+    /// Make `context`, a plain read of `plan_use`'s tables whose metadata
+    /// locks are held, read as the open transaction does: through its
+    /// snapshot if it keeps one, which this read takes if it is the
+    /// transaction's first of a table (as InnoDB's first consistent read
+    /// does). Otherwise `context` keeps the statement's own snapshot.
+    ///
+    /// A table whose definition has changed since the snapshot - altered,
+    /// truncated, indexed, created - cannot be read through it: 1412, as
+    /// InnoDB refuses an index newer than the read view. Every such change
+    /// stores the next version of the table's record, so the record the
+    /// snapshot holds tells.
+    async fn consistent_read(
+        &mut self,
+        context: &mut TransactionContext,
+        plan_use: &PlanUse,
+    ) -> ProtocolResult<()> {
+        if (plan_use.used.is_empty() && !plan_use.uses_temp)
+            || context.txn_id == 0
+            || self.session.current_txn != Some(context.txn_id)
+            || !self.keeps_snapshot()
+        {
+            return Ok(());
+        }
+        let pinned = self.txn_view();
+        let now = self
+            .catalog_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now != pinned.catalog_version {
+            let reader = pinned.view.reader(self.mvcc.inner().as_ref());
+            for (name, stamp) in plan_use.used.iter() {
+                let crate::catalog::ObjectStamp::Table { id, version } = stamp else {
+                    continue;
+                };
+                if self.temp.is_temp_table(name) {
+                    continue;
+                }
+                let key = crate::catalog::store::table_key(name);
+                let then = reader
+                    .get(&key)
+                    .await
+                    .map_err(crate::executor::ExecutorError::from)?;
+                let unchanged = then
+                    .as_deref()
+                    .and_then(crate::catalog::store::decode_table)
+                    .is_some_and(|record| record.def.id == *id && record.def.version == *version);
+                if unchanged {
+                    continue;
+                }
+                // A table with no record of its own (a system table) has no
+                // definition to have changed.
+                if then.is_none()
+                    && self
+                        .mvcc
+                        .inner()
+                        .get(&key)
+                        .await
+                        .map_err(crate::executor::ExecutorError::from)?
+                        .is_none()
+                {
+                    continue;
+                }
+                return Err(ProtocolError::Sql(
+                    crate::sql::SqlError::TableDefinitionChanged,
+                ));
+            }
+        }
+        context.read_view = pinned.view;
+        Ok(())
     }
 
     /// Start a statement that is not a schema change, wherever it comes
@@ -4994,8 +5127,11 @@ impl QueryEngine {
         }
         // Every side of the UNION reads in the statement's transaction.
         let start = self.statement_start();
-        let (txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
-        let txn_context = Some(txn_context);
+        let (mut txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
+        if !locking_read {
+            self.consistent_read(&mut txn_context, &plan_use).await?;
+        }
+        let mut txn_context = Some(txn_context);
 
         // Execute first query
         let engine = ExecutorEngine::with_raft(
@@ -5053,6 +5189,11 @@ impl QueryEngine {
             let plan = match planned {
                 Ok((plan, plan_use)) => {
                     self.lock_used_now(&plan_use, None, locking_read).await?;
+                    if !locking_read {
+                        if let Some(context) = txn_context.as_mut() {
+                            self.consistent_read(context, &plan_use).await?;
+                        }
+                    }
                     plan
                 }
                 Err(e) => {
@@ -8600,9 +8741,14 @@ impl QueryEngine {
             .map_err(|e| e.to_string())?;
 
         let start = self.statement_start();
-        let (txn_context, implicit_txn_id) = self
+        let (mut txn_context, implicit_txn_id) = self
             .begin_statement(false, read_lock)
             .map_err(|e| e.to_string())?;
+        if !locking_read {
+            self.consistent_read(&mut txn_context, &plan_use)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let result = self.run_select_buffered(plan, txn_context).await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
@@ -8694,7 +8840,7 @@ impl QueryEngine {
         // change landed between planning and locking (while holding the newly
         // acquired MDL so the retry cannot race again).
         let mut replans = 0u8;
-        let (plan, sp_deferred_temps, is_ddl, read_lock) = loop {
+        let (plan, plan_use, sp_deferred_temps, is_ddl, read_lock) = loop {
             let stmt = match crate::sql::Parser::parse_one(sql) {
                 Ok(s) => s,
                 Err(e) => return Err(e.to_string()),
@@ -8751,7 +8897,7 @@ impl QueryEngine {
                 self.lock_schema_change(&names)
                     .await
                     .map_err(|e| e.to_string())?;
-                break (plan, sp_deferred_temps, is_ddl, read_lock);
+                break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock);
             } else {
                 if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
                     return Err(read_only_transaction_error().message);
@@ -8767,7 +8913,7 @@ impl QueryEngine {
                     .lock_used_now(&plan_use, write_target, locking_read)
                     .await
                 {
-                    Ok(()) => break (plan, sp_deferred_temps, is_ddl, read_lock),
+                    Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock),
                     Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
                         if replans < MAX_REPLANS =>
                     {
@@ -8783,9 +8929,15 @@ impl QueryEngine {
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
-            let (context, implicit) = self
+            let plain_read = returns_rows(&plan) && read_lock.is_none();
+            let (mut context, implicit) = self
                 .begin_statement(!returns_rows(&plan), read_lock)
                 .map_err(|e| e.to_string())?;
+            if plain_read {
+                self.consistent_read(&mut context, &plan_use)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             (Some(context), implicit)
         };
 

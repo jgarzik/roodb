@@ -835,7 +835,7 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 
 | Statement | Description |
 |-----------|-------------|
-| `BEGIN [WORK]`, `START TRANSACTION [mode [, mode] ...]` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modes: `READ ONLY`, `READ WRITE` (not both), `WITH CONSISTENT SNAPSHOT` (accepted; every statement reads at a snapshot of its own for now) |
+| `BEGIN [WORK]`, `START TRANSACTION [mode [, mode] ...]` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modes: `READ ONLY`, `READ WRITE` (not both), `WITH CONSISTENT SNAPSHOT` (under `REPEATABLE READ` the transaction takes its snapshot at once rather than at its first read; at another level it is ignored, with warning 138, as in MySQL) |
 | `COMMIT [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Commit (without an open transaction, no effect). `AND CHAIN` opens a new transaction with the same isolation level and access mode; `RELEASE` closes the connection after the reply (not with `AND CHAIN`). Without either, `completion_type` decides: `NO_CHAIN` (0, the default), `CHAIN` (1) or `RELEASE` (2) |
 | `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
 | `SET [scope] autocommit = value` | See below |
@@ -868,14 +868,29 @@ Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
   including what its triggers did. Inside a transaction the statements
   before it keep their changes, and the transaction stays open (a deadlock
   rolls back the whole transaction).
-- **Every statement reads a fresh snapshot.** A statement reads the
-  database as it was when it began: what other sessions commit while it
-  runs, however long, does not show (rows changed or deleted meanwhile
-  show as they were). The reported isolation level is `REPEATABLE-READ`,
-  but inside a transaction each `SELECT` takes a new snapshot, so reads
-  behave as READ COMMITTED: a row read twice in one transaction can
-  differ, and new rows can appear. Setting another isolation level does
-  not change this. On a secondary, a statement reading a table that the
+- **Reads see a snapshot.** A statement reads the database as it was
+  when it began: what other sessions commit while it runs, however long,
+  does not show (rows changed or deleted meanwhile show as they were).
+  - Under `REPEATABLE READ` (the default) a transaction's plain reads all
+    see one snapshot, as with InnoDB: its first plain read of a table
+    (a temporary one too) takes it, or `START TRANSACTION WITH CONSISTENT
+    SNAPSHOT` does. Rows other sessions commit after it do not show, and a
+    row read twice reads the same. The transaction's own changes show over
+    the snapshot, so a row it has changed shows as it changed it, even if
+    another session committed a change to it after the snapshot. A
+    statement that reads no table (`SELECT 1`) takes no snapshot.
+  - Statements that change rows, and locking reads (`FOR UPDATE`, `FOR
+    SHARE`), work on rows as they are now and take no snapshot.
+  - Under `READ COMMITTED` (and `READ UNCOMMITTED`, for now) every
+    statement takes a snapshot of its own: a row read twice in one
+    transaction can differ, and new rows can appear.
+  - A table whose definition has changed since the transaction's snapshot
+    was taken (`ALTER TABLE`, `TRUNCATE`, `CREATE INDEX`, or a table
+    created since) cannot be read through it: error 1412, as in InnoDB.
+    The transaction stays open, and may still change the table. (A table
+    the transaction has already used cannot be changed meanwhile: the
+    schema change waits for the transaction to end.)
+  - On a secondary, a statement reading a table that the
   primary drops or truncates meanwhile (or while the secondary installs a
   snapshot of the primary) fails with error 1412 rather than read it
   half gone.
@@ -1271,8 +1286,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Transactions**
 
-- Reads are READ COMMITTED in effect (a snapshot per statement) although
-  `REPEATABLE-READ` is reported; `SERIALIZABLE` is refused.
+- `READ UNCOMMITTED` reads as `READ COMMITTED` does (no other session's
+  uncommitted rows); `SERIALIZABLE` is refused.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads. `LOCK TABLES` locks nothing.
