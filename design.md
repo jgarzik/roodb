@@ -611,6 +611,7 @@ LSM-Tree storage engine.
 
 **Memtable** (`lsm/memtable.rs`):
 - `parking_lot::RwLock<BTreeMap<key, versions>>`: a key's newest version inline, older ones newest first beside it; a batch is applied under the write lock, so readers see all of it or none
+- A write that gives a key a new newest version lets go of that key's versions no snapshot reads: at or below the last horizon worked out, all but the newest (`SnapshotRegistry::settled`, the newest horizon returned, which every snapshot alive then or since is at or above). A write that leaves a key with 8 versions or more works the horizon out afresh, at most once per 8 sequences, so a key written over and over keeps a few versions while no snapshot is older, and every version since the oldest snapshot while one is
 - Flush threshold: `total_cache_bytes / 2` (default 128MB budget → 64MB threshold)
 - Atomic size tracking
 

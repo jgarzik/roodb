@@ -65,9 +65,17 @@ impl Versions {
             .sum()
     }
 
-    /// Add a version; one at the same sequence is replaced. Returns the
-    /// change in counted bytes as (added, removed).
-    fn put(&mut self, key_len: usize, seq: u64, value: Option<Vec<u8>>) -> (usize, usize) {
+    /// Add a version; one at the same sequence is replaced. A new newest
+    /// version also lets go of those no snapshot reads: at or below
+    /// `horizon`, all but the newest. Returns the change in counted bytes
+    /// as (added, removed).
+    fn put(
+        &mut self,
+        key_len: usize,
+        seq: u64,
+        value: Option<Vec<u8>>,
+        horizon: u64,
+    ) -> (usize, usize) {
         let size_of =
             |v: &Option<Vec<u8>>| key_len + v.as_ref().map_or(0, Vec::len) + VERSION_OVERHEAD;
         let added = size_of(&value);
@@ -75,7 +83,18 @@ impl Versions {
             let old = std::mem::replace(&mut self.value, value);
             self.older.insert(0, (self.seq, old));
             self.seq = seq;
-            return (added, 0);
+            // The versions a read at the horizon or later can see: those
+            // above it, and the newest at or below it.
+            let keep = if seq <= horizon {
+                0
+            } else {
+                self.older
+                    .iter()
+                    .position(|(s, _)| *s <= horizon)
+                    .map_or(self.older.len(), |i| i + 1)
+            };
+            let removed = self.older.drain(keep..).map(|(_, v)| size_of(&v)).sum();
+            return (added, removed);
         }
         if seq == self.seq {
             let old = std::mem::replace(&mut self.value, value);
@@ -159,10 +178,22 @@ impl Memtable {
         }
     }
 
-    fn insert_locked(state: &mut MemtableState, key: Vec<u8>, seq: u64, value: Option<Vec<u8>>) {
+    /// Returns how many versions the key now has.
+    fn insert_locked(
+        state: &mut MemtableState,
+        key: Vec<u8>,
+        seq: u64,
+        value: Option<Vec<u8>>,
+        horizon: u64,
+    ) -> usize {
         let key_len = key.len();
+        let mut count = 1;
         let (added, removed) = match state.data.get_mut(&key) {
-            Some(versions) => versions.put(key_len, seq, value),
+            Some(versions) => {
+                let change = versions.put(key_len, seq, value, horizon);
+                count += versions.older.len();
+                change
+            }
             None => {
                 let versions = Versions {
                     seq,
@@ -175,6 +206,7 @@ impl Memtable {
             }
         };
         state.size = state.size.saturating_sub(removed).saturating_add(added);
+        count
     }
 
     fn forget_range_locked(
@@ -203,22 +235,28 @@ impl Memtable {
     }
 
     /// Apply a batch of writes, all at sequence `seq`, atomically with
-    /// respect to concurrent readers, returning the updated memtable byte
-    /// size.
-    pub fn apply_batch(&self, seq: u64, ops: Vec<WriteOp>) -> usize {
+    /// respect to concurrent readers. Versions of the keys written that no
+    /// read at `horizon` or later sees are let go. Returns the updated
+    /// memtable byte size, and the most versions any key written now has.
+    pub fn apply_batch(&self, seq: u64, ops: Vec<WriteOp>, horizon: u64) -> (usize, usize) {
         let mut state = self.state.write();
+        let mut most = 0;
         for op in ops {
-            match op {
-                WriteOp::Put(key, value) => Self::insert_locked(&mut state, key, seq, Some(value)),
-                WriteOp::Delete(key) => Self::insert_locked(&mut state, key, seq, None),
+            let count = match op {
+                WriteOp::Put(key, value) => {
+                    Self::insert_locked(&mut state, key, seq, Some(value), horizon)
+                }
+                WriteOp::Delete(key) => Self::insert_locked(&mut state, key, seq, None, horizon),
                 WriteOp::ForgetRange { start, end } => {
                     Self::forget_range_locked(&mut state, &self.has_forgotten, &start, &end);
+                    0
                 }
-            }
+            };
+            most = most.max(count);
         }
         let sz = state.size;
         self.size.store(sz, Ordering::Relaxed);
-        sz
+        (sz, most)
     }
 
     /// Get the newest version of a key with a sequence at most `at`
@@ -240,7 +278,7 @@ impl Memtable {
     /// `None` is a tombstone.
     pub fn insert(&self, key: Vec<u8>, seq: u64, value: Option<Vec<u8>>) {
         let mut state = self.state.write();
-        Self::insert_locked(&mut state, key, seq, value);
+        Self::insert_locked(&mut state, key, seq, value, 0);
         self.size.store(state.size, Ordering::Relaxed);
     }
 
@@ -897,6 +935,7 @@ mod tests {
                 WriteOp::Put(b"a_row".to_vec(), 0u64.to_le_bytes().to_vec()),
                 WriteOp::Put(b"b_idx".to_vec(), 0u64.to_le_bytes().to_vec()),
             ],
+            0,
         );
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -912,6 +951,7 @@ mod tests {
                         WriteOp::Put(b"a_row".to_vec(), bytes.clone()),
                         WriteOp::Put(b"b_idx".to_vec(), bytes),
                     ],
+                    0,
                 );
                 gen += 1;
             }
@@ -929,6 +969,38 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    /// A new newest version lets go of the versions no read at the
+    /// horizon or later sees, and the size counts what is left.
+    #[test]
+    fn writes_let_go_of_versions_below_the_horizon() {
+        let mem = Memtable::new();
+        let put = |seq: u64, horizon: u64| {
+            mem.apply_batch(
+                seq,
+                vec![WriteOp::Put(b"k".to_vec(), seq.to_string().into_bytes())],
+                horizon,
+            )
+        };
+        for seq in 1..=5 {
+            put(seq, 0);
+        }
+        assert_eq!(put(6, 0).1, 6, "nothing below horizon 0");
+        // Horizon 3: 3 is what a read there sees; 1 and 2 go.
+        let (size, count) = put(7, 3);
+        assert_eq!(count, 5);
+        let seqs: Vec<u64> = mem.iter().iter().map(|(_, seq, _)| *seq).collect();
+        assert_eq!(seqs, [7, 6, 5, 4, 3]);
+        let fresh = Memtable::new();
+        for seq in 3..=7 {
+            fresh.insert(b"k".to_vec(), seq, Some(seq.to_string().into_bytes()));
+        }
+        assert_eq!(size, fresh.size(), "the size counts the kept versions");
+        assert_eq!(mem.get(b"k", 3), Some(Some(b"3".to_vec())));
+        // A horizon at the new version: it alone stays.
+        assert_eq!(put(9, 9).1, 1);
+        assert_eq!(mem.iter(), [(b"k".to_vec(), 9, Some(b"9".to_vec()))]);
     }
 
     #[test]

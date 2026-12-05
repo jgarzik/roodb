@@ -37,6 +37,10 @@ pub struct SnapshotRegistry {
     /// No reader may register below this: the horizon some flush or
     /// compaction worked out. Only grows.
     gc_floor: AtomicU64,
+    /// The newest horizon [`SnapshotRegistry::horizon`] has returned. Every
+    /// registration alive once it returned, and every one made since, is
+    /// at or above it, so it stays a horizon for good.
+    settled: AtomicU64,
 }
 
 /// A registration: while it lives, the versions a read at its sequence
@@ -72,6 +76,7 @@ impl SnapshotRegistry {
             stripes: (0..STRIPES).map(|_| Mutex::new(BTreeMap::new())).collect(),
             next_stripe: AtomicUsize::new(0),
             gc_floor: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
         }
     }
 
@@ -128,7 +133,15 @@ impl SnapshotRegistry {
         self.gc_floor.fetch_max(first, Ordering::SeqCst);
         // Published, then a second look: see the module comment.
         fence(Ordering::SeqCst);
-        self.oldest().map_or(first, |oldest| oldest.min(first))
+        let horizon = self.oldest().map_or(first, |oldest| oldest.min(first));
+        self.settled.fetch_max(horizon, Ordering::SeqCst);
+        horizon
+    }
+
+    /// A horizon without working one out: the newest one returned so far.
+    /// Older than the true horizon by however much has changed since.
+    pub fn settled(&self) -> u64 {
+        self.settled.load(Ordering::SeqCst)
     }
 
     /// How many registrations there are, and the oldest sequence among

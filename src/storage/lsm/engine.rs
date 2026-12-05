@@ -534,7 +534,15 @@ struct Inner {
     /// The sequences snapshots read at: flush and compaction keep the
     /// versions they need.
     registry: Arc<SnapshotRegistry>,
+    /// The visible sequence when a write last worked out the horizon for
+    /// a crowded key (see [`CROWDED`]).
+    horizon_checked_at: AtomicU64,
 }
+
+/// A key with this many versions in the memtable has the writer work out
+/// the horizon afresh, so that the next write to it can let go of what no
+/// snapshot reads any more - at most once per as many sequences.
+const CROWDED: usize = 8;
 
 impl LsmEngine {
     /// Open the engine on a directory, creating it if needed.
@@ -729,6 +737,7 @@ impl Inner {
             visible: AtomicU64::new(visible),
             write_order: parking_lot::Mutex::new(()),
             registry: Arc::new(SnapshotRegistry::new()),
+            horizon_checked_at: AtomicU64::new(0),
         })
     }
 
@@ -736,6 +745,23 @@ impl Inner {
     /// [`SnapshotRegistry::horizon`].
     fn horizon(&self) -> u64 {
         self.registry.horizon(&self.visible)
+    }
+
+    /// A write left a key with many versions: work out the horizon again
+    /// (which the memtable's next writes prune with), unless it was done
+    /// in the last [`CROWDED`] sequences.
+    fn check_horizon(&self) {
+        let visible = self.visible.load(Ordering::Acquire);
+        let checked = self.horizon_checked_at.load(Ordering::Relaxed);
+        if visible.saturating_sub(checked) < CROWDED as u64
+            || self
+                .horizon_checked_at
+                .compare_exchange(checked, visible, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        self.horizon();
     }
 
     /// Tell the background tasks to exit.
@@ -1106,14 +1132,17 @@ impl Inner {
             }
         }
         self.wait_for_flusher().await?;
-        let full = {
+        let (full, crowded) = {
             let _order = self.write_order.lock();
             let seq = self.take_seq(seq)?;
             let memtable = self.memtable.read();
-            let size = memtable.apply_batch(seq, batch);
+            let (size, most) = memtable.apply_batch(seq, batch, self.registry.settled());
             self.visible.store(seq, Ordering::Release);
-            size >= self.memtable_limit()
+            (size >= self.memtable_limit(), most >= CROWDED)
         };
+        if crowded {
+            self.check_horizon();
+        }
         if forgets && !full {
             // The memtable may have shrunk.
             self.rebalance_cache();
@@ -2672,6 +2701,54 @@ mod tests {
                 v("z", 8, Some("8"))
             ]
         );
+    }
+
+    /// A key written over and over keeps few versions in memory while no
+    /// snapshot reads them, every version from a snapshot's sequence on
+    /// while one does, and few again once it is gone.
+    #[tokio::test]
+    async fn a_hot_key_keeps_only_the_versions_snapshots_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(io, config).await.unwrap();
+        let versions = || engine.inner.memtable.read().iter().len();
+        let mut seq = 0;
+        let mut write = || {
+            seq += 1;
+            let value = seq.to_string().into_bytes();
+            let engine = &engine;
+            async move {
+                engine
+                    .write_batch_at(seq, vec![WriteOp::Put(b"hot".to_vec(), value)])
+                    .await
+                    .unwrap();
+            }
+        };
+        for _ in 0..1000 {
+            write().await;
+        }
+        assert!(versions() <= 2 * CROWDED, "{} versions", versions());
+
+        let snapshot = engine.snapshot();
+        let pinned = snapshot.seq();
+        for _ in 0..1000 {
+            write().await;
+        }
+        assert!(versions() > 1000, "versions a snapshot reads were let go");
+        assert_eq!(
+            snapshot.get(b"hot").await.unwrap(),
+            Some(pinned.to_string().into_bytes())
+        );
+
+        drop(snapshot);
+        for _ in 0..2 * CROWDED {
+            write().await;
+        }
+        assert!(versions() <= 2 * CROWDED, "{} versions", versions());
     }
 
     /// Keys of three tables side by side, `a:`, `b:` and `c:`, spread over
