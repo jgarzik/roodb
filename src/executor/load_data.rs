@@ -362,7 +362,6 @@ pub async fn execute_load_data(
                 for conflict in conflicts {
                     ctx.add_change(RowChange::delete(conflict.row_key.clone()));
                     maintain_indexes(indexes, Some((&conflict.row_key, &conflict.row)), None, ctx);
-                    ctx.buffer_delete(conflict.row_key);
                     report.deleted += 1;
                     report.affected_rows += 1;
                 }
@@ -417,9 +416,8 @@ pub async fn execute_load_data(
                 }
             }
 
-            ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
+            ctx.add_change(RowChange::insert(key.clone(), value).with_auto_inc(auto_next));
             maintain_indexes(indexes, None, Some((&key, &row)), ctx);
-            ctx.buffer_write(key, value);
             if let Some(id) = generated_auto_id {
                 if report.last_insert_id == 0 {
                     report.last_insert_id = id;

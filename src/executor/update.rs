@@ -252,15 +252,13 @@ impl Update {
                 None => RowChange::delete(old_key.clone()),
             };
             ctx.add_change(del);
-            ctx.buffer_delete(old_key.clone());
-            ctx.add_change(RowChange::insert(new_key.clone(), new_value.clone()));
+            ctx.add_change(RowChange::insert(new_key.clone(), new_value));
             maintain_indexes(
                 &self.indexes,
                 Some((&old_key, old_row)),
                 Some((&new_key, row)),
                 ctx,
             );
-            ctx.buffer_write(new_key, new_value);
         } else {
             // Same key: lock/check all moved secondary index entries before emitting changes.
             if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
@@ -276,8 +274,8 @@ impl Update {
             }
             // Normal update
             let upd = match row_version {
-                Some(v) => RowChange::update_with_version(old_key.clone(), new_value.clone(), v),
-                None => RowChange::update(old_key.clone(), new_value.clone()),
+                Some(v) => RowChange::update_with_version(old_key.clone(), new_value, v),
+                None => RowChange::update(old_key.clone(), new_value),
             };
             ctx.add_change(upd);
             maintain_indexes(
@@ -286,7 +284,6 @@ impl Update {
                 Some((&old_key, row)),
                 ctx,
             );
-            ctx.buffer_write(old_key, new_value);
         }
 
         self.rows_updated += 1;
@@ -843,13 +840,6 @@ impl Executor for Update {
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
     }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -1042,6 +1032,7 @@ mod tests {
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut update = Update::new(UpdateParams {
             table: "users".into(),
             layout: layout("users"),
@@ -1067,7 +1058,7 @@ mod tests {
         update.close().await.unwrap();
 
         // Verify changes were collected (data written via Raft apply, not directly)
-        let changes = update.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 1);
         // Non-PK update: single Update change at same key
         assert_eq!(changes[0].op, crate::raft::ChangeOp::Update);
@@ -1124,6 +1115,7 @@ mod tests {
         )];
 
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut update = Update::new(UpdateParams {
             table: "users".into(),
             layout: layout("users"),
@@ -1148,7 +1140,7 @@ mod tests {
 
         update.close().await.unwrap();
 
-        let changes = update.take_changes();
+        let changes = written.take_changes();
         // PK changed: should produce DELETE(old_key) + INSERT(new_key) = 2 changes
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].op, ChangeOp::Delete);

@@ -16,6 +16,7 @@ mod purge;
 mod read_view;
 mod transaction;
 mod undo_log;
+pub mod write_set;
 
 pub use auto_inc::AutoIncrement;
 pub use lock::{LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
@@ -28,6 +29,7 @@ pub use purge::PurgeTask;
 pub use read_view::ReadView;
 pub use transaction::{IsolationLevel, Transaction, TransactionState};
 pub use undo_log::{UndoLog, UndoRecord, UndoType};
+pub use write_set::WriteSet;
 
 use std::time::Duration;
 use thiserror::Error;

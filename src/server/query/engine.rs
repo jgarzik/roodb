@@ -94,10 +94,11 @@ pub struct QueryEngine {
     /// (`SET @x = ...` runs as `SELECT @x := ...`): a result set it makes
     /// is reported as an OK.
     rows_as_ok: bool,
-    /// Implicit transactions of the autocommit statements now executing
-    /// (a trigger body nests inside its statement); rolled back if the
-    /// statement fails before committing them
-    implicit_txns: Vec<u64>,
+    /// The implicit transaction of the autocommit statement now executing:
+    /// the statements nested in it (trigger bodies) run in it too, and it
+    /// commits, with all their changes, when the statement that opened it
+    /// ends.
+    implicit_txn: Option<u64>,
     /// The session's metadata locks: shared on the tables its statements
     /// use, exclusive on those its schema changes change.
     mdl: Arc<crate::txn::MdlSession>,
@@ -390,7 +391,7 @@ impl QueryEngine {
             nested_begins: 0,
             read_lock: None,
             rows_as_ok: false,
-            implicit_txns: Vec::new(),
+            implicit_txn: None,
             mdl: ctx.txn_manager.metadata_locks().session(),
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
@@ -451,6 +452,34 @@ impl QueryEngine {
     }
 }
 
+/// The MySQL error for a commit that failed with `e`.
+fn commit_error(e: &str) -> (u16, &'static str, String) {
+    if e.contains("Write conflict") {
+        (
+            codes::ER_LOCK_DEADLOCK,
+            "40001",
+            COMMIT_CONFLICT.to_string(),
+        )
+    } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
+        (codes::ER_DUP_ENTRY, "23000", e.to_string())
+    } else {
+        (
+            codes::ER_UNKNOWN_ERROR,
+            states::GENERAL_ERROR,
+            format!("Raft commit failed: {e}"),
+        )
+    }
+}
+
+/// Where a statement started: how far the session's write set reached,
+/// and whether an implicit transaction (of a statement it is nested in) was
+/// open. See `QueryEngine::abandon_statement`.
+#[derive(Debug, Clone, Copy)]
+struct StatementStart {
+    mark: crate::txn::write_set::Mark,
+    in_implicit_txn: bool,
+}
+
 /// MySQL's error for a statement a `KILL` interrupted.
 fn interrupted() -> QueryError {
     QueryError::new(
@@ -468,12 +497,13 @@ impl QueryEngine {
         params: &[Datum],
     ) -> ProtocolResult<()> {
         self.start_statement();
+        let start = self.statement_start();
         let result = match self.execute_prepared_statement(statement_id, params).await {
             // As for a statement sent as text: its failure is reported,
             // and the session goes on.
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
@@ -729,6 +759,7 @@ impl QueryEngine {
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
+        start: StatementStart,
     ) -> ProtocolResult<()> {
         self.begin_rows(columns);
 
@@ -794,10 +825,10 @@ impl QueryEngine {
         }
 
         if killed {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             self.out.error(&interrupted());
         } else if let Some(e) = row_error {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
                 self.roll_back_open_transaction().await;
             }
@@ -827,10 +858,11 @@ impl QueryEngine {
     /// body needs.)
     pub(crate) async fn handle_statement(&mut self, sql: &str) -> ProtocolResult<()> {
         self.start_statement();
+        let start = self.statement_start();
         let result = match self.handle_query(sql).await {
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
@@ -843,6 +875,15 @@ impl QueryEngine {
     /// metadata locks taken for the statement alone go. Those of the
     /// session's open transaction stay until it ends.
     fn end_of_statement(&mut self) {
+        // Outside a transaction nothing outlives its statement: changes a
+        // statement neither committed nor undid must not be committed by
+        // the next one.
+        let leftover = self.session.current_txn.is_none() && self.session.has_pending_changes();
+        debug_assert!(!leftover, "an autocommit statement left changes behind");
+        if leftover {
+            warn!("Discarding changes an autocommit statement left behind");
+            self.session.clear_pending_changes();
+        }
         self.mdl.release_all_but(self.session.current_txn);
         self.replans = 0;
     }
@@ -1239,10 +1280,24 @@ impl QueryEngine {
         }
     }
 
-    /// Roll back the implicit transactions of an autocommit statement that
-    /// failed before committing, so they do not stay active forever.
-    async fn abandon_implicit_txn(&mut self) {
-        for txn_id in std::mem::take(&mut self.implicit_txns) {
+    /// Where a statement starting now starts: see `abandon_statement`.
+    fn statement_start(&self) -> StatementStart {
+        StatementStart {
+            mark: self.session.write_mark(),
+            in_implicit_txn: self.implicit_txn.is_some(),
+        }
+    }
+
+    /// A statement that started at `start` failed: undo its changes (a
+    /// statement is atomic; in a transaction, those of the statements
+    /// before it stay), and roll back the implicit transaction it opened,
+    /// if it opened one, so that it does not stay active forever.
+    async fn abandon_statement(&mut self, start: StatementStart) {
+        self.session.undo_writes_since(start.mark);
+        if start.in_implicit_txn {
+            return;
+        }
+        if let Some(txn_id) = self.implicit_txn.take() {
             if let Err(e) = self.txn_manager.rollback(txn_id).await {
                 warn!(txn_id, error = %e, "Failed to roll back implicit transaction");
             }
@@ -1270,11 +1325,12 @@ impl QueryEngine {
         plan_use: PlanUse,
     ) -> ProtocolResult<Ran> {
         let start = Instant::now();
+        let statement = self.statement_start();
         let result = match self.execute_compiled_plan(compiled, params, plan_use).await {
             Ok(ran) => Ok(ran),
             Err(e) => {
                 warn!("Query execution error: {}", e);
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(statement).await;
                 if matches!(
                     e,
                     ProtocolError::Executor(crate::executor::ExecutorError::LockDeadlock)
@@ -1711,6 +1767,7 @@ impl QueryEngine {
 
         // A schema change runs outside any transaction; anything else in
         // the transaction `begin_statement` gives it.
+        let start = self.statement_start();
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
@@ -1806,7 +1863,7 @@ impl QueryEngine {
                 // already the session's, and no schema change can get in
                 // again.
                 if let Some(txn_id) = implicit_txn_id {
-                    self.implicit_txns.retain(|id| *id != txn_id);
+                    self.implicit_txn = None;
                     if let Err(e) = self.txn_manager.rollback(txn_id).await {
                         warn!(txn_id, error = %e, "Failed to roll back implicit transaction");
                     }
@@ -1834,10 +1891,10 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&compiled.output_columns, &mut *executor)
+            self.send_result_set(&compiled.output_columns, &mut *executor, start)
                 .await?;
             if let Some(txn_id) = implicit_txn_id {
-                self.end_implicit_txn(txn_id).await?;
+                self.end_implicit_txn(txn_id, false).await?;
             }
             Ok(())
         } else {
@@ -1897,24 +1954,14 @@ impl QueryEngine {
                 self.fire_insert_triggers(trigger_info).await?;
             }
 
-            // Collect changes for Raft replication — includes both original INSERT
-            // and any trigger-generated changes
-            let ignore_dups = executor.is_ignore_duplicates();
-            let changes = executor.take_changes();
-            if !changes.is_empty() {
-                if self.session.in_transaction() {
-                    // Explicit transaction: accumulate changes, propose on COMMIT
-                    self.session.add_pending_changes(changes);
-                } else {
-                    // Autocommit: propose immediately
-                    self.commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                        .await
-                        .map_err(ProtocolError::Raft)?;
-                }
-            }
-
+            // The statement's changes, and its triggers', are in the
+            // session's write set. Under autocommit they commit now, in one
+            // proposal; in a transaction, at COMMIT. Duplicates found when
+            // the proposal is applied are skipped only for the statement's
+            // own rows (INSERT IGNORE), never for a trigger's.
             if let Some(txn_id) = implicit_txn_id {
-                self.end_implicit_txn(txn_id).await?;
+                let ignore_dups = executor.is_ignore_duplicates() && insert_trigger_info.is_none();
+                self.end_implicit_txn(txn_id, ignore_dups).await?;
             }
 
             // Write DML results to session for LAST_INSERT_ID()/ROW_COUNT().
@@ -2736,9 +2783,10 @@ impl QueryEngine {
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
+        start: StatementStart,
     ) -> ProtocolResult<()> {
         executor.open().await?;
-        self.stream_rows(columns, executor).await
+        self.stream_rows(columns, executor, start).await
     }
 
     /// Send a result set from pre-collected rows (used for UNION)
@@ -3074,7 +3122,7 @@ impl QueryEngine {
                 lock,
             } => {
                 if let Some(old_def) = self.temp.get_table(&table) {
-                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     let old_name = table.clone();
@@ -3259,7 +3307,7 @@ impl QueryEngine {
                 lock,
             } => {
                 if let Some(mut def) = self.temp.get_table(&table) {
-                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
@@ -3343,7 +3391,7 @@ impl QueryEngine {
                     None => self.temp.find_index_by_name(&name).map(|(t, _)| t),
                 };
                 if let Some(target) = target_temp {
-                    if let Err(e) = self.flush_temp_pending_changes(&target) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
@@ -3375,56 +3423,26 @@ impl QueryEngine {
                     lock,
                 }))
             }
-            PhysicalPlan::TruncateTable { table } => {
-                if self.truncate_own_temp_table(&table) {
-                    TempDrop::Done
-                } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::TruncateTable { table }))
+            PhysicalPlan::TruncateTable { table } if self.temp.is_temp_table(&table) => {
+                if let Err(e) = self.commit_for_temp_schema_change().await {
+                    return TempDrop::Error(e);
                 }
+                self.truncate_own_temp_table(&table);
+                TempDrop::Done
             }
             other => TempDrop::Plan(Box::new(other)),
         }
     }
 
-    /// Flush any uncommitted pending changes targeting `table` into `self.temp`
-    /// before executing schema/index DDL on that temporary table, without
-    /// touching pending changes on permanent tables or other temporary tables.
-    fn flush_temp_pending_changes(
-        &mut self,
-        table: &TableName,
-    ) -> crate::executor::ExecutorResult<()> {
-        let Some((start, end)) = self.temp.key_range(table) else {
-            return Ok(());
-        };
-        if !self.session.has_pending_changes() {
-            return Ok(());
-        }
-        let all = self.session.take_pending_changes();
-        let (ours, rest): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|c| start <= c.key && c.key < end);
-        if ours.is_empty() {
-            self.session.add_pending_changes(rest);
-            return Ok(());
-        }
-        if let Err(msg) = self.temp.check(&ours, false) {
-            self.session.add_pending_changes(rest);
-            self.session.add_pending_changes(ours);
-            return Err(crate::executor::ExecutorError::Internal(msg));
-        }
-        self.temp.apply(0, ours, false);
-        self.session.add_pending_changes(rest);
-        Ok(())
-    }
-
     /// Drop one of this session's temporary tables: its rows, its definition in
     /// `self.temp`, and any changes to it that an open transaction has not
-    /// committed yet. False if the table is not one.
+    /// committed yet (`DROP TEMPORARY TABLE` does not commit, in MySQL as
+    /// here). False if the table is not one.
     fn drop_own_temp_table(&mut self, name: &TableName) -> bool {
         let Some((start, end)) = self.temp.key_range(name) else {
             return false;
         };
-        self.session
-            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
+        self.session.forget_writes_in(&start, &end);
         if let Some(id) = self.temp.remove_table(name) {
             // Its AUTO_INCREMENT counter was only ever in memory.
             self.txn_manager.auto_increment().forget(id);
@@ -3434,15 +3452,10 @@ impl QueryEngine {
         }
     }
 
-    /// Truncate one of this session's temporary tables: clear its rows, any
-    /// uncommitted pending changes targeting it, and its in-memory
+    /// Truncate one of this session's temporary tables (the open
+    /// transaction committed first): clear its rows and its in-memory
     /// AUTO_INCREMENT counter. False if the table is not one.
     fn truncate_own_temp_table(&mut self, name: &TableName) -> bool {
-        let Some((start, end)) = self.temp.key_range(name) else {
-            return false;
-        };
-        self.session
-            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
         if let Some(id) = self.temp.truncate_table(name) {
             self.txn_manager.auto_increment().forget(id);
             true
@@ -3625,7 +3638,7 @@ impl QueryEngine {
     /// its executors read and write through. Returns the context, and the
     /// ID of the implicit transaction opened for this statement alone, if
     /// one was: the caller commits it with `end_implicit_txn` when the
-    /// statement is done; a failure leaves it to `abandon_implicit_txn`.
+    /// statement is done; a failure leaves it to `abandon_statement`.
     ///
     /// - With autocommit off, a statement that finds no transaction open
     ///   starts one.
@@ -3640,10 +3653,12 @@ impl QueryEngine {
         read_lock: Option<crate::executor::context::ReadLock>,
     ) -> ProtocolResult<(TransactionContext, Option<u64>)> {
         self.ensure_transaction()?;
-        if let Some(txn_id) = self.session.current_txn {
+        let writes_to = self.session.writes().clone();
+        // The open transaction, or the implicit one of the statement this
+        // one is nested in.
+        if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
             let read_view = self.txn_manager.create_read_view(txn_id)?;
-            let pending = self.session.get_pending_changes();
-            let context = TransactionContext::with_pending_changes(txn_id, read_view, pending)
+            let context = TransactionContext::in_write_set(txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, None));
         }
@@ -3651,23 +3666,39 @@ impl QueryEngine {
             let txn = self
                 .txn_manager
                 .begin(self.session.isolation_level, self.read_only())?;
-            self.implicit_txns.push(txn.txn_id);
+            self.implicit_txn = Some(txn.txn_id);
             let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-            let context = TransactionContext::new(txn.txn_id, read_view)
+            let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, Some(txn.txn_id)));
         }
         let read_view = self.txn_manager.create_read_view(0)?;
-        Ok((TransactionContext::new(0, read_view), None))
+        Ok((
+            TransactionContext::in_write_set(0, read_view, writes_to),
+            None,
+        ))
     }
 
     /// Commit the implicit transaction `begin_statement` opened for a
-    /// statement that has finished, unless something has ended it already.
-    async fn end_implicit_txn(&mut self, txn_id: u64) -> ProtocolResult<()> {
-        if self.implicit_txns.contains(&txn_id) {
-            self.txn_manager.commit(txn_id).await?;
-            self.implicit_txns.retain(|id| *id != txn_id);
+    /// statement that has finished, with the changes it and the statements
+    /// nested in it made (in one proposal), unless something has ended it
+    /// already. On failure the transaction is left for `abandon_statement`.
+    async fn end_implicit_txn(
+        &mut self,
+        txn_id: u64,
+        ignore_duplicates: bool,
+    ) -> ProtocolResult<()> {
+        if self.implicit_txn != Some(txn_id) {
+            return Ok(());
         }
+        let changes = self.session.take_pending_changes();
+        if !changes.is_empty() {
+            self.commit_changes(txn_id, changes, ignore_duplicates)
+                .await
+                .map_err(ProtocolError::Raft)?;
+        }
+        self.txn_manager.commit(txn_id).await?;
+        self.implicit_txn = None;
         Ok(())
     }
 
@@ -4017,19 +4048,18 @@ impl QueryEngine {
 
     /// Report a commit that failed.
     async fn send_commit_error(&mut self, e: &str) -> ProtocolResult<()> {
-        if e.contains("Write conflict") {
-            self.send_error(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
-                .await
-        } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
-            self.send_error(codes::ER_DUP_ENTRY, "23000", e).await
-        } else {
-            self.send_error(
-                codes::ER_UNKNOWN_ERROR,
-                states::GENERAL_ERROR,
-                &format!("Raft commit failed: {}", e),
-            )
-            .await
-        }
+        let (code, state, message) = commit_error(e);
+        self.send_error(code, state, &message).await
+    }
+
+    /// Commit the open transaction, as a schema change to a temporary table
+    /// (ALTER TABLE, CREATE or DROP INDEX, TRUNCATE TABLE) does first in
+    /// MySQL; a schema change to an ordinary table does the same.
+    async fn commit_for_temp_schema_change(&mut self) -> crate::executor::ExecutorResult<()> {
+        self.commit_open_transaction().await.map_err(|e| {
+            let (code, state, message) = commit_error(&e);
+            crate::executor::ExecutorError::mysql(code, state, message)
+        })
     }
 
     /// How many BEGINs deep the session is: 0 outside a transaction, 1 in
@@ -4209,6 +4239,7 @@ impl QueryEngine {
         let mvcc = self.mvcc.clone();
 
         // Every side of the UNION reads in the statement's transaction.
+        let start = self.statement_start();
         let (txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
         let txn_context = Some(txn_context);
 
@@ -4272,7 +4303,7 @@ impl QueryEngine {
                 Err(e) => {
                     // The statement is over: what its first sides locked is
                     // given back.
-                    self.abandon_implicit_txn().await;
+                    self.abandon_statement(start).await;
                     return self.send_sql_error(&e).await.map(|_| Some(()));
                 }
             };
@@ -4280,7 +4311,7 @@ impl QueryEngine {
             // Validate column count matches first SELECT
             let part_cols = plan.output_columns();
             if part_cols.len() != columns.len() {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 return self
                     .send_error(
                         1222,
@@ -4378,7 +4409,7 @@ impl QueryEngine {
         }
 
         if let Some(txn_id) = implicit_txn_id {
-            self.end_implicit_txn(txn_id).await?;
+            self.end_implicit_txn(txn_id, false).await?;
         }
 
         // Send result set
@@ -6433,7 +6464,9 @@ impl QueryEngine {
             }
         }
 
-        let (mut txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
+        let start = self.statement_start();
+        let (txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
+        let mut txn_context = txn_context.current();
 
         // Acquire shared metadata lock on permanent tables before reading schema.
         let mdl_owner = if txn_context.txn_id != 0 {
@@ -6444,7 +6477,7 @@ impl QueryEngine {
         if !is_temp {
             let wait = self.session.metadata_lock_wait;
             if let Err(e) = self.mdl.lock_shared_write(mdl_owner, &table, wait).await {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 return self
                     .send_error_from_protocol_error(&metadata_lock_error(e))
                     .await;
@@ -6493,7 +6526,7 @@ impl QueryEngine {
         let (table_def, layout, indexes, compiled_sets) = match prep_result {
             Ok(v) => v,
             Err(e) => {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 if implicit_txn_id.is_some() {
                     self.mdl.release(mdl_owner);
                 }
@@ -6520,7 +6553,7 @@ impl QueryEngine {
         let report = match exec_res {
             Ok(r) => r,
             Err(e) => {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 if implicit_txn_id.is_some() {
                     self.mdl.release(mdl_owner);
                 }
@@ -6535,28 +6568,15 @@ impl QueryEngine {
             }
         };
 
-        let changes = txn_context.take_changes();
-        let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
-        if !changes.is_empty() {
-            if self.session.in_transaction() {
-                self.session.add_pending_changes(changes);
-            } else if let Err(e) = self
-                .commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                .await
-            {
-                self.abandon_implicit_txn().await;
-                if implicit_txn_id.is_some() {
-                    self.mdl.release(mdl_owner);
-                }
-                return self
-                    .send_error_from_protocol_error(&ProtocolError::Raft(e))
-                    .await;
-            }
-        }
-
+        drop(txn_context);
         if let Some(txn_id) = implicit_txn_id {
-            self.txn_manager.commit(txn_id).await?;
-            self.implicit_txns.retain(|id| *id != txn_id);
+            let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
+            let committed = self.end_implicit_txn(txn_id, ignore_dups).await;
+            if let Err(e) = committed {
+                self.abandon_statement(start).await;
+                self.mdl.release(mdl_owner);
+                return self.send_error_from_protocol_error(&e).await;
+            }
             self.mdl.release(mdl_owner);
         }
 
@@ -7690,17 +7710,18 @@ impl QueryEngine {
             .await
             .map_err(|e| e.to_string())?;
 
+        let start = self.statement_start();
         let (txn_context, implicit_txn_id) = self
             .begin_statement(false, read_lock)
             .map_err(|e| e.to_string())?;
         let result = self.run_select_buffered(plan, txn_context).await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
-                .end_implicit_txn(txn_id)
+                .end_implicit_txn(txn_id, false)
                 .await
                 .map_err(|e| e.to_string())?,
-            (Err(_), Some(_)) => self.abandon_implicit_txn().await,
-            (_, None) => {}
+            (Err(_), _) => self.abandon_statement(start).await,
+            (Ok(_), None) => {}
         }
         result
     }
@@ -7737,9 +7758,10 @@ impl QueryEngine {
     /// Used for executing DML/DDL within procedure bodies and trigger bodies.
     /// Returns the number of rows affected.
     async fn execute_sql_silent(&mut self, sql: &str) -> Result<u64, String> {
+        let start = self.statement_start();
         let result = self.execute_sql_silent_inner(sql).await;
         if let Err(message) = &result {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             // A deadlock ends the whole transaction wherever it is found,
             // in a procedure or trigger body as in a plain statement.
             if message.contains(DEADLOCK_TEXT) {
@@ -7873,22 +7895,17 @@ impl QueryEngine {
             self.drop_own_temp_table(&temp_name);
         }
 
-        // Handle changes
-        let ignore_dups = executor.is_ignore_duplicates();
-        let changes = executor.take_changes();
-        if !changes.is_empty() {
-            if self.session.in_transaction() {
-                self.session.add_pending_changes(changes);
-            } else {
-                self.commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                    .await?;
-            }
-        }
-
+        // Under autocommit, a statement that opened its own implicit
+        // transaction (one not nested in another statement's) commits now.
         if let Some(txn_id) = implicit_txn_id {
-            self.end_implicit_txn(txn_id)
+            match self
+                .end_implicit_txn(txn_id, executor.is_ignore_duplicates())
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(()) => {}
+                Err(ProtocolError::Raft(message)) => return Err(message),
+                Err(e) => return Err(e.to_string()),
+            }
         }
 
         Ok(affected)
@@ -8600,7 +8617,8 @@ mod tests {
                 emitted_first: false,
                 err: Some(err),
             };
-            engine.stream_rows(&cols, &mut exec).await.unwrap();
+            let start = engine.statement_start();
+            engine.stream_rows(&cols, &mut exec, start).await.unwrap();
             let recorded = errors.lock();
             assert_eq!(recorded.len(), 1, "expected exactly one error");
             assert_eq!(

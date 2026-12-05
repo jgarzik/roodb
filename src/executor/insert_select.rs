@@ -308,7 +308,6 @@ impl InsertSelect {
                     None,
                     ctx,
                 );
-                ctx.buffer_delete(conflict.row_key);
                 self.rows_inserted += 1;
             }
         } else if !self.on_duplicate.is_empty() {
@@ -407,9 +406,8 @@ impl InsertSelect {
             }
         }
 
-        ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
+        ctx.add_change(RowChange::insert(key.clone(), value).with_auto_inc(auto_next));
         maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
-        ctx.buffer_write(key, value);
         if let Some(id) = generated_auto_id {
             if self.last_insert_id == 0 {
                 self.last_insert_id = id;
@@ -491,13 +489,6 @@ impl Executor for InsertSelect {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.source.close().await
-    }
-
-    fn take_changes(&mut self) -> Vec<crate::raft::RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
     }
 
     fn is_ignore_duplicates(&self) -> bool {

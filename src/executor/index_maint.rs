@@ -656,11 +656,9 @@ pub fn maintain_indexes(
         }
         if let Some(ok) = old_key {
             ctx.add_change(RowChange::delete(ok.clone()));
-            ctx.buffer_delete(ok);
         }
         if let Some(nk) = new_key {
             ctx.add_change(RowChange::insert(nk.clone(), Vec::new()));
-            ctx.buffer_write(nk, Vec::new());
         }
     }
 }

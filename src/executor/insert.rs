@@ -411,7 +411,6 @@ impl Executor for Insert {
                         None,
                         ctx,
                     );
-                    ctx.buffer_delete(conflict.row_key);
                     self.rows_inserted += 1;
                 }
             } else if !self.on_duplicate.is_empty() {
@@ -524,10 +523,8 @@ impl Executor for Insert {
                 }
             }
 
-            ctx.add_change(RowChange::insert(key.clone(), value.clone()).with_auto_inc(auto_next));
+            ctx.add_change(RowChange::insert(key.clone(), value).with_auto_inc(auto_next));
             maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
-            // Buffer for read-your-writes within this transaction
-            ctx.buffer_write(key, value);
             if let Some(id) = generated_auto_id {
                 if self.last_insert_id == 0 {
                     self.last_insert_id = id;
@@ -548,13 +545,6 @@ impl Executor for Insert {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
-    }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
     }
 
     fn is_ignore_duplicates(&self) -> bool {
@@ -768,29 +758,22 @@ pub(crate) async fn execute_odku(
     }
 
     if new_rk == old_rk {
-        ctx.add_change(
-            RowChange::update(old_rk.clone(), updated_bytes.clone()).with_auto_inc(auto_next),
-        );
+        ctx.add_change(RowChange::update(old_rk.clone(), updated_bytes).with_auto_inc(auto_next));
         maintain_indexes(
             indexes,
             Some((&old_rk, &old_row)),
             Some((&old_rk, &updated_row)),
             ctx,
         );
-        ctx.buffer_write(old_rk, updated_bytes);
     } else {
         ctx.add_change(RowChange::delete(old_rk.clone()));
-        ctx.buffer_delete(old_rk.clone());
-        ctx.add_change(
-            RowChange::insert(new_rk.clone(), updated_bytes.clone()).with_auto_inc(auto_next),
-        );
+        ctx.add_change(RowChange::insert(new_rk.clone(), updated_bytes).with_auto_inc(auto_next));
         maintain_indexes(
             indexes,
             Some((&old_rk, &old_row)),
             Some((&new_rk, &updated_row)),
             ctx,
         );
-        ctx.buffer_write(new_rk, updated_bytes);
     }
 
     Ok(OdkuOutcome {
@@ -859,6 +842,7 @@ mod tests {
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut insert = Insert::new(
             "users".into(),
             layout("users"),
@@ -885,7 +869,7 @@ mod tests {
         insert.close().await.unwrap();
 
         // Verify changes were collected (data written via Raft apply, not directly)
-        let changes = insert.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 1);
     }
 

@@ -195,6 +195,12 @@ impl ExecutorEngine {
         self
     }
 
+    /// The context for an operator that changes rows: it sees the
+    /// statement's own changes, where the operators reading for it do not.
+    fn writer_context(&self) -> Option<TransactionContext> {
+        self.txn_context.clone().map(TransactionContext::current)
+    }
+
     /// Build an executor tree from a physical plan
     pub fn build(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
         let compiled = CompiledPlan::compile(plan);
@@ -1202,7 +1208,7 @@ impl ExecutorEngine {
                         columns.clone(),
                         compiled_values,
                         Arc::clone(params),
-                        self.txn_context.clone(),
+                        self.writer_context(),
                         auto_increment_indices.clone(),
                         pk_column_indices.clone(),
                         self.user_variables.clone(),
@@ -1237,7 +1243,7 @@ impl ExecutorEngine {
                         self.table_layout(table)?,
                         columns.clone(),
                         source_exec,
-                        self.txn_context.clone(),
+                        self.writer_context(),
                         auto_increment_indices.clone(),
                         pk_column_indices.clone(),
                         column_map.clone(),
@@ -1311,7 +1317,7 @@ impl ExecutorEngine {
                         pk_column_indices: pk_column_indices.clone(),
                         params: Arc::clone(params),
                         mvcc: self.mvcc.clone(),
-                        txn_context: self.txn_context.clone(),
+                        txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
                     .with_indexes(self.table_indexes(table)?),
@@ -1367,7 +1373,7 @@ impl ExecutorEngine {
                         limit: *limit,
                         params: Arc::clone(params),
                         mvcc: self.mvcc.clone(),
-                        txn_context: self.txn_context.clone(),
+                        txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
                     .with_indexes(self.table_indexes(table)?),
@@ -1451,7 +1457,7 @@ impl ExecutorEngine {
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
                     source: source_exec,
-                    txn_context: self.txn_context.clone(),
+                    txn_context: self.writer_context(),
                 })))
             }
 

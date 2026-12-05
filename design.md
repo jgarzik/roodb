@@ -110,6 +110,27 @@ there is one (its own changes visible, its locks taken for it), else an
 implicit transaction for a statement that writes or locks, else a plain
 read that takes no locks. The statement's `FOR UPDATE` / `FOR SHARE` is
 passed in, not kept by the engine, so a body statement carries its own.
+A statement nested in an autocommit statement (a trigger body) runs in
+that statement's implicit transaction.
+
+**Write set** (`txn/write_set.rs`): a session's uncommitted changes, kept
+in the order made, each linked to the change before it of the same key,
+with an index from each key to its latest change. The session owns it
+(`Arc<Mutex<WriteSet>>`, never locked across an await) and every
+`TransactionContext` of its statements shares it. A context records where
+its statement began (a `Mark`, the number of changes before it). Operators
+that read rows for the statement see the write set as of that mark, never
+the statement's own changes (so an `UPDATE` does not meet the rows it
+moved); operators that change rows (`TransactionContext::current`) see it
+whole, so that their duplicate checks see what the statement wrote so far.
+A statement that fails is undone by truncating to its mark
+(`QueryEngine::abandon_statement`), which leaves earlier statements'
+changes in place. Under autocommit the statement that opened the implicit
+transaction commits the whole write set, its triggers' changes included,
+as one Raft proposal when it ends (`end_implicit_txn`); in a transaction,
+`COMMIT` does. `DROP TEMPORARY TABLE` forgets the table's changes
+(`forget_range`); `ALTER TABLE`, `CREATE`/`DROP INDEX` and `TRUNCATE` on a
+temporary table commit first, as in MySQL.
 
 ---
 
@@ -490,6 +511,7 @@ TCP server and connection management.
 - `current_txn`: Active transaction ID (None = autocommit)
 - `autocommit`: Default true
 - `isolation_level`: Default RepeatableRead
+- `writes`: the write set (uncommitted changes), shared with its statements' executors
 - Transaction control: BEGIN, COMMIT, ROLLBACK, SET AUTOCOMMIT
 
 ### `service.rs` (Windows only)

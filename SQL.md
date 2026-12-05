@@ -299,6 +299,9 @@ DROP [TEMPORARY] TABLE name
   naming another session's temporary table succeeds and does nothing.
 - Dropping a temporary table inside a transaction discards the
   transaction's uncommitted changes to it.
+- As in MySQL, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX` and
+  `TRUNCATE TABLE` on a temporary table commit the open transaction first;
+  `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE` do not.
 - `CREATE [TEMPORARY] TABLE ... AS SELECT` copies rows from the query (with
   primary key, `UNIQUE`, secondary indexes, and `AUTO_INCREMENT` enforced).
 - `CREATE [TEMPORARY] TABLE ... LIKE existing_table` copies columns,
@@ -329,9 +332,11 @@ What actually runs:
 
 The body is a single statement (no `BEGIN ... END` block). `NEW.column` is
 replaced by the inserted value; `OLD` is not available. A trigger cannot
-change the row (`SET NEW.col = ...` makes the insert fail). If the trigger
-statement fails, the `INSERT` fails. Inside a transaction the trigger's
-changes commit or roll back with it. There is no `SHOW TRIGGERS` or
+change the row (`SET NEW.col = ...` makes the insert fail). A trigger's
+changes are part of the statement that fired it: if the trigger statement
+fails, the `INSERT` fails and nothing either of them did is kept. Under
+autocommit the statement and its triggers commit together; inside a
+transaction they commit or roll back with it. There is no `SHOW TRIGGERS` or
 `SHOW CREATE TRIGGER`; query `mysql.triggers`.
 
 ### Stored procedures
@@ -841,6 +846,10 @@ supported.
 - **Writes are buffered until `COMMIT`.** Other sessions never see
   uncommitted changes. `COMMIT` applies all of a transaction's changes
   atomically, or none.
+- **A statement is atomic.** A statement that fails leaves nothing behind,
+  including what its triggers did. Inside a transaction the statements
+  before it keep their changes, and the transaction stays open (a deadlock
+  rolls back the whole transaction).
 - **Every statement reads a fresh snapshot.** The reported isolation level
   is `REPEATABLE-READ`, but inside a transaction each `SELECT` sees
   everything committed before that statement started, so reads behave as
@@ -913,16 +922,18 @@ supported.
 - **A schema change commits.** A statement that changes the schema
   (the above, and `CREATE`/`DROP` of a procedure or function) first commits
   the session's open transaction, as in MySQL, and is not itself part of a
-  transaction: it cannot be rolled back. Changes to a temporary table do
-  not commit the open transaction.
+  transaction: it cannot be rolled back. Among the statements on
+  temporary tables, `CREATE TEMPORARY TABLE`, `DROP TEMPORARY TABLE` and
+  changes to rows do not commit the open transaction; `ALTER TABLE`,
+  `CREATE INDEX`, `DROP INDEX` and `TRUNCATE TABLE` do.
 - **A conflict can still be found at `COMMIT`** when a transaction changes
   a row it did not lock at the time, which today means a row it inserted
-  itself (see the next point). The commit then fails with error 1213 and
+  itself. The commit then fails with error 1213 and
   the transaction is rolled back.
-- **A transaction's own writes are partly visible to it.** `SELECT` sees
-  rows the transaction has inserted or changed. `UPDATE` and `DELETE` see
-  the transaction's earlier changes to rows that already existed, but do
-  not find rows the same transaction inserted.
+- **A transaction sees its own writes.** Every statement sees the rows the
+  transaction's earlier statements inserted, changed or deleted. While a
+  statement runs it does not see its own changes: an `UPDATE` that moves a
+  row does not meet it again.
 - **In a cluster, only the primary writes.** On any other node a session
   is read-only: `SELECT` works (from that node's own state, which may be a
   little behind the primary), and every statement that writes or locks,
@@ -936,8 +947,8 @@ supported.
   dropped. A statement still running when its client disconnects is
   stopped where `KILL QUERY` would stop it.
 - **DDL is not transactional.** `CREATE`, `DROP` and `ALTER` take effect
-  immediately, are not undone by `ROLLBACK`, and do not commit the open
-  transaction.
+  immediately and are not undone by `ROLLBACK` (see "A schema change
+  commits" above).
 - **`autocommit`.** By default each statement commits on its own. After
   `SET autocommit = 0` every statement runs in a transaction: the first
   statement opens one, it lasts until `COMMIT` or `ROLLBACK`, and the next

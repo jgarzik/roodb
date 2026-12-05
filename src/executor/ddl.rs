@@ -3676,9 +3676,8 @@ impl Executor for CreateTableAs {
                     {
                         return Err(ExecutorError::DuplicateKey(msg));
                     }
-                    ctx.add_change(RowChange::insert(key.clone(), value.clone()));
+                    ctx.add_change(RowChange::insert(key.clone(), value));
                     super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
-                    ctx.buffer_write(key, value);
                 }
                 self.rows_inserted += 1;
             }
@@ -3691,13 +3690,6 @@ impl Executor for CreateTableAs {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.source.close().await
-    }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
     }
 }
 

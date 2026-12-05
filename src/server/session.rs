@@ -19,9 +19,11 @@ fn default_sql_modes() -> HashSet<String> {
 
 use parking_lot::RwLock;
 
+use crate::executor::context::SharedWriteSet;
 use crate::executor::Datum;
 use crate::raft::RowChange;
 use crate::storage::row_id::allocate_row_id_batch;
+use crate::txn::write_set::Mark;
 use crate::txn::{IsolationLevel, TimeoutConfig};
 
 /// Thread-safe per-session user variable storage (@var)
@@ -116,8 +118,10 @@ pub struct Session {
     pub is_read_only: bool,
     /// Per-session timeout configuration
     pub timeout_config: TimeoutConfig,
-    /// Accumulated changes for explicit transaction (proposed on COMMIT)
-    pending_changes: Vec<RowChange>,
+    /// The uncommitted changes: of the open transaction (proposed on
+    /// COMMIT), or under autocommit of the statement running (proposed when
+    /// it ends). Shared with the executors of its statements.
+    writes: SharedWriteSet,
 
     // ID batching for reduced atomic contention
     /// Pre-allocated batch of row IDs for this session
@@ -155,7 +159,7 @@ impl Session {
             ),
             is_read_only: false,
             timeout_config: TimeoutConfig::default(),
-            pending_changes: Vec::new(),
+            writes: SharedWriteSet::default(),
             // ID batching
             row_id_batch: IdBatch::empty(),
             // Warnings
@@ -272,34 +276,41 @@ impl Session {
         self.isolation_level = level;
     }
 
-    /// Add changes to the pending transaction (for explicit transactions)
-    pub fn add_pending_changes(&mut self, changes: Vec<RowChange>) {
-        self.pending_changes.extend(changes);
+    /// The write set, for a statement's executors to share.
+    pub fn writes(&self) -> &SharedWriteSet {
+        &self.writes
     }
 
-    /// Keep only the pending changes that `keep` accepts.
-    pub fn retain_pending_changes(&mut self, keep: impl FnMut(&RowChange) -> bool) {
-        self.pending_changes.retain(keep);
+    /// The position after the last change: where a statement beginning
+    /// now begins.
+    pub fn write_mark(&self) -> Mark {
+        self.writes.lock().mark()
     }
 
-    /// Take all pending changes (called on COMMIT)
+    /// Undo the changes made since `mark` (by a statement that failed).
+    pub fn undo_writes_since(&self, mark: Mark) {
+        self.writes.lock().truncate(mark);
+    }
+
+    /// Forget every change to a key in `[start, end)` (of a temporary
+    /// table dropped while they were uncommitted).
+    pub fn forget_writes_in(&self, start: &[u8], end: &[u8]) {
+        self.writes.lock().forget_range(start, end);
+    }
+
+    /// Take every change, in the order made (to commit them).
     pub fn take_pending_changes(&mut self) -> Vec<RowChange> {
-        std::mem::take(&mut self.pending_changes)
+        self.writes.lock().drain()
     }
 
-    /// Check if there are pending changes
+    /// Whether there are uncommitted changes.
     pub fn has_pending_changes(&self) -> bool {
-        !self.pending_changes.is_empty()
+        !self.writes.lock().is_empty()
     }
 
-    /// Get a reference to pending changes (for read-your-writes)
-    pub fn get_pending_changes(&self) -> &[RowChange] {
-        &self.pending_changes
-    }
-
-    /// Clear pending changes without returning them (called on ROLLBACK)
+    /// Forget every uncommitted change (ROLLBACK).
     pub fn clear_pending_changes(&mut self) {
-        self.pending_changes.clear();
+        self.writes.lock().clear();
     }
 
     /// Get the next row ID from this session's batch

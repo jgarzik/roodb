@@ -954,3 +954,61 @@ async fn test_temp_table_pkless_row_ids_defaults_and_bad_db() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `ALTER TABLE`, `TRUNCATE TABLE` and `CREATE INDEX` on a temporary table
+/// commit the open transaction first, as in MySQL; `CREATE TEMPORARY TABLE`
+/// and `DROP TEMPORARY TABLE` do not. A temporary table's rows are
+/// transactional like any other.
+#[tokio::test]
+async fn test_temporary_table_ddl_commits_as_in_mysql() {
+    let server = TestServer::start("temp_table_commit").await;
+    let mut conn = server.connect().await;
+    conn.query_drop("CREATE TABLE ttc_perm (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TEMPORARY TABLE ttc_tmp (id INT)")
+        .await
+        .unwrap();
+    for (n, ddl) in [
+        (1, "ALTER TABLE ttc_tmp ADD COLUMN c INT"),
+        (2, "TRUNCATE TABLE ttc_tmp"),
+        (3, "CREATE INDEX ttc_ix ON ttc_tmp (id)"),
+    ] {
+        conn.query_drop("BEGIN").await.unwrap();
+        conn.query_drop(format!("INSERT INTO ttc_perm VALUES ({n})"))
+            .await
+            .unwrap();
+        conn.query_drop(ddl).await.unwrap();
+        conn.query_drop("ROLLBACK").await.unwrap();
+        let ids: Vec<i32> = conn
+            .query("SELECT id FROM ttc_perm ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(ids, (1..=n).collect::<Vec<_>>(), "`{ddl}` did not commit");
+    }
+
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO ttc_perm VALUES (4)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TEMPORARY TABLE ttc_tmp2 (id INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ttc_tmp2 VALUES (40)")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE ttc_tmp")
+        .await
+        .unwrap();
+    conn.query_drop("ROLLBACK").await.unwrap();
+    let ids: Vec<i32> = conn
+        .query("SELECT id FROM ttc_perm ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 2, 3], "CREATE or DROP TEMPORARY TABLE committed");
+    let tmp: Vec<i32> = conn.query("SELECT id FROM ttc_tmp2").await.unwrap();
+    assert!(
+        tmp.is_empty(),
+        "the temporary table's row outlived the rollback"
+    );
+}

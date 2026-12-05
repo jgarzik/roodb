@@ -118,6 +118,13 @@ fn encode_with_mvcc_header(txn_id: u64, data: &[u8]) -> Vec<u8> {
 }
 
 fn setup_test_env() -> (ExecutorEngine, Arc<MockStorage>) {
+    let (engine, storage, _) = setup_test_env_with_context();
+    (engine, storage)
+}
+
+/// As `setup_test_env`, also returning the transaction context the
+/// engine's executors write through (whose write set has their changes).
+fn setup_test_env_with_context() -> (ExecutorEngine, Arc<MockStorage>, TransactionContext) {
     let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
     let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
     let row3 = Row::new(vec![Datum::Int(3), Datum::String("carol".to_string())]);
@@ -160,8 +167,13 @@ fn setup_test_env() -> (ExecutorEngine, Arc<MockStorage>) {
 
     // Provide transaction context (required for Raft-as-WAL)
     let txn_context = TransactionContext::new(1, ReadView::default());
-    let engine = ExecutorEngine::new(mvcc, catalog, Some(txn_context), UserVariables::default());
-    (engine, storage)
+    let engine = ExecutorEngine::new(
+        mvcc,
+        catalog,
+        Some(txn_context.clone()),
+        UserVariables::default(),
+    );
+    (engine, storage, txn_context)
 }
 
 // ============ Table Scan Tests ============
@@ -440,7 +452,7 @@ async fn test_count_aggregate() {
 
 #[tokio::test]
 async fn test_insert() {
-    let (engine, storage) = setup_test_env();
+    let (engine, storage, mut written) = setup_test_env_with_context();
 
     // INSERT INTO users (id, name) VALUES (10, 'dave')
     let plan = PhysicalPlan::Insert {
@@ -488,7 +500,7 @@ async fn test_insert() {
     exec.close().await.unwrap();
 
     // Verify changes were collected (data written via Raft apply, not directly)
-    let changes = exec.take_changes();
+    let changes = written.take_changes();
     assert_eq!(changes.len(), 1);
 
     // Storage unchanged (changes only applied after Raft commit)
@@ -500,7 +512,7 @@ async fn test_insert() {
 
 #[tokio::test]
 async fn test_delete_with_filter() {
-    let (engine, _storage) = setup_test_env();
+    let (engine, _storage, mut written) = setup_test_env_with_context();
 
     // DELETE FROM users WHERE id = 2
     let plan = PhysicalPlan::Delete {
@@ -540,7 +552,7 @@ async fn test_delete_with_filter() {
     exec.close().await.unwrap();
 
     // Verify changes were collected (data written via Raft apply, not directly)
-    let changes = exec.take_changes();
+    let changes = written.take_changes();
     assert_eq!(changes.len(), 1);
 }
 

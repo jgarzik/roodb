@@ -235,7 +235,6 @@ impl Delete {
             if let Some(ref row) = decoded_row {
                 maintain_indexes(&self.indexes, Some((&storage_key, row)), None, ctx);
             }
-            ctx.buffer_delete(storage_key);
             self.rows_deleted += 1;
         }
 
@@ -312,7 +311,6 @@ impl Delete {
             if let Some(ref row) = decoded_row {
                 maintain_indexes(&self.indexes, Some((&key, row)), None, ctx);
             }
-            ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }
         Ok(())
@@ -699,7 +697,6 @@ impl Delete {
             };
             ctx.add_change(del);
             maintain_indexes(&self.indexes, Some((&key, &row)), None, ctx);
-            ctx.buffer_delete(key);
             self.rows_deleted += 1;
         }
 
@@ -748,13 +745,6 @@ impl Executor for Delete {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
-    }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
     }
 }
 
@@ -935,6 +925,7 @@ mod tests {
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut delete = Delete::new(DeleteParams {
             table: "users".into(),
             layout: layout("users"),
@@ -958,7 +949,7 @@ mod tests {
         delete.close().await.unwrap();
 
         // Verify changes were collected (data written via Raft apply, not directly)
-        let changes = delete.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 2);
     }
 
@@ -991,6 +982,7 @@ mod tests {
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut delete = Delete::new(DeleteParams {
             table: "users".into(),
             layout: layout("users"),
@@ -1014,7 +1006,7 @@ mod tests {
         delete.close().await.unwrap();
 
         // Verify changes were collected (data written via Raft apply, not directly)
-        let changes = delete.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 2);
     }
 
@@ -1062,6 +1054,7 @@ mod tests {
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut delete = Delete::new(DeleteParams {
             table: "t1".into(),
             layout: layout("t1"),
@@ -1082,7 +1075,7 @@ mod tests {
             .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(2)); // 2 rows deleted
 
-        let changes = delete.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 2);
         // Verify the correct rows were selected (ids 3 and 2, sorted by name asc)
         let deleted_keys: Vec<_> = changes.iter().map(|c| c.key.clone()).collect();
@@ -1114,6 +1107,7 @@ mod tests {
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut delete = Delete::new(DeleteParams {
             table: "t1".into(),
             layout: layout("t1"),
@@ -1134,7 +1128,7 @@ mod tests {
             .remove(0);
         assert_eq!(result.get(0).unwrap().as_int(), Some(1)); // 1 row deleted
 
-        let changes = delete.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].key, encode_pk_key(tid("t1"), &[Datum::Int(4)]));
     }

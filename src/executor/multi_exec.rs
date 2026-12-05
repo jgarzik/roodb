@@ -8,8 +8,6 @@ use super::error::ExecutorResult;
 use super::row::Row;
 use super::Executor;
 
-use crate::raft::RowChange;
-
 pub struct MultiExecutor {
     executors: Vec<Box<dyn Executor>>,
     current: usize,
@@ -43,13 +41,5 @@ impl Executor for MultiExecutor {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
-    }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        let mut all_changes = Vec::new();
-        for exec in &mut self.executors {
-            all_changes.extend(exec.take_changes());
-        }
-        all_changes
     }
 }

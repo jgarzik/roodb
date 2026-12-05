@@ -25,10 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 1: SQL foundation**
-- One transaction write set per session, with positions: statement
-  atomicity (a failed statement leaves nothing behind), one Raft proposal
-  per autocommit statement with its triggers; `ALTER` / `CREATE INDEX` /
-  `TRUNCATE` of a temporary table commit implicitly.
 - Lock waits (row, metadata) end on `KILL` or client cancel (1317).
 - `information_schema.processlist` and `SHOW PROCESSLIST`, with wait states.
 - `GET_LOCK` that waits (in the metadata lock table), `IS_USED_LOCK`,

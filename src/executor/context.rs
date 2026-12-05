@@ -2,13 +2,14 @@
 //!
 //! Provides transaction state needed by executors to implement MVCC.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::raft::RowChange;
 use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan};
+use crate::txn::write_set::{Mark, WriteSet};
 use crate::txn::{LockError, LockManager, LockMode, MvccScan, MvccStorage, ReadView};
 
 use super::error::{ExecutorError, ExecutorResult};
@@ -60,29 +61,30 @@ pub enum LockedRow {
     Skipped,
 }
 
-/// Transaction context passed to executors
+/// A session's write set, shared by the executors of its statements.
+pub type SharedWriteSet = Arc<parking_lot::Mutex<WriteSet>>;
+
+/// What a statement's executors read and write through: the transaction
+/// it runs in, the committed rows it sees, the session's own uncommitted
+/// changes, and its row locks.
 ///
-/// Contains the transaction ID and read view needed for:
-/// - Visibility filtering during scans (read_view)
-/// - Versioned writes during insert/update/delete (txn_id)
-/// - Collecting row changes for Raft replication (changes)
-/// - Buffering uncommitted writes for read-your-writes (write_buffer)
+/// The changes go to the session's write set (shared by every clone of the
+/// context). What the context reads of them depends on who reads: an
+/// operator that reads rows for the statement (a scan) sees them as they
+/// were when the statement began, never its own changes; an operator that
+/// changes rows ([`Self::current`]) sees them as they are, so that its
+/// duplicate checks see what the statement has written so far.
 #[derive(Debug, Clone, Default)]
 pub struct TransactionContext {
     /// Transaction ID for versioned writes
     pub txn_id: u64,
     /// Read view for visibility filtering
     pub read_view: ReadView,
-    /// Row changes collected during DML execution
-    ///
-    /// These changes are proposed to Raft for replication after
-    /// the executor completes successfully.
-    pub changes: Vec<RowChange>,
-    /// Write buffer for read-your-writes within this transaction
-    ///
-    /// Maps row keys (in ascending byte order) to their uncommitted values
-    /// (None = deleted). Reads check this buffer first before querying storage.
-    write_buffer: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// The session's uncommitted changes, this statement's among them.
+    writes: SharedWriteSet,
+    /// What of `writes` this context reads: as of this mark (where the
+    /// statement began), or all of it if `None`.
+    reads_at: Option<Mark>,
     /// Row locking for this statement. `None` where there is nothing to
     /// lock against: plain reads, and executors run without a server.
     locks: Option<LockHandle>,
@@ -101,14 +103,34 @@ pub type LockedDmlRow = (Vec<u8>, Vec<u8>, Option<u64>, bool);
 
 impl TransactionContext {
     /// Create a new transaction context
+    /// A context with a write set of its own, empty.
     pub fn new(txn_id: u64, read_view: ReadView) -> Self {
+        Self::in_write_set(txn_id, read_view, SharedWriteSet::default())
+    }
+
+    /// A context for a statement beginning now that keeps its changes in
+    /// `writes`, with those already there.
+    pub fn in_write_set(txn_id: u64, read_view: ReadView, writes: SharedWriteSet) -> Self {
+        let start = writes.lock().mark();
         Self {
             txn_id,
             read_view,
-            changes: Vec::new(),
-            write_buffer: BTreeMap::new(),
+            writes,
+            reads_at: Some(start),
             locks: None,
         }
+    }
+
+    /// The same context for an operator that changes rows: it reads the
+    /// write set as it is, the statement's own changes included.
+    pub fn current(mut self) -> Self {
+        self.reads_at = None;
+        self
+    }
+
+    /// Where the statement began in its write set.
+    pub fn statement_start(&self) -> Mark {
+        self.reads_at.unwrap_or(0)
     }
 
     /// Take row locks through `locks` for the rest of this statement.
@@ -153,10 +175,10 @@ impl TransactionContext {
     /// now. A row this transaction wrote itself is returned as it left it;
     /// it holds that row already.
     pub async fn locked_read(&self, mvcc: &MvccStorage, key: &[u8]) -> ExecutorResult<LockedRow> {
-        match self.write_buffer.get(key) {
+        match self.get_buffered(key) {
             Some(Some(own)) => {
                 return Ok(LockedRow::Row {
-                    data: own.clone(),
+                    data: own,
                     new_lock: false,
                 });
             }
@@ -242,7 +264,7 @@ impl TransactionContext {
         self.add_keys_being_inserted(&mut keys, start, end);
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
-            if self.write_buffer.contains_key(&key) {
+            if self.is_buffered(&key) {
                 continue;
             }
             match self.locked_read(mvcc, &key).await? {
@@ -365,156 +387,124 @@ impl TransactionContext {
         }
     }
 
-    /// Create a transaction context with pre-existing pending changes (for read-your-writes)
-    pub fn with_pending_changes(
-        txn_id: u64,
-        read_view: ReadView,
-        pending_changes: &[RowChange],
-    ) -> Self {
-        let mut ctx = Self::new(txn_id, read_view);
-        // Populate write buffer from pending changes for read-your-writes
-        for change in pending_changes {
-            match change.op {
-                crate::raft::ChangeOp::Insert
-                | crate::raft::ChangeOp::Update
-                | crate::raft::ChangeOp::SwitchTable { .. } => {
-                    if let Some(ref value) = change.value {
-                        ctx.write_buffer
-                            .insert(change.key.clone(), Some(value.clone()));
-                    }
-                }
-                crate::raft::ChangeOp::Delete => {
-                    ctx.write_buffer.insert(change.key.clone(), None);
-                }
-            }
-        }
-        ctx
-    }
-
-    /// Add a row change to be replicated
+    /// Add a row change to the write set.
     pub fn add_change(&mut self, change: RowChange) {
-        self.changes.push(change);
+        self.writes.lock().push(change);
     }
 
-    /// Check if there are any pending changes
-    pub fn has_changes(&self) -> bool {
-        !self.changes.is_empty()
-    }
-
-    /// Take the collected changes, leaving the context empty
+    /// Take the changes made through this context's statement (every
+    /// change since it began), undoing them in the write set.
     pub fn take_changes(&mut self) -> Vec<RowChange> {
-        std::mem::take(&mut self.changes)
+        self.writes.lock().take_since(self.statement_start())
     }
 
-    /// Check if a key exists in the write buffer (for duplicate detection)
+    /// The key as this context sees it in the write set: `Some(Some(value))`
+    /// written, `Some(None)` deleted, `None` not changed.
+    pub fn get_buffered(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        match self.reads_at {
+            // Nothing was written before the statement began.
+            Some(0) => None,
+            Some(mark) => self
+                .writes
+                .lock()
+                .get_as_of(key, mark)
+                .map(|own| own.map(<[u8]>::to_vec)),
+            None => self
+                .writes
+                .lock()
+                .get(key)
+                .map(|own| own.map(<[u8]>::to_vec)),
+        }
+    }
+
+    /// Whether the key was changed (written or deleted), as this context sees it.
+    fn is_buffered(&self, key: &[u8]) -> bool {
+        match self.reads_at {
+            Some(0) => false,
+            Some(mark) => self.writes.lock().get_as_of(key, mark).is_some(),
+            None => self.writes.lock().get(key).is_some(),
+        }
+    }
+
+    /// Whether the key is written (not deleted), as this context sees it:
+    /// for duplicate detection.
     pub fn has_buffered_key(&self, key: &[u8]) -> bool {
-        matches!(self.write_buffer.get(key), Some(Some(_)))
+        matches!(self.get_buffered(key), Some(Some(_)))
     }
 
-    /// Buffer a write for read-your-writes semantics
-    pub fn buffer_write(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.write_buffer.insert(key, Some(value));
-    }
-
-    /// Buffer a delete for read-your-writes semantics
-    pub fn buffer_delete(&mut self, key: Vec<u8>) {
-        self.write_buffer.insert(key, None);
-    }
-
-    /// Check if a key exists in the write buffer
-    ///
-    /// Returns:
-    /// - Some(Some(value)) if the key was written (insert/update)
-    /// - Some(None) if the key was deleted
-    /// - None if the key is not in the buffer
-    pub fn get_buffered(&self, key: &[u8]) -> Option<Option<&Vec<u8>>> {
-        self.write_buffer.get(key).map(|v| v.as_ref())
-    }
-
-    /// Overlay this transaction's buffered write onto a stored `(data, version)`
+    /// Overlay this transaction's own change onto a stored `(data, version)`
     /// pair.
     ///
     /// - If this transaction deleted `key`, returns `None`.
-    /// - If this transaction wrote `key` (insert or update), returns the buffered
-    ///   value alongside `stored`'s version (`None` for a row inserted earlier in
-    ///   this transaction that does not yet exist in storage).
+    /// - If this transaction wrote `key` (insert or update), returns its
+    ///   value alongside `stored`'s version (`None` for a row inserted earlier
+    ///   in this transaction that does not yet exist in storage).
     /// - Otherwise returns `stored` with `Some(version)`.
     pub fn with_own_change(
         &self,
         key: &[u8],
         stored: Option<(Vec<u8>, u64)>,
     ) -> Option<(Vec<u8>, Option<u64>)> {
-        match self.write_buffer.get(key) {
-            Some(Some(own)) => Some((own.clone(), stored.map(|(_, v)| v))),
+        match self.get_buffered(key) {
+            Some(Some(own)) => Some((own, stored.map(|(_, v)| v))),
             Some(None) => None,
             None => stored.map(|(data, version)| (data, Some(version))),
         }
     }
 
-    /// Check if a key is marked as deleted in the buffer
+    /// Whether this transaction deleted the key, as this context sees it.
     pub fn is_buffered_deleted(&self, key: &[u8]) -> bool {
-        matches!(self.write_buffer.get(key), Some(None))
+        matches!(self.get_buffered(key), Some(None))
     }
 
-    /// Get all buffered writes for a table prefix (for scans), in ascending key order.
-    pub fn get_buffered_for_prefix(&self, prefix: &[u8]) -> Vec<(&Vec<u8>, Option<&Vec<u8>>)> {
-        use std::ops::Bound::Included;
-        self.write_buffer
-            .range::<[u8], _>((Included(prefix), std::ops::Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k, v.as_ref()))
-            .collect()
-    }
-
-    /// Return `true` if this transaction's write buffer contains any live
-    /// (non-deleted) key in `[start, end)`, optionally ignoring `ignore_key`.
+    /// Whether a key in `[start, end)` other than `ignore_key` is written
+    /// (not deleted), as this context sees it.
     pub fn has_buffered_live_in_range(
         &self,
         start: &[u8],
         end: &[u8],
         ignore_key: Option<&[u8]>,
     ) -> bool {
-        if start >= end {
-            return false;
+        match self.reads_at {
+            Some(0) => false,
+            Some(_) => self
+                .get_buffered_for_range(start, end)
+                .iter()
+                .any(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig)),
+            None => self.writes.lock().any_written_in(start, end, ignore_key),
         }
-        use std::ops::Bound::{Excluded, Included};
-        self.write_buffer
-            .range::<[u8], _>((Included(start), Excluded(end)))
-            .any(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig))
     }
 
-    /// Return all live (non-deleted) keys in this transaction's write buffer
-    /// within `[start, end)`, optionally ignoring `ignore_key`, in ascending key order.
+    /// The keys in `[start, end)` other than `ignore_key` that are written
+    /// (not deleted), as this context sees them, in ascending order.
     pub fn buffered_live_keys_in_range(
         &self,
         start: &[u8],
         end: &[u8],
         ignore_key: Option<&[u8]>,
     ) -> Vec<Vec<u8>> {
-        if start >= end {
-            return Vec::new();
-        }
-        use std::ops::Bound::{Excluded, Included};
-        self.write_buffer
-            .range::<[u8], _>((Included(start), Excluded(end)))
+        self.get_buffered_for_range(start, end)
+            .into_iter()
             .filter(|(k, v)| v.is_some() && ignore_key.is_none_or(|ig| k.as_slice() != ig))
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k)
             .collect()
     }
 
-    /// Get all buffered writes within `[start, end)`, in ascending key order.
+    /// The keys changed in `[start, end)`, as this context sees them, in
+    /// ascending order, each with its value (`None` if deleted).
     pub fn get_buffered_for_range(
         &self,
         start: &[u8],
         end: &[u8],
-    ) -> Vec<(&Vec<u8>, Option<&Vec<u8>>)> {
-        if start >= end {
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        if self.reads_at == Some(0) {
             return Vec::new();
         }
-        use std::ops::Bound::{Excluded, Included};
-        self.write_buffer
-            .range::<[u8], _>((Included(start), Excluded(end)))
-            .map(|(k, v)| (k, v.as_ref()))
+        self.writes
+            .lock()
+            .range(start, end, self.reads_at)
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.map(<[u8]>::to_vec)))
             .collect()
     }
 
@@ -528,7 +518,7 @@ impl TransactionContext {
 
     /// Open a bounded streaming scan over `[start, end)` within table range
     /// `[low, high)` (locking gaps/rows when `read_locks(table)` is true),
-    /// merging `write_buffer` in ascending key order.
+    /// merging the write set in ascending key order.
     pub async fn open_row_stream(
         &self,
         table: &crate::catalog::TableName,
@@ -552,11 +542,7 @@ impl TransactionContext {
         (low, high): (&[u8], &[u8]),
         reverse: bool,
     ) -> ExecutorResult<RowStream> {
-        let mut buffered_vec: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
-            .get_buffered_for_range(&start, &end)
-            .into_iter()
-            .map(|(k, v)| (k.clone(), v.cloned()))
-            .collect();
+        let mut buffered_vec = self.get_buffered_for_range(&start, &end);
         if reverse {
             buffered_vec.reverse();
         }
@@ -621,7 +607,7 @@ impl TransactionContext {
     }
 
     /// Batched MVCC point lookup for `keys` (sorted & deduplicated in ascending
-    /// key order), checking `write_buffer` before issuing a single `mvcc.multi_get`.
+    /// key order), checking the write set before issuing a single `mvcc.multi_get`.
     pub async fn multi_get_visible(
         &self,
         mvcc: &MvccStorage,
@@ -639,8 +625,8 @@ impl TransactionContext {
         let mut fetch_keys: Vec<Vec<u8>> = Vec::new();
 
         for (idx, key) in sorted.iter().enumerate() {
-            match self.write_buffer.get(key) {
-                Some(Some(val)) => results[idx] = Some(val.clone()),
+            match self.get_buffered(key) {
+                Some(Some(val)) => results[idx] = Some(val),
                 Some(None) => {} // buffered delete
                 None => {
                     fetch_indices.push(idx);
@@ -704,9 +690,9 @@ impl TransactionContext {
         };
 
         for (idx, key) in sorted.iter().enumerate() {
-            match self.write_buffer.get(key) {
+            match self.get_buffered(key) {
                 Some(Some(own)) => {
-                    results[idx] = Some(own.clone());
+                    results[idx] = Some(own);
                     continue;
                 }
                 Some(None) => continue,
@@ -1020,7 +1006,7 @@ impl TransactionContext {
     }
 
     /// Open a bounded streaming scan over multiple key ranges within table span
-    /// `[low, high)`, merging `write_buffer` in ascending key order and acquiring
+    /// `[low, high)`, merging the write set in ascending key order and acquiring
     /// gap/record locks when `read_locks(table)` is true.
     pub async fn open_multi_range_stream(
         &self,
@@ -1056,9 +1042,7 @@ impl TransactionContext {
         for range in &merged {
             let s = range.start.as_deref().unwrap_or(low);
             let e = range.end.as_deref().unwrap_or(high);
-            for (k, v) in self.get_buffered_for_range(s, e) {
-                buffered_vec.push((k.clone(), v.cloned()));
-            }
+            buffered_vec.extend(self.get_buffered_for_range(s, e));
         }
         buffered_vec.sort_by(|a, b| a.0.cmp(&b.0));
         buffered_vec.dedup_by(|a, b| a.0 == b.0);
@@ -1133,7 +1117,7 @@ impl TransactionContext {
 
 /// Bounded streaming row source that yields live `(key, value)` pairs in
 /// ascending or descending key order, merging uncommitted transaction
-/// `write_buffer` entries.
+/// write-set entries.
 pub struct RowStream {
     source: RowStreamSource,
     buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)>,
@@ -1216,7 +1200,7 @@ impl LockingScanState {
                 self.pending_candidates.len()
             });
             while let Some(key) = self.pending_candidates.pop_front() {
-                if self.ctx.write_buffer.contains_key(&key) {
+                if self.ctx.is_buffered(&key) {
                     continue;
                 }
                 match self.ctx.locked_read(&self.mvcc, &key).await {
@@ -1556,18 +1540,20 @@ mod tests {
         let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
         let lock_mgr = Arc::new(LockManager::new());
 
-        let mut ctx =
-            TransactionContext::new(42, ReadView::new(42, std::collections::HashSet::new(), 100))
-                .with_locks(LockHandle {
-                    manager: Arc::clone(&lock_mgr),
-                    timeout: Duration::from_secs(5),
-                    gap_locks: true,
-                    read: None,
-                });
-
-        // Simulate BEGIN; INSERT (5, 0), (9, 0) buffered in this txn's write_buffer
-        ctx.buffer_write(b"k\x05".to_vec(), b"row5".to_vec());
-        ctx.buffer_write(b"k\x09".to_vec(), b"row9".to_vec());
+        let view = || ReadView::new(42, std::collections::HashSet::new(), 100);
+        // BEGIN; INSERT (5, 0), (9, 0): an earlier statement of the
+        // transaction left the rows in its write set.
+        let mut earlier = TransactionContext::new(42, view());
+        earlier.add_change(RowChange::insert(b"k\x05".to_vec(), b"row5".to_vec()));
+        earlier.add_change(RowChange::insert(b"k\x09".to_vec(), b"row9".to_vec()));
+        let ctx = TransactionContext::in_write_set(42, view(), earlier.writes.clone()).with_locks(
+            LockHandle {
+                manager: Arc::clone(&lock_mgr),
+                timeout: Duration::from_secs(5),
+                gap_locks: true,
+                read: None,
+            },
+        );
 
         // Point lookup via with_own_change must see own uncommitted insert
         let own = ctx.with_own_change(b"k\x05", None);

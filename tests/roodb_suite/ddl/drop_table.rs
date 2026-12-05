@@ -169,7 +169,7 @@ async fn test_truncate_table_schema_change_semantics() {
     }
 
     // 4. Truncating a temporary table clears rows, resets AUTO_INCREMENT, and
-    //    does NOT implicitly commit an open transaction on permanent tables.
+    //    commits the open transaction first, as in MySQL 8.0.
     conn.query_drop(
         "CREATE TEMPORARY TABLE trunc_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(16))",
     )
@@ -191,8 +191,8 @@ async fn test_truncate_table_schema_change_semantics() {
         .unwrap();
     assert_eq!(
         other_after,
-        vec![(10,)],
-        "TRUNCATE on temporary table must not commit open transaction"
+        vec![(10,), (20,)],
+        "TRUNCATE on a temporary table commits the open transaction"
     );
     let tmp_count: i64 = conn
         .query_first("SELECT COUNT(*) FROM trunc_tmp")

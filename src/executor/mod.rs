@@ -56,8 +56,6 @@ pub use row::Row;
 
 use async_trait::async_trait;
 
-use crate::raft::RowChange;
-
 /// Default number of rows produced per [`Executor::next_batch`] call across
 /// row-streaming operators (amortizes per-row `async_trait` Future boxing and
 /// sets the cooperative-scheduling work quantum).
@@ -71,7 +69,9 @@ pub const DEFAULT_BATCH_SIZE: usize = 128;
 ///   [`DEFAULT_BATCH_SIZE`]) to `out`; callers clear `out` first, and an empty
 ///   `out` on return signals end of stream
 /// - `close()`: Clean up resources
-/// - `take_changes()`: Extract collected row changes (DML executors only)
+///
+/// Operators that change rows add the changes to the session's write set
+/// through their [`context::TransactionContext`]; the server commits them.
 #[async_trait]
 pub trait Executor: Send {
     /// Initialize the executor
@@ -83,17 +83,6 @@ pub trait Executor: Send {
 
     /// Close the executor and release resources
     async fn close(&mut self) -> ExecutorResult<()>;
-
-    /// Take collected row changes for Raft replication
-    ///
-    /// DML executors (Insert, Update, Delete) collect row changes during
-    /// execution. After the executor completes, call this to extract the
-    /// changes for proposing to Raft consensus.
-    ///
-    /// Default implementation returns empty vec (read-only operators).
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        Vec::new()
-    }
 
     /// Whether this executor uses IGNORE semantics (duplicate keys silently skipped).
     ///

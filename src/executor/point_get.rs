@@ -317,7 +317,7 @@ impl Executor for PointGet {
             // Check uncommitted transaction write buffer before hitting storage
             if let Some(buffered) = ctx.get_buffered(&storage_key) {
                 if let Some(buf_data) = buffered {
-                    self.result = self.row_filter().decode(buf_data).await?;
+                    self.result = self.row_filter().decode(&buf_data).await?;
                 }
                 return Ok(());
             }
