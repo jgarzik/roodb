@@ -1605,3 +1605,27 @@ async fn a_union_reads_in_the_open_transaction() {
         .unwrap();
     assert_eq!(ids, [1]);
 }
+
+/// A locking UNION that fails partway (a side naming a table that does not
+/// exist) gives back the locks its first side took.
+#[tokio::test]
+async fn a_failed_locking_union_releases_its_locks() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    a.query_drop("CREATE TABLE ul (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO ul VALUES (1, 0)").await.unwrap();
+    a.query_drop("SELECT id FROM ul WHERE id = 1 UNION SELECT id FROM no_such_table FOR UPDATE")
+        .await
+        .expect_err("a side names a table that does not exist");
+    b.query_drop("UPDATE ul SET v = 1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(waiting(&mut watcher).await, 0);
+    let locks: Option<(String, String)> = watcher
+        .query_first("SHOW STATUS LIKE 'Roodb_row_locks'")
+        .await
+        .unwrap();
+    assert_eq!(locks.unwrap().1, "0", "the failed union kept its row locks");
+}

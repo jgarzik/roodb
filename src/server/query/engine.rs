@@ -4239,12 +4239,18 @@ impl QueryEngine {
                     self.lock_used_now(&plan_use, None, locking_read).await?;
                     plan
                 }
-                Err(e) => return self.send_sql_error(&e).await.map(|_| Some(())),
+                Err(e) => {
+                    // The statement is over: what its first sides locked is
+                    // given back.
+                    self.abandon_implicit_txn().await;
+                    return self.send_sql_error(&e).await.map(|_| Some(()));
+                }
             };
 
             // Validate column count matches first SELECT
             let part_cols = plan.output_columns();
             if part_cols.len() != columns.len() {
+                self.abandon_implicit_txn().await;
                 return self
                     .send_error(
                         1222,
