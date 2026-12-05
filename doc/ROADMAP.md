@@ -28,8 +28,7 @@ The plan, in order. Stages end with a review, a push and CI.
 - Removal of the markers deleted rows and index entries leave behind, once
   no reader can need them (first: unique checks and gap searches read past
   them, and slow down as they pile up).
-- SQL reads through a snapshot; the row header goes (native tombstones,
-  sequence as row version).
+- The row header goes (native tombstones, sequence as row version).
 - Lock-free read path (atomically swapped read state, skip-list memtable),
   each kept only if measured faster.
 

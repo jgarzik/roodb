@@ -868,11 +868,17 @@ Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
   including what its triggers did. Inside a transaction the statements
   before it keep their changes, and the transaction stays open (a deadlock
   rolls back the whole transaction).
-- **Every statement reads a fresh snapshot.** The reported isolation level
-  is `REPEATABLE-READ`, but inside a transaction each `SELECT` sees
-  everything committed before that statement started, so reads behave as
-  READ COMMITTED: a row read twice in one transaction can differ, and new
-  rows can appear. Setting another isolation level does not change this.
+- **Every statement reads a fresh snapshot.** A statement reads the
+  database as it was when it began: what other sessions commit while it
+  runs, however long, does not show (rows changed or deleted meanwhile
+  show as they were). The reported isolation level is `REPEATABLE-READ`,
+  but inside a transaction each `SELECT` takes a new snapshot, so reads
+  behave as READ COMMITTED: a row read twice in one transaction can
+  differ, and new rows can appear. Setting another isolation level does
+  not change this. On a secondary, a statement reading a table that the
+  primary drops or truncates meanwhile (or while the secondary installs a
+  snapshot of the primary) fails with error 1412 rather than read it
+  half gone.
 - **Writers lock rows and wait for each other.** `UPDATE` and `DELETE` take
   an exclusive lock on each row they examine; `INSERT` into a table with a
   primary key locks the new row's key. A statement that needs a row locked

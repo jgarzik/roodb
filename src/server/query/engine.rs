@@ -4046,6 +4046,17 @@ impl QueryEngine {
         self.session.is_read_only || !self.txn_manager.is_leader()
     }
 
+    /// The view a statement's plain reads go through: a snapshot of
+    /// storage (the session's temporary rows over it) taken now, held until
+    /// the statement and anything streaming its rows are done. Locking
+    /// reads and the rows DML changes are read as they are now instead.
+    fn statement_view(&self, txn_id: u64) -> ProtocolResult<crate::txn::ReadView> {
+        Ok(self
+            .txn_manager
+            .create_read_view(txn_id)?
+            .with_snapshot(self.mvcc.inner().snapshot()))
+    }
+
     /// Start a statement that is not a schema change, wherever it comes
     /// from (a client, a procedure or trigger body, a side of a UNION,
     /// LOAD DATA): find the transaction it runs in and build the context
@@ -4071,7 +4082,7 @@ impl QueryEngine {
         // The open transaction, or the implicit one of the statement this
         // one is nested in.
         if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
-            let read_view = self.txn_manager.create_read_view(txn_id)?;
+            let read_view = self.statement_view(txn_id)?;
             let context = TransactionContext::in_write_set(txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, None));
@@ -4080,12 +4091,12 @@ impl QueryEngine {
             let traits = self.next_traits(None);
             let txn = self.begin_txn(traits)?;
             self.implicit_txn = Some(txn.txn_id);
-            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
+            let read_view = self.statement_view(txn.txn_id)?;
             let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, Some(txn.txn_id)));
         }
-        let read_view = self.txn_manager.create_read_view(0)?;
+        let read_view = self.statement_view(0)?;
         Ok((
             TransactionContext::in_write_set(0, read_view, writes_to),
             None,
@@ -9014,6 +9025,14 @@ fn executor_error_code_and_state(
             exec_err.to_string(),
         ),
         ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        // The statement's snapshot is older than a DROP, TRUNCATE or
+        // snapshot install that wiped what it reads: MySQL's answer to a
+        // consistent read of a table changed under it.
+        ExecutorError::Storage(crate::storage::StorageError::SnapshotInvalidated { .. }) => (
+            1412,
+            states::GENERAL_ERROR,
+            "Table definition has changed, please retry transaction".to_string(),
+        ),
         ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
         ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
         ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
@@ -9594,6 +9613,11 @@ mod tests {
             (
                 ExecutorError::Internal("boom".to_string()),
                 codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::Storage(StorageError::SnapshotInvalidated { seq: 4, fence: 9 }),
+                1412,
                 states::GENERAL_ERROR,
             ),
             (

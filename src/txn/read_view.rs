@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+use crate::storage::{Snapshot, StorageRead};
+
 /// A read view for MVCC visibility decisions
 ///
 /// This implements the InnoDB-style read view algorithm:
@@ -33,6 +35,11 @@ pub struct ReadView {
     /// Fast path: true when no transactions were active at snapshot time
     /// When true, is_visible() reduces to `row_txn_id <= max_txn_id`
     pub all_committed: bool,
+
+    /// The storage snapshot the statement reads, if it has one. Storage
+    /// holds committed rows only, so every version a snapshot reads is
+    /// visible: the transaction IDs above are then not consulted.
+    pub snapshot: Option<Snapshot>,
 }
 
 impl ReadView {
@@ -56,6 +63,22 @@ impl ReadView {
             min_active_txn_id,
             max_txn_id,
             all_committed,
+            snapshot: None,
+        }
+    }
+
+    /// Read through `snapshot` from now on.
+    pub fn with_snapshot(mut self, snapshot: Snapshot) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    /// What the view's reads go to: its snapshot, or `latest` (the
+    /// engine's latest contents) if it has none.
+    pub fn reader<'a>(&'a self, latest: &'a dyn StorageRead) -> &'a dyn StorageRead {
+        match &self.snapshot {
+            Some(snapshot) => &**snapshot,
+            None => latest,
         }
     }
 
@@ -68,6 +91,11 @@ impl ReadView {
     /// 4. Rows from transactions in active_txn_ids are NOT visible (they were uncommitted)
     /// 5. All other rows are visible (committed between min and max)
     pub fn is_visible(&self, row_txn_id: u64) -> bool {
+        // A snapshot holds what was committed when it was taken, and only
+        // that.
+        if self.snapshot.is_some() {
+            return true;
+        }
         // Fast path: when no transactions were active, all committed rows are visible
         if self.all_committed {
             return row_txn_id <= self.max_txn_id;

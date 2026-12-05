@@ -732,7 +732,9 @@ pub struct Transaction {
 - Committed transaction set
 - Leader check for writes
 
-**ReadView** (`read_view.rs`) - InnoDB-style visibility:
+**Statement snapshots**: `begin_statement` gives every statement a `ReadView` carrying a storage `Snapshot` (`StorageEngine::snapshot` of the session's `SessionStorage`, so temporary rows show as they are now), held until the statement's executors and any stream of its rows are done. Every `MvccStorage` read that takes a view reads through its snapshot (`ReadView::reader`); with a snapshot, every version read is visible (storage holds committed rows only), so the transaction-ID rules below are not consulted. Locking reads (`FOR UPDATE` / `FOR SHARE`, gap searches) and the rows DML locks are read from the latest contents (`MvccStorage::get_current`, `inner()`), as InnoDB reads them. A snapshot read crossing a fence (a table dropped or truncated, or a snapshot installed, since it began - on a secondary, where applying the log takes no metadata locks) fails with 1412 (`StorageError::SnapshotInvalidated`).
+
+**ReadView** (`read_view.rs`) - InnoDB-style visibility, for views without a snapshot (executor unit tests):
 ```rust
 impl ReadView {
     pub fn is_visible(&self, row_txn_id: u64) -> bool {

@@ -183,7 +183,7 @@ impl MvccStorage {
     ///
     /// Traverses the version chain if needed to find a visible version.
     pub async fn get(&self, key: &[u8], read_view: &ReadView) -> StorageResult<Option<Vec<u8>>> {
-        let encoded = match self.inner.get(key).await? {
+        let encoded = match read_view.reader(&*self.inner).get(key).await? {
             Some(data) => data,
             None => return Ok(None),
         };
@@ -200,7 +200,7 @@ impl MvccStorage {
         key: &[u8],
         read_view: &ReadView,
     ) -> StorageResult<Option<(Vec<u8>, u64)>> {
-        let encoded = match self.inner.get(key).await? {
+        let encoded = match read_view.reader(&*self.inner).get(key).await? {
             Some(data) => data,
             None => return Ok(None),
         };
@@ -214,7 +214,7 @@ impl MvccStorage {
         keys: &[Vec<u8>],
         read_view: &ReadView,
     ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        let raw = self.inner.multi_get(keys).await?;
+        let raw = read_view.reader(&*self.inner).multi_get(keys).await?;
         Ok(raw
             .into_iter()
             .map(|opt| opt.and_then(|enc| self.resolve_visible_owned(enc, read_view)))
@@ -227,7 +227,7 @@ impl MvccStorage {
         keys: &[Vec<u8>],
         read_view: &ReadView,
     ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
-        let raw = self.inner.multi_get(keys).await?;
+        let raw = read_view.reader(&*self.inner).multi_get(keys).await?;
         Ok(raw
             .into_iter()
             .map(|opt| opt.and_then(|enc| self.resolve_visible_with_version(&enc, read_view)))
@@ -418,7 +418,7 @@ impl MvccStorage {
         end: Option<&[u8]>,
         read_view: &ReadView,
     ) -> StorageResult<Vec<KeyValue>> {
-        let all_rows = self.inner.scan(start, end).await?;
+        let all_rows = read_view.reader(&*self.inner).scan(start, end).await?;
 
         let mut visible_rows = Vec::with_capacity(all_rows.len());
         for (key, value) in all_rows {
@@ -437,7 +437,7 @@ impl MvccStorage {
         end: Option<Vec<u8>>,
         read_view: ReadView,
     ) -> StorageResult<MvccScan> {
-        let inner = self.inner.open_scan(start, end).await?;
+        let inner = read_view.reader(&*self.inner).open_scan(start, end).await?;
         Ok(MvccScan {
             mvcc: Arc::clone(self),
             inner,
@@ -454,7 +454,10 @@ impl MvccStorage {
         end: Option<Vec<u8>>,
         read_view: ReadView,
     ) -> StorageResult<MvccScan> {
-        let inner = self.inner.open_reverse_scan(start, end).await?;
+        let inner = read_view
+            .reader(&*self.inner)
+            .open_reverse_scan(start, end)
+            .await?;
         Ok(MvccScan {
             mvcc: Arc::clone(self),
             inner,
@@ -470,7 +473,7 @@ impl MvccStorage {
         end: Option<Vec<u8>>,
         read_view: ReadView,
     ) -> StorageResult<MvccVersionedScan> {
-        let inner = self.inner.open_scan(start, end).await?;
+        let inner = read_view.reader(&*self.inner).open_scan(start, end).await?;
         Ok(MvccVersionedScan {
             mvcc: Arc::clone(self),
             inner,
@@ -503,7 +506,10 @@ impl MvccStorage {
         ranges: Vec<KeyRange>,
         read_view: ReadView,
     ) -> StorageResult<MvccScan> {
-        let inner = self.inner.open_multi_range(ranges).await?;
+        let inner = read_view
+            .reader(&*self.inner)
+            .open_multi_range(ranges)
+            .await?;
         Ok(MvccScan {
             mvcc: Arc::clone(self),
             inner,
@@ -519,7 +525,10 @@ impl MvccStorage {
         ranges: Vec<KeyRange>,
         read_view: ReadView,
     ) -> StorageResult<MvccScan> {
-        let inner = self.inner.open_reverse_multi_range(ranges).await?;
+        let inner = read_view
+            .reader(&*self.inner)
+            .open_reverse_multi_range(ranges)
+            .await?;
         Ok(MvccScan {
             mvcc: Arc::clone(self),
             inner,
@@ -539,7 +548,7 @@ impl MvccStorage {
         end: Option<&[u8]>,
         read_view: &ReadView,
     ) -> StorageResult<Vec<(Vec<u8>, Vec<u8>, u64)>> {
-        let all_rows = self.inner.scan(start, end).await?;
+        let all_rows = read_view.reader(&*self.inner).scan(start, end).await?;
 
         let mut visible_rows = Vec::new();
         for (key, value) in all_rows {

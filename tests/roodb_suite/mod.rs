@@ -29,6 +29,7 @@ pub mod protocol_tests;
 pub mod queries;
 pub mod raft_cluster;
 pub mod restart;
+pub mod snapshots;
 pub mod tds;
 pub mod transactions;
 pub mod types;
