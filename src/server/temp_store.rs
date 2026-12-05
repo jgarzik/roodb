@@ -1518,6 +1518,10 @@ impl StorageEngine for SessionStorage {
         self.shared.visible_seq()
     }
 
+    fn status(&self) -> crate::storage::StorageStatus {
+        self.shared.status()
+    }
+
     fn snapshot(&self) -> crate::storage::Snapshot {
         let shared = self.shared.snapshot();
         crate::storage::Snapshot::new(
@@ -1601,6 +1605,9 @@ mod tests {
         }
         fn visible_seq(&self) -> u64 {
             0
+        }
+        fn status(&self) -> crate::storage::StorageStatus {
+            crate::storage::StorageStatus::default()
         }
         /// The shared engine's reads, at sequence 0.
         fn snapshot(&self) -> crate::storage::Snapshot {

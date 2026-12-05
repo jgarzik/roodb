@@ -116,6 +116,20 @@ async fn a_statement_reads_as_of_its_start() {
         .await
         .unwrap();
     assert_eq!(connection_id(&mut writer).await, gate_id);
+    // The waiting scan's snapshot is open, and keeps the three changes'
+    // history (at least: other entries may have been applied too).
+    let status: Vec<(String, u64)> = observer.query("SHOW STATUS LIKE 'Roodb_%'").await.unwrap();
+    let counter = |name: &str| {
+        status
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("{name} not shown"))
+    };
+    assert!(counter("Roodb_snapshots") >= 1, "{status:?}");
+    assert!(counter("Roodb_history_length") >= 3, "{status:?}");
+    counter("Roodb_tombstones");
+    counter("Roodb_tombstone_compactions");
     let _: Option<i64> = writer
         .query_first("SELECT RELEASE_LOCK('snap_stmt_gate')")
         .await

@@ -413,6 +413,22 @@ impl std::ops::Deref for Snapshot {
     }
 }
 
+/// What a storage engine reports for `SHOW STATUS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStatus {
+    /// Snapshots open (statements reading as of their start, and scans
+    /// opened through them).
+    pub snapshots: u64,
+    /// How many sequences of history the oldest open snapshot keeps: the
+    /// versions written since it began cannot be reclaimed (0 with none
+    /// open).
+    pub history: u64,
+    /// Tombstones in the engine's tables.
+    pub tombstones: u64,
+    /// Compactions run to be rid of tombstones.
+    pub tombstone_compactions: u64,
+}
+
 /// Abstract storage engine interface
 ///
 /// Provides ordered key-value storage with point lookups, range scans
@@ -478,6 +494,9 @@ pub trait StorageEngine: StorageRead {
 
     /// The highest sequence written: a read at it sees every write so far.
     fn visible_seq(&self) -> u64;
+
+    /// Counters for `SHOW STATUS`.
+    fn status(&self) -> StorageStatus;
 
     /// Reads as of the visible sequence, which stay as they are however
     /// the engine changes afterwards: of each key, the newest version

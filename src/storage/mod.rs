@@ -13,6 +13,6 @@ pub mod traits;
 pub use error::{StorageError, StorageResult};
 pub use lsm::{LsmConfig, LsmEngine};
 pub use traits::{
-    merge_key_ranges, KeyRange, Snapshot, StorageEngine, StorageRead, StorageScan,
+    merge_key_ranges, KeyRange, Snapshot, StorageEngine, StorageRead, StorageScan, StorageStatus,
     DEFAULT_SCAN_CHUNK_BYTES,
 };

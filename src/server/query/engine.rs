@@ -6002,12 +6002,17 @@ impl QueryEngine {
             // using its table. (A shared lock on a table nobody is changing
             // is not there, and not counted.)
             let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
-            let status = [
-                ("Innodb_row_lock_current_waits", waiting),
-                ("Roodb_row_locks", record_locks),
-                ("Roodb_gap_locks", gap_locks),
-                ("Roodb_metadata_locks", metadata_locks),
-                ("Roodb_metadata_lock_waits", metadata_waiting),
+            let storage = self.mvcc.inner().status();
+            let status: [(&str, u64); 9] = [
+                ("Innodb_row_lock_current_waits", waiting as u64),
+                ("Roodb_row_locks", record_locks as u64),
+                ("Roodb_gap_locks", gap_locks as u64),
+                ("Roodb_metadata_locks", metadata_locks as u64),
+                ("Roodb_metadata_lock_waits", metadata_waiting as u64),
+                ("Roodb_snapshots", storage.snapshots),
+                ("Roodb_history_length", storage.history),
+                ("Roodb_tombstones", storage.tombstones),
+                ("Roodb_tombstone_compactions", storage.tombstone_compactions),
             ];
             // The pattern, if any, is the quoted text after LIKE.
             let pattern = sql_upper.split_once(" LIKE ").map(|(_, p)| {

@@ -25,9 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 2: versioned storage**
-- Removal of the markers deleted rows and index entries leave behind, once
-  no reader can need them (first: unique checks and gap searches read past
-  them, and slow down as they pile up).
 - Lock-free read path (atomically swapped read state, skip-list memtable),
   each kept only if measured faster.
 

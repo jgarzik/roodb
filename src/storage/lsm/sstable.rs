@@ -127,6 +127,9 @@ pub struct SstableWriter {
     key_hashes: Vec<(u64, u64)>,
     /// The highest sequence added.
     max_seq: u64,
+    /// Versions added, and how many of them are tombstones.
+    entries: u64,
+    tombstones: u64,
 }
 
 impl SstableWriter {
@@ -147,6 +150,8 @@ impl SstableWriter {
             urgency,
             key_hashes: Vec::new(),
             max_seq: 0,
+            entries: 0,
+            tombstones: 0,
         })
     }
 
@@ -166,6 +171,8 @@ impl SstableWriter {
         }
 
         self.max_seq = self.max_seq.max(seq);
+        self.entries += 1;
+        self.tombstones += u64::from(value.is_none());
         let entry = Entry { key, seq, value };
         if !self.block_builder.can_fit(&entry) {
             self.flush_block().await?;
@@ -218,6 +225,15 @@ impl SstableWriter {
         self.out_offset += self.out.len() as u64;
         self.out.clear();
         Ok(())
+    }
+
+    /// What has been added so far.
+    pub fn contents(&self) -> crate::storage::lsm::manifest::TableContents {
+        crate::storage::lsm::manifest::TableContents {
+            entries: self.entries,
+            tombstones: self.tombstones,
+            max_seq: self.max_seq,
+        }
     }
 
     /// Finish writing the SSTable and make it durable.

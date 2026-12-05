@@ -64,7 +64,7 @@ use crate::storage::lsm::Versioned;
 pub const LATEST: u64 = u64::MAX;
 use crate::storage::traits::{
     merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, Snapshot, SnapshotView,
-    StorageEngine, StorageRead, StorageScan, WriteOp,
+    StorageEngine, StorageRead, StorageScan, StorageStatus, WriteOp,
 };
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
@@ -125,6 +125,9 @@ pub struct LsmConfig {
     /// Size of level 1 that triggers compaction into level 2; each deeper
     /// level is allowed ten times more.
     pub level_base_bytes: u64,
+    /// Tombstones that, at half or more of a table, have it compacted to
+    /// be rid of them.
+    pub tombstone_compaction_trigger: u64,
     /// Stop at this point as a crash would (tests only).
     pub crash_point: Option<CrashPoint>,
 }
@@ -136,6 +139,7 @@ impl Default for LsmConfig {
             total_cache_bytes: DEFAULT_TOTAL_CACHE_BYTES,
             l0_compaction_trigger: L0_COMPACTION_TRIGGER,
             level_base_bytes: L1_BASE_SIZE,
+            tombstone_compaction_trigger: crate::storage::lsm::compaction::TOMBSTONE_TRIGGER,
             crash_point: None,
         }
     }
@@ -396,6 +400,7 @@ impl TableIngest {
         let Some((name, path, writer, min_key, _)) = self.current.take() else {
             return Ok(());
         };
+        let contents = writer.contents();
         writer.finish().await?;
         self.finished.push((
             SstableInfo {
@@ -406,6 +411,7 @@ impl TableIngest {
                 // The replacement starts with no range forgotten, and any
                 // forgotten later is numbered above this.
                 filtered_seq: 0,
+                contents,
             },
             path,
         ));
@@ -539,6 +545,8 @@ struct Inner {
     /// The sequences snapshots read at: flush and compaction keep the
     /// versions they need.
     registry: Arc<SnapshotRegistry>,
+    /// Compactions run to be rid of tombstones.
+    tombstone_compactions: AtomicU64,
     /// The visible sequence when a write last worked out the horizon for
     /// a crowded key (see [`CROWDED`]).
     horizon_checked_at: AtomicU64,
@@ -757,6 +765,7 @@ impl Inner {
             limits: CompactionLimits {
                 l0_trigger: config.l0_compaction_trigger,
                 level_base_bytes: config.level_base_bytes,
+                tombstone_trigger: config.tombstone_compaction_trigger,
             },
             crash_point: config.crash_point,
             work: Arc::new(Notify::new()),
@@ -769,6 +778,7 @@ impl Inner {
             visible: AtomicU64::new(visible),
             write_order: parking_lot::Mutex::new(()),
             registry: Arc::new(SnapshotRegistry::new()),
+            tombstone_compactions: AtomicU64::new(0),
             horizon_checked_at: AtomicU64::new(0),
             fences: RwLock::new(Vec::new()),
             has_fences: AtomicBool::new(false),
@@ -997,6 +1007,7 @@ impl Inner {
             for (key, seq, value) in entries {
                 writer.add(key, seq, value).await?;
             }
+            let contents = writer.contents();
             writer.finish().await?;
             self.crash_at(CrashPoint::FlushAfterTableWritten)?;
 
@@ -1007,6 +1018,7 @@ impl Inner {
                 size: std::fs::metadata(path)?.len(),
                 // Set when the table is listed, below.
                 filtered_seq: 0,
+                contents,
             };
             self.register_table(&table, path).await?;
             info = Some(table);
@@ -1031,10 +1043,12 @@ impl Inner {
         Ok(())
     }
 
-    /// Whether the compaction task has work: a level is over its limit, or
-    /// forgotten ranges are listed.
+    /// Whether the compaction task has work: a level is over its limit,
+    /// forgotten ranges are listed, or a table is mostly tombstones no
+    /// snapshot needs.
     fn compaction_due(&self) -> bool {
-        self.limits.work_due(&self.manifest.read())
+        let horizon = self.horizon();
+        self.limits.work_due(&self.manifest.read(), horizon)
     }
 
     /// Run compactions until no level is over its limit and no table may
@@ -1048,9 +1062,10 @@ impl Inner {
                 return Ok(());
             }
             self.remove_forgotten_tables().await?;
+            let horizon = self.horizon();
             let job = {
                 let mut manifest = self.manifest.write();
-                pick_compaction(&mut manifest, &self.limits)
+                pick_compaction(&mut manifest, &self.limits, horizon)
             };
             let Some(job) = job else {
                 return self.retire_forgotten().await;
@@ -1061,9 +1076,13 @@ impl Inner {
                 source_files = job.source_files.len(),
                 target_files = job.target_files.len(),
                 drop_tombstones = job.drop_tombstones,
+                for_tombstones = job.for_tombstones,
                 "compaction"
             );
 
+            if job.for_tombstones {
+                self.tombstone_compactions.fetch_add(1, Ordering::Relaxed);
+            }
             let installed = self.run_compaction(&job).await;
             if let Err(e) = &installed {
                 self.discard_table(&job.output_name, &job.output_path, e);
@@ -2721,6 +2740,26 @@ impl StorageEngine for LsmEngine {
         self.inner.visible.load(Ordering::Acquire)
     }
 
+    fn status(&self) -> StorageStatus {
+        let (snapshots, oldest) = self.inner.registry.stats();
+        let visible = self.inner.visible.load(Ordering::Acquire);
+        let tombstones = self
+            .inner
+            .manifest
+            .read()
+            .levels()
+            .iter()
+            .flat_map(|level| &level.files)
+            .map(|file| file.contents.tombstones)
+            .sum();
+        StorageStatus {
+            snapshots: snapshots as u64,
+            history: oldest.map_or(0, |seq| visible.saturating_sub(seq)),
+            tombstones,
+            tombstone_compactions: self.inner.tombstone_compactions.load(Ordering::Relaxed),
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         let pin = Arc::new(self.inner.registry.pin(&self.inner.visible));
         Snapshot::new(
@@ -2803,6 +2842,64 @@ mod tests {
         }
         all.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         all
+    }
+
+    /// A table that is mostly tombstones is compacted for that alone once
+    /// no snapshot reads under them, and the tombstones go; the counters
+    /// say so.
+    #[tokio::test]
+    async fn a_table_of_tombstones_is_compacted_once_no_snapshot_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            dir: dir.path().to_path_buf(),
+            // No compaction for size: only for tombstones.
+            l0_compaction_trigger: 100,
+            tombstone_compaction_trigger: 4,
+            ..Default::default()
+        };
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(io, config).await.unwrap();
+        let key = |i: u8| vec![b'k', i];
+        engine
+            .write_batch_at(1, (0..8).map(|i| WriteOp::Put(key(i), vec![i])).collect())
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        let at1 = engine.snapshot();
+        engine
+            .write_batch_at(2, (0..6).map(|i| WriteOp::Delete(key(i))).collect())
+            .await
+            .unwrap();
+        // Six tombstones of six entries, but at1 reads under them.
+        engine.flush().await.unwrap();
+        assert_eq!(
+            engine.status(),
+            StorageStatus {
+                snapshots: 1,
+                history: 1,
+                tombstones: 6,
+                tombstone_compactions: 0,
+            }
+        );
+        assert_eq!(at1.get(&key(0)).await.unwrap(), Some(vec![0]));
+        assert_eq!(engine.get(&key(0)).await.unwrap(), None);
+
+        drop(at1);
+        engine.inner.compact(false).await.unwrap();
+        let versions = table_versions(&engine).await;
+        assert_eq!(
+            versions,
+            vec![(key(6), 1, Some(vec![6])), (key(7), 1, Some(vec![7]))]
+        );
+        assert_eq!(
+            engine.status(),
+            StorageStatus {
+                snapshots: 0,
+                history: 0,
+                tombstones: 0,
+                tombstone_compactions: 1,
+            }
+        );
     }
 
     /// Flush and compaction keep each version a snapshot reads, and of the
