@@ -28,8 +28,6 @@ The plan, in order. Stages end with a review, a push and CI.
 - Removal of the markers deleted rows and index entries leave behind, once
   no reader can need them (first: unique checks and gap searches read past
   them, and slow down as they pile up).
-- Commit sequence = Raft log index; Raft snapshots carry sequences, and
-  ingest writes at the snapshot's.
 - SQL reads through a snapshot; the row header goes (native tombstones,
   sequence as row version).
 - Lock-free read path (atomically swapped read state, skip-list memtable),

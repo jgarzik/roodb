@@ -864,7 +864,11 @@ async fn a_replacement_is_all_or_nothing() {
 
         // Abandoned half way.
         {
-            let mut ingest = engine.clone().ingest().await.unwrap();
+            let mut ingest = engine
+                .clone()
+                .ingest(engine.visible_seq() + 1)
+                .await
+                .unwrap();
             ingest
                 .add((1000..1200).map(|n| (key(n), b"new".to_vec())).collect())
                 .await
@@ -879,7 +883,11 @@ async fn a_replacement_is_all_or_nothing() {
         assert_eq!(engine.get(&key(1000)).await.unwrap(), None);
 
         // Committed.
-        let mut ingest = engine.clone().ingest().await.unwrap();
+        let mut ingest = engine
+            .clone()
+            .ingest(engine.visible_seq() + 1)
+            .await
+            .unwrap();
         for start in (1000..2000).step_by(100) {
             ingest
                 .add(
@@ -1756,7 +1764,11 @@ async fn a_view_and_a_forgotten_range() {
 async fn a_replacement_clears_the_forgotten_ranges() {
     /// A snapshot from a node that had not yet forgotten the range.
     async fn replace(engine: &Arc<LsmEngine>) {
-        let mut ingest = engine.clone().ingest().await.unwrap();
+        let mut ingest = engine
+            .clone()
+            .ingest(engine.visible_seq() + 1)
+            .await
+            .unwrap();
         for table in ['a', 'b', 'c'] {
             ingest
                 .add(
@@ -2576,7 +2588,11 @@ async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
     drop(new);
 
     // Replacing everything fences off everything.
-    let mut ingest = engine.clone().ingest().await.unwrap();
+    let mut ingest = engine
+        .clone()
+        .ingest(engine.visible_seq() + 1)
+        .await
+        .unwrap();
     ingest
         .add(vec![(key('z', 1), b"new".to_vec())])
         .await
@@ -2587,7 +2603,7 @@ async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
         StorageError::SnapshotInvalidated { seq: 1, .. }
     ));
     let new = engine.snapshot();
-    assert!(new.seq() > 2);
+    assert_eq!(new.seq(), 3, "the replacement's sequence");
     assert_eq!(new.get(&key('z', 1)).await.unwrap(), Some(b"new".to_vec()));
     assert_eq!(new.get(&key('a', 5)).await.unwrap(), None);
 }

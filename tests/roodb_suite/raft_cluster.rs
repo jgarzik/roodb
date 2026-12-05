@@ -330,6 +330,43 @@ async fn stored_row(storage: &Arc<dyn StorageEngine>, key: &[u8]) -> Option<Vec<
     Some(raw[17..].to_vec())
 }
 
+/// Each applied entry is stored at its log index: the engine's visible
+/// sequence is the last applied index, and a snapshot taken between two
+/// entries reads the first's rows and not the second's.
+#[tokio::test]
+async fn entries_are_stored_at_their_log_index() {
+    use openraft::async_runtime::WatchReceiver;
+    let (node, storage) = single_node("log_index_seq").await;
+    let applied = || {
+        node.raft()
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|log_id| log_id.index)
+            .unwrap()
+    };
+
+    node.propose_changes(insert_change(b"first", b"1"))
+        .await
+        .unwrap();
+    let first = applied();
+    assert_eq!(storage.visible_seq(), first);
+    let snapshot = storage.snapshot();
+    assert_eq!(snapshot.seq(), first);
+
+    node.propose_changes(insert_change(b"second", b"2"))
+        .await
+        .unwrap();
+    let second = applied();
+    assert!(second > first);
+    assert_eq!(storage.visible_seq(), second);
+    assert!(snapshot.get(b"first").await.unwrap().is_some());
+    assert_eq!(snapshot.get(b"second").await.unwrap(), None);
+    assert!(storage.get(b"second").await.unwrap().is_some());
+
+    node.shutdown().await.unwrap();
+}
+
 /// A changeset that fails any check writes nothing: not the rows before the
 /// failing one either.
 #[tokio::test]

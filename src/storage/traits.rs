@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::storage::error::StorageResult;
+use crate::storage::error::{StorageError, StorageResult};
 
 /// A key-value pair
 pub type KeyValue = (Vec<u8>, Vec<u8>);
@@ -213,6 +213,7 @@ impl SnapshotView for CopiedView {
 /// without a cheaper way.
 struct BatchIngest<E: StorageEngine + ?Sized> {
     engine: std::sync::Arc<E>,
+    seq: u64,
     entries: Vec<KeyValue>,
 }
 
@@ -236,7 +237,7 @@ impl<E: StorageEngine + ?Sized> Ingest for BatchIngest<E> {
                 .into_iter()
                 .map(|(key, value)| WriteOp::Put(key, value)),
         );
-        self.engine.write_batch(batch).await
+        self.engine.write_batch_at(self.seq, batch).await
     }
 }
 
@@ -480,15 +481,24 @@ pub trait StorageEngine: StorageRead {
         )))
     }
 
-    /// Start writing a complete replacement for the engine's contents.
+    /// Start writing a complete replacement for the engine's contents, at
+    /// sequence `seq`, which must be above every sequence written so far
+    /// (`StorageError::SequenceBehind` otherwise). Once committed, the
+    /// visible sequence is `seq`, and snapshots from before cannot read
+    /// (`StorageError::SnapshotInvalidated`).
     ///
     /// The default collects it in memory.
-    async fn ingest(self: std::sync::Arc<Self>) -> StorageResult<Box<dyn Ingest>>
+    async fn ingest(self: std::sync::Arc<Self>, seq: u64) -> StorageResult<Box<dyn Ingest>>
     where
         Self: 'static,
     {
+        let visible = self.visible_seq();
+        if seq <= visible {
+            return Err(StorageError::SequenceBehind { seq, visible });
+        }
         Ok(Box::new(BatchIngest {
             engine: self,
+            seq,
             entries: Vec::new(),
         }))
     }

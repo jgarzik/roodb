@@ -1660,7 +1660,11 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
 
             let position = bincode::serialize(&log_id).map_err(write_err)?;
             batch.push(WriteOp::Put(LAST_APPLIED_KEY.to_vec(), position));
-            self.storage.write_batch(batch).await.map_err(write_err)?;
+            // At the entry's log index: the same sequence on every node.
+            self.storage
+                .write_batch_at(log_id.index, batch)
+                .await
+                .map_err(write_err)?;
             for op in auto_inc_ops {
                 match op {
                     AutoIncOp::Forget(table) => self.auto_increment.forget(table),

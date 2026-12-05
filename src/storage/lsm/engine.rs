@@ -60,9 +60,6 @@ use crate::storage::lsm::registry::{Pin, SnapshotRegistry};
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
 use crate::storage::lsm::Versioned;
 
-/// The sequence ingested tables are written at.
-const UNSEQUENCED: u64 = 0;
-
 /// The sequence a read of everything written so far is made at.
 pub const LATEST: u64 = u64::MAX;
 use crate::storage::traits::{
@@ -376,6 +373,8 @@ async fn read_tables(
 /// of its own. See `Inner::replace_all`.
 struct TableIngest {
     engine: Arc<Inner>,
+    /// The sequence the new contents are written at.
+    seq: u64,
     /// The file being written: its name, path, writer, first key and size.
     current: Option<(String, PathBuf, SstableWriter, Vec<u8>, u64)>,
     last_key: Vec<u8>,
@@ -428,7 +427,7 @@ impl Ingest for TableIngest {
             *bytes += (key.len() + value.len()) as u64;
             let full = *bytes >= INGEST_FILE_BYTES;
             self.last_key.clone_from(&key);
-            writer.add(key, UNSEQUENCED, Some(value)).await?;
+            writer.add(key, self.seq, Some(value)).await?;
             if full {
                 self.finish_file().await?;
             }
@@ -439,7 +438,7 @@ impl Ingest for TableIngest {
     async fn commit(mut self: Box<Self>) -> StorageResult<()> {
         self.finish_file().await?;
         let tables = std::mem::take(&mut self.finished);
-        let result = self.engine.replace_all(&tables).await;
+        let result = self.engine.replace_all(&tables, self.seq).await;
         if let Err(e) = &result {
             for (info, path) in &tables {
                 self.engine.discard_table(&info.name, path, e);
@@ -1561,7 +1560,7 @@ impl Inner {
     /// forgotten, so there is nothing here for those ranges to hide; and a
     /// range forgotten after the view's position is forgotten again when the
     /// log is replayed from that position.
-    async fn replace_all(&self, tables: &[(SstableInfo, PathBuf)]) -> StorageResult<()> {
+    async fn replace_all(&self, tables: &[(SstableInfo, PathBuf)], seq: u64) -> StorageResult<()> {
         // No flush or compaction may be under way: it would add tables of
         // the old contents to the new manifest.
         let _flushing = self.flush_lock.lock().await;
@@ -1569,9 +1568,12 @@ impl Inner {
         for (info, path) in tables {
             self.register_table(info, path).await?;
         }
-        // The new contents are at the next sequence, and no snapshot from
-        // before may read them.
-        let seq = self.visible.load(Ordering::Acquire) + 1;
+        // The new contents are at `seq`, past every sequence written so
+        // far, and no snapshot from before may read them.
+        let visible = self.visible.load(Ordering::Acquire);
+        if seq <= visible {
+            return Err(StorageError::SequenceBehind { seq, visible });
+        }
         self.fence(Vec::new(), None, seq);
         let mut retired: Vec<String> = Vec::new();
         self.commit_manifest(|manifest| {
@@ -2701,10 +2703,15 @@ impl StorageEngine for LsmEngine {
         }))
     }
 
-    async fn ingest(self: Arc<Self>) -> StorageResult<Box<dyn Ingest>> {
+    async fn ingest(self: Arc<Self>, seq: u64) -> StorageResult<Box<dyn Ingest>> {
         self.inner.check_open()?;
+        let visible = self.inner.visible.load(Ordering::Acquire);
+        if seq <= visible {
+            return Err(StorageError::SequenceBehind { seq, visible });
+        }
         Ok(Box::new(TableIngest {
             engine: self.inner.clone(),
+            seq,
             current: None,
             last_key: Vec::new(),
             finished: Vec::new(),

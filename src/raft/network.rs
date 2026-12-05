@@ -619,10 +619,18 @@ impl RaftRpcHandler {
         let Ok(_receiving) = self.receiving_snapshot.try_lock() else {
             return Err("another snapshot is being received".to_string());
         };
+        // The contents are written at the snapshot's log index, as the
+        // entries up to it were. (Raft installs only a snapshot past what
+        // this node has committed, so past every sequence it has written.)
+        let seq = header
+            .meta
+            .last_log_id
+            .as_ref()
+            .map_or(self.storage.visible_seq() + 1, |log_id| log_id.index);
         let mut ingest = self
             .storage
             .clone()
-            .ingest()
+            .ingest(seq)
             .await
             .map_err(|e| e.to_string())?;
         loop {
