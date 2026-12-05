@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::storage::error::{StorageError, StorageResult};
+use crate::storage::error::StorageResult;
 
 /// A key-value pair
 pub type KeyValue = (Vec<u8>, Vec<u8>);
@@ -154,91 +154,35 @@ pub trait SnapshotView: Send + Sync {
     /// The value of `key` in the view.
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
 
-    /// Entries with keys greater than `after` (from the start if `None`),
-    /// in key order, about `max_bytes` of them. The flag says whether these
-    /// were the last.
+    /// Live entries with keys greater than `after` (from the start if
+    /// `None`), in key order, about `max_bytes` of them, each with the
+    /// sequence it was written at. The flag says whether these were the
+    /// last.
     async fn next_chunk(
         &self,
         after: Option<&[u8]>,
         max_bytes: usize,
-    ) -> StorageResult<(Vec<KeyValue>, bool)>;
+    ) -> StorageResult<(Vec<SeqKeyValue>, bool)>;
 }
+
+/// A live value with its key and the sequence it was written at: what a
+/// snapshot carries, so that every row keeps its version where it is
+/// installed.
+pub type SeqKeyValue = (Vec<u8>, u64, Vec<u8>);
 
 /// A complete replacement for the engine's contents, being written.
 /// Nothing changes until `commit`; dropped before that, it leaves no trace.
 #[async_trait]
 pub trait Ingest: Send {
-    /// Add entries. Across all calls they must come in ascending key order.
-    async fn add(&mut self, entries: Vec<KeyValue>) -> StorageResult<()>;
+    /// Add entries, each to be stored at its own sequence, which may not be
+    /// above the replacement's. Across all calls they must come in
+    /// ascending key order.
+    async fn add(&mut self, entries: Vec<SeqKeyValue>) -> StorageResult<()>;
 
     /// Replace everything the engine holds with what was added, atomically:
     /// readers see all of the old contents or all of the new, and so does a
     /// restart after a crash.
     async fn commit(self: Box<Self>) -> StorageResult<()>;
-}
-
-/// A view that is simply a copy of everything, for engines without a
-/// cheaper way to hold a moment still.
-struct CopiedView(Vec<KeyValue>);
-
-#[async_trait]
-impl SnapshotView for CopiedView {
-    async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        Ok(self
-            .0
-            .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-            .ok()
-            .map(|i| self.0[i].1.clone()))
-    }
-
-    async fn next_chunk(
-        &self,
-        after: Option<&[u8]>,
-        max_bytes: usize,
-    ) -> StorageResult<(Vec<KeyValue>, bool)> {
-        let start = after.map_or(0, |after| {
-            self.0.partition_point(|(k, _)| k.as_slice() <= after)
-        });
-        let mut bytes = 0;
-        let mut end = start;
-        while end < self.0.len() && bytes < max_bytes {
-            bytes += self.0[end].0.len() + self.0[end].1.len();
-            end += 1;
-        }
-        Ok((self.0[start..end].to_vec(), end == self.0.len()))
-    }
-}
-
-/// A replacement collected in memory and applied as one batch, for engines
-/// without a cheaper way.
-struct BatchIngest<E: StorageEngine + ?Sized> {
-    engine: std::sync::Arc<E>,
-    seq: u64,
-    entries: Vec<KeyValue>,
-}
-
-#[async_trait]
-impl<E: StorageEngine + ?Sized> Ingest for BatchIngest<E> {
-    async fn add(&mut self, mut entries: Vec<KeyValue>) -> StorageResult<()> {
-        self.entries.append(&mut entries);
-        Ok(())
-    }
-
-    async fn commit(self: Box<Self>) -> StorageResult<()> {
-        let mut batch: Vec<WriteOp> = self
-            .engine
-            .scan(None, None)
-            .await?
-            .into_iter()
-            .map(|(key, _)| WriteOp::Delete(key))
-            .collect();
-        batch.extend(
-            self.entries
-                .into_iter()
-                .map(|(key, value)| WriteOp::Put(key, value)),
-        );
-        self.engine.write_batch_at(self.seq, batch).await
-    }
 }
 
 /// Reads of ordered key-value storage: point lookups and range scans.
@@ -507,36 +451,17 @@ pub trait StorageEngine: StorageRead {
 
     /// A view of what the engine has flushed to disk, as of now. What is
     /// still in memory is not in it: flush first to have everything.
-    ///
-    /// The default copies everything; an engine with immutable files should
-    /// hold on to those instead.
-    async fn snapshot_view(&self) -> StorageResult<std::sync::Arc<dyn SnapshotView>> {
-        Ok(std::sync::Arc::new(CopiedView(
-            self.scan(None, None).await?,
-        )))
-    }
+    async fn snapshot_view(&self) -> StorageResult<std::sync::Arc<dyn SnapshotView>>;
 
     /// Start writing a complete replacement for the engine's contents, at
     /// sequence `seq`, which must be above every sequence written so far
     /// (`StorageError::SequenceBehind` otherwise). Once committed, the
     /// visible sequence is `seq`, and snapshots from before cannot read
-    /// (`StorageError::SnapshotInvalidated`).
-    ///
-    /// The default collects it in memory.
+    /// (`StorageError::SnapshotInvalidated`). Each entry keeps the
+    /// sequence it comes with.
     async fn ingest(self: std::sync::Arc<Self>, seq: u64) -> StorageResult<Box<dyn Ingest>>
     where
-        Self: 'static,
-    {
-        let visible = self.visible_seq();
-        if seq <= visible {
-            return Err(StorageError::SequenceBehind { seq, visible });
-        }
-        Ok(Box::new(BatchIngest {
-            engine: self,
-            seq,
-            entries: Vec::new(),
-        }))
-    }
+        Self: 'static;
 
     /// Flush all pending writes to disk
     async fn flush(&self) -> StorageResult<()>;

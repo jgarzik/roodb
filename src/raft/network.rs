@@ -512,7 +512,7 @@ impl RaftNetworkConnection {
                 .next_chunk(after.as_deref(), SNAPSHOT_CHUNK_BYTES)
                 .await
                 .map_err(|e| fail(&e))?;
-            if let Some((last, _)) = entries.last() {
+            if let Some((last, _, _)) = entries.last() {
                 after = Some(last.clone());
             }
             if !entries.is_empty() {
@@ -652,7 +652,7 @@ impl RaftRpcHandler {
             if body.is_empty() {
                 break;
             }
-            let entries: Vec<(Vec<u8>, Vec<u8>)> =
+            let entries: Vec<crate::storage::traits::SeqKeyValue> =
                 bincode::deserialize(&body).map_err(|e| e.to_string())?;
             ingest.add(entries).await.map_err(|e| e.to_string())?;
         }

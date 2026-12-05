@@ -888,13 +888,13 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     let mut after: Option<Vec<u8>> = None;
     loop {
         let (chunk, done) = view.next_chunk(after.as_deref(), 4096).await.unwrap();
-        for (k, _) in &chunk {
+        for (k, _, _) in &chunk {
             assert!(
                 !(k.as_slice() >= r_start.as_slice() && k.as_slice() < r_end.as_slice()),
                 "snapshot_view must not emit keys from a forgotten table"
             );
         }
-        after = chunk.last().map(|(k, _)| k.clone());
+        after = chunk.last().map(|(k, _, _)| k.clone());
         if done {
             break;
         }

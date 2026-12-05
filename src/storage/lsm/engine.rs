@@ -63,8 +63,8 @@ use crate::storage::lsm::Versioned;
 /// The sequence a read of everything written so far is made at.
 pub const LATEST: u64 = u64::MAX;
 use crate::storage::traits::{
-    merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, Snapshot, SnapshotView,
-    StorageEngine, StorageRead, StorageScan, StorageStatus, WriteOp,
+    merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, SeqKeyValue, Snapshot,
+    SnapshotView, StorageEngine, StorageRead, StorageScan, StorageStatus, WriteOp,
 };
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
@@ -319,7 +319,7 @@ impl SnapshotView for TableView {
         &self,
         after: Option<&[u8]>,
         max_bytes: usize,
-    ) -> StorageResult<(Vec<KeyValue>, bool)> {
+    ) -> StorageResult<(Vec<SeqKeyValue>, bool)> {
         let mut after = after.map(<[u8]>::to_vec);
         loop {
             let (entries, _, done) = merged_chunk(
@@ -331,9 +331,9 @@ impl SnapshotView for TableView {
             )
             .await?;
             let last = entries.last().map(|(key, _, _)| key.clone());
-            let live: Vec<KeyValue> = entries
+            let live: Vec<SeqKeyValue> = entries
                 .into_iter()
-                .filter_map(|(key, _, value)| value.map(|value| (key, value)))
+                .filter_map(|(key, seq, value)| value.map(|value| (key, seq, value)))
                 .collect();
             if !live.is_empty() || done {
                 return Ok((live, done));
@@ -421,9 +421,15 @@ impl TableIngest {
 
 #[async_trait]
 impl Ingest for TableIngest {
-    async fn add(&mut self, entries: Vec<KeyValue>) -> StorageResult<()> {
-        for (key, value) in entries {
+    async fn add(&mut self, entries: Vec<SeqKeyValue>) -> StorageResult<()> {
+        for (key, seq, value) in entries {
             check_entry_size(key.len(), value.len())?;
+            if seq > self.seq {
+                return Err(StorageError::SequenceAhead {
+                    seq,
+                    replacement: self.seq,
+                });
+            }
             if self.current.is_none() {
                 let (name, path) = {
                     let mut manifest = self.engine.manifest.write();
@@ -439,7 +445,9 @@ impl Ingest for TableIngest {
             *bytes += (key.len() + value.len()) as u64;
             let full = *bytes >= INGEST_FILE_BYTES;
             self.last_key.clone_from(&key);
-            writer.add(key, self.seq, Some(value)).await?;
+            // At its own sequence: a row's version is the same here as on
+            // the node the contents come from.
+            writer.add(key, seq, Some(value)).await?;
             if full {
                 self.finish_file().await?;
             }
@@ -883,6 +891,17 @@ impl Inner {
     /// that it neither releases what the old manifest needed nor deletes what
     /// the new one lists.
     async fn commit_manifest(&self, change: impl FnOnce(&mut Manifest)) -> StorageResult<()> {
+        self.commit_manifest_or_undo(change, || {}).await
+    }
+
+    /// As [`Self::commit_manifest`]; if the change is taken back, `undo`
+    /// runs too, under the same manifest lock, so that no reader sees the
+    /// old manifest with what `change` did to anything else.
+    async fn commit_manifest_or_undo(
+        &self,
+        change: impl FnOnce(&mut Manifest),
+        undo: impl FnOnce(),
+    ) -> StorageResult<()> {
         let _writing = self.manifest_io.lock().await;
         let (dir, data, before) = {
             let mut manifest = self.manifest.write();
@@ -893,7 +912,9 @@ impl Inner {
         let result = persist(&self.io, &dir, &data).await;
         if let Err(e) = &result {
             if !matches!(e, StorageError::ManifestNotSynced(_)) {
-                self.manifest.write().restore_state(before);
+                let mut manifest = self.manifest.write();
+                manifest.restore_state(before);
+                undo();
             }
         }
         result
@@ -1601,25 +1622,47 @@ impl Inner {
         }
         self.fence(Vec::new(), None, seq);
         let mut retired: Vec<String> = Vec::new();
-        self.commit_manifest(|manifest| {
-            for (level, files) in manifest.levels().to_vec().iter().enumerate() {
-                for file in &files.files {
-                    retired.push(file.name.clone());
-                    manifest.remove_sstable(level as u32, &file.name);
-                }
-            }
-            for (info, _) in tables {
-                manifest.add_sstable(LAST_LEVEL, info.clone());
-            }
-            manifest.clear_forgotten();
-            // Under the manifest lock, as readers take their view: nobody
-            // sees the new tables together with the old memory.
-            *self.memtable.write() = Arc::new(Memtable::new());
-            self.imm_memtables.write().clear();
+        let old_memory = parking_lot::Mutex::new(None);
+        let committed = self
+            .commit_manifest_or_undo(
+                |manifest| {
+                    for (level, files) in manifest.levels().to_vec().iter().enumerate() {
+                        for file in &files.files {
+                            retired.push(file.name.clone());
+                            manifest.remove_sstable(level as u32, &file.name);
+                        }
+                    }
+                    for (info, _) in tables {
+                        manifest.add_sstable(LAST_LEVEL, info.clone());
+                    }
+                    manifest.clear_forgotten();
+                    // Under the manifest lock, as readers take their view:
+                    // nobody sees the new tables together with the old memory.
+                    // The old memory is kept until the manifest is saved.
+                    let active =
+                        std::mem::replace(&mut *self.memtable.write(), Arc::new(Memtable::new()));
+                    let frozen = std::mem::take(&mut *self.imm_memtables.write());
+                    *old_memory.lock() = Some((active, frozen));
+                },
+                // Taken back: the old memory returns with the old manifest.
+                || {
+                    if let Some((active, frozen)) = old_memory.lock().take() {
+                        *self.memtable.write() = active;
+                        *self.imm_memtables.write() = frozen;
+                    }
+                },
+            )
+            .await;
+        // On failure the visible sequence was never raised. The fence
+        // stays, which costs a snapshot from before nothing but a retry.
+        committed?;
+        // Raised only once the new contents are saved. Meanwhile a read at
+        // the old visible sequence that saw the new tables is caught by the
+        // fence.
+        {
             let _order = self.write_order.lock();
             self.visible.fetch_max(seq, Ordering::AcqRel);
-        })
-        .await?;
+        }
 
         self.delete_unlisted(retired.iter().map(String::as_str));
         self.rebalance_cache();

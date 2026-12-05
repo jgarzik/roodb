@@ -830,7 +830,7 @@ async fn a_view_holds_a_moment_still() {
         if let Some(last) = chunk.last() {
             after = Some(last.0.clone());
         }
-        seen.extend(chunk);
+        seen.extend(chunk.into_iter().map(|(key, _, value)| (key, value)));
         if done {
             break;
         }
@@ -870,7 +870,7 @@ async fn a_replacement_is_all_or_nothing() {
                 .await
                 .unwrap();
             ingest
-                .add((1000..1200).map(|n| (key(n), b"new".to_vec())).collect())
+                .add((1000..1200).map(|n| (key(n), 1, b"new".to_vec())).collect())
                 .await
                 .unwrap();
         }
@@ -892,7 +892,7 @@ async fn a_replacement_is_all_or_nothing() {
             ingest
                 .add(
                     (start..start + 100)
-                        .map(|n| (key(n), b"new".to_vec()))
+                        .map(|n| (key(n), 1, b"new".to_vec()))
                         .collect(),
                 )
                 .await
@@ -954,7 +954,7 @@ async fn a_view_over_tables_in_key_order_matches_a_scan() {
             if let Some(last) = chunk.last() {
                 after = Some(last.0.clone());
             }
-            seen.extend(chunk);
+            seen.extend(chunk.into_iter().map(|(key, _, value)| (key, value)));
             if done {
                 break;
             }
@@ -1140,18 +1140,11 @@ async fn wait_for(what: &str, reached: impl Fn() -> bool) {
 
 /// Everything a view holds, read in small pieces.
 async fn read_view(view: &dyn roodb::storage::traits::SnapshotView) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut seen = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let (chunk, done) = view.next_chunk(after.as_deref(), 8 * 1024).await.unwrap();
-        if let Some(last) = chunk.last() {
-            after = Some(last.0.clone());
-        }
-        seen.extend(chunk);
-        if done {
-            return seen;
-        }
-    }
+    read_view_versioned(view)
+        .await
+        .into_iter()
+        .map(|(key, _, value)| (key, value))
+        .collect()
 }
 
 /// Forget `[start, end)`, in a batch of its own.
@@ -1773,7 +1766,7 @@ async fn a_replacement_clears_the_forgotten_ranges() {
             ingest
                 .add(
                     (0..300)
-                        .map(|n| (tkey(table, n), b"replaced".to_vec()))
+                        .map(|n| (tkey(table, n), 1, b"replaced".to_vec()))
                         .collect(),
                 )
                 .await
@@ -2594,7 +2587,7 @@ async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
         .await
         .unwrap();
     ingest
-        .add(vec![(key('z', 1), b"new".to_vec())])
+        .add(vec![(key('z', 1), 1, b"new".to_vec())])
         .await
         .unwrap();
     ingest.commit().await.unwrap();
@@ -2655,4 +2648,121 @@ async fn versioned_reads_give_the_sequence_of_each_value() {
     engine.flush().await.unwrap();
     assert_eq!(engine.multi_get_versioned(&keys).await.unwrap(), now);
     assert_eq!(at5.multi_get_versioned(&keys).await.unwrap(), then);
+}
+
+/// Everything a view holds, with each value's sequence.
+async fn read_view_versioned(
+    view: &dyn roodb::storage::traits::SnapshotView,
+) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (chunk, done) = view.next_chunk(after.as_deref(), 8 * 1024).await.unwrap();
+        if let Some(last) = chunk.last() {
+            after = Some(last.0.clone());
+        }
+        seen.extend(chunk);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// A snapshot streamed from one engine into another keeps each row's
+/// sequence - its version, which writes are checked against - so the two
+/// agree on every row's version, as Raft needs of a node that installs a
+/// snapshot instead of replaying the log.
+#[tokio::test]
+async fn an_installed_snapshot_keeps_each_rows_sequence() {
+    let from_dir = tempfile::tempdir().unwrap();
+    let to_dir = tempfile::tempdir().unwrap();
+    let from = LsmEngine::open(io(), config(from_dir.path()))
+        .await
+        .unwrap();
+    let put = |k: &[u8], v: &[u8]| WriteOp::Put(k.to_vec(), v.to_vec());
+    from.write_batch_at(5, vec![put(b"a", b"a5"), put(b"b", b"b5")])
+        .await
+        .unwrap();
+    from.write_batch_at(7, vec![put(b"b", b"b7"), put(b"c", b"c7")])
+        .await
+        .unwrap();
+    from.write_batch_at(10, vec![WriteOp::Delete(b"c".to_vec())])
+        .await
+        .unwrap();
+    from.flush().await.unwrap();
+    let view = from.snapshot_view().await.unwrap();
+    let rows = read_view_versioned(view.as_ref()).await;
+    assert_eq!(
+        rows,
+        vec![
+            (b"a".to_vec(), 5, b"a5".to_vec()),
+            (b"b".to_vec(), 7, b"b7".to_vec()),
+        ]
+    );
+
+    let to = Arc::new(LsmEngine::open(io(), config(to_dir.path())).await.unwrap());
+    to.put(b"old", b"gone").await.unwrap();
+    let mut ingest = to.clone().ingest(10).await.unwrap();
+    ingest.add(rows).await.unwrap();
+    ingest.commit().await.unwrap();
+    assert_eq!(to.visible_seq(), 10);
+    for key in [&b"a"[..], b"b", b"c", b"old"] {
+        assert_eq!(
+            to.get_versioned(key).await.unwrap(),
+            from.get_versioned(key).await.unwrap(),
+            "{key:?}"
+        );
+    }
+
+    // A row newer than the snapshot it comes in is refused.
+    let mut ingest = to.clone().ingest(20).await.unwrap();
+    assert!(ingest
+        .add(vec![(b"x".to_vec(), 21, b"x".to_vec())])
+        .await
+        .is_err());
+}
+
+/// A replacement whose manifest cannot be saved changes nothing: the old
+/// contents stay, rows still in memory included, the visible sequence
+/// stays where it was, and the same replacement can be tried again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_install_leaves_everything_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(LsmEngine::open(io(), config(dir.path())).await.unwrap());
+    engine.put(b"flushed", b"old").await.unwrap();
+    engine.flush().await.unwrap();
+    engine.put(b"in-memory", b"old").await.unwrap();
+    let visible = engine.visible_seq();
+    let seq = visible + 5;
+
+    let mut ingest = engine.clone().ingest(seq).await.unwrap();
+    ingest
+        .add(vec![(b"new".to_vec(), seq, b"new".to_vec())])
+        .await
+        .unwrap();
+    // The table is written; the manifest cannot be.
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(dir.path(), read_only).unwrap();
+    let failed = ingest.commit().await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(engine.visible_seq(), visible);
+    assert_eq!(engine.get(b"flushed").await.unwrap(), Some(b"old".to_vec()));
+    assert_eq!(
+        engine.get(b"in-memory").await.unwrap(),
+        Some(b"old".to_vec())
+    );
+    assert_eq!(engine.get(b"new").await.unwrap(), None);
+
+    let mut ingest = engine.clone().ingest(seq).await.unwrap();
+    ingest
+        .add(vec![(b"new".to_vec(), seq, b"new".to_vec())])
+        .await
+        .unwrap();
+    ingest.commit().await.unwrap();
+    assert_eq!(engine.visible_seq(), seq);
+    assert_eq!(engine.get(b"flushed").await.unwrap(), None);
+    assert_eq!(engine.get(b"new").await.unwrap(), Some(b"new".to_vec()));
 }

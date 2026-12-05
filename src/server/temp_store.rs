@@ -1522,6 +1522,20 @@ impl StorageEngine for SessionStorage {
         self.shared.status()
     }
 
+    /// The shared engine's: temporary rows are never flushed.
+    async fn snapshot_view(&self) -> StorageResult<Arc<dyn crate::storage::traits::SnapshotView>> {
+        self.shared.snapshot_view().await
+    }
+
+    /// Replaces the shared engine's contents; temporary rows are this
+    /// session's own and stay.
+    async fn ingest(
+        self: Arc<Self>,
+        seq: u64,
+    ) -> StorageResult<Box<dyn crate::storage::traits::Ingest>> {
+        self.shared.clone().ingest(seq).await
+    }
+
     fn snapshot(&self) -> crate::storage::Snapshot {
         let shared = self.shared.snapshot();
         crate::storage::Snapshot::new(
@@ -1608,6 +1622,17 @@ mod tests {
         }
         fn status(&self) -> crate::storage::StorageStatus {
             crate::storage::StorageStatus::default()
+        }
+        async fn snapshot_view(
+            &self,
+        ) -> StorageResult<Arc<dyn crate::storage::traits::SnapshotView>> {
+            panic!("shared storage viewed for a snapshot in a temporary-table test");
+        }
+        async fn ingest(
+            self: Arc<Self>,
+            _seq: u64,
+        ) -> StorageResult<Box<dyn crate::storage::traits::Ingest>> {
+            panic!("shared storage replaced in a temporary-table test");
         }
         /// The shared engine's reads, at sequence 0.
         fn snapshot(&self) -> crate::storage::Snapshot {
