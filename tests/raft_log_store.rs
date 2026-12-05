@@ -40,7 +40,7 @@ fn entry_sized(index: u64, payload: usize) -> Entry {
     )];
     Entry::new_normal(
         id(index),
-        Command::DataChange(ChangeSet::new_with_changes(index, changes)),
+        Command::DataChange(ChangeSet::new_with_changes(changes)),
     )
 }
 
@@ -305,7 +305,7 @@ async fn truncated_entries_are_replaced_and_stay_replaced() {
     let replacement = |index: u64| {
         Entry::new_normal(
             log_id::<TypeConfig>(2, 2, index),
-            Command::DataChange(ChangeSet::new_with_changes(index + 1000, vec![])),
+            Command::DataChange(ChangeSet::new_with_changes(vec![])),
         )
     };
     append(&mut store, (10..15).map(replacement).collect()).await;
@@ -707,10 +707,10 @@ async fn entries_reusing_truncated_indexes_stay_readable() {
     let replacement = |index: u64| {
         Entry::new_normal(
             log_id::<TypeConfig>(2, 2, index),
-            Command::DataChange(ChangeSet::new_with_changes(
-                index + 5000,
-                vec![RowChange::insert(vec![1], vec![9u8; 500])],
-            )),
+            Command::DataChange(ChangeSet::new_with_changes(vec![RowChange::insert(
+                vec![1],
+                vec![9u8; 500],
+            )])),
         )
     };
     // Read each batch back before its write can have completed.
@@ -792,10 +792,10 @@ async fn truncation_across_a_purged_segment_boundary_reopens() {
     let replacement = |index: u64| {
         Entry::new_normal(
             log_id::<TypeConfig>(2, 2, index),
-            Command::DataChange(ChangeSet::new_with_changes(
-                index + 9000,
-                vec![RowChange::insert(vec![2], vec![3u8; 1000])],
-            )),
+            Command::DataChange(ChangeSet::new_with_changes(vec![RowChange::insert(
+                vec![2],
+                vec![3u8; 1000],
+            )])),
         )
     };
     let last = keep + 60;

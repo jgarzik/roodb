@@ -44,7 +44,7 @@ use crate::raft::{
 };
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::storage::StorageEngine;
-use crate::txn::{IsolationLevel, MdlMode, MdlSession, TransactionManager};
+use crate::txn::{MdlMode, MdlSession, TransactionManager};
 
 /// Default number of clustered rows processed per backfill chunk.
 pub const DEFAULT_DDL_BACKFILL_BATCH_SIZE: usize = 256;
@@ -347,16 +347,6 @@ impl DdlJobRunner {
         }
     }
 
-    async fn alloc_txn_id(&self) -> Result<u64, DdlJobError> {
-        let txn = self
-            .txn_manager
-            .begin(IsolationLevel::RepeatableRead, false)
-            .map_err(|e| DdlJobError::Internal(e.to_string()))?;
-        let id = txn.txn_id;
-        let _ = self.txn_manager.commit(id).await;
-        Ok(id)
-    }
-
     async fn propose(&self, cs: ChangeSet) -> Result<(), String> {
         self.raft_node
             .propose_changes(cs)
@@ -511,8 +501,7 @@ impl DdlJobRunner {
             let job_payload = encode_job_row(&next_job).map_err(DdlJobError::Internal)?;
             changes.push(RowChange::update(job_storage_key(job.id), job_payload));
 
-            let txn_id = self.alloc_txn_id().await?;
-            let cs = ChangeSet::new_with_changes(txn_id, changes)
+            let cs = ChangeSet::new_with_changes(changes)
                 .for_tables(vec![(table_id, table_def.version)])
                 .with_expect(expects)
                 .with_idempotent_index_puts(true);
@@ -672,8 +661,7 @@ impl DdlJobRunner {
                 replace_table(&record),
                 RowChange::delete(job_storage_key(job.id)),
             ];
-            let txn_id = self.alloc_txn_id().await?;
-            self.propose(ChangeSet::new_with_changes(txn_id, changes))
+            self.propose(ChangeSet::new_with_changes(changes))
                 .await
                 .map_err(|msg| {
                     if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
@@ -719,7 +707,7 @@ impl DdlJobRunner {
         };
 
         let res = async {
-            let mut cs = ChangeSet::new(self.alloc_txn_id().await?);
+            let mut cs = ChangeSet::new();
             if let Some(mut table_def) = self.catalog.read().table_by_id(table_id).cloned() {
                 let mut removed = Vec::new();
                 table_def.indexes.retain(|idx| {
@@ -755,8 +743,7 @@ impl DdlJobRunner {
         let SchemaJobKind::RebuildTable { new_table_id, .. } = job.kind else {
             return Ok(());
         };
-        let txn_id = self.alloc_txn_id().await?;
-        let mut cs = ChangeSet::new(txn_id);
+        let mut cs = ChangeSet::new();
         cs.forget_staged_table(new_table_id);
         cs.push(RowChange::delete(job_storage_key(job.id)));
         self.propose(cs).await.map_err(DdlJobError::Internal)
@@ -1037,8 +1024,7 @@ impl DdlJobRunner {
                 last_old_rk = old_rk;
             }
 
-            let txn_id = self.alloc_txn_id().await?;
-            let cs = ChangeSet::new_with_changes(txn_id, changes);
+            let cs = ChangeSet::new_with_changes(changes);
             match self.propose(cs).await {
                 Ok(()) => {
                     cursor = Some(last_old_rk);
@@ -1094,8 +1080,7 @@ impl DdlJobRunner {
         };
 
         let mut record = TableRecord { def: new_def };
-        let txn_id = self.alloc_txn_id().await?;
-        let mut cs = ChangeSet::new(txn_id);
+        let mut cs = ChangeSet::new();
         if *old_name == record.def.name {
             let mut change = switch_table(old_table_id, &record);
             if let Some(next) = effective_auto_inc {
@@ -1130,9 +1115,7 @@ impl DdlJobRunner {
     }
 
     async fn delete_job_row(&self, job_id: u64) -> Result<(), DdlJobError> {
-        let txn_id = self.alloc_txn_id().await?;
-        let cs =
-            ChangeSet::new_with_changes(txn_id, vec![RowChange::delete(job_storage_key(job_id))]);
+        let cs = ChangeSet::new_with_changes(vec![RowChange::delete(job_storage_key(job_id))]);
         self.propose(cs).await.map_err(DdlJobError::Internal)
     }
 }

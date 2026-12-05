@@ -84,12 +84,8 @@ Always acquired alone (never nested with other locks).
 |-----------|------|---------|
 | `next_txn_id` | AtomicU64 | Transaction ID generation |
 | `active_transactions` | parking_lot::RwLock | Active txn tracking |
-| `committed_txns` | parking_lot::RwLock | Visibility checks |
 | `timeout_config` | parking_lot::RwLock | Timeout settings |
 | `is_leader` | AtomicBool | Raft leader status |
-| `undo_log.records` | parking_lot::RwLock | Undo records |
-| `undo_log.roll_ptr_index` | parking_lot::RwLock | Roll pointer lookup |
-| `next_roll_ptr` | AtomicU64 | Roll pointer generation |
 | `LockManager::state` | parking_lot::Mutex | Row lock table, and the wait-for graph of both lock tables |
 | `MetadataLocks::state` | parking_lot::Mutex | Metadata lock table |
 | `MetadataLocks::gates` | parking_lot::RwLock | Each name's gate (fast side); read to find one, written to add or drop one |
@@ -199,7 +195,6 @@ needs no lock. Neither backend holds a lock while a request is in the kernel.
 | `preparing_spare` | AtomicBool | Only one task prepares the spare segment |
 | `cached_last_applied` | parking_lot::RwLock | Last applied log ID |
 | `cached_membership` | parking_lot::RwLock | Cluster membership |
-| `applied_txn_floor`, `stored_txn_bound` | AtomicU64 | Highest applied transaction ID and the bound stored for restart |
 | `catalog` | parking_lot::RwLock | Schema updates in apply() |
 | `nodes` | parking_lot::RwLock | Peer addresses |
 

@@ -83,7 +83,7 @@ src/
 ├── sql/           # Parsing, name resolution, type checking, privileges
 ├── storage/       # LSM storage engine (storage/lsm/)
 ├── tls.rs         # TLS configuration
-└── txn/           # Transactions: MVCC, read views, undo log, purge
+└── txn/           # Transactions: read views, row/metadata locks, write sets
 ```
 
 [design.md](design.md) has a per-module reference.

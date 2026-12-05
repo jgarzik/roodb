@@ -1460,11 +1460,7 @@ mod tests {
 
         let lock_mgr = Arc::new(LockManager::new());
         let mk_ctx = |txn_id: u64| {
-            TransactionContext::new(
-                txn_id,
-                ReadView::new(txn_id, std::collections::HashSet::new(), 10),
-            )
-            .with_locks(LockHandle {
+            TransactionContext::new(txn_id, ReadView::default()).with_locks(LockHandle {
                 manager: Arc::clone(&lock_mgr),
                 timeout: Duration::from_secs(5),
                 gap_locks: true,
@@ -1541,7 +1537,7 @@ mod tests {
         let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
         let lock_mgr = Arc::new(LockManager::new());
 
-        let view = || ReadView::new(42, std::collections::HashSet::new(), 100);
+        let view = || ReadView::default();
         // BEGIN; INSERT (5, 0), (9, 0): an earlier statement of the
         // transaction left the rows in its write set.
         let mut earlier = TransactionContext::new(42, view());

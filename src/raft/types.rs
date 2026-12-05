@@ -58,12 +58,9 @@ pub enum CommandResponse {
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Command::DataChange(changes) => write!(
-                f,
-                "DataChange(txn {}, {} changes)",
-                changes.txn_id,
-                changes.changes.len()
-            ),
+            Command::DataChange(changes) => {
+                write!(f, "DataChange({} changes)", changes.changes.len())
+            }
             Command::Noop => f.write_str("Noop"),
             Command::ReserveRowIds { upto } => {
                 write!(f, "ReserveRowIds(upto {upto})")

@@ -2302,7 +2302,7 @@ impl QueryEngine {
 
         if !populated {
             let record = crate::catalog::store::TableRecord { def };
-            let mut cs = ChangeSet::new(0);
+            let mut cs = ChangeSet::new();
             cs.push(crate::catalog::store::replace_table(&record));
             self.raft_node
                 .propose_changes(cs)
@@ -2339,7 +2339,7 @@ impl QueryEngine {
             .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
 
         let record = crate::catalog::store::TableRecord { def };
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         cs.push(crate::catalog::store::replace_table(&record));
         cs.push(RowChange::insert(job_storage_key(job_id), job_row));
         self.raft_node
@@ -2526,7 +2526,7 @@ impl QueryEngine {
         };
 
         let mut record = crate::catalog::store::TableRecord { def: new_def };
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         if old_name == record.def.name {
             let mut change = crate::catalog::store::replace_table(&record);
             if let Some(next) = effective_auto_inc {
@@ -2706,7 +2706,7 @@ impl QueryEngine {
         };
         let job_row = encode_job_row(&job)
             .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         cs.push(RowChange::insert(job_storage_key(job_id), job_row));
         self.raft_node
             .propose_changes(cs)
@@ -3963,8 +3963,8 @@ impl QueryEngine {
             tables
         };
         if !shared.is_empty() {
-            let changeset = ChangeSet::new_with_changes_ignore(txn_id, shared, ignore_duplicates)
-                .for_tables(tables);
+            let changeset =
+                ChangeSet::new_with_changes_ignore(shared, ignore_duplicates).for_tables(tables);
             self.raft_node
                 .propose_changes(changeset)
                 .await
@@ -4050,11 +4050,8 @@ impl QueryEngine {
     /// storage (the session's temporary rows over it) taken now, held until
     /// the statement and anything streaming its rows are done. Locking
     /// reads and the rows DML changes are read as they are now instead.
-    fn statement_view(&self, txn_id: u64) -> ProtocolResult<crate::txn::ReadView> {
-        Ok(self
-            .txn_manager
-            .create_read_view(txn_id)?
-            .with_snapshot(self.mvcc.inner().snapshot()))
+    fn statement_view(&self) -> crate::txn::ReadView {
+        crate::txn::ReadView::at(self.mvcc.inner().snapshot())
     }
 
     /// Start a statement that is not a schema change, wherever it comes
@@ -4082,7 +4079,7 @@ impl QueryEngine {
         // The open transaction, or the implicit one of the statement this
         // one is nested in.
         if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
-            let read_view = self.statement_view(txn_id)?;
+            let read_view = self.statement_view();
             let context = TransactionContext::in_write_set(txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, None));
@@ -4091,12 +4088,12 @@ impl QueryEngine {
             let traits = self.next_traits(None);
             let txn = self.begin_txn(traits)?;
             self.implicit_txn = Some(txn.txn_id);
-            let read_view = self.statement_view(txn.txn_id)?;
+            let read_view = self.statement_view();
             let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
                 .with_locks(self.lock_handle(read_lock));
             return Ok((context, Some(txn.txn_id)));
         }
-        let read_view = self.statement_view(0)?;
+        let read_view = self.statement_view();
         Ok((
             TransactionContext::in_write_set(0, read_view, writes_to),
             None,
@@ -6654,7 +6651,7 @@ impl QueryEngine {
             &view_def_to_row(&view_def),
         ));
 
-        let changeset = ChangeSet::new_with_changes(0, changes);
+        let changeset = ChangeSet::new_with_changes(changes);
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
             Err(e) => {
@@ -6674,7 +6671,7 @@ impl QueryEngine {
         names: &[String],
         if_exists: bool,
     ) -> ProtocolResult<()> {
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
 
         let mut locks = Vec::new();
         for raw_name in names {
@@ -6855,13 +6852,10 @@ impl QueryEngine {
 
         // A trigger is schema: it is stored in a system table through Raft
         // like the rest, and the catalog picks it up when that is applied.
-        let changeset = ChangeSet::new_with_changes(
-            0,
-            vec![crate::catalog::store::insert_row(
-                SYSTEM_TRIGGERS,
-                &trigger_def_to_row(&def),
-            )],
-        );
+        let changeset = ChangeSet::new_with_changes(vec![crate::catalog::store::insert_row(
+            SYSTEM_TRIGGERS,
+            &trigger_def_to_row(&def),
+        )]);
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
             Err(e) => {
@@ -6955,7 +6949,7 @@ impl QueryEngine {
         }
         match self
             .raft_node
-            .propose_changes(ChangeSet::new_with_changes(0, changes))
+            .propose_changes(ChangeSet::new_with_changes(changes))
             .await
         {
             Ok(()) => self.send_ok().await,
@@ -7227,7 +7221,7 @@ impl QueryEngine {
         use crate::catalog::system_tables::procedure_def_to_row;
         let change =
             crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(0, vec![change]);
+        let changeset = ChangeSet::new_with_changes(vec![change]);
 
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
@@ -7537,7 +7531,7 @@ impl QueryEngine {
         use crate::catalog::system_tables::procedure_def_to_row;
         let change =
             crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(0, vec![change]);
+        let changeset = ChangeSet::new_with_changes(vec![change]);
         self.raft_node
             .propose_changes(changeset)
             .await
@@ -7582,7 +7576,7 @@ impl QueryEngine {
         let rows = crate::catalog::store::scan_rows(self.storage.as_ref(), SYSTEM_PROCEDURES)
             .await
             .map_err(|e| ProtocolError::Internal(format!("Storage error: {}", e)))?;
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         for stored in &rows {
             let is_the_routine = matches!(
                 stored.row.values(),

@@ -184,8 +184,6 @@ pub enum KeyExpectation {
 /// that is then proposed to Raft for consensus and replication.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSet {
-    /// Transaction ID that produced these changes
-    pub txn_id: u64,
     /// The row-level changes
     pub changes: Vec<RowChange>,
     /// When true, duplicate-key errors are suppressed (INSERT IGNORE semantics).
@@ -214,9 +212,8 @@ pub struct ChangeSet {
 
 impl ChangeSet {
     /// Create a new empty change set
-    pub fn new(txn_id: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            txn_id,
             changes: Vec::new(),
             ignore_duplicates: false,
             tables: Vec::new(),
@@ -227,9 +224,8 @@ impl ChangeSet {
     }
 
     /// Create a change set with pre-populated changes
-    pub fn new_with_changes(txn_id: u64, changes: Vec<RowChange>) -> Self {
+    pub fn new_with_changes(changes: Vec<RowChange>) -> Self {
         Self {
-            txn_id,
             changes,
             ignore_duplicates: false,
             tables: Vec::new(),
@@ -240,13 +236,8 @@ impl ChangeSet {
     }
 
     /// Create a change set with pre-populated changes and IGNORE semantics
-    pub fn new_with_changes_ignore(
-        txn_id: u64,
-        changes: Vec<RowChange>,
-        ignore_duplicates: bool,
-    ) -> Self {
+    pub fn new_with_changes_ignore(changes: Vec<RowChange>, ignore_duplicates: bool) -> Self {
         Self {
-            txn_id,
             changes,
             ignore_duplicates,
             tables: Vec::new(),
@@ -349,14 +340,13 @@ mod tests {
 
     #[test]
     fn test_change_set() {
-        let mut cs = ChangeSet::new(42);
+        let mut cs = ChangeSet::new();
         assert!(cs.is_empty());
 
         cs.push(RowChange::insert(vec![1], vec![2]));
         cs.push(RowChange::delete(vec![3]));
 
         assert_eq!(cs.len(), 2);
-        assert_eq!(cs.txn_id, 42);
     }
 
     #[test]
@@ -374,7 +364,7 @@ mod tests {
     fn test_changeset_serialization() {
         use crate::executor::encoding::TableId;
 
-        let mut cs = ChangeSet::new(123);
+        let mut cs = ChangeSet::new();
         cs.push(RowChange::insert(vec![1], vec![2]));
         cs.push(RowChange::update(vec![3], vec![4]));
         cs.forget_table(TableId(2048));
@@ -382,7 +372,7 @@ mod tests {
         let serialized = bincode::serialize(&cs).unwrap();
         let deserialized: ChangeSet = bincode::deserialize(&serialized).unwrap();
 
-        assert_eq!(cs.txn_id, deserialized.txn_id);
+        assert_eq!(cs, deserialized);
         assert_eq!(cs.len(), deserialized.len());
         assert_eq!(deserialized.forget, vec![Forget::Table(TableId(2048))]);
         assert!(!deserialized.is_empty());

@@ -325,31 +325,6 @@ impl MvccVersionedScan {
 mod tests {
     use super::*;
     use crate::storage::traits::WriteOp;
-    use std::collections::HashSet;
-
-    #[test]
-    fn test_read_view_visibility() {
-        // Test that visibility logic is correct
-        let view = ReadView::new(100, HashSet::from([50, 75]), 100);
-
-        // Own transaction
-        assert!(view.is_visible(100));
-
-        // Old committed
-        assert!(view.is_visible(10));
-        assert!(view.is_visible(49));
-
-        // Active at snapshot time
-        assert!(!view.is_visible(50));
-        assert!(!view.is_visible(75));
-
-        // Committed between active txns
-        assert!(view.is_visible(60));
-        assert!(view.is_visible(90));
-
-        // Future
-        assert!(!view.is_visible(101));
-    }
 
     #[tokio::test]
     async fn reverse_scans_read_the_snapshot_in_descending_order() {
@@ -396,7 +371,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rv = ReadView::new(20, HashSet::new(), 20).with_snapshot(snapshot);
+        let rv = ReadView::at(snapshot);
         let mut scan = mvcc
             .open_reverse_scan(Some(b"r:0".to_vec()), Some(b"r:9".to_vec()), rv)
             .await

@@ -1655,7 +1655,7 @@ impl CreateTable {
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             // The table is one record: its definition, including any PK/UNIQUE indexes.
             let record = crate::catalog::store::TableRecord { def: table_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let mut change = crate::catalog::store::create_table(&record);
             if let Some(n) = self.auto_increment {
                 if record.def.columns.iter().any(|c| c.auto_increment) {
@@ -1794,7 +1794,7 @@ impl DropTable {
         };
 
         if let (Some(ref raft_node), Some(ref mvcc)) = (&self.raft_node, &self.mvcc) {
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let triggers = crate::catalog::store::scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
@@ -1909,7 +1909,7 @@ impl TruncateTable {
                 }
             });
             let record = crate::catalog::store::TableRecord { def: new_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::switch_table(old_id, &record));
             changeset.forget_table(old_id);
             for job_id in canceled_jobs {
@@ -2113,7 +2113,7 @@ impl AlterTable {
 
         if let Some(ref raft_node) = self.raft_node {
             let mut record = crate::catalog::store::TableRecord { def: new_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             if old_name == record.def.name {
                 let mut change = crate::catalog::store::replace_table(&record);
                 if let Some(next) = effective_auto_inc {
@@ -2335,7 +2335,7 @@ impl RenameTable {
             || !moved_triggers.is_empty()
         {
             if let Some(ref raft_node) = self.raft_node {
-                let mut changeset = ChangeSet::new(0);
+                let mut changeset = ChangeSet::new();
                 // Drop every original table name first so swap chains free keys
                 // before re-inserting under the final names in the same entry.
                 for (orig_name, id) in &table_drops {
@@ -3047,7 +3047,7 @@ impl CreateIndex {
         if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
             let record = crate::catalog::store::TableRecord { def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::replace_table(&record));
             raft_node
                 .propose_changes(changeset)
@@ -3173,7 +3173,7 @@ impl DropIndex {
 
         if let Some(ref raft_node) = self.raft_node {
             let record = crate::catalog::store::TableRecord { def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::replace_table(&record));
             if dropped_id != super::encoding::ROWS {
                 changeset.forget_index(record.def.id, dropped_id);
@@ -3253,7 +3253,7 @@ impl CreateDatabase {
             // The database's row, under its name
             let row = Row::new(vec![Datum::String(self.name.clone())]);
             let change = crate::catalog::store::insert_row(SYSTEM_DATABASES, &row);
-            let changeset = ChangeSet::new_with_changes(0, vec![change]);
+            let changeset = ChangeSet::new_with_changes(vec![change]);
 
             raft_node
                 .propose_changes(changeset)
@@ -3357,7 +3357,7 @@ impl DropDatabase {
 
             // One change set: the database goes with everything in it, or
             // nothing goes.
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let triggers = scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(internal)?;
@@ -3538,7 +3538,7 @@ impl CreateTableAs {
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             let record = crate::catalog::store::TableRecord { def: table_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let mut change = crate::catalog::store::create_table(&record);
             if let Some(n) = self.auto_increment {
                 if record.def.columns.iter().any(|c| c.auto_increment) {

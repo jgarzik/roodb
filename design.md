@@ -474,8 +474,7 @@ pub enum Command {
 }
 
 pub struct ChangeSet {
-    pub txn_id: u64,
-    pub changes: Vec<RowChange>,
+    pub changes: Vec<RowChange>,  // no transaction ID: rows carry none
 }
 
 pub struct RowChange {
@@ -727,9 +726,8 @@ pub struct Transaction {
 **Row locks** (`lock.rs`): `LockManager` holds the locks transactions take on rows: shared/exclusive record locks, gap locks, insert intentions, with FIFO granting, deadlock detection and wait timeouts. It lives in the `TransactionManager`, which releases a transaction's locks when it ends. `UPDATE`, `DELETE` and `INSERT` lock the rows they touch and then read them as they stand now (`MvccStorage::get_current`), so writers wait for each other. Under REPEATABLE READ they also lock the gaps they read (the whole table for a scan; the gap around a missing key for a lookup), which keeps other transactions from inserting there. `SELECT ... FOR UPDATE` / `FOR SHARE` lock the same way where the scan executors read the tables. The version check when a changeset is applied remains as a backstop for rows changed without a lock. The locks are local to the node and are not replicated: they protect changes that are still buffered in a session.
 
 **TransactionManager** (`manager.rs`):
-- Monotonic `txn_id` allocation
-- Active transaction tracking
-- Committed transaction set
+- Monotonic `txn_id` allocation. Transaction IDs are local to the node: they name the owners of row locks and nothing else; no stored row and no changeset carries one
+- Active transaction tracking (idle timeouts, rolling everything back when leadership is lost)
 - Leader check for writes
 
 **Rows and versions**: a row is stored as its encoding alone, with no header; an index entry is its key with an empty value. A deleted row is a storage tombstone (`WriteOp::Delete`), which reads as absent and which flush and compaction drop once no snapshot can read past it. A row's *version*, which a changeset may require to be unchanged when it is applied (`KeyExpectation::LiveVersion`, `RowChange` versions checked at apply), is the sequence it was written at - its Raft log index, the same on every node (`StorageRead::get_versioned`). Temporary rows have one version, 0.
@@ -738,9 +736,7 @@ pub struct Transaction {
 
 **MvccStorage** (`mvcc_storage.rs`): reads through a `ReadView`'s snapshot (`get`, `multi_get`, scans, and `get_with_version` / `multi_get_with_versions` / `open_scan_with_versions` with each row's version: a versioned scan reads each chunk's rows again with `multi_get_versioned` through the same view), current reads (`get_current`, `multi_get_current`), the gap around a missing key (`gap_around`: the nearest live rows), and AUTO_INCREMENT counters.
 
-**UndoLog**: Version chain storage for MVCC rollback
-
-**Purge** (`purge.rs`): Background garbage collection of old MVCC versions. Periodically removes undo records no longer needed for visibility — safe when no active transaction references the old version. Uses `min_active_txn_id()` to determine the purge horizon.
+**ReadView** (`read_view.rs`): the snapshot a statement reads, or none (the latest contents). Old versions are kept and reclaimed by storage itself (see Snapshot registry): there is no undo log and no purge task; a rollback discards the session's buffered changes, which never reached storage.
 
 **TimeoutConfig** (`mod.rs`):
 - `idle_in_transaction_timeout`: 10 minutes (600s) — kills idle transactions

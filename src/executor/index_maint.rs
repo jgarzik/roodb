@@ -717,8 +717,7 @@ mod tests {
         assert_eq!(indexes.indexes.len(), 1);
         let idx = &indexes.indexes[0];
 
-        let mut ctx =
-            TransactionContext::new(1, ReadView::new(1, std::collections::HashSet::new(), 0));
+        let mut ctx = TransactionContext::new(1, ReadView::default());
         let rk1 = encode_pk_key(def.id, &[Datum::Int(10)]);
         let row1 = Row::new(vec![
             Datum::Int(10),

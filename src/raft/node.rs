@@ -64,9 +64,6 @@ pub struct RaftNode {
     /// without timers, heartbeats or elections; they are switched on when a
     /// second node is admitted.
     alone: Arc<AtomicBool>,
-    /// Highest transaction ID the state machine has applied (or a bound
-    /// above it), for the transaction manager.
-    applied_txn_floor: Arc<AtomicU64>,
     auto_increment: Arc<crate::txn::AutoIncrement>,
     /// Log size, in bytes, above which a checkpoint is requested.
     log_budget: Arc<AtomicU64>,
@@ -279,7 +276,6 @@ impl RaftNode {
             .await
             .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
         let stored_members = state_machine.member_count();
-        let applied_txn_floor = state_machine.applied_txn_floor();
         let auto_increment = state_machine.auto_increment();
 
         let network = RaftNetworkFactoryImpl::new(tls_config.clone());
@@ -354,7 +350,6 @@ impl RaftNode {
             advertised_addr: None,
             removed: Arc::new(tokio::sync::Notify::new()),
             alone,
-            applied_txn_floor,
             auto_increment,
             log_budget,
             checkpointer,
@@ -363,16 +358,10 @@ impl RaftNode {
         })
     }
 
-    /// The highest transaction ID the state machine has applied, or a bound
-    /// above it. Give this to the transaction manager.
     /// The AUTO_INCREMENT counters the state machine keeps in step with
     /// what it applies.
     pub fn auto_increment(&self) -> Arc<crate::txn::AutoIncrement> {
         self.auto_increment.clone()
-    }
-
-    pub fn applied_txn_floor(&self) -> Arc<AtomicU64> {
-        self.applied_txn_floor.clone()
     }
 
     /// Change how much log may accumulate before a checkpoint is requested.

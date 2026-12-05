@@ -151,7 +151,7 @@ impl CreateUser {
         // The account's row, under its name and host. Two sessions that
         // create the same account at once: the second is refused when its
         // change is applied.
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         changeset.push(crate::catalog::store::insert_row(SYSTEM_USERS, &user_row));
 
         self.raft_node
@@ -214,7 +214,7 @@ impl DropUser {
             .map_err(|e| ExecutorError::Internal(format!("Storage error: {}", e)))?;
 
         let mut found = false;
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
 
         for stored in rows {
             let key = stored.key;
@@ -360,7 +360,7 @@ impl AlterUser {
         let new_row = Row::new(new_values);
         let encoded = crate::catalog::store::encode(SYSTEM_USERS, &new_row);
 
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         changeset.push(RowChange::update(key.clone(), encoded.clone()));
 
         self.raft_node
@@ -461,7 +461,7 @@ impl SetPassword {
         let new_row = Row::new(new_values);
         let encoded = crate::catalog::store::encode(SYSTEM_USERS, &new_row);
 
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         changeset.push(RowChange::update(key.clone(), encoded.clone()));
 
         self.raft_node
@@ -522,7 +522,7 @@ impl Grant {
             return Ok(None);
         }
 
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         let mut count = 0;
 
         // Expand ALL PRIVILEGES if needed
@@ -663,7 +663,7 @@ impl Revoke {
             .await
             .map_err(|e| ExecutorError::Internal(format!("Storage error: {}", e)))?;
 
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         let mut count = 0;
 
         for stored in rows {

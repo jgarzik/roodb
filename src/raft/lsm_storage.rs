@@ -7,7 +7,6 @@
 // functions here feed directly into openraft trait methods that return them.
 #![allow(clippy::result_large_err)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures_util::{Stream, TryStreamExt};
@@ -38,8 +37,6 @@ pub const EXPECT_FAILED: &str = "Conditional expectation failed";
 // Key prefixes for Raft state in LSM
 const LAST_APPLIED_KEY: &[u8] = b"_raft:sm:last_applied";
 const MEMBERSHIP_KEY: &[u8] = b"_raft:sm:membership";
-/// A bound on the highest transaction ID applied (u64, little endian).
-const MAX_TXN_KEY: &[u8] = b"_raft:sm:max_txn_id";
 
 /// Present once the seed entry has been applied.
 pub const SEEDED_KEY: &[u8] = b"_raft:sm:seeded";
@@ -69,10 +66,6 @@ const NEXT_OBJECT_ID_KEY: &[u8] = b"_raft:sm:next_object_id";
 /// below it is handed out again. Written first by initialisation, for the
 /// IDs its rows use, then raised by `Command::ReserveRowIds`.
 pub const ROW_ID_KEY: &[u8] = b"_raft:sm:row_id";
-
-/// The stored bound is moved this far past the ID that crosses it, so that it
-/// is rewritten once per this many transactions rather than once per entry.
-const TXN_ID_STEP: u64 = 1024;
 
 /// Storage methods report plain I/O errors; openraft adds the context.
 type StorageError = std::io::Error;
@@ -108,9 +101,6 @@ pub struct LsmRaftStorage {
     catalog: Arc<RwLock<Catalog>>,
     cached_last_applied: Arc<RwLock<Option<LogId>>>,
     cached_membership: Arc<RwLock<StoredMembership>>,
-    /// The highest transaction ID applied, or a bound above it; shared with
-    /// the transaction manager, which keeps its own IDs ahead of it.
-    applied_txn_floor: Arc<AtomicU64>,
     /// The next AUTO_INCREMENT value of each table, as held in memory.
     auto_increment: Arc<crate::txn::AutoIncrement>,
     /// The version of each stored table's definition, by the table's ID,
@@ -119,8 +109,6 @@ pub struct LsmRaftStorage {
     /// temporary tables under the same names), so that every node judges
     /// a changeset's tables alike.
     table_versions: Arc<parking_lot::Mutex<std::collections::HashMap<TableId, u64>>>,
-    /// The bound as stored: never below `applied_txn_floor`.
-    stored_txn_bound: Arc<AtomicU64>,
 }
 
 /// A change to a system table, noted so the catalog can follow once the
@@ -198,8 +186,6 @@ impl LsmRaftStorage {
             catalog,
             cached_last_applied: Arc::new(RwLock::new(None)),
             cached_membership: Arc::new(RwLock::new(StoredMembership::default())),
-            applied_txn_floor: Arc::new(AtomicU64::new(0)),
-            stored_txn_bound: Arc::new(AtomicU64::new(0)),
             auto_increment: Arc::new(crate::txn::AutoIncrement::new()),
             table_versions: Default::default(),
         };
@@ -210,20 +196,8 @@ impl LsmRaftStorage {
         Ok(this)
     }
 
-    /// Load the bounds on transaction IDs and row IDs from storage. They only
-    /// ever move forward, here as everywhere.
+    /// Load the bound on row IDs from storage. It only ever moves forward.
     async fn load_counters(&self) -> Result<(), StorageError> {
-        // Transaction IDs at or below this may be in rows on disk.
-        if let Some(data) = self.storage.get(MAX_TXN_KEY).await.map_err(read_err)? {
-            let bytes: [u8; 8] = data
-                .as_slice()
-                .try_into()
-                .map_err(|_| read_err("stored transaction ID bound is malformed"))?;
-            let bound = u64::from_le_bytes(bytes);
-            self.applied_txn_floor.fetch_max(bound, Ordering::SeqCst);
-            self.stored_txn_bound.fetch_max(bound, Ordering::SeqCst);
-        }
-
         // Row IDs: resume past what was reserved, and hand none out until a
         // new range has been reserved through Raft.
         let reserved = match self.storage.get(ROW_ID_KEY).await.map_err(read_err)? {
@@ -253,12 +227,6 @@ impl LsmRaftStorage {
     /// what is stored.
     pub fn auto_increment(&self) -> Arc<crate::txn::AutoIncrement> {
         self.auto_increment.clone()
-    }
-
-    /// The highest transaction ID applied, or a bound above it. The
-    /// transaction manager keeps the IDs it hands out ahead of this.
-    pub fn applied_txn_floor(&self) -> Arc<AtomicU64> {
-        self.applied_txn_floor.clone()
     }
 
     /// The state machine's position as flushed to disk: what a restart would
@@ -319,7 +287,6 @@ impl LsmRaftStorage {
 
         tracing::info!(
             last_applied = ?*self.cached_last_applied.read(),
-            txn_id_floor = self.applied_txn_floor.load(Ordering::SeqCst),
             row_ids = ?crate::storage::row_id::generator().demand(),
             "Loaded state machine position from LSM"
         );
@@ -1482,7 +1449,6 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let mut auto_inc_ops: Vec<AutoIncOp> = Vec::new();
             let mut stats_ops: Vec<StatsOp> = Vec::new();
             let mut membership_change = None;
-            let mut new_txn_id = None;
             let mut reserved_row_ids = None;
             let mut seeded = false;
 
@@ -1574,9 +1540,8 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 EntryPayload::Normal(Command::DataChange(changeset)) => {
                     match self.plan_changeset(changeset).await? {
                         Ok(plan) => {
-                            new_txn_id = Some(changeset.txn_id);
                             tracing::debug!(
-                                txn_id = changeset.txn_id,
+                                index = log_id.index,
                                 changes = changeset.changes.len(),
                                 writes = plan.writes.len(),
                                 "RAFT APPLY: changeset accepted"
@@ -1591,7 +1556,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                         }
                         Err(message) => {
                             tracing::debug!(
-                                txn_id = changeset.txn_id,
+                                index = log_id.index,
                                 error = %message,
                                 "RAFT APPLY: changeset rejected, nothing written"
                             );
@@ -1607,19 +1572,6 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                     CommandResponse::Ok(None)
                 }
             };
-
-            // Rows now carry this transaction's ID. Keep the stored bound
-            // above every ID in a row, in the same batch as the rows.
-            if let Some(txn_id) = new_txn_id {
-                if txn_id > self.stored_txn_bound.load(Ordering::SeqCst) {
-                    let bound = txn_id + TXN_ID_STEP;
-                    batch.push(WriteOp::Put(
-                        MAX_TXN_KEY.to_vec(),
-                        bound.to_le_bytes().to_vec(),
-                    ));
-                    self.stored_txn_bound.store(bound, Ordering::SeqCst);
-                }
-            }
 
             let position = bincode::serialize(&log_id).map_err(write_err)?;
             batch.push(WriteOp::Put(LAST_APPLIED_KEY.to_vec(), position));
@@ -1646,9 +1598,6 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                         StatsOp::Set(table, stats) => catalog.set_table_stats(table, stats),
                     }
                 }
-            }
-            if let Some(txn_id) = new_txn_id {
-                self.applied_txn_floor.fetch_max(txn_id, Ordering::SeqCst);
             }
             // The seed brings rows of the system tables with it: let the
             // catalog see them.
@@ -1896,12 +1845,12 @@ mod tests {
         let rec = sample_record("t_forget", id);
 
         // Create the table directly via plan_changeset + write_batch so stored_table sees it.
-        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_cs = ChangeSet::new_with_changes(vec![create_table(&rec)]);
         let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
         sm.storage.write_batch(create_plan.writes).await.unwrap();
 
         // Refused: forgetting a live table whose record is not dropped.
-        let mut bad_cs = ChangeSet::new(2);
+        let mut bad_cs = ChangeSet::new();
         bad_cs.forget_table(id);
         let err = sm
             .plan_changeset(&bad_cs)
@@ -1912,13 +1861,10 @@ mod tests {
         assert!(err.contains("not dropped or replaced"), "unexpected: {err}");
 
         // Refused: dropping and forgetting a table while also inserting into it.
-        let mut mixed_cs = ChangeSet::new_with_changes(
-            3,
-            vec![
-                drop_table(&"t_forget".into(), id),
-                RowChange::insert(encode_row_key(id, 1), vec![1, 2, 3]),
-            ],
-        );
+        let mut mixed_cs = ChangeSet::new_with_changes(vec![
+            drop_table(&"t_forget".into(), id),
+            RowChange::insert(encode_row_key(id, 1), vec![1, 2, 3]),
+        ]);
         mixed_cs.forget_table(id);
         let err = sm
             .plan_changeset(&mixed_cs)
@@ -1929,7 +1875,7 @@ mod tests {
         assert!(err.contains("cannot write to table"), "unexpected: {err}");
 
         // Accepted: dropping the table record and forgetting its key range.
-        let mut drop_cs = ChangeSet::new_with_changes(4, vec![drop_table(&"t_forget".into(), id)]);
+        let mut drop_cs = ChangeSet::new_with_changes(vec![drop_table(&"t_forget".into(), id)]);
         drop_cs.forget_table(id);
         let plan = sm.plan_changeset(&drop_cs).await.unwrap().unwrap();
         let (start, end) = table_range(id);
@@ -1949,35 +1895,31 @@ mod tests {
         let new_id = TableId(5011);
         let rec = sample_record("t_trunc", old_id);
 
-        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_cs = ChangeSet::new_with_changes(vec![create_table(&rec)]);
         let create_plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
         sm.storage.write_batch(create_plan.writes).await.unwrap();
 
         // Refused: switching with wrong old_id.
         let mut wrong_new = rec.clone();
         wrong_new.def.id = new_id;
-        let mut bad_cs = ChangeSet::new_with_changes(
-            2,
-            vec![crate::catalog::store::switch_table(
-                TableId(9999),
-                &wrong_new,
-            )],
-        );
+        let mut bad_cs = ChangeSet::new_with_changes(vec![crate::catalog::store::switch_table(
+            TableId(9999),
+            &wrong_new,
+        )]);
         bad_cs.forget_table(TableId(9999));
         assert!(sm.plan_changeset(&bad_cs).await.unwrap().is_err());
 
         // Refused: switching to same ID.
         let same_id_cs =
-            ChangeSet::new_with_changes(3, vec![crate::catalog::store::switch_table(old_id, &rec)]);
+            ChangeSet::new_with_changes(vec![crate::catalog::store::switch_table(old_id, &rec)]);
         assert!(sm.plan_changeset(&same_id_cs).await.unwrap().is_err());
 
         // Accepted: switch old_id -> new_id and forget old_id range.
         let mut switched = rec.clone();
         switched.def.id = new_id;
-        let mut ok_cs = ChangeSet::new_with_changes(
-            4,
-            vec![crate::catalog::store::switch_table(old_id, &switched)],
-        );
+        let mut ok_cs = ChangeSet::new_with_changes(vec![crate::catalog::store::switch_table(
+            old_id, &switched,
+        )]);
         ok_cs.forget_table(old_id);
         let plan = sm.plan_changeset(&ok_cs).await.unwrap().unwrap();
         assert!(plan.dropped_tables.contains(&old_id));
@@ -1995,7 +1937,7 @@ mod tests {
         let (sm, _dir) = test_state_machine().await;
         // Create a permanent table `t` in storage.
         let perm = sample_record("t", TableId(5100));
-        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&perm)]);
+        let create_cs = ChangeSet::new_with_changes(vec![create_table(&perm)]);
         let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
         sm.storage.write_batch(plan.writes).await.unwrap();
         sm.rebuild_catalog_from_system_tables().await.unwrap();
@@ -2062,7 +2004,7 @@ mod tests {
             state: IndexState::Public,
         });
 
-        let create_cs = ChangeSet::new_with_changes(1, vec![create_table(&rec)]);
+        let create_cs = ChangeSet::new_with_changes(vec![create_table(&rec)]);
         let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
         sm.storage.write_batch(plan.writes).await.unwrap();
         sm.rebuild_catalog_from_system_tables().await.unwrap();
@@ -2075,30 +2017,26 @@ mod tests {
         let ik1 = encode_index_key(tid, &indexes.indexes[0], &row1, &rk1);
 
         // Insert row 1 at sequence 10: its version.
-        let ins_cs = ChangeSet::new_with_changes(
-            10,
-            vec![
-                RowChange::insert(rk1.clone(), vec![1, 2, 3]),
-                RowChange::insert(ik1.clone(), Vec::new()),
-            ],
-        );
+        let ins_cs = ChangeSet::new_with_changes(vec![
+            RowChange::insert(rk1.clone(), vec![1, 2, 3]),
+            RowChange::insert(ik1.clone(), Vec::new()),
+        ]);
         let plan = sm.plan_changeset(&ins_cs).await.unwrap().unwrap();
         sm.storage.write_batch_at(10, plan.writes).await.unwrap();
 
         // KeyExpectation::LiveVersion mismatch -> EXPECT_FAILED.
-        let bad_exp = ChangeSet::new_with_changes(11, vec![]).with_expect(vec![
-            KeyExpectation::LiveVersion {
+        let bad_exp =
+            ChangeSet::new_with_changes(vec![]).with_expect(vec![KeyExpectation::LiveVersion {
                 key: rk1.clone(),
                 version: 99,
-            },
-        ]);
+            }]);
         match sm.plan_changeset(&bad_exp).await.unwrap() {
             Err(e) => assert_eq!(e, EXPECT_FAILED),
             Ok(_) => panic!("expected EXPECT_FAILED for mismatched LiveVersion"),
         }
 
         // KeyExpectation::Absent on live key -> EXPECT_FAILED.
-        let bad_abs = ChangeSet::new_with_changes(12, vec![])
+        let bad_abs = ChangeSet::new_with_changes(vec![])
             .with_expect(vec![KeyExpectation::Absent { key: rk1.clone() }]);
         match sm.plan_changeset(&bad_abs).await.unwrap() {
             Err(e) => assert_eq!(e, EXPECT_FAILED),
@@ -2107,16 +2045,15 @@ mod tests {
 
         // Idempotent backfill put of exact same (prefix, suffix) key succeeds when
         // expectation matches.
-        let idem_cs =
-            ChangeSet::new_with_changes(13, vec![RowChange::insert(ik1.clone(), Vec::new())])
-                .with_expect(vec![
-                    KeyExpectation::LiveVersion {
-                        key: rk1.clone(),
-                        version: 10,
-                    },
-                    KeyExpectation::Absent { key: rk2.clone() },
-                ])
-                .with_idempotent_index_puts(true);
+        let idem_cs = ChangeSet::new_with_changes(vec![RowChange::insert(ik1.clone(), Vec::new())])
+            .with_expect(vec![
+                KeyExpectation::LiveVersion {
+                    key: rk1.clone(),
+                    version: 10,
+                },
+                KeyExpectation::Absent { key: rk2.clone() },
+            ])
+            .with_idempotent_index_puts(true);
         let plan = sm.plan_changeset(&idem_cs).await.unwrap().unwrap();
         assert!(
             plan.writes.is_empty(),
@@ -2126,17 +2063,17 @@ mod tests {
         // Same UNIQUE prefix with a DIFFERENT clustered suffix MUST still fail!
         let conflicting_ik = encode_index_key(tid, &indexes.indexes[0], &row1, &rk2);
         let dup_cs =
-            ChangeSet::new_with_changes(14, vec![RowChange::insert(conflicting_ik, Vec::new())])
+            ChangeSet::new_with_changes(vec![RowChange::insert(conflicting_ik, Vec::new())])
                 .with_idempotent_index_puts(true);
         assert!(sm.plan_changeset(&dup_cs).await.unwrap().is_err());
         let _ = row2;
 
         // Forget::Index refused while index is still defined or for ROWS.
-        let mut bad_forget = ChangeSet::new(15);
+        let mut bad_forget = ChangeSet::new();
         bad_forget.forget_index(tid, idx_id);
         assert!(sm.plan_changeset(&bad_forget).await.unwrap().is_err());
 
-        let mut bad_rows_forget = ChangeSet::new(16);
+        let mut bad_rows_forget = ChangeSet::new();
         bad_rows_forget.forget_index(tid, crate::executor::encoding::ROWS);
         assert!(sm.plan_changeset(&bad_rows_forget).await.unwrap().is_err());
 
@@ -2144,7 +2081,7 @@ mod tests {
         let mut updated = rec.clone();
         updated.def.indexes.retain(|i| i.id != idx_id);
         let mut ok_forget =
-            ChangeSet::new_with_changes(17, vec![crate::catalog::store::replace_table(&updated)]);
+            ChangeSet::new_with_changes(vec![crate::catalog::store::replace_table(&updated)]);
         ok_forget.forget_index(tid, idx_id);
         let plan = sm.plan_changeset(&ok_forget).await.unwrap().unwrap();
         let exp_start = index_key_prefix(tid, idx_id);

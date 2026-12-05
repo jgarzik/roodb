@@ -2,18 +2,20 @@
 //!
 //! Manages the lifecycle of transactions including:
 //! - BEGIN: Start a new transaction, allocate transaction ID
-//! - COMMIT: Mark transaction as committed, persist to WAL
-//! - ROLLBACK: Apply undo log in reverse, mark as aborted
+//! - COMMIT / ROLLBACK: end it and release its locks
+//!
+//! Transaction IDs are local to the node: they name the owners of row
+//! locks and nothing else. No stored row carries one.
 
 use super::lock::LockManager;
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{
-    IsolationLevel, ReadView, TimeoutConfig, Transaction, TransactionError, TransactionResult,
-    TransactionState, UndoLog,
+    IsolationLevel, TimeoutConfig, Transaction, TransactionError, TransactionResult,
+    TransactionState,
 };
 
 /// Transaction manager - coordinates all transaction operations
@@ -24,13 +26,6 @@ pub struct TransactionManager {
     /// Currently active transactions
     active_transactions: RwLock<HashMap<u64, Transaction>>,
 
-    /// Set of committed transaction IDs (for visibility checks)
-    /// We keep track of recently committed transactions until they can be purged
-    committed_txns: RwLock<HashSet<u64>>,
-
-    /// Undo log for rollback and MVCC
-    undo_log: UndoLog,
-
     /// Whether this node is the Raft leader (can accept writes)
     is_leader: AtomicBool,
 
@@ -39,14 +34,6 @@ pub struct TransactionManager {
 
     /// The transaction characteristics new sessions start with.
     defaults: parking_lot::Mutex<crate::txn::SessionDefaults>,
-
-    /// The highest transaction ID the Raft state machine has applied, or a
-    /// bound above it. IDs handed out here must stay ahead of it: rows carry
-    /// the ID of the transaction that wrote them, and a row whose ID is not
-    /// below the counter looks like it has not been committed yet. The state
-    /// machine advances this as it applies entries - on a follower, and when
-    /// it replays its log after a restart.
-    applied_floor: Arc<AtomicU64>,
 
     /// Row locks held by the transactions of this node. They are released
     /// here, when a transaction ends, however it ends.
@@ -63,19 +50,7 @@ pub struct TransactionManager {
 impl TransactionManager {
     /// Create a new transaction manager
     pub fn new() -> Self {
-        Self::with_applied_floor(Arc::new(AtomicU64::new(0)))
-    }
-
-    /// As `with_applied_floor`, sharing the AUTO_INCREMENT counters with
-    /// the state machine, which drops a table's counter with the table.
-    pub fn with_state_machine(
-        applied_floor: Arc<AtomicU64>,
-        auto_increment: Arc<crate::txn::AutoIncrement>,
-    ) -> Self {
-        Self {
-            auto_increment,
-            ..Self::with_applied_floor(applied_floor)
-        }
+        Self::with_auto_increment(Arc::new(crate::txn::AutoIncrement::new()))
     }
 
     /// The AUTO_INCREMENT counters of this node's tables.
@@ -83,22 +58,19 @@ impl TransactionManager {
         &self.auto_increment
     }
 
-    /// Create a transaction manager whose IDs stay ahead of those the Raft
-    /// state machine has applied (see `applied_floor`).
-    pub fn with_applied_floor(applied_floor: Arc<AtomicU64>) -> Self {
+    /// A transaction manager sharing the AUTO_INCREMENT counters with the
+    /// state machine, which drops a table's counter with the table.
+    pub fn with_auto_increment(auto_increment: Arc<crate::txn::AutoIncrement>) -> Self {
         let locks = LockManager::new();
         Self {
             // Start at 1 so 0 can be used as "no transaction"
             next_txn_id: AtomicU64::new(1),
             active_transactions: RwLock::new(HashMap::new()),
-            committed_txns: RwLock::new(HashSet::new()),
-            undo_log: UndoLog::new(),
             is_leader: AtomicBool::new(true), // Default to leader for single-node
             timeout_config: RwLock::new(TimeoutConfig::default()),
-            applied_floor,
             metadata_locks: crate::txn::MetadataLocks::new(locks.clone()),
             locks,
-            auto_increment: Arc::new(crate::txn::AutoIncrement::new()),
+            auto_increment,
             defaults: parking_lot::Mutex::new(crate::txn::SessionDefaults::default()),
         }
     }
@@ -125,12 +97,6 @@ impl TransactionManager {
         &self.locks
     }
 
-    /// Move the ID counter past everything the state machine has applied.
-    fn stay_ahead_of_applied(&self) {
-        let floor = self.applied_floor.load(Ordering::SeqCst);
-        self.next_txn_id.fetch_max(floor + 1, Ordering::SeqCst);
-    }
-
     /// Set whether this node is the Raft leader
     pub fn set_leader(&self, is_leader: bool) {
         self.is_leader.store(is_leader, Ordering::SeqCst);
@@ -154,7 +120,6 @@ impl TransactionManager {
             .collect();
         for &txn_id in &aborted {
             self.locks.release_all(txn_id);
-            self.undo_log.remove_transaction(txn_id);
         }
         aborted.len()
     }
@@ -167,11 +132,6 @@ impl TransactionManager {
     /// Get timeout configuration
     pub fn timeout_config(&self) -> TimeoutConfig {
         self.timeout_config.read().clone()
-    }
-
-    /// Get a reference to the undo log
-    pub fn undo_log(&self) -> &UndoLog {
-        &self.undo_log
     }
 
     /// Begin a new transaction
@@ -197,7 +157,6 @@ impl TransactionManager {
         }
 
         // Allocate transaction ID
-        self.stay_ahead_of_applied();
         let txn_id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
 
         // Create transaction
@@ -226,9 +185,8 @@ impl TransactionManager {
 
     /// Commit a transaction
     ///
-    /// Marks the transaction as committed and adds to committed set.
-    /// The undo log for INSERT operations can be discarded.
-    /// UPDATE/DELETE undo logs are kept for MVCC until purge.
+    /// Its changes have been applied (or it made none): it ends, and its
+    /// locks are released.
     pub async fn commit(&self, txn_id: u64) -> TransactionResult<()> {
         // Its changes have been applied (or it made none): others may now
         // have the rows.
@@ -244,9 +202,6 @@ impl TransactionManager {
                 return Err(TransactionError::NotActive(txn_id, txn.state));
             }
         }
-
-        // Add to committed set
-        self.committed_txns.write().insert(txn_id);
 
         // Durability note: With Raft-as-WAL, commit durability is provided by
         // the Raft log. The memtable flushes to SSTable when it reaches the size
@@ -278,46 +233,7 @@ impl TransactionManager {
 
         // With Raft-as-WAL, uncommitted changes never reach storage.
         // The session layer clears pending changes before calling this method.
-        // No storage writes needed for rollback.
-
-        // Remove any undo records (should be empty with Raft-as-WAL)
-        self.undo_log.remove_transaction(txn_id);
-
-        // Don't add to committed set - transaction was rolled back
-
         Ok(())
-    }
-
-    /// Create a read view for MVCC visibility
-    ///
-    /// The read view captures the current state of active transactions
-    /// to determine which row versions are visible.
-    ///
-    /// IMPORTANT: We read max_txn_id WHILE holding the active_transactions lock.
-    /// This ensures consistency: any transaction that started after we captured
-    /// active_ids will have id > max_txn_id, so it will be correctly treated
-    /// as invisible to this read view.
-    pub fn create_read_view(&self, txn_id: u64) -> TransactionResult<ReadView> {
-        let active = self.active_transactions.read();
-        // Rows applied by the state machine (replicated, or replayed after a
-        // restart) are committed and must be visible to this view.
-        self.stay_ahead_of_applied();
-        // Read max_txn_id while still holding active_transactions lock
-        let max_txn_id = self.next_txn_id.load(Ordering::SeqCst) - 1;
-        // Fast path: skip HashSet allocation when no active transactions
-        let active_ids: HashSet<u64> = if active.is_empty() {
-            HashSet::new()
-        } else {
-            active.keys().copied().collect()
-        };
-        // active lock released here, but we've already captured consistent state
-
-        Ok(ReadView::new(txn_id, active_ids, max_txn_id))
-    }
-
-    /// Check if a transaction is committed
-    pub fn is_committed(&self, txn_id: u64) -> bool {
-        self.committed_txns.read().contains(&txn_id)
     }
 
     /// Check if a transaction is active
@@ -377,18 +293,6 @@ impl TransactionManager {
         rolled_back
     }
 
-    /// Get the minimum active transaction ID
-    ///
-    /// Used for purging old undo records that are no longer needed.
-    pub fn min_active_txn_id(&self) -> u64 {
-        self.active_transactions
-            .read()
-            .keys()
-            .min()
-            .copied()
-            .unwrap_or(u64::MAX)
-    }
-
     /// Get the current transaction ID counter (for debugging)
     pub fn current_txn_id(&self) -> u64 {
         self.next_txn_id.load(Ordering::SeqCst)
@@ -397,18 +301,6 @@ impl TransactionManager {
     /// Get count of active transactions
     pub fn active_count(&self) -> usize {
         self.active_transactions.read().len()
-    }
-
-    /// Get count of committed transactions (in memory)
-    pub fn committed_count(&self) -> usize {
-        self.committed_txns.read().len()
-    }
-
-    /// Purge old committed transaction records
-    ///
-    /// Call this periodically to free memory from old committed transaction IDs.
-    pub fn purge_committed(&self, min_txn_id: u64) {
-        self.committed_txns.write().retain(|&id| id >= min_txn_id);
     }
 }
 
@@ -476,12 +368,10 @@ mod tests {
         let txn_id = txn.txn_id;
 
         assert!(mgr.is_active(txn_id));
-        assert!(!mgr.is_committed(txn_id));
 
         mgr.commit(txn_id).await.unwrap();
 
         assert!(!mgr.is_active(txn_id));
-        assert!(mgr.is_committed(txn_id));
         assert_eq!(mgr.active_count(), 0);
     }
 
@@ -494,7 +384,6 @@ mod tests {
         mgr.rollback(txn_id).await.unwrap();
 
         assert!(!mgr.is_active(txn_id));
-        assert!(!mgr.is_committed(txn_id));
     }
 
     #[tokio::test]
@@ -502,24 +391,6 @@ mod tests {
         let mgr = TransactionManager::new();
         let result = mgr.commit(999).await;
         assert!(matches!(result, Err(TransactionError::NotFound(999))));
-    }
-
-    #[test]
-    fn test_create_read_view() {
-        let mgr = TransactionManager::new();
-
-        // Start some transactions
-        let txn1 = mgr.begin(IsolationLevel::RepeatableRead, false).unwrap();
-        let txn2 = mgr.begin(IsolationLevel::RepeatableRead, false).unwrap();
-        let txn3 = mgr.begin(IsolationLevel::RepeatableRead, false).unwrap();
-
-        // Create read view for txn2
-        let view = mgr.create_read_view(txn2.txn_id).unwrap();
-
-        assert_eq!(view.creator_txn_id, txn2.txn_id);
-        assert!(view.active_txn_ids.contains(&txn1.txn_id));
-        assert!(view.active_txn_ids.contains(&txn2.txn_id));
-        assert!(view.active_txn_ids.contains(&txn3.txn_id));
     }
 
     #[test]
@@ -533,17 +404,5 @@ mod tests {
         assert_eq!(txn1.txn_id, 1);
         assert_eq!(txn2.txn_id, 2);
         assert_eq!(txn3.txn_id, 3);
-    }
-
-    #[test]
-    fn test_min_active_txn_id() {
-        let mgr = TransactionManager::new();
-
-        assert_eq!(mgr.min_active_txn_id(), u64::MAX); // No active txns
-
-        let _txn1 = mgr.begin(IsolationLevel::RepeatableRead, false).unwrap();
-        let _txn2 = mgr.begin(IsolationLevel::RepeatableRead, false).unwrap();
-
-        assert_eq!(mgr.min_active_txn_id(), 1);
     }
 }

@@ -52,10 +52,7 @@ impl RooDbServer {
         catalog: Arc<RwLock<Catalog>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
-        // Transaction IDs continue from where the state machine has got to,
-        // not from 1: rows already on disk carry earlier IDs.
-        let txn_manager = Arc::new(TransactionManager::with_state_machine(
-            raft_node.applied_txn_floor(),
+        let txn_manager = Arc::new(TransactionManager::with_auto_increment(
             raft_node.auto_increment(),
         ));
         Self {

@@ -242,7 +242,7 @@ impl Executor for AnalyzeTable {
             Datum::Int(data_size),
             Datum::Timestamp(now),
         ]);
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         changeset.push(crate::catalog::store::put_row(
             SYSTEM_TABLE_STATISTICS,
             &stats_row,
