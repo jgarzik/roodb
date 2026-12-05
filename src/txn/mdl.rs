@@ -236,6 +236,20 @@ impl MdlSession {
         self.lock_fast(owner, name, MdlMode::Shared, timeout).await
     }
 
+    /// Lock `target` for `owner` for its definition alone (`SHOW CREATE
+    /// TABLE`, `SHOW INDEX`): only an exclusive lock is in its way, and so
+    /// `LOCK TABLES ... WRITE` does not hold it up. As `lock_shared`
+    /// otherwise.
+    pub async fn lock_metadata(
+        &self,
+        owner: u64,
+        name: &TableName,
+        timeout: Duration,
+    ) -> Result<(), MdlError> {
+        self.lock_fast(owner, name, MdlMode::Metadata, timeout)
+            .await
+    }
+
     /// Lock `name` in `SharedWrite` mode for `owner` (DML writers and locking
     /// reads). Compatible with `Shared` and `SharedWrite`; waits for
     /// `SharedNoWrite` (`LOCK=SHARED` rebuilds) and `Exclusive` DDL.
@@ -256,7 +270,7 @@ impl MdlSession {
         mode: MdlMode,
         timeout: Duration,
     ) -> Result<(), MdlError> {
-        debug_assert!(matches!(mode, MdlMode::Shared | MdlMode::SharedWrite));
+        debug_assert!(!mode.closes_gate());
         let beside: Vec<u64>;
         {
             let mut held = self.state.held.lock();
@@ -460,52 +474,90 @@ impl Drop for MdlSession {
     }
 }
 
-/// How a name is locked.
+/// How a name is locked: MySQL's metadata lock types, those RooDB uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdlMode {
-    /// Read-only access (`SELECT`, `SHOW`, `EXPLAIN`). Compatible with
-    /// `Shared`, `SharedWrite`, and `SharedNoWrite`.
+    /// The definition alone, not the rows (`SHOW CREATE TABLE`, `SHOW
+    /// INDEX`; MySQL's `SH`). Compatible with everything but `Exclusive`.
+    Metadata,
+    /// Reading the rows (`SELECT`; MySQL's `SR`). Compatible with all but
+    /// `SharedNoReadWrite` and `Exclusive`.
     Shared,
-    /// DML write access (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `LOAD DATA`,
-    /// locking reads). Compatible with `Shared` and `SharedWrite`; blocked by
-    /// `SharedNoWrite` (`LOCK=SHARED` rebuild) and `Exclusive`.
+    /// Changing the rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `LOAD
+    /// DATA`, locking reads; MySQL's `SW`). Compatible with `Metadata`,
+    /// `Shared` and `SharedWrite`.
     SharedWrite,
-    /// Table rebuild (`ALTER TABLE ... LOCK=SHARED`). Compatible with `Shared`
-    /// readers while blocking DML writers (`SharedWrite`) and other DDL.
+    /// `LOCK TABLES ... READ` (MySQL's `SRO`): others may read, and lock
+    /// it so too, but not write. Compatible with `Metadata`, `Shared`,
+    /// `SharedReadOnly` and `SharedNoWrite`.
+    SharedReadOnly,
+    /// Table rebuild (`ALTER TABLE ... LOCK=SHARED`; MySQL's `SNW`).
+    /// Compatible with `Metadata`, `Shared` and `SharedReadOnly`.
     SharedNoWrite,
+    /// `LOCK TABLES ... WRITE` (MySQL's `SNRW`): no one else reads or
+    /// writes. Compatible with `Metadata` alone.
+    SharedNoReadWrite,
     /// The table is being changed exclusively, created, or removed.
     Exclusive,
 }
 
 impl MdlMode {
+    /// From the weakest to the strongest, as far as they are ordered:
+    /// the first of these that covers two modes is what holding both
+    /// comes to.
+    const BY_STRENGTH: [MdlMode; 7] = [
+        MdlMode::Metadata,
+        MdlMode::Shared,
+        MdlMode::SharedWrite,
+        MdlMode::SharedReadOnly,
+        MdlMode::SharedNoWrite,
+        MdlMode::SharedNoReadWrite,
+        MdlMode::Exclusive,
+    ];
+
     fn compatible(self, other: MdlMode) -> bool {
         use MdlMode::*;
-        matches!(
-            (self, other),
-            (Shared, Shared | SharedWrite | SharedNoWrite)
-                | (SharedWrite, Shared | SharedWrite)
-                | (SharedNoWrite, Shared)
-        )
+        let allows = |mode: MdlMode, other: MdlMode| match mode {
+            Metadata => other != Exclusive,
+            Shared => !matches!(other, SharedNoReadWrite | Exclusive),
+            SharedWrite => matches!(other, Metadata | Shared | SharedWrite),
+            SharedReadOnly => matches!(other, Metadata | Shared | SharedReadOnly | SharedNoWrite),
+            SharedNoWrite => matches!(other, Metadata | Shared | SharedReadOnly),
+            SharedNoReadWrite => other == Metadata,
+            Exclusive => false,
+        };
+        allows(self, other) && allows(other, self)
     }
 
+    /// Whether holding `self` gives at least what `wanted` would: it
+    /// allows others no more than `wanted` does.
     fn covers(self, wanted: MdlMode) -> bool {
         use MdlMode::*;
         match self {
             Exclusive => true,
-            SharedWrite => matches!(wanted, Shared | SharedWrite),
-            SharedNoWrite => matches!(wanted, Shared | SharedNoWrite),
-            Shared => wanted == Shared,
+            SharedNoReadWrite => wanted != Exclusive,
+            SharedNoWrite => matches!(wanted, Metadata | Shared | SharedReadOnly | SharedNoWrite),
+            SharedReadOnly => matches!(wanted, Metadata | Shared | SharedReadOnly),
+            SharedWrite => matches!(wanted, Metadata | Shared | SharedWrite),
+            Shared => matches!(wanted, Metadata | Shared),
+            Metadata => wanted == Metadata,
         }
     }
 
     fn combine(self, other: MdlMode) -> MdlMode {
-        if self.covers(other) {
-            self
-        } else if other.covers(self) {
-            other
-        } else {
-            MdlMode::Exclusive
-        }
+        Self::BY_STRENGTH
+            .into_iter()
+            .find(|mode| mode.covers(self) && mode.covers(other))
+            .unwrap_or(MdlMode::Exclusive)
+    }
+
+    /// Whether a request in this mode keeps the name's fast side shut: it
+    /// conflicts with what is taken there (`Shared`, `SharedWrite`).
+    fn closes_gate(self) -> bool {
+        !matches!(
+            self,
+            MdlMode::Metadata | MdlMode::Shared | MdlMode::SharedWrite
+        )
     }
 }
 
@@ -1041,7 +1093,7 @@ impl MetadataLocks {
         let (victim_tx, victim) = oneshot::channel();
         let (id, granted) = {
             let mut state = self.state.lock();
-            if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
+            if mode.closes_gate() {
                 self.close_gate(&mut state, name);
             }
             let (held, blockers) = match state.tables.get(name) {
@@ -1069,7 +1121,8 @@ impl MetadataLocks {
             // chosen there: this request is refused, or another wait ends.
             let weight = if name.database == USER_LOCK_DATABASE {
                 super::lock::weight::USER_LOCK
-            } else if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
+            } else if mode.closes_gate() {
+                // MySQL weighs every lock from `SU` up as a schema change's.
                 super::lock::weight::DDL
             } else {
                 super::lock::weight::DML
@@ -2066,6 +2119,115 @@ mod tests {
         ddl_sess.release(10);
         queued_writer.await.unwrap().unwrap();
         writer_sess.release(3);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[test]
+    fn modes_are_compatible_as_in_mysql() {
+        use MdlMode::*;
+        // Rows: MySQL's matrix (SH, SR, SW, SRO, SNW, SNRW, X); '+' where
+        // both may be held at once.
+        let modes = MdlMode::BY_STRENGTH;
+        let matrix = [
+            "++++++-", // Metadata
+            "+++++--", // Shared
+            "+++----", // SharedWrite
+            "++-++--", // SharedReadOnly
+            "++-+---", // SharedNoWrite
+            "+------", // SharedNoReadWrite
+            "-------", // Exclusive
+        ];
+        for (i, a) in modes.iter().enumerate() {
+            for (j, b) in modes.iter().enumerate() {
+                let expect = matrix[i].as_bytes()[j] == b'+';
+                assert_eq!(a.compatible(*b), expect, "{a:?} with {b:?}");
+            }
+        }
+        // Holding a writer's lock and a read-only one is holding both
+        // back from everyone: SNRW.
+        assert_eq!(SharedWrite.combine(SharedReadOnly), SharedNoReadWrite);
+        assert_eq!(Shared.combine(Metadata), Shared);
+        assert_eq!(SharedReadOnly.combine(SharedNoWrite), SharedNoWrite);
+        assert_eq!(SharedNoReadWrite.combine(Exclusive), Exclusive);
+    }
+
+    #[tokio::test]
+    async fn lock_tables_read_lets_readers_in_and_holds_writers_back() {
+        let (_, m) = locks();
+        let (holder, reader, writer) = (m.session(21), m.session(22), m.session(23));
+        let t = name("t");
+        // A writer already in: the read-only lock waits for it.
+        writer.lock_shared_write(1, &t, LONG).await.unwrap();
+        let read_only = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move {
+                holder
+                    .lock_all(10, &[(t, MdlMode::SharedReadOnly)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 1).await;
+        writer.release(1);
+        read_only.await.unwrap().unwrap();
+        // Readers, and another LOCK TABLES ... READ, come in beside it.
+        reader.lock_shared(2, &t, LONG).await.unwrap();
+        reader
+            .lock_all(3, &[(t.clone(), MdlMode::SharedReadOnly)], LONG)
+            .await
+            .unwrap();
+        // A writer waits.
+        assert_eq!(
+            writer.lock_shared_write(4, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        holder.release(10);
+        reader.release(2);
+        reader.release(3);
+        writer.lock_shared_write(4, &t, LONG).await.unwrap();
+        writer.release(4);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn lock_tables_write_lets_only_the_definition_be_read() {
+        let (_, m) = locks();
+        let (holder, other) = (m.session(31), m.session(32));
+        let t = name("t");
+        // A reader already in: the lock waits for it.
+        other.lock_shared(1, &t, LONG).await.unwrap();
+        let write = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move {
+                holder
+                    .lock_all(10, &[(t, MdlMode::SharedNoReadWrite)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 1).await;
+        other.release(1);
+        write.await.unwrap().unwrap();
+        // The definition can be read; the rows cannot, nor written.
+        other.lock_metadata(2, &t, LONG).await.unwrap();
+        assert_eq!(
+            other.lock_shared(3, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        assert_eq!(
+            other.lock_shared_write(4, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        // The holder's own statements are given what it holds.
+        holder.lock_shared_write(11, &t, LONG).await.unwrap();
+        holder.release(11);
+        // A schema change waits even for the definition's reader.
+        let ddl = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move { holder.lock_all(10, &[(t, Exclusive)], LONG).await })
+        };
+        until_waiting(&m, 1).await;
+        other.release(2);
+        ddl.await.unwrap().unwrap();
+        holder.release(10);
         assert_eq!(m.counts(), (0, 0));
     }
 }

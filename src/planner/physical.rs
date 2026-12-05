@@ -780,6 +780,16 @@ impl PhysicalPlan {
         )
     }
 
+    /// Whether the plan reads a table's definition and nothing of its
+    /// rows (`SHOW CREATE TABLE`, `SHOW INDEX`): it needs only a metadata
+    /// lock that `LOCK TABLES ... WRITE` lets through, as MySQL's `SH`.
+    pub fn reads_definition_only(&self) -> bool {
+        matches!(
+            self,
+            PhysicalPlan::ShowIndex { .. } | PhysicalPlan::ShowCreateTable { .. }
+        )
+    }
+
     pub fn is_ddl(&self) -> bool {
         matches!(
             self,

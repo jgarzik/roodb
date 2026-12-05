@@ -127,6 +127,36 @@ pub struct QueryEngine {
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
 }
 
+/// How a statement uses the tables of its plan, for their metadata
+/// locks (the table it writes, if any, is locked for writing besides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableUse {
+    /// Their definitions alone (`SHOW CREATE TABLE`, `SHOW INDEX`).
+    Definition,
+    /// Their rows, read.
+    Read,
+    /// Their rows, read and locked (`FOR UPDATE` / `FOR SHARE`).
+    LockingRead,
+}
+
+impl TableUse {
+    fn reading(locking_read: bool) -> Self {
+        if locking_read {
+            TableUse::LockingRead
+        } else {
+            TableUse::Read
+        }
+    }
+
+    fn of(plan: &PhysicalPlan, locking_read: bool) -> Self {
+        if plan.reads_definition_only() {
+            TableUse::Definition
+        } else {
+            TableUse::reading(locking_read)
+        }
+    }
+}
+
 /// What a plan was made from: the stored tables and the views it uses,
 /// each as it was when the plan was made. A plan is run only with those
 /// locked and still as they were.
@@ -2124,8 +2154,8 @@ impl QueryEngine {
                 _ => None,
             };
             let locking_read = self.read_lock.is_some();
-            self.lock_used(owner, plan_use, write_target, locking_read)
-                .await?;
+            let how = TableUse::of(plan, locking_read);
+            self.lock_used(owner, plan_use, write_target, how).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -4436,14 +4466,19 @@ impl QueryEngine {
         owner: u64,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
-        locking_read: bool,
+        how: TableUse,
     ) -> ProtocolResult<()> {
         if plan_use.used.is_empty() {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
         for (name, _) in plan_use.used.iter() {
-            if locking_read || write_target == Some(name) {
+            if how == TableUse::Definition {
+                self.mdl
+                    .lock_metadata(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            } else if how == TableUse::LockingRead || write_target == Some(name) {
                 self.mdl
                     .lock_shared_write(owner, name, wait)
                     .await
@@ -4467,14 +4502,13 @@ impl QueryEngine {
         &mut self,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
-        locking_read: bool,
+        how: TableUse,
     ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use, write_target, locking_read)
-            .await?;
+        self.lock_used(owner, plan_use, write_target, how).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -5219,7 +5253,8 @@ impl QueryEngine {
                     .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None, locking_read).await?;
+        self.lock_used_now(&plan_use, None, TableUse::reading(locking_read))
+            .await?;
 
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
@@ -5304,7 +5339,8 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use, None, locking_read).await?;
+                    self.lock_used_now(&plan_use, None, TableUse::of(&plan, locking_read))
+                        .await?;
                     if !locking_read {
                         if let Some(context) = txn_context.as_mut() {
                             self.consistent_read(context, &plan_use).await?;
@@ -5630,7 +5666,7 @@ impl QueryEngine {
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
         let source_rows = if let Some(source_stmt) = source_opt {
-            self.lock_used_now(&plan_use, None, false).await?;
+            self.lock_used_now(&plan_use, None, TableUse::Read).await?;
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
                 Err(e) => {
@@ -8855,7 +8891,7 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None, locking_read)
+        self.lock_used_now(&plan_use, None, TableUse::reading(locking_read))
             .await
             .map_err(|e| e.to_string())?;
 
@@ -9029,7 +9065,7 @@ impl QueryEngine {
                     _ => None,
                 };
                 match self
-                    .lock_used_now(&plan_use, write_target, locking_read)
+                    .lock_used_now(&plan_use, write_target, TableUse::of(&plan, locking_read))
                     .await
                 {
                     Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock),

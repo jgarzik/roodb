@@ -374,9 +374,20 @@ table layout it started with.
   table: a name nothing is stored under yet can be locked (`CREATE TABLE`,
   the new name of a `RENAME`). The same table name in two databases is two
   locks. Names are compared exactly as given.
-- **Modes.** `Shared`, for a statement that uses the table, held until its
-  transaction ends; `Exclusive`, for a schema change. Shared is compatible
-  with shared; exclusive with nothing held by another owner. The owner is a
+- **Modes** (`MdlMode`), MySQL's metadata lock types: `Metadata` (`SH`)
+  for a statement that reads a table's definition alone (`SHOW CREATE
+  TABLE`, `SHOW INDEX`: `PhysicalPlan::reads_definition_only`); `Shared`
+  (`SR`) for one that reads its rows; `SharedWrite` (`SW`) for one that
+  writes them or reads them locking; `SharedReadOnly` (`SRO`) for `LOCK
+  TABLES ... READ`; `SharedNoWrite` (`SNW`) for a `LOCK=SHARED` rebuild;
+  `SharedNoReadWrite` (`SNRW`) for `LOCK TABLES ... WRITE`; `Exclusive`
+  (`X`) for a schema change. Which may be held together is MySQL's matrix
+  (`MdlMode::compatible`): `Metadata` with all but `Exclusive`; `Shared`
+  with all but `SNRW` and `X`; `SharedWrite` with `SH`, `SR`, `SW`; `SRO`
+  with `SH`, `SR`, `SRO`, `SNW`; `SNW` with `SH`, `SR`, `SRO`; `SNRW` with
+  `SH` alone; `Exclusive` with nothing held by another owner. An owner
+  holding two modes holds the weakest that covers both
+  (`MdlMode::combine`: `SW` and `SRO` come to `SNRW`). The owner is a
   transaction ID, the same one that owns row locks.
 - **Re-entrant.** An owner that holds a name in a mode that covers the
   request is not made to wait. An owner that holds it shared and asks for
@@ -399,8 +410,11 @@ table layout it started with.
   goes up by one and the lock is noted in the session's own list, under the
   session's own mutex; no shared mutex is taken. A session remembers the
   gates of the names it has locked (a bounded number), so locking a table
-  again needs no lookup and touches nothing shared but the gate's word. The first request for an exclusive lock on a name closes its
-  gate, asks every session what it holds on that gate, and enters those
+  again needs no lookup and touches nothing shared but the gate's word.
+  The fast side takes `Metadata`, `Shared` and `SharedWrite`. The first
+  request on a name for anything stronger (`MdlMode::closes_gate`: `SRO`,
+  `SNW`, `SNRW`, `X`, each in conflict with something taken there; called
+  exclusive here for short) closes its gate, asks every session what it holds on that gate, and enters those
   locks in the lock table under their owners, where they stay until they
   are released. From then on shared requests for the name queue in the
   table like any other, behind the exclusive one. So whenever a request
@@ -438,7 +452,8 @@ can run through a session's user lock and its transaction's table lock.
 
 The victim (`resolve_deadlock`) is chosen by MySQL's weights for metadata
 lock waits (`lock::weight`): a row wait or a shared/shared-write table wait
-25, a user lock 50, a schema change (`SharedNoWrite`, `Exclusive`) 100; the
+25, a user lock 50, a schema change or table lock (`SharedReadOnly`,
+`SharedNoWrite`, `SharedNoReadWrite`, `Exclusive`: MySQL's `SU` and up) 100; the
 lightest wait on the cycle loses, the requester on a tie. If the requester
 loses, it is refused as before (`MdlError::Deadlock`, `LockError::Deadlock`).
 Otherwise the victim's wait is ended there and then, under the row lock
