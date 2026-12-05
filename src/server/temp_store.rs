@@ -20,7 +20,7 @@ use crate::catalog::{IndexDef, TableDef, TableName};
 use crate::executor::encoding::{table_range, TableId};
 use crate::executor::error::ExecutorResult;
 use crate::executor::rowcodec::TableLayout;
-use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
+use crate::raft::{ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
 use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan, WriteOp};
 use crate::storage::{StorageEngine, StorageRead};
@@ -255,7 +255,6 @@ impl SessionStorage {
         use crate::executor::index_maint::{
             encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
         };
-        use crate::raft::MVCC_HEADER_SIZE;
         use std::collections::HashSet;
 
         if index_ids.is_empty() {
@@ -282,11 +281,7 @@ impl SessionStorage {
         let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut added_bytes: usize = 0;
 
-        for (rk, mvcc_val) in temp.rows.range(row_start..row_end) {
-            if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
-                continue;
-            }
-            let payload = &mvcc_val[MVCC_HEADER_SIZE..];
+        for (rk, payload) in temp.rows.range(row_start..row_end) {
             let row = layout.decode(payload)?;
             for (pos, idx) in target_indexes.iter().enumerate() {
                 if idx.unique {
@@ -304,7 +299,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(def.id, idx, &row, rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 added_bytes += idx_key.len() + idx_val.len();
                 new_entries.push((idx_key, idx_val));
             }
@@ -354,7 +349,6 @@ impl SessionStorage {
             encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
         };
         use crate::executor::row::Row;
-        use crate::raft::MVCC_HEADER_SIZE;
         use std::collections::HashSet;
 
         enum ColumnSource {
@@ -414,11 +408,8 @@ impl SessionStorage {
 
         let live_rows: Vec<Row> = {
             let mut out = Vec::new();
-            for (_, mvcc_val) in temp.rows.range(old_row_start..old_row_end) {
-                if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
-                    continue;
-                }
-                out.push(old_layout.decode(&mvcc_val[MVCC_HEADER_SIZE..])?);
+            for (_, payload) in temp.rows.range(old_row_start..old_row_end) {
+                out.push(old_layout.decode(payload)?);
             }
             out
         };
@@ -523,7 +514,7 @@ impl SessionStorage {
             };
 
             let payload = new_layout.encode(&new_row)?;
-            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            let mvcc_row = payload;
             new_bytes += new_rk.len() + mvcc_row.len();
             new_entries.push((new_rk.clone(), mvcc_row));
 
@@ -543,7 +534,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(new_def.id, idx, &new_row, &new_rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 new_bytes += idx_key.len() + idx_val.len();
                 new_entries.push((idx_key, idx_val));
             }
@@ -747,7 +738,7 @@ impl SessionStorage {
             };
 
             let payload = layout.encode(&new_row)?;
-            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            let mvcc_row = payload;
             added_bytes += rk.len() + mvcc_row.len();
             entries.push((rk.clone(), mvcc_row));
 
@@ -767,7 +758,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(def.id, idx, &new_row, &rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 added_bytes += idx_key.len() + idx_val.len();
                 entries.push((idx_key, idx_val));
             }
@@ -891,7 +882,7 @@ impl SessionStorage {
                 (ChangeOp::Delete, _) => 0,
                 // INSERT IGNORE leaves a row that is already there as it is.
                 (ChangeOp::Insert, _) if ignore_duplicates && old > 0 => old,
-                (_, Some(value)) => key.len() + value.len() + crate::raft::MVCC_HEADER_SIZE,
+                (_, Some(value)) => key.len() + value.len(),
                 (_, None) => old,
             };
             after = after - old + new;
@@ -913,10 +904,7 @@ impl SessionStorage {
                 ChangeOp::Insert => {
                     let exists = match live.get(change.key.as_slice()) {
                         Some(live) => *live,
-                        None => temp
-                            .rows
-                            .get(&change.key)
-                            .is_some_and(|row| !is_mvcc_tombstone(row)),
+                        None => temp.rows.contains_key(&change.key),
                     };
                     if exists {
                         return Err(format!(
@@ -955,9 +943,8 @@ impl SessionStorage {
                                                         Included(prefix),
                                                         Excluded(end.as_slice()),
                                                     ))
-                                                    .any(|(k, v)| {
+                                                    .any(|(k, _)| {
                                                         live.get(k.as_slice()) != Some(&false)
-                                                            && !is_mvcc_tombstone(v)
                                                     });
                                             if dup_live || dup_stored {
                                                 return Err(format!(
@@ -986,7 +973,7 @@ impl SessionStorage {
 
     /// Apply committed changes to this session's temporary tables. Rows are
     /// stored as the shared engine stores them, so reads treat them alike.
-    pub fn apply(&self, txn_id: u64, changes: Vec<RowChange>, ignore_duplicates: bool) {
+    pub fn apply(&self, changes: Vec<RowChange>, ignore_duplicates: bool) {
         if changes.is_empty() {
             return;
         }
@@ -1014,20 +1001,14 @@ impl SessionStorage {
                                     [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..]
                                     .to_vec();
                                 skipped = None;
-                                let exists = temp
-                                    .rows
-                                    .get(&change.key)
-                                    .is_some_and(|row| !is_mvcc_tombstone(row));
+                                let exists = temp.rows.contains_key(&change.key);
                                 if exists {
                                     active = None;
                                     skipped = Some((tid, suffix));
                                     continue;
                                 }
                                 let prev = temp.rows.get(&change.key).cloned();
-                                temp.insert(
-                                    change.key.clone(),
-                                    encode_mvcc_row(txn_id, false, &value),
-                                );
+                                temp.insert(change.key.clone(), value);
                                 active = Some(TempRowUndo {
                                     table_id: tid,
                                     suffix,
@@ -1060,10 +1041,7 @@ impl SessionStorage {
                                     }) {
                                         continue;
                                     }
-                                    let mut dup = temp
-                                        .rows
-                                        .get(&change.key)
-                                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                                    let mut dup = temp.rows.contains_key(&change.key);
                                     if !dup && is_pub_unique && !has_null {
                                         let prefix = &change.key[..prefix_len];
                                         let end = crate::executor::index_maint::prefix_end(prefix);
@@ -1074,7 +1052,8 @@ impl SessionStorage {
                                                 Included(prefix),
                                                 Excluded(end.as_slice()),
                                             ))
-                                            .any(|(_, v)| !is_mvcc_tombstone(v));
+                                            .next()
+                                            .is_some();
                                     }
                                     if dup {
                                         if let Some(cp) = active.take() {
@@ -1093,10 +1072,7 @@ impl SessionStorage {
                                         continue;
                                     }
                                     let prev = temp.rows.get(&change.key).cloned();
-                                    temp.insert(
-                                        change.key.clone(),
-                                        encode_mvcc_row(txn_id, false, &value),
-                                    );
+                                    temp.insert(change.key.clone(), value);
                                     if let Some(cp) = active.as_mut() {
                                         if cp.table_id == tid && cp.suffix.as_slice() == idx_suffix
                                         {
@@ -1108,19 +1084,16 @@ impl SessionStorage {
                             }
                         }
                     }
-                    let exists = temp
-                        .rows
-                        .get(&change.key)
-                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                    let exists = temp.rows.contains_key(&change.key);
                     if exists && ignore_duplicates {
                         continue;
                     }
-                    temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
+                    temp.insert(change.key, value);
                 }
                 (ChangeOp::Update | ChangeOp::SwitchTable { .. }, Some(value)) => {
                     active = None;
                     skipped = None;
-                    temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
+                    temp.insert(change.key, value);
                 }
                 (ChangeOp::Insert | ChangeOp::Update | ChangeOp::SwitchTable { .. }, None) => {}
                 // No other session reads these rows, so no one needs to be
@@ -1681,7 +1654,7 @@ mod tests {
         assert_eq!(temp.len(), 2);
         assert_eq!(shared.len(), 1);
         storage.check(&temp, false).unwrap();
-        storage.apply(7, temp, false);
+        storage.apply(temp, false);
 
         let rows = storage
             .scan(
@@ -1691,7 +1664,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(&rows[0].1[17..], b"one");
+        assert_eq!(&rows[0].1, b"one");
         // Other tables still come from the shared engine.
         assert_eq!(
             storage.get(&key("other", 1)).await.unwrap(),
@@ -1714,16 +1687,12 @@ mod tests {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(
-            7,
             vec![RowChange::insert(key("tmp", 1), b"one".to_vec())],
             false,
         );
         let past = storage.snapshot();
         assert_eq!(past.seq(), 0);
-        assert_eq!(
-            &past.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
-            b"one"
-        );
+        assert_eq!(&past.get(&key("tmp", 1)).await.unwrap().unwrap(), b"one");
         assert_eq!(past.get(&key("tmp", 2)).await.unwrap(), None);
         assert_eq!(
             past.get(&key("other", 1)).await.unwrap(),
@@ -1748,31 +1717,21 @@ mod tests {
     async fn duplicates_are_refused_and_deletes_free_the_key() {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
-        storage.apply(
-            1,
-            vec![RowChange::insert(key("tmp", 1), b"a".to_vec())],
-            false,
-        );
+        storage.apply(vec![RowChange::insert(key("tmp", 1), b"a".to_vec())], false);
 
         let dup = vec![RowChange::insert(key("tmp", 1), b"b".to_vec())];
         assert!(storage.check(&dup, false).is_err());
         assert!(storage.check(&dup, true).is_ok());
-        storage.apply(2, dup, true);
-        assert_eq!(
-            &storage.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
-            b"a"
-        );
+        storage.apply(dup, true);
+        assert_eq!(&storage.get(&key("tmp", 1)).await.unwrap().unwrap(), b"a");
 
         let replace = vec![
             RowChange::delete(key("tmp", 1)),
             RowChange::insert(key("tmp", 1), b"c".to_vec()),
         ];
         storage.check(&replace, false).unwrap();
-        storage.apply(3, replace, false);
-        assert_eq!(
-            &storage.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
-            b"c"
-        );
+        storage.apply(replace, false);
+        assert_eq!(&storage.get(&key("tmp", 1)).await.unwrap().unwrap(), b"c");
 
         let twice = vec![
             RowChange::insert(key("tmp", 9), b"x".to_vec()),
@@ -1794,7 +1753,7 @@ mod tests {
             let checked = storage.check(&big, false);
             if round < 4 {
                 checked.unwrap();
-                storage.apply(1, big, false);
+                storage.apply(big, false);
             } else {
                 let err = checked.unwrap_err();
                 assert!(err.contains("is full"), "{err}");
@@ -1824,7 +1783,7 @@ mod tests {
         };
         let inserted = rows(1);
         storage.check(&inserted, false).unwrap();
-        storage.apply(1, inserted, false);
+        storage.apply(inserted, false);
         let updated: Vec<RowChange> = rows(2)
             .into_iter()
             .map(|mut change| {
@@ -1833,12 +1792,12 @@ mod tests {
             })
             .collect();
         storage.check(&updated, false).unwrap();
-        storage.apply(2, updated, false);
+        storage.apply(updated, false);
 
         // Deleting frees the room at once: nothing is kept for a deleted row.
         let deleted: Vec<RowChange> = (0..3u8).map(|i| RowChange::delete(key("tmp", i))).collect();
         storage.check(&deleted, false).unwrap();
-        storage.apply(3, deleted, false);
+        storage.apply(deleted, false);
         assert_eq!(storage.temp.read().bytes, 0);
         assert!(storage.temp.read().rows.is_empty());
         let again = rows(3);
@@ -1849,7 +1808,7 @@ mod tests {
     async fn an_empty_or_inverted_range_holds_nothing() {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
-        storage.apply(1, vec![RowChange::insert(key("tmp", 5), vec![1])], false);
+        storage.apply(vec![RowChange::insert(key("tmp", 5), vec![1])], false);
         let high = key("tmp", 9);
         let low = key("tmp", 1);
         assert!(storage
@@ -1874,7 +1833,6 @@ mod tests {
         storage.add_table(temp_def("a")).unwrap();
         storage.add_table(temp_def("b")).unwrap();
         storage.apply(
-            1,
             vec![
                 RowChange::insert(key("a", 1), b"a".to_vec()),
                 RowChange::insert(key("b", 1), b"b".to_vec()),
@@ -1904,7 +1862,6 @@ mod tests {
         storage.add_table(temp_def("a")).unwrap();
         storage.add_table(temp_def("b")).unwrap();
         storage.apply(
-            1,
             vec![
                 RowChange::insert(key("a", 1), b"a".to_vec()),
                 RowChange::insert(key("a", 2), b"a".to_vec()),

@@ -788,22 +788,11 @@ mod tests {
         Arc::new(RwLock::new(HashMap::new()))
     }
 
-    /// Encode data with MVCC header for test fixtures
-    fn encode_with_mvcc_header(txn_id: u64, data: &[u8]) -> Vec<u8> {
-        let mut result = Vec::with_capacity(17 + data.len());
-        result.extend_from_slice(&txn_id.to_le_bytes()); // DB_TRX_ID
-        result.extend_from_slice(&0u64.to_le_bytes()); // DB_ROLL_PTR
-        result.push(0); // deleted flag
-        result.extend_from_slice(data);
-        result
-    }
-
     #[tokio::test]
     async fn test_delete_with_filter() {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        // Setup initial data with MVCC headers (txn_id=0 = committed)
         let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
         let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
         let row3 = Row::new(vec![Datum::Int(3), Datum::String("carol".to_string())]);
@@ -811,15 +800,15 @@ mod tests {
         let initial = vec![
             (
                 encode_pk_key(tid("users"), &[Datum::Int(1)]),
-                encode_with_mvcc_header(0, &encode_row(&row1)),
+                encode_row(&row1),
             ),
             (
                 encode_pk_key(tid("users"), &[Datum::Int(2)]),
-                encode_with_mvcc_header(0, &encode_row(&row2)),
+                encode_row(&row2),
             ),
             (
                 encode_pk_key(tid("users"), &[Datum::Int(3)]),
-                encode_with_mvcc_header(0, &encode_row(&row3)),
+                encode_row(&row3),
             ),
         ];
 
@@ -878,18 +867,17 @@ mod tests {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        // Setup initial data with MVCC headers (txn_id=0 = committed)
         let row1 = Row::new(vec![Datum::Int(1)]);
         let row2 = Row::new(vec![Datum::Int(2)]);
 
         let initial = vec![
             (
                 encode_pk_key(tid("users"), &[Datum::Int(1)]),
-                encode_with_mvcc_header(0, &encode_row(&row1)),
+                encode_row(&row1),
             ),
             (
                 encode_pk_key(tid("users"), &[Datum::Int(2)]),
-                encode_with_mvcc_header(0, &encode_row(&row2)),
+                encode_row(&row2),
             ),
         ];
 
@@ -927,7 +915,7 @@ mod tests {
         assert_eq!(changes.len(), 2);
     }
 
-    /// Helper: create 4-row test dataset with MVCC headers
+    /// Helper: create 4-row test dataset
     fn four_row_dataset() -> Vec<KeyValue> {
         let rows = vec![
             Row::new(vec![Datum::Int(1), Datum::String("d".to_string())]),
@@ -938,10 +926,7 @@ mod tests {
         rows.into_iter()
             .map(|r| {
                 let id = r.get(0).unwrap().as_int().unwrap();
-                (
-                    encode_pk_key(tid("t1"), &[Datum::Int(id)]),
-                    encode_with_mvcc_header(0, &encode_row(&r)),
-                )
+                (encode_pk_key(tid("t1"), &[Datum::Int(id)]), encode_row(&r))
             })
             .collect()
     }

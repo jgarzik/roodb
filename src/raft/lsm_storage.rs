@@ -31,20 +31,6 @@ use crate::raft::types::{
 use crate::storage::traits::WriteOp;
 use crate::storage::StorageEngine;
 
-use super::types::{encode_mvcc_row, is_mvcc_tombstone, MVCC_HEADER_SIZE};
-
-/// Extract txn_id (version) from a stored row with MVCC header
-///
-/// Returns None if the row doesn't exist or is too short to have a header.
-pub fn extract_row_version(encoded: &[u8]) -> Option<u64> {
-    if encoded.len() < MVCC_HEADER_SIZE {
-        return None;
-    }
-    Some(u64::from_le_bytes(
-        encoded[0..8].try_into().expect("slice is exactly 8 bytes"),
-    ))
-}
-
 /// Rejection message returned by `plan_changeset` when a `ChangeSet.expect`
 /// precondition does not match current storage (retriable by online DDL).
 pub const EXPECT_FAILED: &str = "Conditional expectation failed";
@@ -539,10 +525,7 @@ impl LsmRaftStorage {
         let Some(value) = self.storage.get(key).await.map_err(read_err)? else {
             return Ok(None);
         };
-        if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-            return Ok(None);
-        }
-        Ok(decode_table(&value[MVCC_HEADER_SIZE..]))
+        Ok(decode_table(&value))
     }
 
     /// What to call a change's table in a message: its name, if the
@@ -585,18 +568,14 @@ impl LsmRaftStorage {
         for exp in &changeset.expect {
             match exp {
                 crate::raft::KeyExpectation::LiveVersion { key, version } => {
-                    match self.storage.get(key).await.map_err(read_err)? {
-                        Some(raw)
-                            if !is_mvcc_tombstone(&raw)
-                                && extract_row_version(&raw) == Some(*version) => {}
+                    match self.storage.get_versioned(key).await.map_err(read_err)? {
+                        Some((_, seq)) if seq == *version => {}
                         _ => return Ok(Err(EXPECT_FAILED.to_string())),
                     }
                 }
                 crate::raft::KeyExpectation::Absent { key } => {
-                    if let Some(raw) = self.storage.get(key).await.map_err(read_err)? {
-                        if !is_mvcc_tombstone(&raw) {
-                            return Ok(Err(EXPECT_FAILED.to_string()));
-                        }
+                    if self.storage.get(key).await.map_err(read_err)?.is_some() {
+                        return Ok(Err(EXPECT_FAILED.to_string()));
                     }
                 }
             }
@@ -608,9 +587,14 @@ impl LsmRaftStorage {
             let Some(expected_version) = change.expected_version else {
                 continue;
             };
-            match self.storage.get(&change.key).await.map_err(read_err)? {
-                Some(current) => {
-                    let current_version = extract_row_version(&current).unwrap_or(0);
+            // A row's version is the sequence it was written at.
+            match self
+                .storage
+                .get_versioned(&change.key)
+                .await
+                .map_err(read_err)?
+            {
+                Some((_, current_version)) => {
                     if current_version != expected_version {
                         tracing::warn!(
                             table = %self.table_label(change),
@@ -747,7 +731,7 @@ impl LsmRaftStorage {
                                             .get(&change.key)
                                             .await
                                             .map_err(read_err)?
-                                            .is_some_and(|row| !is_mvcc_tombstone(&row)),
+                                            .is_some(),
                                     };
                                     if key_exists && changeset.idempotent_index_puts {
                                         // Online backfill: a concurrent WriteOnly DML writer
@@ -772,15 +756,9 @@ impl LsmRaftStorage {
                                                 .scan(Some(prefix), Some(&end))
                                                 .await
                                                 .map_err(read_err)?;
-                                            for (k, v) in existing {
-                                                if live.get(k.as_slice()) == Some(&false) {
-                                                    continue;
-                                                }
-                                                if !is_mvcc_tombstone(&v) {
-                                                    unique_dup = true;
-                                                    break;
-                                                }
-                                            }
+                                            unique_dup = existing.iter().any(|(k, _)| {
+                                                live.get(k.as_slice()) != Some(&false)
+                                            });
                                         }
                                     }
 
@@ -820,10 +798,8 @@ impl LsmRaftStorage {
                                     {
                                         known_absent.insert(change.key.as_slice());
                                     }
-                                    plan.writes.push(WriteOp::Put(
-                                        change.key.clone(),
-                                        encode_mvcc_row(changeset.txn_id, false, value),
-                                    ));
+                                    plan.writes
+                                        .push(WriteOp::Put(change.key.clone(), value.clone()));
                                     let prev = live.insert(change.key.as_slice(), true);
                                     if track_row_insert_write {
                                         if let Some(cp) = active_insert.as_mut() {
@@ -845,7 +821,7 @@ impl LsmRaftStorage {
                                 .get(&change.key)
                                 .await
                                 .map_err(read_err)?
-                                .is_some_and(|row| !is_mvcc_tombstone(&row)),
+                                .is_some(),
                         };
                         if exists {
                             if is_table_record {
@@ -930,10 +906,8 @@ impl LsmRaftStorage {
                         }
                     }
 
-                    plan.writes.push(WriteOp::Put(
-                        change.key.clone(),
-                        encode_mvcc_row(changeset.txn_id, false, value),
-                    ));
+                    plan.writes
+                        .push(WriteOp::Put(change.key.clone(), value.clone()));
                     let prev = live.insert(change.key.as_slice(), true);
                     if track_row_insert_write {
                         if let Some(cp) = active_insert.as_mut() {
@@ -981,10 +955,8 @@ impl LsmRaftStorage {
                         old_id: *old_id,
                         record: Box::new(record),
                     });
-                    plan.writes.push(WriteOp::Put(
-                        change.key.clone(),
-                        encode_mvcc_row(changeset.txn_id, false, value),
-                    ));
+                    plan.writes
+                        .push(WriteOp::Put(change.key.clone(), value.clone()));
                     live.insert(change.key.as_slice(), true);
                 }
                 (ChangeOp::SwitchTable { .. }, None) => {
@@ -993,10 +965,7 @@ impl LsmRaftStorage {
                 (ChangeOp::Delete, value) => {
                     active_insert = None;
                     skipped_insert = None;
-                    plan.writes.push(WriteOp::Put(
-                        change.key.clone(),
-                        encode_mvcc_row(changeset.txn_id, true, &[]),
-                    ));
+                    plan.writes.push(WriteOp::Delete(change.key.clone()));
                     live.insert(change.key.as_slice(), false);
                     if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
                         // A drop means the table with the ID it carries, as
@@ -1195,9 +1164,7 @@ impl LsmRaftStorage {
                         break;
                     }
                     for (k, v) in chunk {
-                        if v.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&v) {
-                            reclaimed += (k.len() + v.len() - MVCC_HEADER_SIZE) as i64;
-                        }
+                        reclaimed += (k.len() + v.len()) as i64;
                     }
                 }
                 if reclaimed > 0 {
@@ -1252,8 +1219,10 @@ impl LsmRaftStorage {
                 std::collections::HashMap::new();
 
             for write in &plan.writes {
-                let WriteOp::Put(key, mvcc_bytes) = write else {
-                    continue;
+                let (key, new_value) = match write {
+                    WriteOp::Put(key, value) => (key, Some(value)),
+                    WriteOp::Delete(key) => (key, None),
+                    WriteOp::ForgetRange { .. } => continue,
                 };
                 let Some((tid, idx_id)) = crate::executor::encoding::parse_table_index_key(key)
                 else {
@@ -1269,19 +1238,13 @@ impl LsmRaftStorage {
                 } else if known_absent.contains(key.as_slice()) {
                     None
                 } else {
-                    match self.storage.get(key).await.map_err(read_err)? {
-                        Some(raw) if raw.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&raw) => {
-                            Some((key.len() + raw.len() - MVCC_HEADER_SIZE) as u64)
-                        }
-                        _ => None,
-                    }
+                    self.storage
+                        .get(key)
+                        .await
+                        .map_err(read_err)?
+                        .map(|raw| (key.len() + raw.len()) as u64)
                 };
-                let new_size: Option<u64> =
-                    if mvcc_bytes.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_bytes) {
-                        None
-                    } else {
-                        Some((key.len() + mvcc_bytes.len() - MVCC_HEADER_SIZE) as u64)
-                    };
+                let new_size: Option<u64> = new_value.map(|value| (key.len() + value.len()) as u64);
                 seen_in_batch.insert(key.clone(), new_size);
 
                 let entry = deltas.entry(tid).or_insert((0, 0, 0));
@@ -2111,7 +2074,7 @@ mod tests {
         let indexes = TableIndexes::from_table_def(&rec.def);
         let ik1 = encode_index_key(tid, &indexes.indexes[0], &row1, &rk1);
 
-        // Insert row 1 with txn_id = 10.
+        // Insert row 1 at sequence 10: its version.
         let ins_cs = ChangeSet::new_with_changes(
             10,
             vec![
@@ -2120,7 +2083,7 @@ mod tests {
             ],
         );
         let plan = sm.plan_changeset(&ins_cs).await.unwrap().unwrap();
-        sm.storage.write_batch(plan.writes).await.unwrap();
+        sm.storage.write_batch_at(10, plan.writes).await.unwrap();
 
         // KeyExpectation::LiveVersion mismatch -> EXPECT_FAILED.
         let bad_exp = ChangeSet::new_with_changes(11, vec![]).with_expect(vec![

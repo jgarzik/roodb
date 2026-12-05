@@ -685,11 +685,12 @@ async fn begin_commits_the_open_transaction() {
     assert_eq!(seen, [1]);
 }
 
-/// A deleted row still bounds a gap while its marker is stored, so the gap
-/// around a missing key reaches only as far as the nearest stored key on
-/// each side, deleted or not.
+/// A deleted row is no boundary: storage keeps nothing of it but an older
+/// version, so the gap around a missing key reaches to the live rows on
+/// either side, past the deleted row, as in InnoDB once the deleted record
+/// is purged.
 #[tokio::test]
-async fn a_deleted_row_bounds_the_gap() {
+async fn a_gap_reaches_past_a_deleted_row() {
     let (server, mut a, mut b) = start().await;
     let mut c = connect(&server).await;
     let mut watcher = connect(&server).await;
@@ -707,17 +708,21 @@ async fn a_deleted_row_bounds_the_gap() {
     a.query_drop("DELETE FROM dgap WHERE id = 15")
         .await
         .unwrap();
-    // Past the deleted row: not in the gap.
-    c.query_drop("INSERT INTO dgap VALUES (25)").await.unwrap();
-    // Before it: in the gap.
-    let blocked = tokio::spawn(async move {
+    // Before the deleted row and past it: both in the gap (10, 30).
+    let before = tokio::spawn(async move {
         b.query_drop("INSERT INTO dgap VALUES (17)")
             .await
             .map(|()| b)
     });
-    until_waiting(&mut watcher, 1).await;
+    let past = tokio::spawn(async move {
+        c.query_drop("INSERT INTO dgap VALUES (25)")
+            .await
+            .map(|()| c)
+    });
+    until_waiting(&mut watcher, 2).await;
     a.query_drop("COMMIT").await.unwrap();
-    let mut b = blocked.await.unwrap().unwrap();
+    let mut b = before.await.unwrap().unwrap();
+    past.await.unwrap().unwrap();
     let ids: Vec<i32> = b.query("SELECT id FROM dgap ORDER BY id").await.unwrap();
     assert_eq!(ids, [10, 17, 25, 30]);
 }

@@ -230,7 +230,7 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 | `SingleRow` | Constant eval | Expressions with no FROM clause |
 | `Insert` | DML | Collects RowChanges via `take_changes()` |
 | `Update` | DML | Scan + modify, collects RowChanges |
-| `Delete` | DML | Scan + tombstone, collects RowChanges |
+| `Delete` | DML | Scan + lock, collects RowChanges (applied as tombstones) |
 | `CreateTable` | DDL | System table writes |
 | `DropTable` | DDL | System table deletes |
 | `CreateIndex` | DDL | Index metadata + backfill |
@@ -732,25 +732,11 @@ pub struct Transaction {
 - Committed transaction set
 - Leader check for writes
 
-**Statement snapshots**: `begin_statement` gives every statement a `ReadView` carrying a storage `Snapshot` (`StorageEngine::snapshot` of the session's `SessionStorage`, so temporary rows show as they are now), held until the statement's executors and any stream of its rows are done. Every `MvccStorage` read that takes a view reads through its snapshot (`ReadView::reader`); with a snapshot, every version read is visible (storage holds committed rows only), so the transaction-ID rules below are not consulted. Locking reads (`FOR UPDATE` / `FOR SHARE`, gap searches) and the rows DML locks are read from the latest contents (`MvccStorage::get_current`, `inner()`), as InnoDB reads them. A snapshot read crossing a fence (a table dropped or truncated, or a snapshot installed, since it began - on a secondary, where applying the log takes no metadata locks) fails with 1412 (`StorageError::SnapshotInvalidated`).
+**Rows and versions**: a row is stored as its encoding alone, with no header; an index entry is its key with an empty value. A deleted row is a storage tombstone (`WriteOp::Delete`), which reads as absent and which flush and compaction drop once no snapshot can read past it. A row's *version*, which a changeset may require to be unchanged when it is applied (`KeyExpectation::LiveVersion`, `RowChange` versions checked at apply), is the sequence it was written at - its Raft log index, the same on every node (`StorageRead::get_versioned`). Temporary rows have one version, 0.
 
-**ReadView** (`read_view.rs`) - InnoDB-style visibility, for views without a snapshot (executor unit tests):
-```rust
-impl ReadView {
-    pub fn is_visible(&self, row_txn_id: u64) -> bool {
-        // Own writes: visible
-        // Before min_active: visible (committed)
-        // After max_txn_id: invisible (future)
-        // In active set: invisible (uncommitted)
-        // Otherwise: visible (committed between)
-    }
-}
-```
+**Statement snapshots**: `begin_statement` gives every statement a `ReadView` carrying a storage `Snapshot` (`StorageEngine::snapshot` of the session's `SessionStorage`, so temporary rows show as they are now), held until the statement's executors and any stream of its rows are done. Every `MvccStorage` read that takes a view reads through its snapshot (`ReadView::reader`), or the latest contents for a view without one (executor unit tests); `MvccStorage` adds nothing to what storage returns. Locking reads (`FOR UPDATE` / `FOR SHARE`, gap searches) and the rows DML locks are read from the latest contents (`MvccStorage::get_current`, `inner()`), as InnoDB reads them. A snapshot read crossing a fence (a table dropped or truncated, or a snapshot installed, since it began - on a secondary, where applying the log takes no metadata locks) fails with 1412 (`StorageError::SnapshotInvalidated`).
 
-**MvccStorage** (`mvcc_storage.rs`):
-- Row header: `[txn_id:8][roll_ptr:8][deleted:1][data]`
-- `get()`: Check visibility, traverse version chain if needed
-- `put()`: Log old version to undo, write new with txn_id
+**MvccStorage** (`mvcc_storage.rs`): reads through a `ReadView`'s snapshot (`get`, `multi_get`, scans, and `get_with_version` / `multi_get_with_versions` / `open_scan_with_versions` with each row's version: a versioned scan reads each chunk's rows again with `multi_get_versioned` through the same view), current reads (`get_current`, `multi_get_current`), the gap around a missing key (`gap_around`: the nearest live rows), and AUTO_INCREMENT counters.
 
 **UndoLog**: Version chain storage for MVCC rollback
 

@@ -219,13 +219,10 @@ pub fn delete_keyed(table: &str, row: &Row) -> RowChange {
     RowChange::delete_with_value(row_key(table, row), encode(table, row))
 }
 
-/// A row as initialisation stores it, before there is a log: under its
-/// key, with the header every stored row has (written by no transaction).
+/// A row as initialisation stores it, before there is a log: its key and
+/// its encoding.
 pub fn initial_row(table: &str, row: &Row) -> (Vec<u8>, Vec<u8>) {
-    (
-        row_key(table, row),
-        crate::raft::encode_mvcc_row(0, false, &encode(table, row)),
-    )
+    (row_key(table, row), encode(table, row))
 }
 
 /// The live rows of a system table.
@@ -234,18 +231,13 @@ pub async fn scan_rows(
     table: &str,
 ) -> crate::storage::StorageResult<Vec<StoredRow>> {
     use crate::executor::encoding::{table_key_end, table_key_prefix};
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
 
     let id = system_table_id(table);
     let stored = storage
         .scan(Some(&table_key_prefix(id)), Some(&table_key_end(id)))
         .await?;
     let mut rows = Vec::with_capacity(stored.len());
-    for (key, value) in stored {
-        if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-            continue;
-        }
-        let data = value[MVCC_HEADER_SIZE..].to_vec();
+    for (key, data) in stored {
         if let Some(row) = decode(table, &data) {
             rows.push(StoredRow { key, data, row });
         }

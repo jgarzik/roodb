@@ -1380,7 +1380,6 @@ pub(crate) async fn table_columns_have_null(
     col_ids: &[u32],
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<bool> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
     if col_ids.is_empty() {
         return Ok(false);
     }
@@ -1408,15 +1407,7 @@ pub(crate) async fn table_columns_have_null(
             return Ok(false);
         }
         for (_, value) in chunk {
-            let payload = if value.len() >= MVCC_HEADER_SIZE {
-                if is_mvcc_tombstone(&value) {
-                    continue;
-                }
-                &value[MVCC_HEADER_SIZE..]
-            } else {
-                &value[..]
-            };
-            let row = layout.decode(payload)?;
+            let row = layout.decode(&value)?;
             for &pos in &check_positions {
                 if row.get(pos).ok().is_none_or(|d| d.is_null()) {
                     return Ok(true);
@@ -1433,7 +1424,6 @@ pub async fn table_has_live_rows(
     table_id: super::encoding::TableId,
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<bool> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
     let mut scan = storage
         .open_scan(
             Some(table_key_prefix(table_id)),
@@ -1441,20 +1431,12 @@ pub async fn table_has_live_rows(
         )
         .await
         .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-    loop {
-        let chunk = scan
-            .next_chunk(4096)
-            .await
-            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-        if chunk.is_empty() {
-            return Ok(false);
-        }
-        for (_, value) in chunk {
-            if value.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&value) {
-                return Ok(true);
-            }
-        }
-    }
+    // A scan gives live rows only.
+    let chunk = scan
+        .next_chunk(4096)
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    Ok(!chunk.is_empty())
 }
 
 /// Returns `true` if `ops` adds any secondary index to the table.
@@ -1487,8 +1469,6 @@ pub async fn compute_effective_auto_increment(
     requested: u64,
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<Option<u64>> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
-
     let Some(ai_idx) = def.columns.iter().position(|c| c.auto_increment) else {
         return Ok(None);
     };
@@ -1502,10 +1482,7 @@ pub async fn compute_effective_auto_increment(
         .map_err(|e| ExecutorError::Internal(e.to_string()))?;
     let mut max_val: u64 = 0;
     for (_, value) in stored {
-        if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-            continue;
-        }
-        let row = layout.decode(&value[MVCC_HEADER_SIZE..])?;
+        let row = layout.decode(&value)?;
         if let Ok(datum) = row.get(ai_idx) {
             match datum {
                 Datum::Int(v) if *v > 0 => max_val = max_val.max(*v as u64),
@@ -2780,7 +2757,6 @@ impl CheckTable {
 
         use super::encoding::{index_key_end, index_key_prefix};
         use super::index_maint::{encode_index_key, encode_index_prefix, TableIndexes};
-        use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
 
         let qualified = format!("{}.{}", table.database, table.table);
         let row_msg = |msg_type: &str, msg_text: String| {
@@ -2838,10 +2814,7 @@ impl CheckTable {
                 break;
             }
             for (row_key, value) in chunk {
-                if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-                    continue;
-                }
-                let row = match layout.decode(&value[MVCC_HEADER_SIZE..]) {
+                let row = match layout.decode(&value) {
                     Ok(r) => r,
                     Err(e) => {
                         errors.push(row_msg("error", format!("Corrupt row payload: {e}")));
@@ -2891,10 +2864,8 @@ impl CheckTable {
                     break;
                 }
                 for (idx_key, value) in chunk {
-                    if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-                        continue;
-                    }
-                    if value.len() != MVCC_HEADER_SIZE {
+                    // An index entry's value is empty.
+                    if !value.is_empty() {
                         bad_payload_count += 1;
                     }
                     if !expected.remove(&idx_key) {
@@ -3855,7 +3826,6 @@ mod tests {
         use crate::catalog::{IndexPartSpec, IndexSpec};
         use crate::executor::encoding::{encode_pk_key, TableId};
         use crate::executor::index_maint::{encode_index_key, TableIndexes};
-        use crate::raft::encode_mvcc_row;
         use crate::storage::{LsmEngine, StorageEngine};
         use crate::txn::{MvccStorage, TransactionManager};
 
@@ -3916,15 +3886,8 @@ mod tests {
         let ik1 = encode_index_key(td.id, idx, &row1, &rk1);
 
         // Write consistent row + index entry -> OK.
-        lsm.put(
-            &rk1,
-            &encode_mvcc_row(1, false, &layout.encode(&row1).unwrap()),
-        )
-        .await
-        .unwrap();
-        lsm.put(&ik1, &encode_mvcc_row(1, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&rk1, &layout.encode(&row1).unwrap()).await.unwrap();
+        lsm.put(&ik1, &[]).await.unwrap();
 
         let run_check = || async {
             let mut exec = CheckTable::new(
@@ -3949,7 +3912,7 @@ mod tests {
         assert_eq!(run_check().await, vec![("status".into(), "OK".into())]);
 
         // 1. Delete index entry -> Missing entry + Corrupt.
-        lsm.put(&ik1, &encode_mvcc_row(2, true, &[])).await.unwrap();
+        lsm.delete(&ik1).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()
@@ -3962,15 +3925,11 @@ mod tests {
         );
 
         // Restore index entry, then inject an orphan entry -> Orphan entry + Corrupt.
-        lsm.put(&ik1, &encode_mvcc_row(3, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&ik1, &[]).await.unwrap();
         let ghost_row = Row::new(vec![Datum::Int(999), Datum::Int(999)]);
         let ghost_rk = encode_pk_key(td.id, &[Datum::Int(999)]);
         let ghost_ik = encode_index_key(td.id, idx, &ghost_row, &ghost_rk);
-        lsm.put(&ghost_ik, &encode_mvcc_row(3, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&ghost_ik, &[]).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()
@@ -3983,21 +3942,12 @@ mod tests {
         );
 
         // Remove orphan, then inject two rows with same UNIQUE key value -> Duplicate + Corrupt.
-        lsm.put(&ghost_ik, &encode_mvcc_row(4, true, &[]))
-            .await
-            .unwrap();
+        lsm.delete(&ghost_ik).await.unwrap();
         let row2 = Row::new(vec![Datum::Int(2), Datum::Int(10)]);
         let rk2 = encode_pk_key(td.id, &[Datum::Int(2)]);
         let ik2 = encode_index_key(td.id, idx, &row2, &rk2);
-        lsm.put(
-            &rk2,
-            &encode_mvcc_row(4, false, &layout.encode(&row2).unwrap()),
-        )
-        .await
-        .unwrap();
-        lsm.put(&ik2, &encode_mvcc_row(4, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&rk2, &layout.encode(&row2).unwrap()).await.unwrap();
+        lsm.put(&ik2, &[]).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()

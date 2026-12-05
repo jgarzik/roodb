@@ -322,12 +322,7 @@ async fn single_node(name: &str) -> (RaftNode, Arc<dyn StorageEngine>) {
 
 /// The row data stored under a key, if a live row is there.
 async fn stored_row(storage: &Arc<dyn StorageEngine>, key: &[u8]) -> Option<Vec<u8>> {
-    let raw = storage.get(key).await.unwrap()?;
-    // 17-byte MVCC header: transaction id, roll pointer, deleted flag.
-    if raw[16] == 1 {
-        return None;
-    }
-    Some(raw[17..].to_vec())
+    storage.get(key).await.unwrap()
 }
 
 /// Each applied entry is stored at its log index: the engine's visible

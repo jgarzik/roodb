@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use crate::storage::{StorageEngine, StorageResult};
 
-/// Current schema version
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+/// Current schema version. 7: rows are stored as they are, with no header
+/// (a deleted row is a storage tombstone; a row's version is its sequence).
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Key for schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

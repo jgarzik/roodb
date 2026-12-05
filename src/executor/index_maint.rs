@@ -2,7 +2,7 @@
 //!
 //! Every secondary index entry is stored under:
 //!   `[b't'][table_id: 8B BE][index_id: 4B BE][encoded_index_parts...][clustered_key_suffix]`
-//! with an empty payload (`&[]`), so storage holds only the 17-byte MVCC header.
+//! with an empty payload (`&[]`): the key is the whole entry.
 //!
 //! Both `Public` and `WriteOnly` secondary indexes are maintained on every
 //! row transition (`INSERT`, `INSERT ... SELECT`, `CTAS`, `UPDATE`, `ODKU`,
@@ -445,17 +445,15 @@ pub async fn lock_and_check_indexes(
                     if chunk.is_empty() {
                         break;
                     }
-                    for (k, raw) in chunk {
+                    for (k, _) in chunk {
                         if old_idx_key.as_deref() == Some(k.as_slice()) {
                             continue;
                         }
                         if ctx.is_buffered_deleted(&k) {
                             continue;
                         }
-                        if !crate::raft::is_mvcc_tombstone(&raw) {
-                            dup = true;
-                            break 'scan;
-                        }
+                        dup = true;
+                        break 'scan;
                     }
                 }
             }
@@ -571,8 +569,8 @@ pub async fn find_unique_conflicts(
                 if chunk.is_empty() {
                     break;
                 }
-                for (k, raw) in chunk {
-                    if ctx.is_buffered_deleted(&k) || crate::raft::is_mvcc_tombstone(&raw) {
+                for (k, _) in chunk {
+                    if ctx.is_buffered_deleted(&k) {
                         continue;
                     }
                     if !sec_keys.contains(&k) {
@@ -637,8 +635,7 @@ pub async fn find_unique_conflicts(
 /// - `UPDATE` / `ODKU`: `old = Some((old_row_key, old_row)), new = Some((new_row_key, new_row))`
 ///
 /// Unchanged secondary index entries (`old_idx_key == new_idx_key`) emit no
-/// changes. Every inserted secondary index entry has an empty payload (`vec![]`),
-/// leaving only the 17-byte MVCC header in storage.
+/// changes. Every inserted secondary index entry has an empty payload (`vec![]`).
 pub fn maintain_indexes(
     indexes: &TableIndexes,
     old: Option<(&[u8], &Row)>,

@@ -40,8 +40,7 @@ use crate::executor::row::Row;
 use crate::executor::rowcodec::TableLayout;
 use crate::executor::{Datum, ExecutorError};
 use crate::raft::{
-    extract_row_version, is_mvcc_tombstone, ChangeSet, KeyExpectation, RaftNode, RowChange,
-    EXPECT_FAILED, MVCC_HEADER_SIZE, NOT_PRIMARY, TABLE_CHANGED,
+    ChangeSet, KeyExpectation, RaftNode, RowChange, EXPECT_FAILED, NOT_PRIMARY, TABLE_CHANGED,
 };
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::storage::StorageEngine;
@@ -173,7 +172,7 @@ pub fn encode_job_row(job: &SchemaJob) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("encode schema job row: {e}"))
 }
 
-/// Decode a `SchemaJob` from a `mysql.schema_jobs` row payload (without MVCC header).
+/// Decode a `SchemaJob` from a `mysql.schema_jobs` row.
 pub fn decode_job_row(payload: &[u8]) -> Option<SchemaJob> {
     let row = schema_jobs_layout().decode(payload).ok()?;
     match row.values().get(1)? {
@@ -192,10 +191,7 @@ pub async fn list_active_jobs(storage: &dyn StorageEngine) -> Result<Vec<SchemaJ
         .map_err(|e| format!("scan mysql.schema_jobs: {e}"))?;
     let mut jobs = Vec::new();
     for (_k, raw) in entries {
-        if raw.len() <= MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-            continue;
-        }
-        if let Some(job) = decode_job_row(&raw[MVCC_HEADER_SIZE..]) {
+        if let Some(job) = decode_job_row(&raw) {
             if matches!(
                 job.state,
                 SchemaJobState::Running | SchemaJobState::Canceling
@@ -450,8 +446,11 @@ impl DdlJobRunner {
                 .await
                 .map_err(|e| DdlJobError::Internal(e.to_string()))?;
 
-            let mut batch: Vec<(Vec<u8>, u64, Row)> = Vec::with_capacity(self.batch_size);
-            while batch.len() < self.batch_size {
+            // The scan gives the keys; each row is then read with its
+            // version (the sequence it was written at) in one read, so the
+            // version the commit expects is that of the row indexed.
+            let mut keys: Vec<Vec<u8>> = Vec::with_capacity(self.batch_size);
+            while keys.len() < self.batch_size {
                 let chunk = scan
                     .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
                     .await
@@ -459,29 +458,43 @@ impl DdlJobRunner {
                 if chunk.is_empty() {
                     break;
                 }
-                for (rk, raw) in chunk {
-                    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-                        continue;
-                    }
-                    let version = extract_row_version(&raw).unwrap_or(0);
-                    let row = layout
-                        .decode(&raw[MVCC_HEADER_SIZE..])
-                        .map_err(|e| DdlJobError::Internal(e.to_string()))?;
-                    batch.push((rk, version, row));
-                    if batch.len() >= self.batch_size {
+                for (rk, _) in chunk {
+                    keys.push(rk);
+                    if keys.len() >= self.batch_size {
                         break;
                     }
                 }
             }
             drop(scan);
+            let last_key = keys.last().cloned();
+            let versioned = self
+                .storage
+                .multi_get_versioned(&keys)
+                .await
+                .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+            let mut batch: Vec<(Vec<u8>, u64, Row)> = Vec::with_capacity(keys.len());
+            for (rk, found) in keys.into_iter().zip(versioned) {
+                // Deleted since the scan: nothing to index.
+                let Some((raw, version)) = found else {
+                    continue;
+                };
+                let row = layout
+                    .decode(&raw)
+                    .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                batch.push((rk, version, row));
+            }
 
-            if batch.is_empty() {
+            let Some(last_rk) = last_key else {
                 break; // Backfill scan complete; enter Phase 3 (commit).
+            };
+            if batch.is_empty() {
+                // Every row of the stretch was deleted since the scan.
+                job.cursor = Some(last_rk);
+                continue;
             }
 
             let mut expects = Vec::with_capacity(batch.len());
             let mut changes = Vec::with_capacity(batch.len() * target_indexes.indexes.len() + 1);
-            let mut last_rk = Vec::new();
             for (rk, version, row) in batch {
                 expects.push(KeyExpectation::LiveVersion {
                     key: rk.clone(),
@@ -491,7 +504,6 @@ impl DdlJobRunner {
                     let idx_key = encode_index_key(table_id, idx, &row, &rk);
                     changes.push(RowChange::insert(idx_key, Vec::new()));
                 }
-                last_rk = rk;
             }
 
             let mut next_job = job.clone();
@@ -929,11 +941,8 @@ impl DdlJobRunner {
                     break;
                 }
                 for (rk, raw) in chunk {
-                    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-                        continue;
-                    }
                     let row = old_layout
-                        .decode(&raw[MVCC_HEADER_SIZE..])
+                        .decode(&raw)
                         .map_err(|e| DdlJobError::Internal(e.to_string()))?;
                     batch.push((rk, row));
                     if batch.len() >= self.batch_size {
@@ -1176,10 +1185,7 @@ async fn verify_unique_index_no_duplicates(
         if chunk.is_empty() {
             break;
         }
-        for (k, raw) in chunk {
-            if is_mvcc_tombstone(&raw) {
-                continue;
-            }
+        for (k, _) in chunk {
             let Some((prefix_len, has_null)) = split_index_prefix(table_def, idx_def, &k) else {
                 continue;
             };
@@ -1216,14 +1222,11 @@ async fn format_conflict_row(
     let Ok(Some(raw)) = storage.get(row_key).await else {
         return String::new();
     };
-    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-        return String::new();
-    }
     let Ok(shape) = table_def.row_shape() else {
         return String::new();
     };
     let layout = TableLayout::new(table_def.id, shape);
-    match layout.decode(&raw[MVCC_HEADER_SIZE..]) {
+    match layout.decode(&raw) {
         Ok(row) => format_duplicate_values(maintained, &row),
         Err(_) => String::new(),
     }

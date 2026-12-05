@@ -28,7 +28,6 @@ The plan, in order. Stages end with a review, a push and CI.
 - Removal of the markers deleted rows and index entries leave behind, once
   no reader can need them (first: unique checks and gap searches read past
   them, and slow down as they pile up).
-- The row header goes (native tombstones, sequence as row version).
 - Lock-free read path (atomically swapped read state, skip-list memtable),
   each kept only if measured faster.
 
@@ -108,7 +107,7 @@ A data directory written by an earlier build cannot be opened. `MANIFEST`
 (version 4), table files (version 4) and log segments (version 1) carry a
 version and are refused on a mismatch, with a message that says to delete
 the directory. The schema version marker (`m:schema_version`) is written
-by `roodb_init` and compared at startup (refusing mismatches). Row values, the MVCC row header, row
+by `roodb_init` and compared at startup (refusing mismatches). Row values, row
 keys, system-table rows and the bincode records in the Raft log carry no
 version at all.
 

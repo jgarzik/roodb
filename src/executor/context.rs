@@ -1455,7 +1455,7 @@ mod tests {
         let txn_mgr = Arc::new(TransactionManager::new());
         let mvcc = Arc::new(MvccStorage::new(lsm, txn_mgr));
         for i in 1..=5u8 {
-            mvcc.put(&[b'k', i], &[i * 10], 1).await.unwrap();
+            mvcc.inner().put(&[b'k', i], &[i * 10]).await.unwrap();
         }
 
         let lock_mgr = Arc::new(LockManager::new());

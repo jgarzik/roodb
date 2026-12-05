@@ -171,10 +171,10 @@ pub enum Forget {
 /// write in the [`ChangeSet`] is applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyExpectation {
-    /// The key must currently hold a live (non-tombstone) row with exact MVCC
-    /// version `version`.
+    /// The key must currently hold a live row whose version (the sequence
+    /// it was written at) is `version`.
     LiveVersion { key: Vec<u8>, version: u64 },
-    /// The key must not currently hold a live row (absent or tombstone).
+    /// The key must not currently hold a live row (absent or deleted).
     Absent { key: Vec<u8> },
 }
 

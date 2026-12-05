@@ -65,16 +65,6 @@ async fn store_with(rows: Vec<KeyValue>) -> TestStore {
     TestStore { engine, _dir: dir }
 }
 
-/// Encode data with MVCC header for test fixtures
-fn encode_with_mvcc_header(txn_id: u64, data: &[u8]) -> Vec<u8> {
-    let mut result = Vec::with_capacity(17 + data.len());
-    result.extend_from_slice(&txn_id.to_le_bytes()); // DB_TRX_ID
-    result.extend_from_slice(&0u64.to_le_bytes()); // DB_ROLL_PTR
-    result.push(0); // deleted flag
-    result.extend_from_slice(data);
-    result
-}
-
 async fn setup_test_env() -> (ExecutorEngine, TestStore) {
     let (engine, storage, _) = setup_test_env_with_context().await;
     (engine, storage)
@@ -87,20 +77,10 @@ async fn setup_test_env_with_context() -> (ExecutorEngine, TestStore, Transactio
     let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
     let row3 = Row::new(vec![Datum::Int(3), Datum::String("carol".to_string())]);
 
-    // Encode with MVCC headers (txn_id=0 = committed)
     let initial = vec![
-        (
-            encode_pk_key(USERS, &[Datum::Int(1)]),
-            encode_with_mvcc_header(0, &encode_row(&row1)),
-        ),
-        (
-            encode_pk_key(USERS, &[Datum::Int(2)]),
-            encode_with_mvcc_header(0, &encode_row(&row2)),
-        ),
-        (
-            encode_pk_key(USERS, &[Datum::Int(3)]),
-            encode_with_mvcc_header(0, &encode_row(&row3)),
-        ),
+        (encode_pk_key(USERS, &[Datum::Int(1)]), encode_row(&row1)),
+        (encode_pk_key(USERS, &[Datum::Int(2)]), encode_row(&row2)),
+        (encode_pk_key(USERS, &[Datum::Int(3)]), encode_row(&row3)),
     ];
 
     let storage = store_with(initial).await;

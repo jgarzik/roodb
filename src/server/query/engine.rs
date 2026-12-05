@@ -3970,7 +3970,7 @@ impl QueryEngine {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        self.temp.apply(txn_id, temporary, ignore_duplicates);
+        self.temp.apply(temporary, ignore_duplicates);
         Ok(())
     }
 
