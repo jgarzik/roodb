@@ -24,10 +24,6 @@ multi-core machines.
 
 The plan, in order. Stages end with a review, a push and CI.
 
-**Stage 2: versioned storage**
-- Lock-free read path (atomically swapped read state, skip-list memtable),
-  each kept only if measured faster.
-
 **Stage 3: snapshots and transactions**
 - `REPEATABLE READ`: one snapshot for the whole transaction (today every
   statement takes a new one); `WITH CONSISTENT SNAPSHOT`.
@@ -225,6 +221,10 @@ item.
   earlier only if an MTS test hits a timeout).
 - Mid-query adaptive algorithm switching and moving connections to quieter
   connection threads between statements.
+- Lock-free read path for storage: the engine's read state (memtables,
+  manifest, readers) swapped atomically instead of read under locks, and
+  a skip-list memtable in place of the `RwLock<BTreeMap>`; each kept only
+  if measured faster (moved here from TXN: correctness first).
 
 ---
 
