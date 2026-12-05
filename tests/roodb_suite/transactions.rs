@@ -491,3 +491,58 @@ async fn global_values_start_sessions() {
     c.query_drop("INSERT INTO tgl VALUES (1)").await.unwrap();
     server.stop();
 }
+
+/// A value given as an expression is read with the session's privileges:
+/// a table the user may not read is not reached through `SET autocommit =
+/// (SELECT ...)`, nor `SET @x = (SELECT ...)`, nor shown in an error.
+#[tokio::test]
+async fn set_values_are_read_with_the_users_privileges() {
+    let server = TestServer::start("txn_set_privileges").await;
+    let mut root = server.connect().await;
+    root.query_drop("DROP TABLE IF EXISTS tsp_secret")
+        .await
+        .unwrap();
+    root.query_drop("CREATE TABLE tsp_secret (v VARCHAR(20))")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO tsp_secret VALUES ('hunter2')")
+        .await
+        .unwrap();
+    root.query_drop(
+        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
+         VALUES ('tsp_user', '%', '', 'mysql_native_password', FALSE, FALSE)",
+    )
+    .await
+    .unwrap();
+    let mut user = server.connect_as("tsp_user", "").await.unwrap();
+    let db: String = root
+        .query_first("SELECT DATABASE()")
+        .await
+        .unwrap()
+        .unwrap();
+    let secret = format!("(SELECT v FROM {db}.tsp_secret)");
+    // Plain queries, for comparison.
+    assert!(user
+        .query_drop(format!("SELECT v FROM {db}.tsp_secret"))
+        .await
+        .is_err());
+    assert!(
+        user.query_drop(format!("SELECT {secret}")).await.is_err(),
+        "a scalar subquery reads a table the user may not read"
+    );
+
+    let e = user
+        .query_drop(format!("SET autocommit = {secret}"))
+        .await
+        .unwrap_err();
+    assert!(!e.to_string().contains("hunter2"), "{e}");
+    let _ = user.query_drop(format!("SET @x = {secret}")).await;
+    let x: Option<Option<String>> = user.query_first("SELECT @x").await.unwrap();
+    assert_ne!(x.flatten().as_deref(), Some("hunter2"));
+
+    drop(user);
+    root.query_drop("DELETE FROM mysql.users WHERE username = 'tsp_user'")
+        .await
+        .unwrap();
+    root.query_drop("DROP TABLE tsp_secret").await.unwrap();
+}

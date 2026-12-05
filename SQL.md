@@ -1002,9 +1002,12 @@ In practice, `root` is the only account that can be used. For a non-root
 session the server checks `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
 `CREATE TABLE`, `ALTER TABLE`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
 `DROP INDEX`, `CREATE DATABASE` and `DROP DATABASE` against `mysql.grants`,
-with the host pattern matched against the client address; other statements
+with the host pattern matched against the client address. `SELECT` is
+needed on every table a statement reads, in a subquery (in the select list,
+`WHERE`, `HAVING`, `ORDER BY`, a join condition, `SET`, `VALUES`) as much as
+in `FROM`; so also for a `SET` value given as a query. Other statements
 (views, procedures, functions, triggers, `GRANT` itself, `LOAD DATA`) are not
-checked.
+checked, nor are the statements of routine bodies.
 
 ## SHOW, DESCRIBE, EXPLAIN
 

@@ -1496,6 +1496,7 @@ impl QueryEngine {
                 table,
                 replace,
                 on_duplicate,
+                values,
                 ..
             } => {
                 let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
@@ -1504,6 +1505,13 @@ impl QueryEngine {
                 }
                 if !on_duplicate.is_empty() {
                     privs.push(RequiredPrivilege::update(&table.database, &table.table));
+                }
+                for expr in values
+                    .iter()
+                    .flatten()
+                    .chain(on_duplicate.iter().map(|(_, e)| e))
+                {
+                    expr_privileges(expr, &mut privs);
                 }
                 privs
             }
@@ -1522,14 +1530,41 @@ impl QueryEngine {
                 if !on_duplicate.is_empty() {
                     privs.push(RequiredPrivilege::update(&table.database, &table.table));
                 }
+                for (_, expr) in on_duplicate {
+                    expr_privileges(expr, &mut privs);
+                }
                 privs.extend(self.extract_required_privileges(source, catalog));
                 privs
             }
-            ResolvedStatement::Update { table, .. } => {
-                vec![RequiredPrivilege::update(&table.database, &table.table)]
+            ResolvedStatement::Update {
+                table,
+                assignments,
+                filter,
+                order_by,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::update(&table.database, &table.table)];
+                for expr in assignments
+                    .iter()
+                    .map(|a| &a.value)
+                    .chain(filter)
+                    .chain(order_by.iter().map(|(e, _)| e))
+                {
+                    expr_privileges(expr, &mut privs);
+                }
+                privs
             }
-            ResolvedStatement::Delete { table, .. } => {
-                vec![RequiredPrivilege::delete(&table.database, &table.table)]
+            ResolvedStatement::Delete {
+                table,
+                filter,
+                order_by,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::delete(&table.database, &table.table)];
+                for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
+                    expr_privileges(expr, &mut privs);
+                }
+                privs
             }
             ResolvedStatement::CreateTableAs { name, source, .. } => {
                 let mut privs = vec![RequiredPrivilege::create_table(&name.database)];
@@ -4525,8 +4560,31 @@ impl QueryEngine {
         expr: &str,
     ) -> Result<crate::sql::txn_stmt::VarValue, QueryError> {
         use crate::sql::txn_stmt::VarValue;
+        let query = format!("SELECT {expr}");
+        // Read as the client's own query is: with the client's privileges
+        // (the evaluated value may be shown in error 1231).
+        let required = {
+            let stmt = crate::sql::Parser::parse_one(&query).map_err(|e| {
+                QueryError::new(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, e.to_string())
+            })?;
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let resolved = resolver
+                .resolve(stmt)
+                .map_err(|e| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", e.to_string()))?;
+            self.extract_required_privileges(&resolved, &catalog)
+        };
+        if !required.is_empty() {
+            self.check_authorization(&required)
+                .await
+                .map_err(|message| {
+                    QueryError::new(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, message)
+                })?;
+        }
         let rows = self
-            .execute_select_buffered(&format!("SELECT {expr}"))
+            .execute_select_buffered(&query)
             .await
             .map_err(|message| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", message))?;
         let datum = rows
@@ -8946,6 +9004,101 @@ fn select_privileges(
             (None, Some(inner)) => select_privileges(inner, required),
             // DUAL
             (None, None) => {}
+        }
+    }
+    // What its expressions read: a subquery anywhere in them.
+    for item in &select.columns {
+        if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+            expr_privileges(expr, required);
+        }
+    }
+    for join in &select.joins {
+        if let Some(condition) = &join.condition {
+            expr_privileges(condition, required);
+        }
+    }
+    let rest = select
+        .filter
+        .iter()
+        .chain(&select.group_by)
+        .chain(&select.having)
+        .chain(select.order_by.iter().map(|item| &item.expr));
+    for expr in rest {
+        expr_privileges(expr, required);
+    }
+}
+
+/// The SELECT privileges the subqueries in `expr` need.
+fn expr_privileges(
+    expr: &crate::planner::logical::ResolvedExpr,
+    required: &mut Vec<RequiredPrivilege>,
+) {
+    use crate::planner::logical::ResolvedExpr as E;
+    match expr {
+        E::Column(_) | E::Literal(_) | E::UserVariable { .. } => {}
+        E::BinaryOp { left, right, .. } => {
+            expr_privileges(left, required);
+            expr_privileges(right, required);
+        }
+        E::UnaryOp { expr, .. }
+        | E::IsNull { expr, .. }
+        | E::BooleanTest { expr, .. }
+        | E::Cast { expr, .. } => expr_privileges(expr, required),
+        E::Function { args, .. } => {
+            for arg in args {
+                expr_privileges(arg, required);
+            }
+        }
+        E::InList { expr, list, .. } => {
+            expr_privileges(expr, required);
+            for item in list {
+                expr_privileges(item, required);
+            }
+        }
+        E::Between {
+            expr, low, high, ..
+        } => {
+            expr_privileges(expr, required);
+            expr_privileges(low, required);
+            expr_privileges(high, required);
+        }
+        E::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            for e in operand
+                .iter()
+                .map(|b| b.as_ref())
+                .chain(conditions)
+                .chain(results)
+                .chain(else_result.iter().map(|b| b.as_ref()))
+            {
+                expr_privileges(e, required);
+            }
+        }
+        E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
+            select_privileges(query, required)
+        }
+        E::InSubquery { expr, query, .. } => {
+            expr_privileges(expr, required);
+            select_privileges(query, required);
+        }
+        E::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for e in args
+                .iter()
+                .chain(partition_by)
+                .chain(order_by.iter().map(|(e, _)| e))
+            {
+                expr_privileges(e, required);
+            }
         }
     }
 }
