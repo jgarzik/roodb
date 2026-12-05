@@ -285,7 +285,7 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for TdsSink<W> 
         self.emit_pending(true);
         // An error before the first row replaces the result set.
         self.metadata_sent = true;
-        let (number, class, state) = sql_server_error(error.code);
+        let (number, class, state) = sql_server_error(error.code, &error.sqlstate);
         put_error(&mut self.buf, number, state, class, &error.message);
         self.procedure_failed = true;
         self.errors += 1;

@@ -81,9 +81,6 @@ async fn commit_and_rollback_forms() {
         .await
         .unwrap();
     c.query_drop("COMMIT").await.unwrap();
-    // Savepoints are not there yet.
-    let e = c.query_drop("SAVEPOINT a").await.unwrap_err();
-    assert_eq!(error_code(&e), 1235);
     c.query_drop("DROP TABLE tf").await.unwrap();
 }
 
@@ -668,4 +665,194 @@ async fn read_only_schema_changes() {
         c.query_drop(sql).await.unwrap();
     }
     c.query_drop("DROP TABLE rod").await.unwrap();
+}
+
+/// Savepoints as MySQL 8.0 has them (probed on 8.0.46). `ROLLBACK [WORK]
+/// TO [SAVEPOINT] name` undoes what came after the savepoint and keeps
+/// it, dropping the savepoints set after it; `RELEASE SAVEPOINT name` drops
+/// it and those after it; setting a name again moves it to the end. Names
+/// are not case-sensitive. A savepoint outside a transaction is accepted
+/// and gone at once; COMMIT, ROLLBACK and an implicit commit drop them
+/// all. A name that is not there: 1305 (42000).
+#[tokio::test]
+async fn savepoints_undo_part_of_a_transaction() {
+    let server = TestServer::start("txn_savepoints").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "sp1").await;
+    let missing = |e: mysql_async::Error, name: &str| {
+        assert_eq!(error_code(&e), 1305, "{name}");
+        assert_eq!(error_state(&e), "42000", "{name}");
+        match e {
+            mysql_async::Error::Server(e) => {
+                assert_eq!(e.message, format!("SAVEPOINT {name} does not exist"))
+            }
+            _ => unreachable!(),
+        }
+    };
+
+    // Outside a transaction.
+    c.query_drop("SAVEPOINT a").await.unwrap();
+    missing(
+        c.query_drop("ROLLBACK TO SAVEPOINT a").await.unwrap_err(),
+        "a",
+    );
+    missing(c.query_drop("RELEASE SAVEPOINT a").await.unwrap_err(), "a");
+
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (1)").await.unwrap();
+    c.query_drop("SAVEPOINT a").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (2)").await.unwrap();
+    c.query_drop("SAVEPOINT b").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (3)").await.unwrap();
+    c.query_drop("ROLLBACK TO SAVEPOINT A").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1]);
+    missing(c.query_drop("ROLLBACK TO b").await.unwrap_err(), "b");
+    // Kept: it can be rolled back to again.
+    c.query_drop("ROLLBACK WORK TO a").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (4)").await.unwrap();
+    c.query_drop("SAVEPOINT a").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (5)").await.unwrap();
+    c.query_drop("ROLLBACK TO a").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4]);
+    c.query_drop("RELEASE SAVEPOINT a").await.unwrap();
+    missing(c.query_drop("ROLLBACK TO a").await.unwrap_err(), "a");
+    c.query_drop("COMMIT").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4]);
+
+    // RELEASE drops the later ones too.
+    c.query_drop("BEGIN").await.unwrap();
+    for name in ["x", "y", "z"] {
+        c.query_drop(format!("SAVEPOINT {name}")).await.unwrap();
+    }
+    c.query_drop("RELEASE SAVEPOINT y").await.unwrap();
+    missing(c.query_drop("ROLLBACK TO z").await.unwrap_err(), "z");
+    c.query_drop("ROLLBACK TO x").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+
+    // Setting a name again moves it after the others.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SAVEPOINT p").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (10)").await.unwrap();
+    c.query_drop("SAVEPOINT q").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (11)").await.unwrap();
+    c.query_drop("SAVEPOINT p").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (12)").await.unwrap();
+    c.query_drop("ROLLBACK TO q").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4, 10]);
+    missing(c.query_drop("ROLLBACK TO p").await.unwrap_err(), "p");
+    c.query_drop("ROLLBACK").await.unwrap();
+
+    // COMMIT drops them.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SAVEPOINT c").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    missing(c.query_drop("ROLLBACK TO c").await.unwrap_err(), "c");
+    c.query_drop("ROLLBACK").await.unwrap();
+
+    // A failed statement after the savepoint, then back to it.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SAVEPOINT f").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (20)").await.unwrap();
+    let e = c
+        .query_drop("INSERT INTO sp1 VALUES (20)")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1062);
+    c.query_drop("ROLLBACK TO f").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4]);
+
+    // Autocommit off.
+    c.query_drop("SET autocommit = 0").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (30)").await.unwrap();
+    c.query_drop("SAVEPOINT g").await.unwrap();
+    c.query_drop("INSERT INTO sp1 VALUES (31)").await.unwrap();
+    c.query_drop("ROLLBACK TO g").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    c.query_drop("SET autocommit = 1").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4, 30]);
+
+    // Quoted names; a schema change commits and drops them.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SAVEPOINT `my sp`").await.unwrap();
+    c.query_drop("ROLLBACK TO `MY SP`").await.unwrap();
+    c.query_drop("SAVEPOINT d").await.unwrap();
+    c.query_drop("CREATE TABLE sp_ddl (i INT)").await.unwrap();
+    missing(c.query_drop("ROLLBACK TO d").await.unwrap_err(), "d");
+    c.query_drop("DROP TABLE sp_ddl").await.unwrap();
+
+    // A temporary table's rows; a read-only transaction.
+    c.query_drop("CREATE TEMPORARY TABLE spt (id INT)")
+        .await
+        .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO spt VALUES (1)").await.unwrap();
+    c.query_drop("SAVEPOINT t").await.unwrap();
+    c.query_drop("INSERT INTO spt VALUES (2)").await.unwrap();
+    c.query_drop("ROLLBACK TO t").await.unwrap();
+    assert_eq!(ids(&mut c, "spt").await, [1]);
+    c.query_drop("COMMIT").await.unwrap();
+    assert_eq!(ids(&mut c, "spt").await, [1]);
+    c.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    c.query_drop("SAVEPOINT r").await.unwrap();
+    c.query_drop("ROLLBACK TO r").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+
+    // Prepared, and in a procedure body, whose savepoints are the
+    // caller's. (Creating the procedure commits: it comes first.)
+    c.query_drop(
+        "CREATE PROCEDURE sp_proc() BEGIN SAVEPOINT proc_sp; INSERT INTO sp1 VALUES (50); END",
+    )
+    .await
+    .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.exec_drop("SAVEPOINT e", ()).await.unwrap();
+    c.exec_drop("INSERT INTO sp1 VALUES (40)", ())
+        .await
+        .unwrap();
+    c.exec_drop("ROLLBACK TO SAVEPOINT e", ()).await.unwrap();
+    c.query_drop("CALL sp_proc()").await.unwrap();
+    c.query_drop("ROLLBACK TO proc_sp").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    assert_eq!(ids(&mut c, "sp1").await, [1, 4, 30]);
+    c.query_drop("DROP PROCEDURE sp_proc").await.unwrap();
+    c.query_drop("DROP TABLE sp1").await.unwrap();
+}
+
+/// A trigger has savepoints of its own, as a stored function does in
+/// MySQL: those it sets are gone when it returns, and it cannot roll back
+/// to one of the statement that fired it.
+#[tokio::test]
+async fn a_triggers_savepoints_are_its_own() {
+    let server = TestServer::start("txn_trigger_savepoints").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "tsp").await;
+    fresh(&mut c, "tsp2").await;
+    c.query_drop("CREATE TRIGGER tsp_t AFTER INSERT ON tsp FOR EACH ROW SAVEPOINT in_trigger")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TRIGGER tsp2_t AFTER INSERT ON tsp2 FOR EACH ROW ROLLBACK TO SAVEPOINT outer_sp",
+    )
+    .await
+    .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SAVEPOINT outer_sp").await.unwrap();
+    c.query_drop("INSERT INTO tsp VALUES (1)").await.unwrap();
+    let e = c.query_drop("ROLLBACK TO in_trigger").await.unwrap_err();
+    assert_eq!(error_code(&e), 1305);
+    // The trigger cannot reach the statement's savepoint: the insert fails.
+    let e = c
+        .query_drop("INSERT INTO tsp2 VALUES (1)")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, mysql_async::Error::Server(s) if s.message.contains("SAVEPOINT outer_sp does not exist")),
+        "{e:?}"
+    );
+    c.query_drop("ROLLBACK TO outer_sp").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    assert!(ids(&mut c, "tsp").await.is_empty());
+    assert!(ids(&mut c, "tsp2").await.is_empty());
 }

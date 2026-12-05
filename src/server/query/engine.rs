@@ -3213,18 +3213,95 @@ impl QueryEngine {
             }
             TxnStmt::Commit(completion) => self.finish_transaction(false, completion).await,
             TxnStmt::Rollback(completion) => self.finish_transaction(true, completion).await,
-            TxnStmt::Savepoint(_)
-            | TxnStmt::RollbackToSavepoint(_)
-            | TxnStmt::ReleaseSavepoint(_) => Err(QueryError::new(
-                1235,
-                "42000",
-                "This version of RooDB doesn't yet support 'SAVEPOINT'",
-            )),
+            TxnStmt::Savepoint(name) => self.set_savepoint(name),
+            TxnStmt::RollbackToSavepoint(name) => self.rollback_to_savepoint(&name),
+            TxnStmt::ReleaseSavepoint(name) => self.release_savepoint(&name),
             TxnStmt::SetTransaction {
                 scope,
                 characteristics,
             } => self.set_transaction(scope, characteristics),
         }
+    }
+
+    /// `SAVEPOINT name`: remember where the open transaction is. As in
+    /// MySQL, outside a transaction there is nothing to remember and it
+    /// does nothing, and a name set again moves to the end. Over TDS
+    /// (`SAVE TRAN`) it needs a transaction (628), and names may repeat:
+    /// the latest of a name is the one rolled back to, as in T-SQL.
+    fn set_savepoint(&mut self, name: String) -> Result<(), QueryError> {
+        self.ensure_transaction().map_err(|e| {
+            QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                e.to_string(),
+            )
+        })?;
+        if !self.session.in_transaction() {
+            if self.begin_commits_open {
+                return Ok(());
+            }
+            return Err(QueryError::new(
+                1305,
+                "25000",
+                "Cannot issue SAVE TRANSACTION when there is no BEGIN TRANSACTION.",
+            ));
+        }
+        let level = self.trigger_depth;
+        if self.begin_commits_open {
+            self.session
+                .savepoints
+                .retain(|s| !(s.level == level && s.is(&name)));
+        }
+        let at = self.session.writes().lock().mark();
+        self.session
+            .savepoints
+            .push(crate::server::session::Savepoint { name, at, level });
+        Ok(())
+    }
+
+    /// The latest savepoint `name` of the current level (a trigger sees
+    /// only its own), or the error for one that is not there: 1305, as
+    /// MySQL has it; over TDS, T-SQL's message (6401 there).
+    fn find_savepoint(&self, name: &str) -> Result<usize, QueryError> {
+        let level = self.trigger_depth;
+        self.session
+            .savepoints
+            .iter()
+            .rposition(|s| s.level == level && s.is(name))
+            .ok_or_else(|| {
+                if self.begin_commits_open {
+                    QueryError::new(1305, "42000", format!("SAVEPOINT {name} does not exist"))
+                } else {
+                    QueryError::new(
+                        1305,
+                        "3B001",
+                        format!(
+                            "Cannot roll back {name}. No transaction or savepoint of that \
+                             name was found."
+                        ),
+                    )
+                }
+            })
+    }
+
+    /// `ROLLBACK [WORK] TO [SAVEPOINT] name`: undo the changes made since
+    /// the savepoint, which stays; the savepoints set after it go. Row
+    /// locks, metadata locks and the transaction's snapshot are kept, as
+    /// in InnoDB.
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), QueryError> {
+        let i = self.find_savepoint(name)?;
+        let at = self.session.savepoints[i].at;
+        self.session.savepoints.truncate(i + 1);
+        self.session.writes().lock().truncate(at);
+        Ok(())
+    }
+
+    /// `RELEASE SAVEPOINT name`: forget the savepoint and those set after
+    /// it; the changes stay.
+    fn release_savepoint(&mut self, name: &str) -> Result<(), QueryError> {
+        let i = self.find_savepoint(name)?;
+        self.session.savepoints.truncate(i);
+        Ok(())
     }
 
     /// The characteristics the next transaction gets: the session's, as
@@ -7285,6 +7362,9 @@ impl QueryEngine {
                 self.trigger_depth += 1;
                 let result = self.execute_sql_silent(&sql).await;
                 self.trigger_depth -= 1;
+                // The trigger's savepoints end with it.
+                let depth = self.trigger_depth;
+                self.session.savepoints.retain(|s| s.level <= depth);
                 self.session.set_database(callers);
                 result
                     .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::InvalidOperation(e)))?;

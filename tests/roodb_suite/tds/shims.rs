@@ -363,3 +363,89 @@ async fn test_nested_transactions() {
     }
     server.shutdown().await;
 }
+
+/// The SQL Server error number running `sql` reports.
+async fn error_number(client: &mut TdsClient, sql: &str) -> u32 {
+    let result = match client.simple_query(sql.to_string()).await {
+        Ok(stream) => stream.into_results().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    match result {
+        Err(tiberius::error::Error::Server(e)) => e.code(),
+        other => panic!("`{sql}`: expected a server error, got {other:?}"),
+    }
+}
+
+/// T-SQL savepoints: `SAVE TRAN name` inside a transaction (628 outside
+/// one), `ROLLBACK TRAN name` back to the latest savepoint of that name,
+/// which stays, the transaction staying open (6401 for a name that is
+/// neither a savepoint nor the transaction's). Names may repeat. `ROLLBACK
+/// TRAN` naming the outermost BEGIN TRAN's transaction rolls it all back.
+#[tokio::test]
+async fn test_savepoints() {
+    let server = TestServer::start("tds_shim_save").await;
+    for (encryption, name) in TRANSPORTS {
+        let mut client = connect(&server, encryption).await;
+        let table = format!("tds_shim_sp_{name}");
+        run(&mut client, &format!("DROP TABLE IF EXISTS {table}")).await;
+        run(
+            &mut client,
+            &format!("CREATE TABLE {table} (id INT PRIMARY KEY)"),
+        )
+        .await;
+        let insert = |id: i32| format!("INSERT INTO {table} VALUES ({id})");
+
+        assert_eq!(
+            error_number(&mut client, "SAVE TRAN s1").await,
+            628,
+            "{name}"
+        );
+
+        run(&mut client, "BEGIN TRAN").await;
+        run(&mut client, &insert(1)).await;
+        run(&mut client, "SAVE TRAN a").await;
+        run(&mut client, &insert(2)).await;
+        run(&mut client, "SAVE TRANSACTION b").await;
+        run(&mut client, &insert(3)).await;
+        run(&mut client, "SAVE TRAN a").await;
+        run(&mut client, &insert(4)).await;
+        // The latest `a`, which stays.
+        run(&mut client, "ROLLBACK TRAN a").await;
+        assert_eq!(count(&mut client, &table).await, 3, "{name}");
+        run(&mut client, &insert(5)).await;
+        run(&mut client, "ROLLBACK TRANSACTION a").await;
+        assert_eq!(count(&mut client, &table).await, 3, "{name}");
+        // Back past the second `a`: the first is the one left.
+        run(&mut client, "ROLLBACK TRAN b").await;
+        assert_eq!(count(&mut client, &table).await, 2, "{name}");
+        run(&mut client, "ROLLBACK TRAN a").await;
+        assert_eq!(count(&mut client, &table).await, 1, "{name}");
+        assert_eq!(
+            error_number(&mut client, "ROLLBACK TRAN nope").await,
+            6401,
+            "{name}"
+        );
+        run(&mut client, "SAVE TRAN [my sp]").await;
+        run(&mut client, &insert(6)).await;
+        run(&mut client, "ROLLBACK TRAN [my sp]").await;
+        // Still open, and committed by COMMIT.
+        run(&mut client, "COMMIT TRAN").await;
+        assert_eq!(count(&mut client, &table).await, 1, "{name}");
+
+        // The transaction's own name rolls back everything.
+        run(&mut client, "BEGIN TRAN outer_t").await;
+        run(&mut client, &insert(7)).await;
+        run(&mut client, "SAVE TRAN inner_sp").await;
+        run(&mut client, &insert(8)).await;
+        run(&mut client, "ROLLBACK TRAN outer_t").await;
+        assert_eq!(count(&mut client, &table).await, 1, "{name}");
+        assert_eq!(
+            error_number(&mut client, "SAVE TRAN s1").await,
+            628,
+            "{name}"
+        );
+
+        run(&mut client, &format!("DROP TABLE {table}")).await;
+    }
+    server.shutdown().await;
+}

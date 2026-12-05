@@ -856,8 +856,18 @@ views and `GRANT` / `REVOKE` commit the open transaction first and are then
 refused if the session is read-only. The
 OK and EOF packets of a read-only transaction carry the
 `SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
-Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
-1235 for now, and `XA` is not supported.
+`XA` is not supported.
+
+| Savepoint statement | Effect |
+|---------------------|--------|
+| `SAVEPOINT name` | Remember where the transaction is. Outside a transaction it does nothing. Setting a name again moves it after the others. Names are not case-sensitive |
+| `ROLLBACK [WORK] TO [SAVEPOINT] name` | Undo the changes made since the savepoint (temporary tables' rows too); the savepoint stays, those set after it go. Row locks, metadata locks and the transaction's snapshot are kept, as in InnoDB. A name that is not set: error 1305 (42000) |
+| `RELEASE SAVEPOINT name` | Forget the savepoint and those set after it; the changes stay. 1305 if it is not set |
+
+`COMMIT`, `ROLLBACK` and implicit commits drop every savepoint. A
+procedure's savepoints are its caller's; a trigger's are its own: those it
+sets are gone when it ends, and it cannot roll back to one set outside it
+(as a stored function's in MySQL).
 
 ### How transactions behave
 
@@ -1203,7 +1213,8 @@ by themselves is understood in addition:
 | `BEGIN TRAN[SACTION] [name]` | `BEGIN` |
 | `COMMIT [TRAN[SACTION] [name] \| WORK]` | `COMMIT` |
 | `ROLLBACK [TRAN[SACTION] \| WORK]` | `ROLLBACK` |
-| `SAVE TRAN[SACTION] name`, `ROLLBACK TRAN[SACTION] name` | Refused: savepoints are not supported |
+| `SAVE TRAN[SACTION] name` | `SAVEPOINT name`, as T-SQL has it: a name may be set more than once (the latest is the one rolled back to), and outside a transaction it is error 628. Names may be `[bracketed]`; a variable (`@name`) is refused. The driver API's save request (`TM_SAVE_XACT`) does the same |
+| `ROLLBACK TRAN[SACTION] name` | Back to the latest savepoint of that name, which stays, the transaction staying open; error 6401 if there is none. If `name` is the one the outermost `BEGIN TRAN name` (or the driver's begin request) gave the transaction, the whole transaction is rolled back, as in SQL Server. The driver API's named rollback does the same |
 | `IF @@TRANCOUNT > 0 statement` | Runs the statement only inside a transaction |
 | Nested `BEGIN TRAN` | Adds a level (`@@TRANCOUNT` counts them). An inner `COMMIT` only closes its level; the outermost commits. `ROLLBACK` at any level undoes the whole transaction |
 | `SET IMPLICIT_TRANSACTIONS {ON \| OFF}` | `SET autocommit = 0` / `1` |
@@ -1294,7 +1305,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads. `LOCK TABLES` locks nothing.
-- No savepoints, no `XA`.
+- No `XA`.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
 

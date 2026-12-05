@@ -566,7 +566,10 @@ SQL parsing and semantic analysis.
 **Transaction statements** (`txn_stmt.rs`):
 - A small grammar over its own tokens for MySQL's transaction statements
   (`BEGIN [WORK]`, `START TRANSACTION` modes, `COMMIT` / `ROLLBACK`
-  `[WORK] [AND [NO] CHAIN] [[NO] RELEASE]`, savepoints, `SET [GLOBAL |
+  `[WORK] [AND [NO] CHAIN] [[NO] RELEASE]`, savepoints (kept in
+  `Session::savepoints` as marks in the write set, each with the trigger
+  depth it was set at; `ROLLBACK TO` truncates the write set to its mark),
+  `SET [GLOBAL |
   SESSION | LOCAL] TRANSACTION`), whose details the general parser drops
 - `parse()` → `TxnStmt`, or `None` for any other statement; the engine
   runs the result (`QueryEngine::run_txn_stmt`) for client text, prepared

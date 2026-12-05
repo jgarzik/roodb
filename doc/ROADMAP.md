@@ -24,9 +24,6 @@ multi-core machines.
 
 The plan, in order. Stages end with a review, a push and CI.
 
-**Stage 3: snapshots and transactions**
-- Savepoints, also over TDS (`SAVE TRAN`).
-
 **Stage 4: locking**
 - `SERIALIZABLE`.
 - `LOCK TABLES`, `UNLOCK TABLES`.

@@ -234,7 +234,8 @@ product version 16.0 to clients on either transport.
 - Parameterised statements: `sp_executesql`, `sp_prepare`, `sp_execute`,
   `sp_prepexec`, `sp_unprepare`. Parameter values are bound as typed
   values.
-- Transactions through SQL or through the driver's transaction API.
+- Transactions through SQL or through the driver's transaction API,
+  savepoints included (`SqlTransaction.Save(name)`, `Rollback(name)`).
 - Query cancellation (attention signal) and connection-pool reset.
 
 ### SQL dialect
@@ -245,7 +246,8 @@ drivers issue by themselves are understood in addition:
 
 - `BEGIN TRAN`, `COMMIT TRAN`, `ROLLBACK TRAN`, nested as in T-SQL (only
   the outermost `COMMIT` commits), `IF @@TRANCOUNT > 0 ...`,
-  `SET IMPLICIT_TRANSACTIONS ON|OFF`
+  `SET IMPLICIT_TRANSACTIONS ON|OFF`; `SAVE TRAN name` and `ROLLBACK TRAN
+  name` (see [SQL.md](SQL.md#tds-driver-shims))
 - connect-time session options such as `SET ANSI_NULLS ON`,
   `SET QUOTED_IDENTIFIER ON`, `SET NOCOUNT ON`, which are accepted without
   effect (double quotes still delimit strings, as in MySQL)
@@ -257,7 +259,7 @@ drivers issue by themselves are understood in addition:
 
 ### Limitations
 
-- No savepoints: a named `ROLLBACK TRAN name` or `SAVE TRAN` is refused.
+- Savepoint names held in variables (`SAVE TRAN @name`) are refused.
 - No MARS (multiple active result sets), bulk load, or table-valued,
   XML and `sql_variant` parameters.
 - No SQL Server catalog views (`sys.*`), so tools that browse the catalog,

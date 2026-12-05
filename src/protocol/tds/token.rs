@@ -193,8 +193,18 @@ pub fn put_return_status(buf: &mut Vec<u8>, value: i32) {
 /// RooDB's native error catalogue is MySQL's. Clients of this protocol
 /// branch on SQL Server numbers, so the common cases are translated; the
 /// rest are reported as user error 50000. All are severity 14-16, which
-/// tells the client the session is still usable.
-pub fn sql_server_error(code: u16) -> (i32, u8, u8) {
+/// tells the client the session is still usable. Where one MySQL code
+/// covers several conditions, the SQLSTATE tells them apart.
+pub fn sql_server_error(code: u16, sqlstate: &str) -> (i32, u8, u8) {
+    match (code, sqlstate) {
+        // Savepoints (T-SQL's own conditions, given standard SQLSTATEs)
+        (1305, "3B001") => (6401, 16, 1), // no such savepoint
+        (1305, "25000") => (628, 16, 2),  // SAVE TRAN outside a transaction
+        _ => sql_server_error_of(code),
+    }
+}
+
+fn sql_server_error_of(code: u16) -> (i32, u8, u8) {
     match code {
         1064 => (102, 15, 1),          // syntax error
         1065 => (102, 15, 1),          // empty query
@@ -310,11 +320,14 @@ mod tests {
     #[test]
     fn error_numbers_stay_below_fatal_severity() {
         for code in [0u16, 1045, 1062, 1064, 1146, 1105, 9999] {
-            let (_, class, _) = sql_server_error(code);
+            let (_, class, _) = sql_server_error(code, "HY000");
             assert!((11..=16).contains(&class));
         }
-        assert_eq!(sql_server_error(1146).0, 208);
-        assert_eq!(sql_server_error(1062).0, 2627);
-        assert_eq!(sql_server_error(4242).0, 50000);
+        assert_eq!(sql_server_error(1146, "42S02").0, 208);
+        assert_eq!(sql_server_error(1062, "23000").0, 2627);
+        assert_eq!(sql_server_error(4242, "HY000").0, 50000);
+        assert_eq!(sql_server_error(1305, "42000").0, 2812);
+        assert_eq!(sql_server_error(1305, "3B001").0, 6401);
+        assert_eq!(sql_server_error(1305, "25000").0, 628);
     }
 }

@@ -90,6 +90,25 @@ pub struct Warning {
     pub message: String,
 }
 
+/// A savepoint of the open transaction: where in its write set it was
+/// set.
+#[derive(Debug, Clone)]
+pub struct Savepoint {
+    pub name: String,
+    pub at: crate::txn::write_set::Mark,
+    /// The trigger depth it was set at: a trigger's savepoints are its
+    /// own, as a stored function's are in MySQL.
+    pub level: u32,
+}
+
+impl Savepoint {
+    /// Whether this is the savepoint `name` names (names are not
+    /// case-sensitive).
+    pub fn is(&self, name: &str) -> bool {
+        self.name.to_lowercase() == name.to_lowercase()
+    }
+}
+
 /// A transaction's snapshot (see [`Session::txn_view`]).
 #[derive(Debug, Clone)]
 pub struct TxnView {
@@ -118,6 +137,9 @@ pub struct Session {
     /// takes it, or `START TRANSACTION WITH CONSISTENT SNAPSHOT` does. Dropped when the
     /// transaction ends.
     pub txn_view: Option<TxnView>,
+    /// The open transaction's savepoints, oldest first. Dropped when the
+    /// transaction ends.
+    pub savepoints: Vec<Savepoint>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Transaction isolation level for this session
@@ -182,6 +204,7 @@ impl Session {
             // Transaction defaults
             current_txn: None,
             txn_view: None,
+            savepoints: Vec::new(),
             autocommit: true,
             isolation_level: IsolationLevel::default(),
             transaction_read_only: false,
@@ -312,6 +335,7 @@ impl Session {
     pub fn end_transaction(&mut self) {
         self.current_txn = None;
         self.txn_view = None;
+        self.savepoints.clear();
     }
 
     /// Set autocommit mode
