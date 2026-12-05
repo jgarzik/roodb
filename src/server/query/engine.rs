@@ -394,6 +394,28 @@ fn read_only_transaction_error() -> QueryError {
     )
 }
 
+/// Whether `sql` is a diagnostic statement - `SHOW WARNINGS`, `SHOW
+/// ERRORS`, `SHOW COUNT(*) WARNINGS|ERRORS` - which reports the last
+/// statement's warnings rather than clearing them, as in MySQL.
+fn is_diagnostic(sql: &str) -> bool {
+    let words: Vec<String> = sql
+        .split_whitespace()
+        .take(3)
+        .map(|w| w.trim_end_matches(';').to_ascii_uppercase())
+        .collect();
+    match words.as_slice() {
+        [show, what, ..] if show == "SHOW" => {
+            what == "WARNINGS"
+                || what == "ERRORS"
+                || (what.starts_with("COUNT(")
+                    && words
+                        .get(2)
+                        .is_some_and(|w| w == "WARNINGS" || w == "ERRORS"))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `sql` starts or ends a transaction (`BEGIN`, `START
 /// TRANSACTION`, `COMMIT`, `ROLLBACK`; not savepoints, which a trigger may
 /// use).
@@ -1096,8 +1118,11 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Clear warnings at the start of each statement
-        self.session.clear_warnings();
+        // Each statement starts with no warnings, except the diagnostic
+        // ones that show the last statement's.
+        if !is_diagnostic(sql) {
+            self.session.clear_warnings();
+        }
         self.sync_functions();
         self.read_lock = None;
 

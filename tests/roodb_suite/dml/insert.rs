@@ -1106,6 +1106,14 @@ async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
             ok_info.contains("Records: 3") && ok_info.contains("Skipped: 1"),
             "unexpected OK info: {ok_info}"
         );
+        // SHOW WARNINGS lists them, and leaves them for SHOW COUNT(*).
+        let shown: Vec<(String, u16, String)> = conn.query("SHOW WARNINGS").await?;
+        let codes: Vec<u16> = shown.iter().map(|(_, code, _)| *code).collect();
+        for code in [1062, 1261, 1262] {
+            assert!(codes.contains(&code), "{shown:?}");
+        }
+        let counted: Option<u64> = conn.query_first("SHOW COUNT(*) WARNINGS").await?;
+        assert_eq!(counted, Some(shown.len() as u64));
 
         // 5. Multi-chunk load (> 512 rows) + transactional ROLLBACK
         let big_path = allowed.join("big.csv");
