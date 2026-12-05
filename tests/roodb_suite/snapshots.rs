@@ -375,3 +375,91 @@ async fn a_table_changed_after_the_snapshot_cannot_be_read_in_it() {
     assert_eq!(count(&mut a, "dd_other").await, 1);
     a.query_drop("COMMIT").await.unwrap();
 }
+
+/// READ UNCOMMITTED reads what other sessions have written and not yet
+/// committed - rows inserted, changed and deleted, through the primary key
+/// and through a secondary index - with the reader's own changes over
+/// them; a rollback takes them away again. Other levels never see them.
+#[tokio::test]
+async fn read_uncommitted_sees_uncommitted_changes() {
+    let server = TestServer::start("snapshot_ru").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    b.query_drop("DROP TABLE IF EXISTS ru1").await.unwrap();
+    b.query_drop("CREATE TABLE ru1 (id INT PRIMARY KEY, v INT, KEY iv (v))")
+        .await
+        .unwrap();
+    b.query_drop("INSERT INTO ru1 VALUES (1, 1), (5, 5)")
+        .await
+        .unwrap();
+    a.query_drop("SET SESSION transaction_isolation = 'READ-UNCOMMITTED'")
+        .await
+        .unwrap();
+
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("INSERT INTO ru1 VALUES (2, 20)")
+        .await
+        .unwrap();
+    b.query_drop("UPDATE ru1 SET v = 10 WHERE id = 1")
+        .await
+        .unwrap();
+    b.query_drop("DELETE FROM ru1 WHERE id = 5").await.unwrap();
+
+    let scan: Vec<(i64, i64)> = a.query("SELECT id, v FROM ru1 ORDER BY id").await.unwrap();
+    assert_eq!(scan, vec![(1, 10), (2, 20)], "a scan");
+    let point: Option<i64> = a
+        .query_first("SELECT v FROM ru1 WHERE id = 2")
+        .await
+        .unwrap();
+    assert_eq!(point, Some(20), "a primary-key lookup");
+    let gone: Option<i64> = a
+        .query_first("SELECT v FROM ru1 WHERE id = 5")
+        .await
+        .unwrap();
+    assert_eq!(gone, None, "a deleted row");
+    let by_index: Vec<i64> = a
+        .query("SELECT id FROM ru1 FORCE INDEX (iv) WHERE v >= 10 ORDER BY v")
+        .await
+        .unwrap();
+    assert_eq!(by_index, vec![1, 2], "a secondary index");
+    let prepared: Option<i64> = a
+        .exec_first("SELECT COUNT(*) FROM ru1 WHERE id > ?", (0,))
+        .await
+        .unwrap();
+    assert_eq!(prepared, Some(2), "a prepared statement");
+
+    // The reader's own changes go over them.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO ru1 VALUES (3, 30)")
+        .await
+        .unwrap();
+    let mine: Vec<(i64, i64)> = a.query("SELECT id, v FROM ru1 ORDER BY id").await.unwrap();
+    assert_eq!(mine, vec![(1, 10), (2, 20), (3, 30)]);
+    a.query_drop("ROLLBACK").await.unwrap();
+
+    // READ COMMITTED and REPEATABLE READ see none of it.
+    for level in ["READ-COMMITTED", "REPEATABLE-READ"] {
+        a.query_drop(format!("SET SESSION transaction_isolation = '{level}'"))
+            .await
+            .unwrap();
+        let rows: Vec<(i64, i64)> = a.query("SELECT id, v FROM ru1 ORDER BY id").await.unwrap();
+        assert_eq!(rows, vec![(1, 1), (5, 5)], "{level}");
+    }
+    a.query_drop("SET SESSION transaction_isolation = 'READ-UNCOMMITTED'")
+        .await
+        .unwrap();
+
+    // Rolled back: gone again.
+    b.query_drop("ROLLBACK").await.unwrap();
+    let rows: Vec<(i64, i64)> = a.query("SELECT id, v FROM ru1 ORDER BY id").await.unwrap();
+    assert_eq!(rows, vec![(1, 1), (5, 5)]);
+
+    // Committed: as anyone reads it.
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("INSERT INTO ru1 VALUES (4, 40)")
+        .await
+        .unwrap();
+    assert_eq!(count(&mut a, "ru1").await, 3);
+    b.query_drop("COMMIT").await.unwrap();
+    assert_eq!(count(&mut a, "ru1").await, 3);
+}

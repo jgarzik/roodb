@@ -719,7 +719,7 @@ pub struct Transaction {
 ```
 
 **Isolation Levels**:
-- `ReadUncommitted`: See uncommitted changes
+- `ReadUncommitted`: a plain read takes no snapshot and reads the latest committed rows, with every other session's write set over them and its own over those (`TransactionContext::reading_uncommitted`; the write sets come from `Connections::uncommitted_except`, each session's registered with its connection). DML and locking reads are as under `ReadCommitted` (`TransactionContext::current` drops the others). A commit drains its write set before its proposal is applied, so for a moment a reader may find a row in neither place and read it as committed before: never a value that did not exist
 - `ReadCommitted`: Fresh snapshot per statement
 - `RepeatableRead`: the default level. The transaction's first plain read of a table takes a snapshot (`Session::txn_view`, with the catalog version read just before it), after the statement's metadata locks are held, and every later plain read of the transaction goes through it (`QueryEngine::consistent_read`); `START TRANSACTION WITH CONSISTENT SNAPSHOT` takes it at once. DML and locking reads read the latest rows and take none. If the catalog has moved since, each table the read uses is checked: its record in `system.tables` as the snapshot holds it must be the catalog's (same ID and version: every schema change stores the next version), or the read fails with 1412 (`SqlError::TableDefinitionChanged`); a table with no record (system tables) is exempt. The snapshot is dropped when the transaction ends (`Session::end_transaction`)
 - `Serializable`: Not yet implemented

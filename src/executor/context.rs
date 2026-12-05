@@ -88,6 +88,9 @@ pub struct TransactionContext {
     /// Row locking for this statement. `None` where there is nothing to
     /// lock against: plain reads, and executors run without a server.
     locks: Option<LockHandle>,
+    /// Other sessions' uncommitted changes, which a READ UNCOMMITTED plain
+    /// read sees under its own (see [`Self::reading_uncommitted`]).
+    others: Option<Arc<[SharedWriteSet]>>,
 }
 
 fn lock_error(e: LockError) -> ExecutorError {
@@ -119,14 +122,38 @@ impl TransactionContext {
             writes,
             reads_at: Some(start),
             locks: None,
+            others: None,
         }
     }
 
     /// The same context for an operator that changes rows: it reads the
-    /// write set as it is, the statement's own changes included.
+    /// write set as it is, the statement's own changes included, and
+    /// nobody else's uncommitted changes.
     pub fn current(mut self) -> Self {
         self.reads_at = None;
+        self.others = None;
         self
+    }
+
+    /// Make this context, a plain read, read uncommitted: under its own
+    /// changes it sees those of `others` (other sessions' write sets, each
+    /// as it is when read), over the latest committed rows. A key is
+    /// changed by one uncommitted transaction at most, which holds its row
+    /// lock; a transaction committing meanwhile may be seen in neither
+    /// place for a moment, which reads the row as it was committed before.
+    pub fn reading_uncommitted(&mut self, others: Arc<[SharedWriteSet]>) {
+        self.read_view = ReadView::default();
+        self.others = Some(others);
+    }
+
+    /// `key` as the first of the other sessions that changed it has it
+    /// (READ UNCOMMITTED only): `Some(Some(value))` written, `Some(None)`
+    /// deleted, `None` not changed by any.
+    fn others_get(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        self.others
+            .as_deref()?
+            .iter()
+            .find_map(|writes| writes.lock().get(key).map(|own| own.map(<[u8]>::to_vec)))
     }
 
     /// Where the statement began in its write set.
@@ -402,7 +429,7 @@ impl TransactionContext {
     /// The key as this context sees it in the write set: `Some(Some(value))`
     /// written, `Some(None)` deleted, `None` not changed.
     pub fn get_buffered(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        match self.reads_at {
+        let own = match self.reads_at {
             // Nothing was written before the statement began.
             Some(0) => None,
             Some(mark) => self
@@ -415,16 +442,21 @@ impl TransactionContext {
                 .lock()
                 .get(key)
                 .map(|own| own.map(<[u8]>::to_vec)),
+        };
+        if own.is_some() || self.others.is_none() {
+            return own;
         }
+        self.others_get(key)
     }
 
     /// Whether the key was changed (written or deleted), as this context sees it.
     fn is_buffered(&self, key: &[u8]) -> bool {
-        match self.reads_at {
+        let own = match self.reads_at {
             Some(0) => false,
             Some(mark) => self.writes.lock().get_as_of(key, mark).is_some(),
             None => self.writes.lock().get(key).is_some(),
-        }
+        };
+        own || self.others_get(key).is_some()
     }
 
     /// Whether the key is written (not deleted), as this context sees it:
@@ -467,7 +499,7 @@ impl TransactionContext {
         ignore_key: Option<&[u8]>,
     ) -> bool {
         match self.reads_at {
-            Some(0) => false,
+            Some(0) if self.others.is_none() => false,
             Some(_) => self
                 .get_buffered_for_range(start, end)
                 .iter()
@@ -498,15 +530,37 @@ impl TransactionContext {
         start: &[u8],
         end: &[u8],
     ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        if self.reads_at == Some(0) {
-            return Vec::new();
+        let own = |found: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>| {
+            if self.reads_at == Some(0) {
+                return;
+            }
+            found.extend(
+                self.writes
+                    .lock()
+                    .range(start, end, self.reads_at)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_vec(), v.map(<[u8]>::to_vec))),
+            );
+        };
+        let Some(others) = self.others.as_deref() else {
+            let mut found = Vec::new();
+            own(&mut found);
+            return found;
+        };
+        // Other sessions' changes, then this one's over them.
+        let mut merged: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        for writes in others {
+            for (k, v) in writes.lock().range(start, end, None) {
+                merged
+                    .entry(k.to_vec())
+                    .or_insert_with(|| v.map(<[u8]>::to_vec));
+            }
         }
-        self.writes
-            .lock()
-            .range(start, end, self.reads_at)
-            .into_iter()
-            .map(|(k, v)| (k.to_vec(), v.map(<[u8]>::to_vec)))
-            .collect()
+        let mut found = Vec::new();
+        own(&mut found);
+        merged.extend(found);
+        merged.into_iter().collect()
     }
 
     /// Return keys locked by other transactions in `[start, end)` in sorted,

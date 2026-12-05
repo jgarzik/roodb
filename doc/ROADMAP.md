@@ -25,7 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 3: snapshots and transactions**
-- `READ UNCOMMITTED` that reads uncommitted rows.
 - Savepoints, also over TDS (`SAVE TRAN`).
 
 **Stage 4: locking**

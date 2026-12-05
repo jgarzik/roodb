@@ -9,6 +9,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 
 use crate::executor::cancel::Interrupt;
+use crate::executor::context::SharedWriteSet;
 
 /// What a connection is doing, as its session last recorded it.
 #[derive(Debug, Clone)]
@@ -37,6 +38,9 @@ pub struct Activity {
 pub struct ConnectionEntry {
     pub interrupt: Arc<Interrupt>,
     pub activity: Arc<Mutex<Activity>>,
+    /// The session's uncommitted changes, which READ UNCOMMITTED readers
+    /// of other sessions see.
+    pub writes: SharedWriteSet,
 }
 
 impl ConnectionEntry {
@@ -114,13 +118,15 @@ pub struct Connections {
 }
 
 impl Connections {
-    /// Add a connection from `host`; it is removed when the returned
-    /// registration is dropped.
+    /// Add a connection from `host`, whose session's uncommitted changes
+    /// are `writes`; it is removed when the returned registration is
+    /// dropped.
     pub fn register(
         self: &Arc<Self>,
         id: u32,
         host: String,
         interrupt: Arc<Interrupt>,
+        writes: SharedWriteSet,
     ) -> Registration {
         let activity = Arc::new(Mutex::new(Activity {
             user: String::new(),
@@ -136,6 +142,7 @@ impl Connections {
             ConnectionEntry {
                 interrupt,
                 activity: activity.clone(),
+                writes,
             },
         );
         Registration {
@@ -149,6 +156,18 @@ impl Connections {
     pub fn get(&self, id: u64) -> Option<ConnectionEntry> {
         let id = u32::try_from(id).ok()?;
         self.open.lock().get(&id).cloned()
+    }
+
+    /// The uncommitted changes of every open connection's session but
+    /// `id`'s: what a READ UNCOMMITTED read of `id`'s sees besides the
+    /// committed rows and its own changes.
+    pub fn uncommitted_except(&self, id: u32) -> Arc<[SharedWriteSet]> {
+        self.open
+            .lock()
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .map(|(_, entry)| entry.writes.clone())
+            .collect()
     }
 
     /// The open connections, by ID; only those of `user` unless `all`.
@@ -355,7 +374,12 @@ mod tests {
     #[test]
     fn registered_until_dropped() {
         let connections = Arc::new(Connections::default());
-        let registration = connections.register(7, "10.0.0.1:5000".into(), Interrupt::new());
+        let registration = connections.register(
+            7,
+            "10.0.0.1:5000".into(),
+            Interrupt::new(),
+            SharedWriteSet::default(),
+        );
         registration.set_user("root");
         assert_eq!(connections.get(7).unwrap().user(), "root");
         assert!(connections.get(8).is_none());
@@ -417,10 +441,20 @@ mod tests {
     #[test]
     fn processes_show_what_each_connection_does() {
         let connections = Arc::new(Connections::default());
-        let mine = connections.register(3, "10.0.0.1:5000".into(), Interrupt::new());
+        let mine = connections.register(
+            3,
+            "10.0.0.1:5000".into(),
+            Interrupt::new(),
+            SharedWriteSet::default(),
+        );
         mine.set_user("alice");
         mine.begin("Query", "executing", "SELECT 1", Some("db1"));
-        let other = connections.register(2, "10.0.0.2:5001".into(), Interrupt::new());
+        let other = connections.register(
+            2,
+            "10.0.0.2:5001".into(),
+            Interrupt::new(),
+            SharedWriteSet::default(),
+        );
         other.set_user("bob");
         other.idle(None);
 

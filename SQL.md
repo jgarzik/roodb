@@ -881,9 +881,13 @@ Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
     statement that reads no table (`SELECT 1`) takes no snapshot.
   - Statements that change rows, and locking reads (`FOR UPDATE`, `FOR
     SHARE`), work on rows as they are now and take no snapshot.
-  - Under `READ COMMITTED` (and `READ UNCOMMITTED`, for now) every
-    statement takes a snapshot of its own: a row read twice in one
-    transaction can differ, and new rows can appear.
+  - Under `READ COMMITTED` every statement takes a snapshot of its own: a
+    row read twice in one transaction can differ, and new rows can appear.
+  - Under `READ UNCOMMITTED` a plain read takes no snapshot: it reads the
+    rows as they are, with what other sessions have changed and not yet
+    committed (inserted, updated, deleted; also through indexes), and its
+    own changes over those. Another session's rollback takes its changes
+    away again. Changes and locking reads are as under `READ COMMITTED`.
   - A table whose definition has changed since the transaction's snapshot
     was taken (`ALTER TABLE`, `TRUNCATE`, `CREATE INDEX`, or a table
     created since) cannot be read through it: error 1412, as in InnoDB.
@@ -1286,8 +1290,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Transactions**
 
-- `READ UNCOMMITTED` reads as `READ COMMITTED` does (no other session's
-  uncommitted rows); `SERIALIZABLE` is refused.
+- `SERIALIZABLE` is refused.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads. `LOCK TABLES` locks nothing.

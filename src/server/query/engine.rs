@@ -553,9 +553,12 @@ impl QueryEngine {
         let interrupt = Interrupt::new();
         // As MySQL shows a TCP client's host: `ip:port`.
         let host = format!("{}:{}", client_ip, peer_addr.port());
-        let registration = ctx
-            .connections
-            .register(connection_id, host, interrupt.clone());
+        let registration = ctx.connections.register(
+            connection_id,
+            host,
+            interrupt.clone(),
+            session.writes().clone(),
+        );
         let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
         // GET_LOCK in this connection's expressions takes its locks here.
         interrupt.set_user_locks(&mdl);
@@ -4143,10 +4146,14 @@ impl QueryEngine {
     }
 
     /// Make `context`, a plain read of `plan_use`'s tables whose metadata
-    /// locks are held, read as the open transaction does: through its
-    /// snapshot if it keeps one, which this read takes if it is the
-    /// transaction's first of a table (as InnoDB's first consistent read
-    /// does). Otherwise `context` keeps the statement's own snapshot.
+    /// locks are held, read as its isolation level has it:
+    ///
+    /// - REPEATABLE READ, in a transaction: through the transaction's
+    ///   snapshot, which this read takes if it is the transaction's first
+    ///   of a table (as InnoDB's first consistent read does).
+    /// - READ UNCOMMITTED: the latest committed rows, with every other
+    ///   session's uncommitted changes over them, and its own over those.
+    /// - Otherwise `context` keeps the statement's own snapshot.
     ///
     /// A table whose definition has changed since the snapshot - altered,
     /// truncated, indexed, created - cannot be read through it: 1412, as
@@ -4158,11 +4165,25 @@ impl QueryEngine {
         context: &mut TransactionContext,
         plan_use: &PlanUse,
     ) -> ProtocolResult<()> {
-        if (plan_use.used.is_empty() && !plan_use.uses_temp)
-            || context.txn_id == 0
-            || self.session.current_txn != Some(context.txn_id)
-            || !self.keeps_snapshot()
-        {
+        if plan_use.used.is_empty() && !plan_use.uses_temp {
+            return Ok(());
+        }
+        // The statement's level: its transaction's, or, for a plain read
+        // outside one, the one the next transaction would have. A statement
+        // nested in another's implicit transaction reads as it is given.
+        let in_transaction = context.txn_id != 0;
+        let level = if !in_transaction {
+            self.next_traits(None).isolation
+        } else if self.session.current_txn == Some(context.txn_id) {
+            self.session.active.isolation
+        } else {
+            return Ok(());
+        };
+        if level == IsolationLevel::ReadUncommitted {
+            context.reading_uncommitted(self.connections.uncommitted_except(self.connection_id));
+            return Ok(());
+        }
+        if !in_transaction || !self.keeps_snapshot() {
             return Ok(());
         }
         let pinned = self.txn_view();

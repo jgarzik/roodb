@@ -57,6 +57,13 @@ No locks held during connection spawn.
 | `SessionStorage::has_temp` | AtomicBool | Lets sessions without temporary tables skip the lock |
 | `SessionStorage::schema_version` | AtomicU64 | Invalidates prepared-statement cached plans on session temp DDL |
 | session user variables | parking_lot::RwLock | `@variables`, and the session's copy of the stored functions |
+| session write set | parking_lot::Mutex (`SharedWriteSet`) | A session's uncommitted changes. Its statements' executors lock it briefly; a READ UNCOMMITTED reader of another session locks it to look a key or range up |
+| `Connections::open` | parking_lot::Mutex | Open connections, with their interrupts, activity and write sets |
+
+A write set lock is a leaf, never held across an `await`, and never two at
+once: a READ UNCOMMITTED read looks through its own, then each other
+session's, one at a time. `Connections::open` is released before any write
+set is locked (the list of write sets is copied out).
 
 `SessionStorage::temp` is never held across an `await`: reads of shared
 storage happen before or after it is taken.
