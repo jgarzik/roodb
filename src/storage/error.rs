@@ -53,6 +53,11 @@ pub enum StorageError {
     /// A write at a sequence below what has already been written.
     #[error("write at sequence {seq} is behind the visible sequence {visible}")]
     SequenceBehind { seq: u64, visible: u64 },
+
+    /// A snapshot read keys that were forgotten, or replaced wholesale,
+    /// after its sequence: what it would see there is gone.
+    #[error("snapshot at sequence {seq} reads a range changed wholesale at sequence {fence}")]
+    SnapshotInvalidated { seq: u64, fence: u64 },
 }
 
 /// Result type for storage operations

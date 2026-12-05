@@ -2517,3 +2517,77 @@ async fn snapshots_see_the_writes_up_to_their_sequence() {
     assert_eq!(snapshot.seq(), 40);
     assert_eq!(snapshot.get(&key(2)).await.unwrap(), Some(b"d".to_vec()));
 }
+
+/// A snapshot older than a forgotten range, or than a wholesale
+/// replacement, may not read there: it would find the keys gone instead of
+/// as they were. Reads elsewhere, and newer snapshots, go on.
+#[tokio::test]
+async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(LsmEngine::open(io(), config(dir.path())).await.unwrap());
+    let key = |table: char, n: u32| format!("{table}{n:04}").into_bytes();
+    let rows = |table: char| -> Vec<WriteOp> {
+        (0..300)
+            .map(|n| WriteOp::Put(key(table, n), vec![b'v'; 50]))
+            .collect()
+    };
+    let invalidated = |e: StorageError| {
+        assert!(
+            matches!(e, StorageError::SnapshotInvalidated { seq: 1, fence: 2 }),
+            "{e:?}"
+        )
+    };
+    engine.write_batch_at(1, rows('a')).await.unwrap();
+    engine.write_batch_at(1, rows('b')).await.unwrap();
+    engine.flush().await.unwrap();
+    let old = engine.snapshot();
+    // A scan of b opened before the forget, one chunk read.
+    let mut scan = old
+        .open_scan(Some(b"b".to_vec()), Some(b"c".to_vec()))
+        .await
+        .unwrap();
+    assert!(!scan.next_chunk(1024).await.unwrap().is_empty());
+
+    engine
+        .write_batch_at(2, vec![WriteOp::forget(b"b", b"c")])
+        .await
+        .unwrap();
+    invalidated(old.get(&key('b', 5)).await.unwrap_err());
+    invalidated(old.scan(None, None).await.unwrap_err());
+    invalidated(
+        old.multi_get(&[key('a', 1), key('b', 1)])
+            .await
+            .unwrap_err(),
+    );
+    invalidated(old.next_key(&key('a', 299), b"z").await.unwrap_err());
+    invalidated(old.prev_key(b"z", b"").await.unwrap_err());
+    invalidated(scan.next_chunk(1024).await.unwrap_err());
+    // Elsewhere the old snapshot reads as before.
+    assert_eq!(old.get(&key('a', 5)).await.unwrap(), Some(vec![b'v'; 50]));
+    assert_eq!(old.scan(Some(b"a"), Some(b"b")).await.unwrap().len(), 300);
+    assert_eq!(
+        old.next_key(&key('a', 1), b"b").await.unwrap(),
+        Some(key('a', 2))
+    );
+    // A new snapshot sees b empty, and is not fenced.
+    let new = engine.snapshot();
+    assert_eq!(new.get(&key('b', 5)).await.unwrap(), None);
+    assert_eq!(new.scan(None, None).await.unwrap().len(), 300);
+    drop(new);
+
+    // Replacing everything fences off everything.
+    let mut ingest = engine.clone().ingest().await.unwrap();
+    ingest
+        .add(vec![(key('z', 1), b"new".to_vec())])
+        .await
+        .unwrap();
+    ingest.commit().await.unwrap();
+    assert!(matches!(
+        old.get(&key('a', 5)).await.unwrap_err(),
+        StorageError::SnapshotInvalidated { seq: 1, .. }
+    ));
+    let new = engine.snapshot();
+    assert!(new.seq() > 2);
+    assert_eq!(new.get(&key('z', 1)).await.unwrap(), Some(b"new".to_vec()));
+    assert_eq!(new.get(&key('a', 5)).await.unwrap(), None);
+}

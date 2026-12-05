@@ -537,6 +537,33 @@ struct Inner {
     /// The visible sequence when a write last worked out the horizon for
     /// a crowded key (see [`CROWDED`]).
     horizon_checked_at: AtomicU64,
+    /// Ranges forgotten or replaced at a sequence some snapshot may be
+    /// older than: such a snapshot cannot read there. Dropped once the
+    /// horizon passes them.
+    fences: RwLock<Vec<Fence>>,
+    /// Whether `fences` has any: snapshot reads skip the lock otherwise.
+    has_fences: AtomicBool,
+}
+
+/// Keys `start..end` (`end` `None`: to the end of the key space) lost
+/// what they held, as a whole, at `seq`: a snapshot older than that would
+/// find them empty instead.
+struct Fence {
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
+    seq: u64,
+}
+
+impl Fence {
+    /// Whether it shares a key with `start..end` (`None`: unbounded).
+    fn overlaps(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+        let before_end = end.is_none_or(|end| self.start.as_slice() < end);
+        let after_start = match (&self.end, start) {
+            (Some(own_end), Some(start)) => start < own_end.as_slice(),
+            _ => true,
+        };
+        before_end && after_start
+    }
 }
 
 /// A key with this many versions in the memtable has the writer work out
@@ -738,13 +765,51 @@ impl Inner {
             write_order: parking_lot::Mutex::new(()),
             registry: Arc::new(SnapshotRegistry::new()),
             horizon_checked_at: AtomicU64::new(0),
+            fences: RwLock::new(Vec::new()),
+            has_fences: AtomicBool::new(false),
         })
     }
 
     /// The oldest sequence a snapshot reads at, or may yet: see
     /// [`SnapshotRegistry::horizon`].
     fn horizon(&self) -> u64 {
-        self.registry.horizon(&self.visible)
+        let horizon = self.registry.horizon(&self.visible);
+        if self.has_fences.load(Ordering::Acquire) {
+            // No snapshot is older than the horizon, nor ever will be.
+            let mut fences = self.fences.write();
+            fences.retain(|fence| fence.seq > horizon);
+            self.has_fences.store(!fences.is_empty(), Ordering::Release);
+        }
+        horizon
+    }
+
+    /// Fence `start..end` at `seq`: see [`Fence`]. Must be done before
+    /// what it fences off can be seen.
+    fn fence(&self, start: Vec<u8>, end: Option<Vec<u8>>, seq: u64) {
+        let mut fences = self.fences.write();
+        fences.push(Fence { start, end, seq });
+        self.has_fences.store(true, Ordering::Release);
+    }
+
+    /// Fail a read at `at` of `start..end` that a fence above `at` crosses.
+    /// Called after the read, so a fence put up before the change the
+    /// read saw is found.
+    fn check_fences(&self, at: u64, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<()> {
+        if !self.has_fences.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match self
+            .fences
+            .read()
+            .iter()
+            .find(|fence| fence.seq > at && fence.overlaps(start, end))
+        {
+            Some(fence) => Err(StorageError::SnapshotInvalidated {
+                seq: at,
+                fence: fence.seq,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// A write left a key with many versions: work out the horizon again
@@ -1135,6 +1200,13 @@ impl Inner {
         let (full, crowded) = {
             let _order = self.write_order.lock();
             let seq = self.take_seq(seq)?;
+            if forgets {
+                for write in &batch {
+                    if let WriteOp::ForgetRange { start, end } = write {
+                        self.fence(start.clone(), Some(end.clone()), seq);
+                    }
+                }
+            }
             let memtable = self.memtable.read();
             let (size, most) = memtable.apply_batch(seq, batch, self.registry.settled());
             self.visible.store(seq, Ordering::Release);
@@ -1497,6 +1569,10 @@ impl Inner {
         for (info, path) in tables {
             self.register_table(info, path).await?;
         }
+        // The new contents are at the next sequence, and no snapshot from
+        // before may read them.
+        let seq = self.visible.load(Ordering::Acquire) + 1;
+        self.fence(Vec::new(), None, seq);
         let mut retired: Vec<String> = Vec::new();
         self.commit_manifest(|manifest| {
             for (level, files) in manifest.levels().to_vec().iter().enumerate() {
@@ -1513,6 +1589,8 @@ impl Inner {
             // sees the new tables together with the old memory.
             *self.memtable.write() = Arc::new(Memtable::new());
             self.imm_memtables.write().clear();
+            let _order = self.write_order.lock();
+            self.visible.fetch_max(seq, Ordering::AcqRel);
         })
         .await?;
 
@@ -2396,7 +2474,9 @@ macro_rules! lsm_reads {
         impl StorageRead for $ty {
             async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
                 let $s = self;
-                $inner.get(key, $at).await
+                let found = $inner.get(key, $at).await?;
+                $s.check(&[(Some(key.to_vec()), Some(just_after(key)))])?;
+                Ok(found)
             }
 
             async fn scan(
@@ -2405,7 +2485,9 @@ macro_rules! lsm_reads {
                 end: Option<&[u8]>,
             ) -> StorageResult<Vec<KeyValue>> {
                 let $s = self;
-                $inner.scan(start, end, $at).await
+                let rows = $inner.scan(start, end, $at).await?;
+                $s.check(&[(start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec))])?;
+                Ok(rows)
             }
 
             async fn open_scan(
@@ -2414,7 +2496,8 @@ macro_rules! lsm_reads {
                 end: Option<Vec<u8>>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                Ok($s.hold($inner.open_scan(start, end, $at)?))
+                let range = vec![(start.clone(), end.clone())];
+                Ok($s.hold($inner.open_scan(start, end, $at)?, range))
             }
 
             async fn open_reverse_scan(
@@ -2423,12 +2506,19 @@ macro_rules! lsm_reads {
                 end: Option<Vec<u8>>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                Ok($s.hold($inner.open_reverse_scan(start, end, $at)?))
+                let range = vec![(start.clone(), end.clone())];
+                Ok($s.hold($inner.open_reverse_scan(start, end, $at)?, range))
             }
 
             async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
                 let $s = self;
-                $inner.multi_get(keys, $at).await
+                let found = $inner.multi_get(keys, $at).await?;
+                let ranges: Vec<KeySpan> = keys
+                    .iter()
+                    .map(|key| (Some(key.clone()), Some(just_after(key))))
+                    .collect();
+                $s.check(&ranges)?;
+                Ok(found)
             }
 
             async fn open_multi_range(
@@ -2436,7 +2526,8 @@ macro_rules! lsm_reads {
                 ranges: Vec<StorageKeyRange>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                Ok($s.hold($inner.open_multi_range(ranges, $at)?))
+                let spans = spans_of(&ranges);
+                Ok($s.hold($inner.open_multi_range(ranges, $at)?, spans))
             }
 
             async fn open_reverse_multi_range(
@@ -2444,28 +2535,57 @@ macro_rules! lsm_reads {
                 ranges: Vec<StorageKeyRange>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                Ok($s.hold($inner.open_reverse_multi_range(ranges, $at)?))
+                let spans = spans_of(&ranges);
+                Ok($s.hold($inner.open_reverse_multi_range(ranges, $at)?, spans))
             }
 
             async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
                 let $s = self;
                 $inner.check_open()?;
-                $inner.seek(key, true, high, $at).await
+                let found = $inner.seek(key, true, high, $at).await?;
+                $s.check(&[(Some(key.to_vec()), Some(high.to_vec()))])?;
+                Ok(found)
             }
 
             async fn prev_key(&self, key: &[u8], low: &[u8]) -> StorageResult<Option<Vec<u8>>> {
                 let $s = self;
                 $inner.check_open()?;
-                $inner.seek(key, false, low, $at).await
+                let found = $inner.seek(key, false, low, $at).await?;
+                $s.check(&[(Some(low.to_vec()), Some(key.to_vec()))])?;
+                Ok(found)
             }
         }
     };
 }
 
+/// A span of keys, `start..end`, either end open when `None`.
+type KeySpan = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// The smallest key after `key`: `key..just_after(key)` holds `key` alone.
+fn just_after(key: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(key.len() + 1);
+    next.extend_from_slice(key);
+    next.push(0);
+    next
+}
+
+/// The spans of a multi-range read.
+fn spans_of(ranges: &[StorageKeyRange]) -> Vec<KeySpan> {
+    ranges
+        .iter()
+        .map(|range| (range.start.clone(), range.end.clone()))
+        .collect()
+}
+
 impl LsmEngine {
     /// A scan of the latest contents needs nothing kept.
-    fn hold(&self, scan: Box<dyn StorageScan>) -> Box<dyn StorageScan> {
+    fn hold(&self, scan: Box<dyn StorageScan>, _spans: Vec<KeySpan>) -> Box<dyn StorageScan> {
         scan
+    }
+
+    /// Reads of the latest contents are never fenced off.
+    fn check(&self, _spans: &[KeySpan]) -> StorageResult<()> {
+        Ok(())
     }
 }
 
@@ -2480,27 +2600,45 @@ struct LsmSnapshot {
 
 impl LsmSnapshot {
     /// A scan opened through a snapshot keeps its versions too, however
-    /// long it outlives the snapshot.
-    fn hold(&self, scan: Box<dyn StorageScan>) -> Box<dyn StorageScan> {
+    /// long it outlives the snapshot, and is fenced like its reads.
+    fn hold(&self, scan: Box<dyn StorageScan>, spans: Vec<KeySpan>) -> Box<dyn StorageScan> {
         Box::new(PinnedScan {
             scan,
-            _pin: Arc::clone(&self.pin),
+            inner: Arc::clone(&self.inner),
+            spans,
+            pin: Arc::clone(&self.pin),
         })
     }
+
+    /// Fail if a fence above the snapshot crosses what was read.
+    fn check(&self, spans: &[KeySpan]) -> StorageResult<()> {
+        check_spans(&self.inner, self.pin.seq(), spans)
+    }
+}
+
+fn check_spans(inner: &Inner, at: u64, spans: &[KeySpan]) -> StorageResult<()> {
+    spans
+        .iter()
+        .try_for_each(|(start, end)| inner.check_fences(at, start.as_deref(), end.as_deref()))
 }
 
 lsm_reads!(LsmSnapshot, |s| s.inner, s.pin.seq());
 
-/// A scan and the registration that keeps what it reads.
+/// A snapshot's scan: the registration that keeps what it reads, and the
+/// spans it reads, which each chunk checks against fences.
 struct PinnedScan {
     scan: Box<dyn StorageScan>,
-    _pin: Arc<Pin>,
+    inner: Arc<Inner>,
+    spans: Vec<KeySpan>,
+    pin: Arc<Pin>,
 }
 
 #[async_trait]
 impl StorageScan for PinnedScan {
     async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
-        self.scan.next_chunk(max_bytes).await
+        let chunk = self.scan.next_chunk(max_bytes).await?;
+        check_spans(&self.inner, self.pin.seq(), &self.spans)?;
+        Ok(chunk)
     }
 }
 
