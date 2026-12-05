@@ -66,6 +66,9 @@ pub enum LockError {
     Deadlock,
     /// The lock was not granted within the time allowed.
     Timeout,
+    /// The connection's work was interrupted (`KILL`, a client cancel or
+    /// disconnect) while it waited.
+    Interrupted,
 }
 
 #[derive(Debug)]
@@ -431,26 +434,33 @@ impl LockManager {
             id,
             done: false,
         };
-        match tokio::time::timeout(timeout, granted).await {
-            Ok(Ok(())) => {
-                guard.done = true;
-                Ok(new)
-            }
-            // The sender is dropped only with the manager's state.
-            Ok(Err(_)) => Err(LockError::Timeout),
-            Err(_) => {
-                // Granted at the very moment the time ran out: the lock is
-                // held, and that is what the caller is told.
-                let mut state = self.state.lock();
-                if state.waiters.iter().any(|w| w.id == id) {
-                    state.remove_waiter(id);
+        // The wait ends when the lock is granted, when the time runs out,
+        // or when the connection's work is interrupted.
+        let gave_up = tokio::select! {
+            biased;
+            granted = tokio::time::timeout(timeout, granted) => match granted {
+                Ok(Ok(())) => {
                     guard.done = true;
-                    Err(LockError::Timeout)
-                } else {
-                    guard.done = true;
-                    Ok(new)
+                    return Ok(new);
                 }
-            }
+                // The sender is dropped only with the manager's state.
+                Ok(Err(_)) => {
+                    guard.done = true;
+                    return Err(LockError::Timeout);
+                }
+                Err(_) => LockError::Timeout,
+            },
+            () = crate::executor::cancel::interrupted() => LockError::Interrupted,
+        };
+        // Granted at the very moment the wait gave up: the lock is held,
+        // and that is what the caller is told.
+        let mut state = self.state.lock();
+        guard.done = true;
+        if state.waiters.iter().any(|w| w.id == id) {
+            state.remove_waiter(id);
+            Err(gave_up)
+        } else {
+            Ok(new)
         }
     }
 
@@ -554,6 +564,38 @@ mod tests {
         assert_eq!(m.counts().2, 1, "granted while a reader still holds it");
         m.release_all(2);
         waiter.await.unwrap().unwrap();
+        assert_eq!(m.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_and_lets_the_next_in() {
+        use crate::executor::cancel::{self, reason, Interrupt};
+        let m = LockManager::new();
+        m.lock_record(1, b"k", LockMode::Exclusive, LONG)
+            .await
+            .unwrap();
+        let interrupt = Interrupt::new();
+        let interrupted = {
+            let m = m.clone();
+            tokio::spawn(cancel::scope(interrupt.clone(), async move {
+                m.lock_record(2, b"k", LockMode::Exclusive, LONG).await
+            }))
+        };
+        until_waiting(&m, 1).await;
+        let next = {
+            let m = m.clone();
+            tokio::spawn(async move { m.lock_record(3, b"k", LockMode::Shared, LONG).await })
+        };
+        until_waiting(&m, 2).await;
+        interrupt.raise(reason::KILL_QUERY);
+        assert_eq!(interrupted.await.unwrap(), Err(LockError::Interrupted));
+        assert_eq!(
+            m.counts(),
+            (1, 0, 1),
+            "the interrupted request left the queue"
+        );
+        m.release_all(1);
+        next.await.unwrap().unwrap();
         assert_eq!(m.counts(), (1, 0, 0));
     }
 

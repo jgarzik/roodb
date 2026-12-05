@@ -8248,6 +8248,7 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
     ProtocolError::Executor(match e {
         crate::txn::MdlError::Deadlock => crate::executor::ExecutorError::LockDeadlock,
         crate::txn::MdlError::Timeout => crate::executor::ExecutorError::LockWaitTimeout,
+        crate::txn::MdlError::Interrupted => crate::executor::ExecutorError::QueryInterrupted,
     })
 }
 

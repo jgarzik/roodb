@@ -618,7 +618,7 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary, as `root`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary, as `root`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
 | `LOCK TABLES ...`, `UNLOCK TABLES` | Accepted, no effect |
-| `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill their own connections, `root` any; an unknown `id` is error 1094, another user's 1095. Stopping happens between result rows and inside `SLEEP`. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
+| `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill their own connections, `root` any; an unknown `id` is error 1094, another user's 1095. Stopping happens between result rows, inside `SLEEP`, and while waiting for a row or metadata lock. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
 | `OPTIMIZE TABLE`, `REPAIR TABLE`, `HANDLER`, `XA` | Not supported |
 
 ## Expressions & Operators
@@ -906,6 +906,10 @@ supported.
   innodb_lock_wait_timeout = n`; the global form needs `root`) fails with
   error 1205. Only that statement
   fails; the transaction stays open.
+- **A lock wait can be interrupted.** `KILL QUERY`, `KILL`, the client
+  disconnecting, or a TDS client's cancel ends a statement waiting for a
+  row or metadata lock at once, with error 1317 (as for `KILL QUERY`, only
+  the statement is undone and the transaction stays open).
 - **Tables stay as they are under a transaction.** Every statement locks
   the tables and views it uses against change (a shared metadata lock),
   for its transaction, or for itself if it runs in none. A statement that

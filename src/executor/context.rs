@@ -94,6 +94,7 @@ fn lock_error(e: LockError) -> ExecutorError {
     match e {
         LockError::Deadlock => ExecutorError::LockDeadlock,
         LockError::Timeout => ExecutorError::LockWaitTimeout,
+        LockError::Interrupted => ExecutorError::QueryInterrupted,
     }
 }
 

@@ -416,6 +416,9 @@ pub enum MdlError {
     Deadlock,
     /// The lock was not granted within the time allowed.
     Timeout,
+    /// The connection's work was interrupted (`KILL`, a client cancel or
+    /// disconnect) while it waited.
+    Interrupted,
 }
 
 struct Waiter {
@@ -953,28 +956,33 @@ impl MetadataLocks {
             id,
             done: false,
         };
-        match tokio::time::timeout(timeout, granted).await {
-            Ok(Ok(())) => {
-                guard.done = true;
-                Ok(taken)
-            }
-            // The request was withdrawn by `release_all`: the transaction
-            // ended while it waited.
-            Ok(Err(_)) => {
-                guard.done = true;
-                Err(MdlError::Timeout)
-            }
-            Err(_) => {
-                guard.done = true;
-                // Granted at the very moment the time ran out: the lock is
-                // held, and that is what the caller is told.
-                let mut state = self.state.lock();
-                if self.abandon(&mut state, name, id) {
-                    Err(MdlError::Timeout)
-                } else {
-                    Ok(taken)
+        // The wait ends when the lock is granted, when the time runs out,
+        // or when the connection's work is interrupted.
+        let gave_up = tokio::select! {
+            biased;
+            granted = tokio::time::timeout(timeout, granted) => match granted {
+                Ok(Ok(())) => {
+                    guard.done = true;
+                    return Ok(taken);
                 }
-            }
+                // The request was withdrawn by `release_all`: the
+                // transaction ended while it waited.
+                Ok(Err(_)) => {
+                    guard.done = true;
+                    return Err(MdlError::Timeout);
+                }
+                Err(_) => MdlError::Timeout,
+            },
+            () = crate::executor::cancel::interrupted() => MdlError::Interrupted,
+        };
+        guard.done = true;
+        // Granted at the very moment the wait gave up: the lock is held,
+        // and that is what the caller is told.
+        let mut state = self.state.lock();
+        if self.abandon(&mut state, name, id) {
+            Err(gave_up)
+        } else {
+            Ok(taken)
         }
     }
 
@@ -1082,6 +1090,29 @@ mod tests {
         assert_eq!(m.counts(), (1, 0));
         m.release_all(3);
         assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_and_lets_the_next_in() {
+        use crate::executor::cancel::{self, reason, Interrupt};
+        let (_, m) = locks();
+        m.lock(1, &name("t"), Shared, LONG).await.unwrap();
+        let interrupt = Interrupt::new();
+        let ddl = {
+            let m = m.clone();
+            tokio::spawn(cancel::scope(interrupt.clone(), async move {
+                m.lock(2, &name("t"), Exclusive, LONG).await
+            }))
+        };
+        until_waiting(&m, 1).await;
+        // Held back by the waiting schema change.
+        let reader = spawn_lock(&m, 3, "t", Shared);
+        until_waiting(&m, 2).await;
+        interrupt.raise(reason::KILL_QUERY);
+        assert_eq!(ddl.await.unwrap(), Err(MdlError::Interrupted));
+        // With the schema change gone, the reader is let in.
+        reader.await.unwrap().unwrap();
+        assert_eq!(m.counts(), (2, 0));
     }
 
     #[tokio::test]

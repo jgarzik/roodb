@@ -252,7 +252,10 @@ transaction's locks when it commits or rolls back, whichever path ends it.
 `TransactionContext` and then read the row as it stands (`get_current`),
 not through the statement's snapshot. A deadlock is reported as error 1213
 and the transaction rolled back; a timed-out wait (`innodb_lock_wait_timeout`)
-as error 1205, failing the statement only.
+as error 1205, failing the statement only. A wait (row or metadata lock)
+also ends when the connection's work is interrupted (`KILL`, a client
+cancel or disconnect, raced through `cancel::interrupted`): the request
+leaves the queue and the statement fails with 1317.
 
 Under REPEATABLE READ a statement also locks the gaps it read: a table scan
 takes one gap lock over the table's whole key range before it reads; a

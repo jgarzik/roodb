@@ -580,6 +580,7 @@ impl DdlJobRunner {
                 .map_err(|e| match e {
                     crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
                     crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                    crate::txn::MdlError::Interrupted => DdlJobError::Interrupted,
                 })?;
             let still_same = {
                 let catalog = self.catalog.read();
@@ -1066,6 +1067,7 @@ impl DdlJobRunner {
                 .map_err(|e| match e {
                     crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
                     crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                    crate::txn::MdlError::Interrupted => DdlJobError::Interrupted,
                 })?;
         }
 

@@ -416,7 +416,11 @@ connection ID both protocols share), and by the client going away. Both
 protocols read requests on a task of their own, so a disconnect is seen
 while a statement runs. The engine checks the interrupt between result
 rows; `SLEEP` is a timer raced against the interrupt, reached through a
-task-local set for the connection (`cancel::scope`, `cancel::sleep`); a
+task-local set for the connection (`cancel::scope`, `cancel::sleep`), and
+so is every wait for a row or metadata lock (`cancel::interrupted`, raced
+in `LockManager::acquire` and `MetadataLocks::acquire`: an interrupted
+request leaves the queue, letting through those behind it, and fails with
+error 1317); a
 killed connection's idle loop wakes on it and closes without sending the
 statement's result.
 
