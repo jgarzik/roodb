@@ -176,6 +176,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A decimal inserted into an integer column is stored as 0.
 - No range or length checks on any type, strict mode or not.
 - Any statement containing `@@` is answered as a system-variable query.
+- `CAST(X'6869' AS CHAR)` gives the text `0x6869`, not the string `hi`.
 - `GROUP_CONCAT` ignores `ORDER BY` and `DISTINCT`; `JSON_OBJECTAGG` returns
   nulls; `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` return NULL; a running
   `SUM() OVER (ORDER BY ...)` returns the partition total.

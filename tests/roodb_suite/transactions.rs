@@ -591,6 +591,22 @@ async fn mixed_and_refused_sets() {
         .unwrap();
     assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
     assert_eq!(one(&mut c, "SELECT @pp").await, "it's");
+    // A parameter is a value, whatever it holds: quotes, backslashes and
+    // SQL stay in the string.
+    for evil in [
+        "a\\', autocommit = 0, @inj = 'x",
+        "a\\'' -- ",
+        "\\\\'; SET autocommit = 0; -- ",
+        "é ' \" ` \\n",
+    ] {
+        c.exec_drop("SET @pp = ?, autocommit = ?", (evil, 1))
+            .await
+            .unwrap();
+        assert_eq!(one(&mut c, "SELECT @pp").await, evil);
+        assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+        let inj: Option<Option<String>> = c.query_first("SELECT @inj").await.unwrap();
+        assert_eq!(inj.flatten(), None);
+    }
 
     // MySQL 8.0 has no tx_isolation.
     let e = c.query_drop("SELECT @@tx_isolation").await.unwrap_err();

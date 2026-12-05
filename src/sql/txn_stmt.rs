@@ -754,6 +754,16 @@ pub fn parse_set_variables(sql: &str) -> Option<SetVariables> {
     })
 }
 
+/// The byte offsets of the `?` placeholders in `sql`: not those in a
+/// string, a quoted name or a comment.
+pub fn placeholders(sql: &str) -> Vec<usize> {
+    tokens(sql)
+        .into_iter()
+        .filter(|(tok, _)| *tok == Tok::Punct('?'))
+        .map(|(_, at)| at)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,5 +1009,15 @@ mod tests {
         ] {
             assert!(parse_set_variables(sql).is_none(), "{sql}");
         }
+    }
+
+    #[test]
+    fn placeholder_offsets() {
+        let sql = "SET @a = ?, @b = '?' /* ? */, `?` = \"\\'?\", c = ? # ?";
+        let at = placeholders(sql);
+        assert_eq!(at.len(), 2);
+        assert!(at.iter().all(|&i| &sql[i..i + 1] == "?"));
+        assert_eq!(at[0], sql.find("= ?").unwrap() + 2);
+        assert_eq!(at[1], sql.rfind("c = ?").unwrap() + 4);
     }
 }

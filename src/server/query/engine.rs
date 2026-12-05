@@ -299,37 +299,71 @@ enum TxnVarValue {
     Completion(crate::txn::CompletionType),
 }
 
-/// `stmt` with its `?` placeholders replaced, in order, by `params` as
-/// literals; `None` if the counts differ or a value has no literal form.
-fn bind_placeholders(
-    stmt: &sqlparser::ast::Statement,
-    params: &[Datum],
-) -> Option<sqlparser::ast::Statement> {
-    use sqlparser::ast::{Expr, Value};
-    let mut stmt = stmt.clone();
-    let mut next = 0usize;
-    let mut failed = false;
-    let _ = sqlparser::ast::visit_expressions_mut(&mut stmt, |expr| {
-        if let Expr::Value(v) = expr {
-            if matches!(&v.value, Value::Placeholder(p) if p == "?") {
-                let literal = params.get(next).map(|d| d.to_sql_literal());
-                next += 1;
-                let parsed = literal.and_then(|text| {
-                    sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
-                        .try_with_sql(&text)
-                        .ok()?
-                        .parse_expr()
-                        .ok()
-                });
-                match parsed {
-                    Some(value) => *expr = value,
-                    None => failed = true,
-                }
-            }
+/// `sql` with its `?` placeholders replaced, in order, by `params`
+/// (`param_literal`); `None` if the counts differ or a value has no safe
+/// literal. Only the statement's own text, which the client wrote, is
+/// parsed as SQL: a parameter cannot add to it, whatever it holds.
+fn bind_placeholders(sql: &str, params: &[Datum]) -> Option<String> {
+    let at = crate::sql::txn_stmt::placeholders(sql);
+    if at.len() != params.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + 16 * params.len());
+    let mut from = 0;
+    for (offset, param) in at.into_iter().zip(params) {
+        out.push_str(&sql[from..offset]);
+        out.push_str(&param_literal(param)?);
+        from = offset + 1;
+    }
+    out.push_str(&sql[from..]);
+    Some(out)
+}
+
+/// A parameter as SQL that reads back as exactly it under any SQL mode:
+/// numbers as digits; strings quoted with `''` for a quote and no
+/// backslash in them (a backslash is `CHAR(92)`, joined in with
+/// `CONCAT`); bytes in hexadecimal. `None` for a value with no such form.
+fn param_literal(param: &Datum) -> Option<String> {
+    let quoted = |text: &str| {
+        let pieces: Vec<String> = text
+            .split('\\')
+            .map(|piece| format!("'{}'", piece.replace('\'', "''")))
+            .collect();
+        if pieces.len() == 1 {
+            pieces.into_iter().next().unwrap_or_default()
+        } else {
+            format!("CONCAT({})", pieces.join(", CHAR(92), "))
         }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    (!failed && next == params.len()).then_some(stmt)
+    };
+    let numeric = |text: String| {
+        (!text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | 'e' | 'E' | '+')))
+        .then_some(text)
+    };
+    match param {
+        Datum::Null => Some("NULL".to_string()),
+        Datum::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
+        Datum::Int(n) => Some(n.to_string()),
+        Datum::UnsignedInt(n) => Some(n.to_string()),
+        Datum::Float(f) if f.is_finite() => numeric(format!("{f:?}")),
+        Datum::Float(_) => None,
+        Datum::String(text) => Some(quoted(text)),
+        Datum::Bytes(bytes) => Some(format!(
+            "X'{}'",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )),
+        Datum::Decimal { .. } => numeric(param.to_sql_literal()),
+        // Dates, times and the rest: their text, quoted.
+        other => match other.to_sql_literal() {
+            lit if lit.len() >= 2 && lit.starts_with('\'') && lit.ends_with('\'') => {
+                let inner = &lit[1..lit.len() - 1];
+                (!inner.contains('\'') && !inner.contains('\\')).then(|| quoted(inner))
+            }
+            _ => None,
+        },
+    }
 }
 
 /// SERIALIZABLE, until it is implemented.
@@ -781,7 +815,12 @@ impl QueryEngine {
             sqlparser::ast::Statement::Set(_) => {
                 // SET runs on the text path: the parameters go in as
                 // literals.
-                let Some(bound) = bind_placeholders(parsed_stmt, params) else {
+                let text = self
+                    .prepared_stmts
+                    .get(statement_id)
+                    .map(|ps| ps.sql.clone())
+                    .unwrap_or_else(|| parsed_stmt.to_string());
+                let Some(bound) = bind_placeholders(&text, params) else {
                     return self
                         .send_error(
                             codes::ER_UNSUPPORTED_PS,
@@ -790,7 +829,7 @@ impl QueryEngine {
                         )
                         .await;
                 };
-                return self.handle_query(&bound.to_string()).await;
+                return self.handle_query(&bound).await;
             }
             _ => {}
         }
@@ -9369,6 +9408,33 @@ fn name_parts(written: &str) -> Vec<String> {
     }
     parts.push(part.trim().to_string());
     parts
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn parameters_are_values() {
+        let s = |t: &str| Datum::String(t.to_string());
+        assert_eq!(param_literal(&s("it's")).unwrap(), "'it''s'");
+        assert_eq!(
+            param_literal(&s("a\\'b")).unwrap(),
+            "CONCAT('a', CHAR(92), '''b')"
+        );
+        assert_eq!(param_literal(&Datum::Int(-3)).unwrap(), "-3");
+        assert_eq!(param_literal(&Datum::Null).unwrap(), "NULL");
+        assert_eq!(
+            param_literal(&Datum::Bytes(vec![0, 0x27])).unwrap(),
+            "X'0027'"
+        );
+        assert!(param_literal(&Datum::Float(f64::NAN)).is_none());
+        assert_eq!(
+            bind_placeholders("SET @a = ?, @b = '?', c = ?", &[s("x"), Datum::Int(1)]).unwrap(),
+            "SET @a = 'x', @b = '?', c = 1"
+        );
+        assert!(bind_placeholders("SET @a = ?", &[]).is_none());
+    }
 }
 
 #[cfg(test)]
