@@ -546,3 +546,110 @@ async fn set_values_are_read_with_the_users_privileges() {
         .unwrap();
     root.query_drop("DROP TABLE tsp_secret").await.unwrap();
 }
+
+/// A SET of transaction variables mixed with others sets them all; a
+/// refused assignment sets none, even one that would commit (MySQL checks
+/// every assignment first).
+#[tokio::test]
+async fn mixed_and_refused_sets() {
+    let server = TestServer::start("txn_mixed_set").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "tms").await;
+    c.query_drop("SET autocommit = 0, sql_mode = 'STRICT_TRANS_TABLES'")
+        .await
+        .unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "0");
+    assert_eq!(
+        one(&mut c, "SELECT @@sql_mode").await,
+        "STRICT_TRANS_TABLES"
+    );
+    c.query_drop("SET @mx = 5, autocommit = 1").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+    let mx: Option<i64> = c.query_first("SELECT @mx").await.unwrap();
+    assert_eq!(mx, Some(5));
+    c.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+
+    c.query_drop("SET autocommit = 0").await.unwrap();
+    c.query_drop("INSERT INTO tms VALUES (1)").await.unwrap();
+    // The second assignment is refused (1568): the first, which would
+    // commit, is not made.
+    let e = c
+        .query_drop("SET autocommit = 1, @@transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1568);
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "0");
+    c.query_drop("ROLLBACK").await.unwrap();
+    assert_eq!(ids(&mut c, "tms").await, Vec::<i64>::new());
+    c.query_drop("SET autocommit = 1").await.unwrap();
+
+    // Prepared, with parameters.
+    c.exec_drop("SET autocommit = ?", (0,)).await.unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "0");
+    c.exec_drop("SET autocommit = ?, @pp = ?", (1, "it's"))
+        .await
+        .unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+    assert_eq!(one(&mut c, "SELECT @pp").await, "it's");
+
+    // MySQL 8.0 has no tx_isolation.
+    let e = c.query_drop("SELECT @@tx_isolation").await.unwrap_err();
+    assert_eq!(error_code(&e), 1193);
+    c.query_drop("DROP TABLE tms").await.unwrap();
+}
+
+/// Schema changes other than CREATE/DROP TEMPORARY TABLE (to temporary
+/// tables too, views, accounts) commit and are then checked against the
+/// session's setting, as MySQL 8.0.46 does; a UNION's FOR UPDATE is held
+/// to the transaction's.
+#[tokio::test]
+async fn read_only_schema_changes() {
+    let server = TestServer::start("txn_read_only_ddl").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "rod").await;
+    for t in ["rt1", "rt2", "rt3", "rt4"] {
+        c.query_drop(format!("CREATE TEMPORARY TABLE {t} (id INT)"))
+            .await
+            .unwrap();
+    }
+    c.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    let e = c
+        .query_drop("SELECT id FROM rod UNION SELECT id FROM rod FOR UPDATE")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1792);
+    c.query_drop("COMMIT").await.unwrap();
+
+    c.query_drop("SET SESSION transaction_read_only = 1")
+        .await
+        .unwrap();
+    for sql in [
+        "DROP TABLE rt1",
+        "ALTER TABLE rt2 ADD COLUMN d INT",
+        "TRUNCATE TABLE rt3",
+        "CREATE INDEX j ON rt4 (id)",
+        "CREATE VIEW rodv AS SELECT 1",
+        "GRANT SELECT ON *.* TO root",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(error_code(&e), 1792, "{sql}");
+    }
+    c.query_drop("SET SESSION transaction_read_only = 0")
+        .await
+        .unwrap();
+
+    // With the session read-write they commit the READ ONLY transaction
+    // and go ahead.
+    for sql in [
+        "DROP TABLE rt1",
+        "ALTER TABLE rt2 ADD COLUMN d INT",
+        "TRUNCATE TABLE rt3",
+        "CREATE INDEX j ON rt4 (id)",
+        "CREATE VIEW rodv AS SELECT 1",
+        "DROP VIEW rodv",
+    ] {
+        c.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+        c.query_drop(sql).await.unwrap();
+    }
+    c.query_drop("DROP TABLE rod").await.unwrap();
+}

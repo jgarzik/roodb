@@ -523,6 +523,31 @@ pub struct VarAssignment {
 }
 
 impl Parser<'_> {
+    /// Where the list item starting at token `from` ends: the next comma
+    /// outside parentheses, a semicolon, or the end.
+    fn item_end(&self, from: usize) -> usize {
+        let mut depth = 0usize;
+        let mut at = from;
+        while let Some((tok, _)) = self.toks.get(at) {
+            match tok {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth = depth.saturating_sub(1),
+                Tok::Comma if depth == 0 => break,
+                Tok::Semicolon => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        at
+    }
+
+    /// The text of tokens `from..to`.
+    fn text(&self, from: usize, to: usize) -> String {
+        let start = self.toks.get(from).map_or(self.sql.len(), |t| t.1);
+        let end = self.toks.get(to).map_or(self.sql.len(), |t| t.1);
+        self.sql[start..end].trim().to_string()
+    }
+
     fn peek_punct(&self, c: char) -> bool {
         matches!(self.toks.get(self.at), Some((Tok::Punct(p), _)) if *p == c)
     }
@@ -624,44 +649,109 @@ impl Parser<'_> {
                 None | Some((Tok::Comma, _)) | Some((Tok::Semicolon, _))
             )
         {
-            let from = self.toks[start].1;
-            let mut to = self.at;
-            while !matches!(
-                self.toks.get(to),
-                None | Some((Tok::Comma, _)) | Some((Tok::Semicolon, _))
-            ) {
-                to += 1;
-            }
-            let end = self.toks.get(to).map_or(self.sql.len(), |t| t.1);
+            let to = self.item_end(start);
+            let text = self.text(start, to);
             self.at = to;
-            return Some(VarValue::Other(self.sql[from..end].trim().to_string()));
+            return Some(VarValue::Other(text));
         }
         Some(value)
     }
 }
 
-/// `sql` as a `SET` of transaction variables only (`autocommit`,
+/// A `SET` that assigns transaction variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetVariables {
+    /// Its assignments to `autocommit`, `transaction_isolation`,
+    /// `transaction_read_only`, `completion_type`, in order.
+    pub assignments: Vec<VarAssignment>,
+    /// Its other assignments, as a `SET` of their own (a scope keyword in
+    /// force carried over), if it has any.
+    pub rest: Option<String>,
+}
+
+/// `sql` as a `SET` that assigns transaction variables (`autocommit`,
 /// `transaction_isolation`, `transaction_read_only`, `completion_type`),
 /// each `[GLOBAL | SESSION | LOCAL] name = value` or `@@[scope.]name =
 /// value`; a scope keyword holds for the assignments after it. `None` if
-/// it is not a `SET`, or assigns anything else.
-pub fn parse_set_variables(sql: &str) -> Option<Vec<VarAssignment>> {
+/// it is not a `SET`, or assigns none of them.
+pub fn parse_set_variables(sql: &str) -> Option<SetVariables> {
     let toks = tokens(sql);
     match toks.first() {
         Some((Tok::Word(w), _)) if w.eq_ignore_ascii_case("SET") => {}
         _ => return None,
     }
+    // `SET TRANSACTION`, `SET NAMES`, `SET PASSWORD`, ...: not a list of
+    // assignments this splits.
+    if let Some((Tok::Word(w), _)) = toks.get(1) {
+        if [
+            "TRANSACTION",
+            "NAMES",
+            "PASSWORD",
+            "CHARACTER",
+            "CHARSET",
+            "ROLE",
+            "DEFAULT",
+        ]
+        .iter()
+        .any(|k| w.eq_ignore_ascii_case(k))
+        {
+            return None;
+        }
+    }
     let mut p = Parser { sql, toks, at: 1 };
     let mut scope = TxnScope::Session;
     let mut assignments = Vec::new();
+    let mut others = Vec::new();
     loop {
-        assignments.push(p.assignment(&mut scope)?);
+        let (at, kept_scope) = (p.at, scope);
+        match p.assignment(&mut scope) {
+            Some(assignment)
+                if matches!(
+                    p.toks.get(p.at),
+                    None | Some((Tok::Comma, _)) | Some((Tok::Semicolon, _))
+                ) =>
+            {
+                assignments.push(assignment)
+            }
+            _ => {
+                // Some other variable's: kept as written.
+                p.at = at;
+                scope = kept_scope;
+                let end = p.item_end(at);
+                let text = p.text(at, end);
+                let keyword = match p.toks.get(at) {
+                    Some((Tok::Word(w), _)) => w.to_ascii_uppercase(),
+                    _ => String::new(),
+                };
+                let own_scope = matches!(p.toks.get(at), Some((Tok::Punct('@'), _)))
+                    || ["GLOBAL", "SESSION", "LOCAL", "PERSIST", "PERSIST_ONLY"]
+                        .contains(&keyword.as_str());
+                others.push(if scope == TxnScope::Global && !own_scope {
+                    format!("GLOBAL {text}")
+                } else {
+                    text
+                });
+                // A keyword scope it names holds for what follows.
+                match keyword.as_str() {
+                    "GLOBAL" => scope = TxnScope::Global,
+                    "SESSION" | "LOCAL" => scope = TxnScope::Session,
+                    _ => {}
+                }
+                p.at = end;
+            }
+        }
         if !p.eat_comma() {
             break;
         }
     }
     p.end().ok()?;
-    Some(assignments)
+    if assignments.is_empty() {
+        return None;
+    }
+    Some(SetVariables {
+        assignments,
+        rest: (!others.is_empty()).then(|| format!("SET {}", others.join(", "))),
+    })
 }
 
 #[cfg(test)]
@@ -817,14 +907,16 @@ mod tests {
     fn variable_assignments() {
         let a = |scope, var, value| VarAssignment { scope, var, value };
         assert_eq!(
-            parse_set_variables("SET autocommit = 0").unwrap(),
+            parse_set_variables("SET autocommit = 0")
+                .unwrap()
+                .assignments,
             [a(TxnScope::Session, TxnVar::Autocommit, VarValue::Int(0))]
         );
         assert_eq!(
             parse_set_variables(
                 "SET @@transaction_isolation = 'READ-COMMITTED', @@SESSION.transaction_read_only := ON"
             )
-            .unwrap(),
+            .unwrap().assignments,
             [
                 a(
                     TxnScope::Next,
@@ -840,14 +932,18 @@ mod tests {
         );
         // A scope keyword holds for what follows it.
         assert_eq!(
-            parse_set_variables("SET GLOBAL completion_type = DEFAULT, autocommit = -1").unwrap(),
+            parse_set_variables("SET GLOBAL completion_type = DEFAULT, autocommit = -1")
+                .unwrap()
+                .assignments,
             [
                 a(TxnScope::Global, TxnVar::CompletionType, VarValue::Default),
                 a(TxnScope::Global, TxnVar::Autocommit, VarValue::Int(-1))
             ]
         );
         assert_eq!(
-            parse_set_variables("SET @@global.autocommit = 1.5").unwrap(),
+            parse_set_variables("SET @@global.autocommit = 1.5")
+                .unwrap()
+                .assignments,
             [a(
                 TxnScope::Global,
                 TxnVar::Autocommit,
@@ -855,7 +951,9 @@ mod tests {
             )]
         );
         assert_eq!(
-            parse_set_variables("SET autocommit = @on, completion_type = TRUE").unwrap(),
+            parse_set_variables("SET autocommit = @on, completion_type = TRUE")
+                .unwrap()
+                .assignments,
             [
                 a(
                     TxnScope::Session,
@@ -866,11 +964,32 @@ mod tests {
             ]
         );
         assert_eq!(
-            parse_set_variables("set @@autocommit=1;").unwrap(),
+            parse_set_variables("set @@autocommit=1;")
+                .unwrap()
+                .assignments,
             [a(TxnScope::Session, TxnVar::Autocommit, VarValue::Int(1))]
         );
+        // Mixed with other variables: those go on as a SET of their own.
+        let mixed = parse_set_variables(
+            "SET GLOBAL autocommit = IF(1, 0, 1), sql_mode = 'A,B', @x = (1, 2), SESSION completion_type = 0",
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.assignments,
+            [
+                a(
+                    TxnScope::Global,
+                    TxnVar::Autocommit,
+                    VarValue::Other("IF(1, 0, 1)".into())
+                ),
+                a(TxnScope::Session, TxnVar::CompletionType, VarValue::Int(0))
+            ]
+        );
+        assert_eq!(
+            mixed.rest.as_deref(),
+            Some("SET GLOBAL sql_mode = 'A,B', @x = (1, 2)")
+        );
         for sql in [
-            "SET autocommit = 1, @x = 2",
             "SET sql_mode = ''",
             "SET @x = 1",
             "SET TRANSACTION READ ONLY",

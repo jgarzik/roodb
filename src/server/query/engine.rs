@@ -291,14 +291,64 @@ const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try resta
 /// What a write gets on a node that is not the primary.
 use crate::raft::NOT_PRIMARY;
 
-/// What COMMIT gets when the transaction was rolled back because its node
-/// stopped being the primary (MySQL Group Replication's error 3101).
 /// A transaction variable's value, checked.
 #[derive(Debug, Clone, Copy)]
 enum TxnVarValue {
     Isolation(IsolationLevel),
     Flag(bool),
     Completion(crate::txn::CompletionType),
+}
+
+/// `stmt` with its `?` placeholders replaced, in order, by `params` as
+/// literals; `None` if the counts differ or a value has no literal form.
+fn bind_placeholders(
+    stmt: &sqlparser::ast::Statement,
+    params: &[Datum],
+) -> Option<sqlparser::ast::Statement> {
+    use sqlparser::ast::{Expr, Value};
+    let mut stmt = stmt.clone();
+    let mut next = 0usize;
+    let mut failed = false;
+    let _ = sqlparser::ast::visit_expressions_mut(&mut stmt, |expr| {
+        if let Expr::Value(v) = expr {
+            if matches!(&v.value, Value::Placeholder(p) if p == "?") {
+                let literal = params.get(next).map(|d| d.to_sql_literal());
+                next += 1;
+                let parsed = literal.and_then(|text| {
+                    sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
+                        .try_with_sql(&text)
+                        .ok()?
+                        .parse_expr()
+                        .ok()
+                });
+                match parsed {
+                    Some(value) => *expr = value,
+                    None => failed = true,
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    (!failed && next == params.len()).then_some(stmt)
+}
+
+/// SERIALIZABLE, until it is implemented.
+fn serializable_refused() -> QueryError {
+    QueryError::new(
+        codes::ER_UNKNOWN_ERROR,
+        states::GENERAL_ERROR,
+        "SERIALIZABLE isolation level is not implemented",
+    )
+}
+
+/// MySQL's error 1568: the next transaction's characteristics, set inside
+/// a transaction.
+fn characteristics_locked() -> QueryError {
+    QueryError::new(
+        codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
+        "25001",
+        "Transaction characteristics can't be changed while a transaction is in progress",
+    )
 }
 
 /// MySQL's error 1792.
@@ -354,6 +404,8 @@ fn commits_implicitly(stmt: &sqlparser::ast::Statement) -> bool {
 const COMMIT_IN_TRIGGER: &str =
     "Explicit or implicit commit is not allowed in stored function or trigger.";
 
+/// What COMMIT gets when the transaction was rolled back because its node
+/// stopped being the primary (MySQL Group Replication's error 3101).
 const ROLLED_BACK_BY_FAILOVER: &str =
     "Plugin instructed the server to rollback the current transaction.";
 
@@ -727,23 +779,18 @@ impl QueryEngine {
                 }
             }
             sqlparser::ast::Statement::Set(_) => {
-                // Handle SET statements via the text path
-                let sql = parsed_stmt.to_string();
-                if self.try_handle_transaction_command(&sql).await?.is_some() {
-                    return Ok(());
-                }
-                // Other SET forms (user variables, sql_mode, ...) only exist
-                // on the text path, which cannot bind parameters.
-                if params.is_empty() {
-                    return self.handle_query(&sql).await;
-                }
-                return self
-                    .send_error(
-                        codes::ER_UNSUPPORTED_PS,
-                        states::GENERAL_ERROR,
-                        "This SET statement cannot take parameters in a prepared statement",
-                    )
-                    .await;
+                // SET runs on the text path: the parameters go in as
+                // literals.
+                let Some(bound) = bind_placeholders(parsed_stmt, params) else {
+                    return self
+                        .send_error(
+                            codes::ER_UNSUPPORTED_PS,
+                            states::GENERAL_ERROR,
+                            "This SET statement cannot take parameters in a prepared statement",
+                        )
+                        .await;
+                };
+                return self.handle_query(&bound.to_string()).await;
             }
             _ => {}
         }
@@ -2996,9 +3043,13 @@ impl QueryEngine {
         }
         // SET of autocommit, transaction_isolation, transaction_read_only,
         // completion_type.
-        if let Some(assignments) = crate::sql::txn_stmt::parse_set_variables(sql_trimmed) {
-            let result = self.set_variables(assignments).await;
-            return self.send_txn_result(result).await.map(Some);
+        if let Some(set) = crate::sql::txn_stmt::parse_set_variables(sql_trimmed) {
+            let result = self.set_variables(set.assignments).await;
+            return match (result, set.rest) {
+                // The statement's other assignments: a SET of their own.
+                (Ok(()), Some(rest)) => Box::pin(self.handle_query(&rest)).await.map(Some),
+                (result, _) => self.send_txn_result(result).await.map(Some),
+            };
         }
         let sql_upper = sql_trimmed.to_uppercase();
 
@@ -3055,7 +3106,6 @@ impl QueryEngine {
         Ok(None)
     }
 
-    /// Handle BEGIN / START TRANSACTION
     /// Report how a transaction statement went.
     async fn send_txn_result(&mut self, result: Result<(), QueryError>) -> ProtocolResult<()> {
         match result {
@@ -3226,22 +3276,13 @@ impl QueryEngine {
     ) -> Result<(), QueryError> {
         use crate::sql::txn_stmt::{Access, TxnScope};
         if characteristics.isolation == Some(IsolationLevel::Serializable) {
-            return Err(QueryError::new(
-                codes::ER_UNKNOWN_ERROR,
-                states::GENERAL_ERROR,
-                "SERIALIZABLE isolation level is not implemented",
-            ));
+            return Err(serializable_refused());
         }
         let read_only = characteristics.access.map(|a| a == Access::ReadOnly);
         match scope {
             TxnScope::Next => {
                 if self.session.in_transaction() {
-                    return Err(QueryError::new(
-                        codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
-                        "25001",
-                        "Transaction characteristics can't be changed while a transaction is in \
-                         progress",
-                    ));
+                    return Err(characteristics_locked());
                 }
                 let next = &mut self.session.next_transaction;
                 next.isolation = characteristics.isolation.or(next.isolation);
@@ -3339,6 +3380,28 @@ impl QueryEngine {
             }
         ) && self.statement_read_only()
         {
+            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
+        // `DROP TABLE` of a temporary table is a schema change like any
+        // other: refused if the session is read-only.
+        let drops_temp = match &plan {
+            PhysicalPlan::DropTable {
+                name,
+                temporary: false,
+                ..
+            } => self.temp.is_temp_table(name),
+            PhysicalPlan::DropMultipleTables {
+                names,
+                temporary: false,
+                ..
+            } => names.iter().any(|name| self.temp.is_temp_table(name)),
+            _ => false,
+        };
+        if drops_temp && self.next_traits(None).read_only {
             return TempDrop::Error(crate::executor::ExecutorError::mysql(
                 1792,
                 "25006",
@@ -4386,7 +4449,17 @@ impl QueryEngine {
         self.commit_open_transaction().await.map_err(|e| {
             let (code, state, message) = commit_error(&e);
             crate::executor::ExecutorError::mysql(code, state, message)
-        })
+        })?;
+        // Checked once the transaction is over: against the session's
+        // setting (MySQL 1792), as for any schema change.
+        if self.next_traits(None).read_only {
+            return Err(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
+        Ok(())
     }
 
     /// How many BEGINs deep the session is: 0 outside a transaction, 1 in
@@ -4430,7 +4503,6 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Handle SET autocommit = value
     /// `SET autocommit`. Turning it on commits the open transaction,
     /// changes and all. (Turning it off opens nothing yet: the next
     /// statement does.)
@@ -4460,6 +4532,7 @@ impl QueryEngine {
         let mut checked = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let value = self.txn_var_value(&assignment).await?;
+            self.check_txn_var(assignment.scope, assignment.var, value)?;
             checked.push((assignment.scope, assignment.var, value));
         }
         for (scope, var, value) in checked {
@@ -4608,6 +4681,34 @@ impl QueryEngine {
         })
     }
 
+    /// Whether a variable may be set to `value` here and now: what setting
+    /// it would refuse, refused before anything is set.
+    fn check_txn_var(
+        &self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        var: crate::sql::txn_stmt::TxnVar,
+        value: TxnVarValue,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{TxnScope, TxnVar};
+        if matches!(value, TxnVarValue::Isolation(IsolationLevel::Serializable)) {
+            return Err(serializable_refused());
+        }
+        if scope == TxnScope::Next && self.session.in_transaction() {
+            return Err(characteristics_locked());
+        }
+        if scope == TxnScope::Global {
+            self.require_global_admin()?;
+        }
+        if var == TxnVar::Autocommit && self.trigger_depth > 0 {
+            return Err(QueryError::new(
+                1445,
+                "HY000",
+                "Not allowed to set autocommit from a stored function or trigger",
+            ));
+        }
+        Ok(())
+    }
+
     /// Set a transaction variable to a checked value.
     async fn set_txn_var(
         &mut self,
@@ -4640,14 +4741,6 @@ impl QueryEngine {
                 )
             }
             TxnVarValue::Flag(on) => {
-                // A trigger runs inside the statement that fired it.
-                if self.trigger_depth > 0 {
-                    return Err(QueryError::new(
-                        1445,
-                        "HY000",
-                        "Not allowed to set autocommit from a stored function or trigger",
-                    ));
-                }
                 if scope == TxnScope::Global {
                     self.require_global_admin()?;
                     self.txn_manager.update_defaults(|d| d.autocommit = on);
@@ -4702,6 +4795,19 @@ impl QueryEngine {
         plan_use: &PlanUse,
         read_lock: Option<&crate::executor::context::ReadLock>,
     ) -> bool {
+        // Account changes are schema changes in MySQL: they commit, then
+        // are checked against the session's setting.
+        if matches!(
+            plan,
+            PhysicalPlan::CreateUser { .. }
+                | PhysicalPlan::DropUser { .. }
+                | PhysicalPlan::AlterUser { .. }
+                | PhysicalPlan::SetPassword { .. }
+                | PhysicalPlan::Grant { .. }
+                | PhysicalPlan::Revoke { .. }
+        ) {
+            return self.next_traits(None).read_only;
+        }
         if !self.statement_read_only() {
             return false;
         }
@@ -4797,6 +4903,23 @@ impl QueryEngine {
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
 
+        // A locking read FOR UPDATE of a lasting table, in a read-only
+        // transaction: 1792.
+        if self.statement_read_only()
+            && read_lock
+                .as_ref()
+                .is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
+            && plan_use
+                .used
+                .iter()
+                .any(|(name, _)| !self.temp.is_temp_table(name))
+        {
+            let e = read_only_transaction_error();
+            return self
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await
+                .map(Some);
+        }
         // Every side of the UNION reads in the statement's transaction.
         let start = self.statement_start();
         let (txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
@@ -6266,6 +6389,13 @@ impl QueryEngine {
             })
             .collect();
         let defaults = self.txn_manager.defaults();
+        // Removed in MySQL 8.0.
+        if let Some((_, gone)) = vars.iter().find(|(_, v)| {
+            v.eq_ignore_ascii_case("tx_isolation") || v.eq_ignore_ascii_case("tx_read_only")
+        }) {
+            let message = format!("Unknown system variable '{}'", gone.to_lowercase());
+            return self.send_error(1193, "HY000", &message).await.map(Some);
+        }
 
         if vars.is_empty() {
             return Ok(None);
@@ -8468,11 +8598,14 @@ impl QueryEngine {
             self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
             return Ok(0);
         }
-        if let Some(assignments) = crate::sql::txn_stmt::parse_set_variables(sql) {
-            self.set_variables(assignments)
+        if let Some(set) = crate::sql::txn_stmt::parse_set_variables(sql) {
+            self.set_variables(set.assignments)
                 .await
                 .map_err(|e| e.message)?;
-            return Ok(0);
+            return match set.rest {
+                Some(rest) => Box::pin(self.execute_sql_silent_inner(&rest)).await,
+                None => Ok(0),
+            };
         }
         // Handle SET @var = expr (user variable assignment) — not handled by the planner
         {
@@ -8530,6 +8663,10 @@ impl QueryEngine {
                     if *mode == crate::txn::MdlMode::SharedNoWrite {
                         *mode = crate::txn::MdlMode::Exclusive;
                     }
+                }
+                // A schema change commits; a trigger may not (MySQL 1422).
+                if self.trigger_depth > 0 {
+                    return Err(COMMIT_IN_TRIGGER.to_string());
                 }
                 self.commit_open_transaction().await?;
                 // Checked once the transaction is over: against the

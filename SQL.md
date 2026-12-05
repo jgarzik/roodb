@@ -850,8 +850,10 @@ changes no table but the session's temporary ones, as in MySQL: `INSERT`,
 `UPDATE`, `DELETE`, `REPLACE` and `LOAD DATA` into a lasting table, even
 of no rows, and `SELECT ... FOR UPDATE` of one fail with error 1792
 (SQLSTATE 25006); `FOR SHARE` reads are allowed. So do `CREATE TEMPORARY
-TABLE` and `DROP TEMPORARY TABLE`. A schema change commits the open
-transaction first and is then refused if the session is read-only. The
+TABLE` and `DROP TEMPORARY TABLE`. Any other schema change (to a temporary
+table too: `DROP TABLE`, `ALTER TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`),
+views and `GRANT` / `REVOKE` commit the open transaction first and are then
+refused if the session is read-only. The
 OK and EOF packets of a read-only transaction carry the
 `SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
 Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
@@ -1071,7 +1073,7 @@ made.
 |-----------|-----------|
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
-| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'` or 0–2 (`SERIALIZABLE`, 3, is refused); `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. A value a variable does not take is error 1231, a fraction 1232, and then none of the statement's assignments is made. Mixed with other variables in one `SET`, these are ignored like them |
+| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'` or 0–2 (`SERIALIZABLE`, 3, is refused); `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
 | `SET NAMES ...`, `SET CHARACTER SET ...` | Accepted, no effect |
 | Any other `SET ...` (including unknown variables, `SET GLOBAL ...`, `SET PASSWORD ...`) | Accepted, **no effect** |
@@ -1121,8 +1123,9 @@ fixed compatibility values; setting them changes nothing.
   statements, resets session settings
 
 `SELECT`, `INSERT`, `UPDATE` and `DELETE` can be prepared with parameters,
-as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` without parameters (a `SET`
-with parameters is error 1295). Statements that the server handles outside
+as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET`, whose parameters go in as
+literals (a `SET` whose parameters do not match its placeholders is error
+1295). Statements that the server handles outside
 its planner (`SHOW`, `USE`, `CALL`, and the like) should be
 sent as plain queries. The plan is cached per statement and rebuilt when
 the schema changes.
