@@ -116,7 +116,7 @@ RELEASE_LOCK('mylock')
 1
 SELECT IS_FREE_LOCK('mylock');
 IS_FREE_LOCK('mylock')
-1
+0
 SELECT RELEASE_LOCK('nonexistent');
 RELEASE_LOCK('nonexistent')
 NULL

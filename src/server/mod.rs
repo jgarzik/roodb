@@ -8,7 +8,6 @@ pub mod ddl_jobs;
 pub mod handler;
 pub mod limits;
 pub mod listener;
-pub mod locks;
 pub mod query;
 pub mod session;
 pub mod startup;

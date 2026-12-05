@@ -175,7 +175,6 @@ pub async fn serve(
     }
     conn.close().await;
 
-    crate::server::locks::global_lock_manager().release_all_for_connection(connection_id);
     info!(%peer_addr, connection_id, "TDS client disconnected");
 }
 

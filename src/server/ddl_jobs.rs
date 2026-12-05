@@ -574,7 +574,8 @@ impl DdlJobRunner {
             let Some(name) = current_name else {
                 return Ok(None);
             };
-            let m = self.txn_manager.metadata_locks().session();
+            // A job of no connection: it takes no user-level locks.
+            let m = self.txn_manager.metadata_locks().session(0);
             m.lock_all(owner, &[(name.clone(), MdlMode::Exclusive)], wait)
                 .await
                 .map_err(|e| match e {

@@ -425,6 +425,23 @@ the row lock manager has heard. The row lock manager never calls into
 while a requester waits (it parks on a oneshot channel), and no other lock
 is taken under either.
 
+**User-level locks** (`GET_LOCK`, `executor/user_lock.rs`) are exclusive
+locks in this table on names of their own namespace (`USER_LOCK_DATABASE`,
+a database name no database can have), owned by the session
+(`MdlSession::get_user_lock`; owner bit 61 with the connection ID, so
+`IS_USED_LOCK` reads the holder from the table) rather than a transaction:
+statement and transaction releases never touch them. The session counts
+how often it took each name (`user_locks`, its own mutex, never held while
+it comes to the table) and releases the name in the table
+(`release_one`) when the count reaches zero; `RELEASE_ALL_LOCKS`,
+`COM_RESET_CONNECTION` and the session's drop release them all. Their
+waits go through `acquire` like any other, so the row lock manager sees
+them in its deadlock search, and they show as `User lock`. Expressions
+reach the session through the connection's `Interrupt` (a weak reference,
+`cancel::user_locks`); the stored-routine evaluator, which cannot await,
+waits through `cancel::block_on` (the connection thread's worker is handed
+over for the wait).
+
 Closing a gate happens under the metadata lock mutex and takes, in turn,
 `gates` (to find the gate), `sessions`, and each session's `held`. A session
 takes its own `held` only to change its fast-side list and takes nothing

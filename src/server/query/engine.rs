@@ -377,6 +377,9 @@ impl QueryEngine {
         let registration = ctx
             .connections
             .register(connection_id, host, interrupt.clone());
+        let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
+        // GET_LOCK in this connection's expressions takes its locks here.
+        interrupt.set_user_locks(&mdl);
         Self {
             interrupt,
             connections: ctx.connections.clone(),
@@ -397,7 +400,7 @@ impl QueryEngine {
             read_lock: None,
             rows_as_ok: false,
             implicit_txn: None,
-            mdl: ctx.txn_manager.metadata_locks().session(),
+            mdl,
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
@@ -8047,6 +8050,8 @@ impl QueryEngine {
         }
         self.cleanup_temp_tables().await;
         self.prepared_stmts.clear();
+        // As at a reconnect, user-level locks (GET_LOCK) go.
+        self.mdl.release_user_locks();
         self.session.reset();
         // The reset cleared the session's copy of the stored functions.
         self.functions_seen = None;

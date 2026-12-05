@@ -31,6 +31,7 @@ pub mod raft_cluster;
 pub mod restart;
 pub mod tds;
 pub mod types;
+pub mod user_locks;
 #[cfg(windows)]
 pub mod windows_installer;
 

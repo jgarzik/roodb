@@ -202,6 +202,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 
 **Stored routines**
+- Every error a procedure body raises is reported as 1105
+  (`Procedure execution error: ...`), not with its own code.
 - Local variables are substituted as text, inside string literals too.
 - `CONTINUE HANDLER` cannot set a local variable.
 - `IF` in a function body returns NULL.

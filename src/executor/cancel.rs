@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Notify;
@@ -49,6 +49,10 @@ pub struct Interrupt {
     waiters: Notify,
     /// What the connection's work is waiting for (a [`Wait`]), if anything.
     wait: AtomicU8,
+    /// The connection's session of metadata locks, through which its
+    /// expressions take user-level locks (`GET_LOCK`). Not kept alive
+    /// from here: the session ends with its engine.
+    user_locks: std::sync::OnceLock<std::sync::Weak<crate::txn::MdlSession>>,
 }
 
 /// What a connection's work can be waiting for, as MySQL names it in
@@ -61,6 +65,8 @@ pub enum Wait {
     TableMetadataLock = 1,
     /// `SLEEP`.
     UserSleep = 2,
+    /// `GET_LOCK`: a user-level lock another connection holds.
+    UserLock = 3,
 }
 
 impl Wait {
@@ -68,6 +74,7 @@ impl Wait {
         match v {
             1 => Some(Self::TableMetadataLock),
             2 => Some(Self::UserSleep),
+            3 => Some(Self::UserLock),
             _ => None,
         }
     }
@@ -77,11 +84,18 @@ impl Wait {
         match self {
             Self::TableMetadataLock => "Waiting for table metadata lock",
             Self::UserSleep => "User sleep",
+            Self::UserLock => "User lock",
         }
     }
 }
 
 impl Interrupt {
+    /// Give the connection's session of metadata locks, for its user-level
+    /// locks. Once: later calls change nothing.
+    pub fn set_user_locks(&self, session: &Arc<crate::txn::MdlSession>) {
+        let _ = self.user_locks.set(Arc::downgrade(session));
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -181,6 +195,21 @@ impl Drop for Waiting {
     }
 }
 
+/// The running connection's session of metadata locks, for user-level
+/// locks; none outside a [`scope`] (or once the connection's engine is
+/// gone).
+pub fn user_locks() -> Option<Arc<crate::txn::MdlSession>> {
+    CURRENT
+        .try_with(|interrupt| {
+            interrupt
+                .user_locks
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+        })
+        .ok()
+        .flatten()
+}
+
 /// Whether the running connection's work has been interrupted.
 pub fn requested() -> bool {
     CURRENT
@@ -246,35 +275,35 @@ fn note_sleep_interrupted() {
         CURRENT.try_with(|interrupt| interrupt.sleep_interrupted.store(true, Ordering::Relaxed));
 }
 
-/// How often a wait looks for an interruption.
-const POLL: Duration = Duration::from_millis(10);
-
-/// [`sleep`] for synchronous code: the evaluator of stored routines'
-/// expressions, which cannot await. Waits looking for an interruption every
-/// few milliseconds; on a multi-threaded runtime the thread is handed over
-/// for the wait, so that other connections on it carry on.
-pub fn wait(duration: Option<Duration>) -> bool {
-    let deadline = duration.and_then(|d| Instant::now().checked_add(d));
-    let _waiting = waiting(Wait::UserSleep);
-    let wait = || loop {
-        if requested() {
-            note_sleep_interrupted();
-            return true;
-        }
-        let pause = match deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => left.min(POLL),
-                _ => return false,
-            },
-            None => POLL,
-        };
-        std::thread::sleep(pause);
-    };
+/// Run `future`, which waits, to its end from synchronous code (the
+/// evaluator of stored routines' expressions, which cannot await). On a
+/// multi-threaded runtime (every connection thread's), the thread is
+/// handed over for the wait, so that other connections on it carry on, and
+/// the wait sees the connection's interruption as an awaited one does.
+/// Elsewhere (tests and tools without one) it can only be polled once:
+/// `None` if it was not done then.
+pub fn block_on<F: Future>(future: F) -> Option<F::Output> {
     match Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(wait)
+            Some(tokio::task::block_in_place(|| handle.block_on(future)))
         }
-        _ => wait(),
+        _ => futures_util::FutureExt::now_or_never(future),
+    }
+}
+
+/// [`sleep`] for synchronous code (see [`block_on`]). Without a
+/// multi-threaded runtime, the thread sleeps and nothing interrupts it.
+pub fn wait(duration: Option<Duration>) -> bool {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(sleep(duration)))
+        }
+        _ => {
+            if let Some(duration) = duration {
+                std::thread::sleep(duration);
+            }
+            false
+        }
     }
 }
 
@@ -284,7 +313,7 @@ mod tests {
 
     #[test]
     fn waits_without_a_scope() {
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         assert!(!wait(Some(Duration::from_millis(30))));
         assert!(started.elapsed() >= Duration::from_millis(30));
         assert!(!wait(Some(Duration::ZERO)));

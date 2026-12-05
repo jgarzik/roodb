@@ -3414,37 +3414,13 @@ pub(crate) fn eval_function_upper(
             }
         }
 
-        "GET_LOCK" => {
-            if args.len() < 2 || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let conn_id = get_connection_id(vars);
-            let mgr = crate::server::locks::global_lock_manager();
-            Ok(Datum::Int(mgr.get_lock(&lock_name, conn_id)))
-        }
-
-        "RELEASE_LOCK" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let conn_id = get_connection_id(vars);
-            let mgr = crate::server::locks::global_lock_manager();
-            match mgr.release_lock(&lock_name, conn_id) {
-                Some(v) => Ok(Datum::Int(v)),
-                None => Ok(Datum::Null),
-            }
-        }
-
-        "IS_FREE_LOCK" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let mgr = crate::server::locks::global_lock_manager();
-            Ok(Datum::Int(mgr.is_free_lock(&lock_name)))
-        }
+        // GET_LOCK waits: operators await it (`exec_expr::eval`); this is
+        // for the evaluator of stored routines, which cannot.
+        "GET_LOCK" => super::user_lock::get_lock_blocking(args),
+        "RELEASE_LOCK" => super::user_lock::release_lock(args),
+        "RELEASE_ALL_LOCKS" => super::user_lock::release_all_locks(),
+        "IS_FREE_LOCK" => super::user_lock::is_free_lock(args),
+        "IS_USED_LOCK" => super::user_lock::is_used_lock(args),
 
         "INET_NTOA" => {
             if args.is_empty() || args[0].is_null() {

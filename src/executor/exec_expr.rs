@@ -840,7 +840,10 @@ impl ExecExpr {
             }
             ExecExpr::Function {
                 name_upper, args, ..
-            } => name_upper == "SLEEP" || args.iter().any(Self::contains_awaiting),
+            } => {
+                matches!(name_upper.as_str(), "SLEEP" | "GET_LOCK")
+                    || args.iter().any(Self::contains_awaiting)
+            }
             ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
                 v.iter().any(Self::contains_awaiting)
             }
@@ -1817,6 +1820,9 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     let duration = sleep_duration(&arg_vals)?;
                     let interrupted = super::cancel::sleep(duration).await;
                     return Ok(Datum::Int(i64::from(interrupted)));
+                }
+                if name_upper == "GET_LOCK" {
+                    return super::user_lock::get_lock(&arg_vals).await;
                 }
                 eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
             }

@@ -255,8 +255,12 @@ synchronous `evaluate` as a plain call (an `async fn` wrapper cost 3.5% CPU
 on scans), marked ones the boxed `evaluate_awaiting`,
 which mirrors `evaluate` node for node (as lazily) and awaits only the
 parts that wait. A correlated subquery runs inline on the statement's task
-for each row; `SLEEP` awaits `cancel::sleep`. The evaluator of stored
-routine bodies is synchronous and keeps `cancel::wait` for `SLEEP`.
+for each row; `SLEEP` awaits `cancel::sleep`, `GET_LOCK` the metadata
+lock table (`executor/user_lock.rs`). The evaluator of stored routine
+bodies is synchronous: its `SLEEP` and `GET_LOCK` wait through
+`cancel::block_on`, which hands the connection thread's worker over
+(`block_in_place`) and runs the wait to its end, interruptible as an
+awaited one.
 `SET @a = expr, ...` runs as the query `SELECT @a := expr, ...`, its result
 set reported as an OK (`QueryEngine::rows_as_ok`).
 
@@ -429,7 +433,7 @@ statement's result.
 since when), which its `QueryEngine` updates as requests begin
 (`handle_statement`, `execute_prepared`) and end (`end_of_statement`). A
 wait records what it waits for in the connection's `Interrupt`
-(`cancel::waiting`, a guard: metadata locks, `SLEEP`), and that shows as
+(`cancel::waiting`, a guard: metadata locks, user-level locks, `SLEEP`), and that shows as
 the State in its place. `SHOW [FULL] PROCESSLIST` reads the registry
 directly; `information_schema.PROCESSLIST` through the executor, which an
 `ExecutorEngine` gets as a `ProcessList` (the registry and the viewer's
