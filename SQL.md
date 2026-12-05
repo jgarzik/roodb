@@ -336,7 +336,11 @@ change the row (`SET NEW.col = ...` makes the insert fail). A trigger's
 changes are part of the statement that fired it: if the trigger statement
 fails, the `INSERT` fails and nothing either of them did is kept. Under
 autocommit the statement and its triggers commit together; inside a
-transaction they commit or roll back with it. There is no `SHOW TRIGGERS` or
+transaction they commit or roll back with it. So a trigger may not start or
+end a transaction (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) or
+change the schema of anything lasting, which commits: `CREATE TRIGGER`
+refuses such a body with error 1422, as MySQL does (a temporary table and a
+savepoint are allowed). There is no `SHOW TRIGGERS` or
 `SHOW CREATE TRIGGER`; query `mysql.triggers`.
 
 ### Stored procedures

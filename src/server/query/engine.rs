@@ -105,6 +105,9 @@ pub struct QueryEngine {
     /// `COMMIT ... RELEASE` / `ROLLBACK ... RELEASE` ran: the protocol
     /// closes the connection once the reply has gone.
     pub(crate) close_after_reply: bool,
+    /// How many triggers are running, one inside another: while any is,
+    /// nothing may commit (MySQL 1422).
+    trigger_depth: u32,
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
@@ -290,6 +293,50 @@ use crate::raft::NOT_PRIMARY;
 
 /// What COMMIT gets when the transaction was rolled back because its node
 /// stopped being the primary (MySQL Group Replication's error 3101).
+/// Whether `sql` starts or ends a transaction (`BEGIN`, `START
+/// TRANSACTION`, `COMMIT`, `ROLLBACK`; not savepoints, which a trigger may
+/// use).
+fn ends_transaction(sql: &str) -> bool {
+    use crate::sql::txn_stmt::TxnStmt;
+    matches!(
+        crate::sql::txn_stmt::parse(sql),
+        Some(Ok(TxnStmt::Start { .. }
+            | TxnStmt::Commit(_)
+            | TxnStmt::Rollback(_)))
+    )
+}
+
+/// Whether `stmt` changes the schema of something lasting, which commits
+/// the open transaction first (a temporary table's creation does not).
+fn commits_implicitly(stmt: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement as S;
+    match stmt {
+        S::CreateTable(create) => !create.temporary,
+        S::Drop { temporary, .. } => !temporary,
+        S::AlterTable { .. }
+        | S::CreateIndex(_)
+        | S::Truncate { .. }
+        | S::CreateView { .. }
+        | S::CreateDatabase { .. }
+        | S::CreateSchema { .. }
+        | S::RenameTable(_)
+        | S::CreateProcedure { .. }
+        | S::CreateFunction(_)
+        | S::CreateTrigger { .. }
+        | S::DropProcedure { .. }
+        | S::DropFunction { .. }
+        | S::DropTrigger { .. }
+        | S::Grant { .. }
+        | S::Revoke { .. } => true,
+        _ => false,
+    }
+}
+
+/// MySQL's error 1422: a trigger (or what it calls) may not end or start a
+/// transaction, explicitly or by a statement that commits implicitly.
+const COMMIT_IN_TRIGGER: &str =
+    "Explicit or implicit commit is not allowed in stored function or trigger.";
+
 const ROLLED_BACK_BY_FAILOVER: &str =
     "Plugin instructed the server to rollback the current transaction.";
 
@@ -408,6 +455,7 @@ impl QueryEngine {
             implicit_txn: None,
             mdl,
             close_after_reply: false,
+            trigger_depth: 0,
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
@@ -4111,6 +4159,11 @@ impl QueryEngine {
         &mut self,
         names: Vec<(TableName, crate::txn::MdlMode)>,
     ) -> ProtocolResult<bool> {
+        // A schema change commits; a trigger may not (MySQL 1422).
+        if self.trigger_depth > 0 {
+            self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await?;
+            return Ok(false);
+        }
         if let Err(message) = self.commit_open_transaction().await {
             self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
                 .await?;
@@ -4248,6 +4301,13 @@ impl QueryEngine {
     /// (ALTER TABLE, CREATE or DROP INDEX, TRUNCATE TABLE) does first in
     /// MySQL; a schema change to an ordinary table does the same.
     async fn commit_for_temp_schema_change(&mut self) -> crate::executor::ExecutorResult<()> {
+        if self.trigger_depth > 0 {
+            return Err(crate::executor::ExecutorError::mysql(
+                1422,
+                "HY000",
+                COMMIT_IN_TRIGGER,
+            ));
+        }
         self.commit_open_transaction().await.map_err(|e| {
             let (code, state, message) = commit_error(&e);
             crate::executor::ExecutorError::mysql(code, state, message)
@@ -6142,6 +6202,12 @@ impl QueryEngine {
                     .await;
             }
         };
+        // A trigger runs inside the statement that fires it: it may not end
+        // or start a transaction, nor change the schema, which commits
+        // (MySQL 1422).
+        if ends_transaction(&def.body.to_string()) || commits_implicitly(&def.body) {
+            return self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await;
+        }
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
@@ -6459,7 +6525,9 @@ impl QueryEngine {
                 let callers = self.session.database.clone();
                 self.session
                     .set_database(Some(trigger.table_name.database.clone()));
+                self.trigger_depth += 1;
                 let result = self.execute_sql_silent(&sql).await;
+                self.trigger_depth -= 1;
                 self.session.set_database(callers);
                 result
                     .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::InvalidOperation(e)))?;
@@ -7998,6 +8066,10 @@ impl QueryEngine {
         // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
         if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
             let stmt = parsed.map_err(|e| e.message())?;
+            // Not inside a trigger, even through a procedure it calls.
+            if self.trigger_depth > 0 && ends_transaction(sql) {
+                return Err(COMMIT_IN_TRIGGER.to_string());
+            }
             self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
             return Ok(0);
         }

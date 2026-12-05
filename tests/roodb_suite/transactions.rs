@@ -167,3 +167,38 @@ async fn prepared_and_procedure_bodies() {
     c.query_drop("DROP PROCEDURE tp_txn").await.unwrap();
     c.query_drop("DROP TABLE tp").await.unwrap();
 }
+
+/// A trigger may not end or start a transaction, nor change the schema
+/// (which commits), as in MySQL (1422, at CREATE TRIGGER); a temporary
+/// table and a savepoint it may.
+#[tokio::test]
+async fn no_transaction_control_in_triggers() {
+    let server = TestServer::start("txn_triggers").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "tg").await;
+    for body in [
+        "COMMIT",
+        "START TRANSACTION",
+        "BEGIN",
+        "ROLLBACK",
+        "CREATE TABLE tgx (a INT)",
+        "DROP TABLE tgx",
+        "ALTER TABLE tg ADD COLUMN c INT",
+        "TRUNCATE TABLE tg",
+    ] {
+        let e = c
+            .query_drop(format!(
+                "CREATE TRIGGER tg_t BEFORE INSERT ON tg FOR EACH ROW {body}"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), 1422, "{body}");
+    }
+    c.query_drop(
+        "CREATE TRIGGER tg_t BEFORE INSERT ON tg FOR EACH ROW CREATE TEMPORARY TABLE tgy (a INT)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("DROP TRIGGER tg_t").await.unwrap();
+    c.query_drop("DROP TABLE tg").await.unwrap();
+}
