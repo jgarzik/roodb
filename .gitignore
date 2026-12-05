@@ -8,3 +8,6 @@ tests/mysql_compat/mtr_r/*.log
 
 # Worktrees of parallel agent sessions
 .claude/worktrees/
+
+# Output the MySQL compatibility runners leave for failed tests
+*.reject
