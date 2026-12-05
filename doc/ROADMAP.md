@@ -25,8 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 2: versioned storage**
-- Writes stored at their own sequence (every entry carries one, all 0 for
-  now); reads at a sequence.
 - Snapshot registry; flush and compaction keep the versions readers need
   and drop the rest.
 - Removal of the markers deleted rows and index entries leave behind, once

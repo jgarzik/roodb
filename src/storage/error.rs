@@ -49,6 +49,10 @@ pub enum StorageError {
     /// Storage is closed
     #[error("Storage is closed")]
     Closed,
+
+    /// A write at a sequence below what has already been written.
+    #[error("write at sequence {seq} is behind the visible sequence {visible}")]
+    SequenceBehind { seq: u64, visible: u64 },
 }
 
 /// Result type for storage operations

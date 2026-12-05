@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use roodb::io::{IoBackend, IoEngine, Urgency};
 use roodb::storage::lsm::engine::LsmConfig;
 use roodb::storage::lsm::LsmEngine;
-use roodb::storage::StorageEngine;
+use roodb::storage::{StorageEngine, StorageRead};
 
 fn test_dir(name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -33,10 +33,10 @@ fn test_memtable_put_get() {
     mem.put(b"key2", b"value2");
     mem.put(b"key3", b"value3");
 
-    assert_eq!(mem.get(b"key1"), Some(Some(b"value1".to_vec())));
-    assert_eq!(mem.get(b"key2"), Some(Some(b"value2".to_vec())));
-    assert_eq!(mem.get(b"key3"), Some(Some(b"value3".to_vec())));
-    assert_eq!(mem.get(b"key4"), None);
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(Some(b"value1".to_vec())));
+    assert_eq!(mem.get(b"key2", u64::MAX), Some(Some(b"value2".to_vec())));
+    assert_eq!(mem.get(b"key3", u64::MAX), Some(Some(b"value3".to_vec())));
+    assert_eq!(mem.get(b"key4", u64::MAX), None);
 }
 
 #[test]
@@ -44,11 +44,11 @@ fn test_memtable_delete() {
     let mem = Memtable::new();
 
     mem.put(b"key1", b"value1");
-    assert_eq!(mem.get(b"key1"), Some(Some(b"value1".to_vec())));
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(Some(b"value1".to_vec())));
 
     mem.delete(b"key1");
     // Should return Some(None) for tombstone
-    assert_eq!(mem.get(b"key1"), Some(None));
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(None));
 }
 
 #[test]
@@ -62,13 +62,13 @@ fn test_memtable_scan() {
     mem.put(b"e", b"5");
 
     // Scan range [b, d)
-    let result = mem.scan(Some(b"b"), Some(b"d"));
+    let result = mem.scan(Some(b"b"), Some(b"d"), u64::MAX);
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].0, b"b".to_vec());
     assert_eq!(result[1].0, b"c".to_vec());
 
     // Scan all
-    let all = mem.scan(None, None);
+    let all = mem.scan(None, None, u64::MAX);
     assert_eq!(all.len(), 5);
 }
 
@@ -221,22 +221,44 @@ async fn versions_of_a_key_span_blocks() {
         reader.get_at(b"a", 5).await.unwrap(),
         Some(Some(b"a".to_vec()))
     );
-    let got = reader.multi_get(&[b"a", b"k", b"z"]).await.unwrap();
+    let got = reader
+        .multi_get(&[b"a", b"k", b"z"], u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(got, [Some(Some(b"a".to_vec())), Some(None), Some(None)]);
 
     // Neighbours are judged by a key's newest version.
     assert_eq!(
-        reader.prev_before(b"z").await.unwrap(),
+        reader.prev_before(b"z", u64::MAX).await.unwrap(),
         Some((b"k".to_vec(), true))
     );
     assert_eq!(
-        reader.next_after(b"a").await.unwrap(),
+        reader.next_after(b"a", u64::MAX).await.unwrap(),
         Some((b"k".to_vec(), true))
     );
     assert_eq!(
-        reader.next_after(b"k").await.unwrap(),
+        reader.next_after(b"k", u64::MAX).await.unwrap(),
         Some((b"z".to_vec(), true))
     );
+
+    // And by the version the read sees.
+    assert_eq!(
+        reader.prev_before(b"z", 299).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    assert_eq!(
+        reader.prev_before(b"z", 4).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    assert_eq!(reader.next_after(b"a", 0).await.unwrap(), None);
+    assert_eq!(
+        reader.next_after(b"j", 1).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    let at_150 = reader.multi_get(&[b"a", b"k", b"z"], 150).await.unwrap();
+    assert_eq!(at_150, [Some(Some(b"a".to_vec())), Some(None), Some(None)]);
+    let at_151 = reader.multi_get(&[b"k"], 151).await.unwrap();
+    assert_eq!(at_151, [Some(value_of(151))]);
 
     let all = reader.scan().await.unwrap();
     assert_eq!(all.len(), 302);

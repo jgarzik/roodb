@@ -46,7 +46,7 @@ Distributed SQL database in Rust. TLS-only networking, Raft consensus, MVCC tran
 **Implication**: CPU-heavy scans and operators yield cooperatively at batch boundaries (and check `Interrupt` for `KILL`/disconnect), bounding tail latency for concurrent short queries on the same connection thread.
 
 **Shared State** (via `Arc<>`):
-- `StorageEngine` - LSM storage backend
+- `StorageEngine` - LSM storage backend (its reads are the `StorageRead` trait, which `StorageEngine::read_at` also gives for a past sequence)
 - `Catalog` - schema metadata (wrapped in `RwLock`)
 - `TransactionManager` - MVCC coordination
 - `RaftNode` - consensus and replication
@@ -167,7 +167,10 @@ Raft snapshot installs (`rebuild_catalog_from_system_tables`) never disturb
 live sessions' temporary tables. `Resolver`, `PhysicalPlanner` (via
 `SchemaView`), and `ExecutorEngine` consult the session's `SessionStorage`
 overlay before the shared `Catalog`; stored views ignore the overlay so
-they always resolve against permanent tables. Triggers and views cannot be
+they always resolve against permanent tables. Temporary rows have one
+version: a session's read at a past sequence (`SessionStorage::read_at`)
+reads the shared engine at that sequence with the session's temporary rows
+over it as they are now. Triggers and views cannot be
 created on temporary tables, nor triggers on system tables.
 
 **Types**:
@@ -600,7 +603,9 @@ LSM-Tree storage engine.
 └─────────────┘
 ```
 
-**Versions**: every stored entry is one version of its key, tagged with a 64-bit sequence: the key, the sequence, and a value or a tombstone. Entries are ordered by key, and for one key newest (highest sequence) first. A write at the sequence a version already has replaces it; of versions with equal sequences in different memtables or tables, the newer source's wins. Every write is currently stored at sequence 0, so each key has one version and reads see the newest.
+**Versions**: every stored entry is one version of its key, tagged with a 64-bit sequence: the key, the sequence, and a value or a tombstone. Entries are ordered by key, and for one key newest (highest sequence) first. A write at the sequence a version already has replaces it; of versions with equal sequences in different memtables or tables, the newer source's wins.
+
+**Sequences**: `write_batch_at(seq, batch)` stores a batch at `seq`, which may not be below the engine's visible sequence (`StorageError::SequenceBehind`); `write_batch`, `put` and `delete` store at the visible sequence itself, replacing what is there. A write takes its sequence, is applied to the memtable and published as the visible sequence under one short mutex (`write_order`), so writes are published in sequence order and a read at the visible sequence sees each batch whole. Reads of the engine see everything written; `read_at(seq)` gives the same reads (`StorageRead`) as of `seq`: each source drops the versions above it and the merge keeps each key's newest of the rest. A neighbour search (`next_key` / `prev_key`) steps over keys with nothing visible at the sequence. On open the visible sequence is the highest any table holds (each table's footer records its own). Nothing yet keeps old versions for such reads: flush writes every version a memtable holds, but compaction keeps only each key's newest (the snapshot registry, next, decides what must be kept). Nothing writes at a sequence of its own yet either: the Raft apply path, which will write at the log index, still uses `write_batch`.
 
 **Memtable** (`lsm/memtable.rs`):
 - `parking_lot::RwLock<BTreeMap<key, versions>>`: a key's newest version inline, older ones newest first beside it; a batch is applied under the write lock, so readers see all of it or none
@@ -618,7 +623,7 @@ LSM-Tree storage engine.
 | ...            |
 | Index          |  per block: offset, length, first sequence, first key; then the last key; CRC32
 | Bloom filter   |
-| Footer (4KB)   |  index and bloom location, counts, CRC32, magic "LSMT", version
+| Footer (4KB)   |  index and bloom location, counts, highest sequence, CRC32, magic "LSMT", version
 ```
 
 **Block Format** (`lsm/block.rs`):
@@ -629,6 +634,7 @@ Entry: | Key Len (2B) | Val Len (4B) | Sequence (8B) | Key | Value |
 - Tombstone: `Val Len = 0xFFFFFFFF`
 - A block is one page unless a single entry needs more; the index records each block's length.
 - A key's versions may run on from one block into the next. A lookup finds its block by key and sequence together (the index's first key and first sequence); a block that ends before the version asked for hands over to the next one, which then starts with it. The bloom filter holds each key once.
+- A chunk of a scan (`scan_chunk`, `scan_chunk_reverse`) ends between keys, never between two versions of one key, so whichever version a read needs is in the chunk that has the key.
 
 **Operations**:
 - `get()`: Check memtable → immutables → SSTables (newest first)

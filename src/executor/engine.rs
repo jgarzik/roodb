@@ -1826,10 +1826,8 @@ mod tests {
     use crate::executor::row::Row;
     use crate::planner::logical::expr::OutputColumn;
     use crate::planner::logical::{BinaryOp, Literal, ResolvedColumn, ResolvedExpr};
-    use crate::storage::traits::{KeyValue, WriteOp};
-    use crate::storage::{StorageEngine, StorageResult};
+    use crate::storage::testing::{engine_with, TestEngine};
     use crate::txn::TransactionManager;
-    use std::sync::Mutex;
 
     /// A table ID for a test's table, from its name.
     fn tid(name: &str) -> crate::executor::encoding::TableId {
@@ -1848,87 +1846,9 @@ mod tests {
         .unwrap()
     }
 
-    struct MockStorage {
-        data: Mutex<Vec<KeyValue>>,
-    }
-
-    impl MockStorage {
-        fn new(initial: Vec<KeyValue>) -> Self {
-            MockStorage {
-                data: Mutex::new(initial),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl StorageEngine for MockStorage {
-        async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            let data = self.data.lock().unwrap();
-            Ok(data.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-        }
-
-        async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            if let Some(entry) = data.iter_mut().find(|(k, _)| k == key) {
-                entry.1 = value.to_vec();
-            } else {
-                data.push((key.to_vec(), value.to_vec()));
-            }
-            Ok(())
-        }
-
-        async fn delete(&self, key: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            data.retain(|(k, _)| k != key);
-            Ok(())
-        }
-
-        async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            self.get(key).await
-        }
-
-        async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => self.put(&key, &value).await?,
-                    WriteOp::Delete(key) => self.delete(&key).await?,
-                    WriteOp::ForgetRange { start, end } => {
-                        let mut data = self.data.lock().unwrap();
-                        data.retain(|(k, _)| *k < start || *k >= end);
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        async fn scan(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> StorageResult<Vec<KeyValue>> {
-            let data = self.data.lock().unwrap();
-            let filtered: Vec<_> = data
-                .iter()
-                .filter(|(k, _)| {
-                    let after_start = start.is_none_or(|s| k.as_slice() >= s);
-                    let before_end = end.is_none_or(|e| k.as_slice() < e);
-                    after_start && before_end
-                })
-                .cloned()
-                .collect();
-            Ok(filtered)
-        }
-
-        async fn flush(&self) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn close(&self) -> StorageResult<()> {
-            Ok(())
-        }
-    }
-
-    fn setup_test_env() -> (ExecutorEngine, Arc<MvccStorage>) {
+    /// An executor over storage holding three users; the engine under it
+    /// must outlive the test's use of it.
+    async fn setup_test_env() -> (ExecutorEngine, Arc<MvccStorage>, TestEngine) {
         let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
         let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
         let row3 = Row::new(vec![Datum::Int(3), Datum::String("carol".to_string())]);
@@ -1948,12 +1868,9 @@ mod tests {
             ),
         ];
 
-        let storage = Arc::new(MockStorage::new(initial));
+        let storage = engine_with(initial).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
         let catalog = Arc::new(RwLock::new(Catalog::new()));
 
         // Add table to catalog
@@ -1971,12 +1888,12 @@ mod tests {
         // No transaction context for simple tests (legacy behavior)
         let user_variables = UserVariables::default();
         let engine = ExecutorEngine::new(mvcc.clone(), catalog, None, user_variables);
-        (engine, mvcc)
+        (engine, mvcc, storage)
     }
 
     #[tokio::test]
     async fn test_build_table_scan() {
-        let (engine, _) = setup_test_env();
+        let (engine, _, _storage) = setup_test_env().await;
 
         let plan = PhysicalPlan::TableScan {
             table: "users".into(),
@@ -2012,7 +1929,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_project_filter() {
-        let (engine, _) = setup_test_env();
+        let (engine, _, _storage) = setup_test_env().await;
 
         // SELECT id FROM users WHERE id > 1
         let scan = PhysicalPlan::TableScan {
@@ -2081,7 +1998,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_limit() {
-        let (engine, _) = setup_test_env();
+        let (engine, _, _storage) = setup_test_env().await;
 
         let scan = PhysicalPlan::TableScan {
             table: "users".into(),

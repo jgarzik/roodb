@@ -240,60 +240,16 @@ impl<E: StorageEngine + ?Sized> Ingest for BatchIngest<E> {
     }
 }
 
-/// Abstract storage engine interface
+/// Reads of ordered key-value storage: point lookups and range scans.
 ///
-/// Provides ordered key-value storage with point lookups, range scans,
-/// and atomic writes.
+/// An engine reads what has been written so far ([`StorageEngine`] itself),
+/// or as of a past sequence ([`StorageEngine::read_at`]).
 #[async_trait]
-pub trait StorageEngine: Send + Sync {
+pub trait StorageRead: Send + Sync {
     /// Get a value by key
     ///
     /// Returns `None` if the key does not exist or was deleted.
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
-
-    /// Like `get`, but answers from what has been flushed to disk only,
-    /// ignoring writes still in memory - a range forgotten by a batch that
-    /// has not been flushed included. This is the value a restart would
-    /// find.
-    async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
-
-    /// Put a key-value pair
-    ///
-    /// Overwrites any existing value for the key.
-    async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()>;
-
-    /// Delete a key
-    ///
-    /// No-op if the key does not exist.
-    async fn delete(&self, key: &[u8]) -> StorageResult<()>;
-
-    /// Apply several writes as one unit, in the order given. Readers may
-    /// see the writes arrive one by one, but what reaches disk holds either
-    /// all of a batch or none of it.
-    ///
-    /// [`WriteOp::ForgetRange`] forgets every key in `[start, end)` that was
-    /// written before it, for good, without a delete marker per key; the
-    /// caller guarantees that nothing will be written there again. It is a
-    /// write like the others of its batch:
-    /// - It takes effect in its place in the batch. A key of the range
-    ///   written earlier in the batch is forgotten with the rest; one written
-    ///   later in the batch is a new write and stays.
-    /// - When `write_batch` returns, no `get`, `scan`, `next_key` or
-    ///   `prev_key` finds a key of the range.
-    /// - It becomes durable when the rest of its batch does, with the flush
-    ///   that writes the batch out, and not before. Until then
-    ///   `get_durable` and `snapshot_view`, which show what has been
-    ///   flushed, still show the range's keys; after a crash before that
-    ///   flush the range is back together with everything else as it was
-    ///   before the batch, and applying the batch again forgets it again.
-    /// - The space the keys took is given back in the background, after the
-    ///   flush.
-    ///
-    /// Forgetting the same range again, or one that overlaps it, is
-    /// harmless. An empty or inverted range holds nothing. A view taken
-    /// before the range was flushed as forgotten is unaffected: it goes on
-    /// showing the keys it had.
-    async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()>;
 
     /// Scan a range of keys
     ///
@@ -403,6 +359,79 @@ pub trait StorageEngine: Send + Sync {
     async fn prev_key(&self, key: &[u8], low: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         Ok(self.scan(Some(low), Some(key)).await?.pop().map(|(k, _)| k))
     }
+}
+
+/// Abstract storage engine interface
+///
+/// Provides ordered key-value storage with point lookups, range scans
+/// ([`StorageRead`]), and atomic writes.
+///
+/// Every write is stored at a sequence number. Sequences never go down; a
+/// write at the sequence a key's version already has replaces it. A read
+/// at a sequence sees, of each key, the newest version at or below it.
+#[async_trait]
+pub trait StorageEngine: StorageRead {
+    /// Like `get`, but answers from what has been flushed to disk only,
+    /// ignoring writes still in memory - a range forgotten by a batch that
+    /// has not been flushed included. This is the value a restart would
+    /// find.
+    async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
+
+    /// Put a key-value pair
+    ///
+    /// Overwrites any existing value for the key.
+    async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()>;
+
+    /// Delete a key
+    ///
+    /// No-op if the key does not exist.
+    async fn delete(&self, key: &[u8]) -> StorageResult<()>;
+
+    /// Apply several writes as one unit, in the order given. Readers may
+    /// see the writes arrive one by one, but what reaches disk holds either
+    /// all of a batch or none of it.
+    ///
+    /// [`WriteOp::ForgetRange`] forgets every key in `[start, end)` that was
+    /// written before it, for good, without a delete marker per key; the
+    /// caller guarantees that nothing will be written there again. It is a
+    /// write like the others of its batch:
+    /// - It takes effect in its place in the batch. A key of the range
+    ///   written earlier in the batch is forgotten with the rest; one written
+    ///   later in the batch is a new write and stays.
+    /// - When `write_batch` returns, no `get`, `scan`, `next_key` or
+    ///   `prev_key` finds a key of the range.
+    /// - It becomes durable when the rest of its batch does, with the flush
+    ///   that writes the batch out, and not before. Until then
+    ///   `get_durable` and `snapshot_view`, which show what has been
+    ///   flushed, still show the range's keys; after a crash before that
+    ///   flush the range is back together with everything else as it was
+    ///   before the batch, and applying the batch again forgets it again.
+    /// - The space the keys took is given back in the background, after the
+    ///   flush.
+    ///
+    /// Forgetting the same range again, or one that overlaps it, is
+    /// harmless. An empty or inverted range holds nothing. A view taken
+    /// before the range was flushed as forgotten is unaffected: it goes on
+    /// showing the keys it had.
+    ///
+    /// The writes are stored at the engine's [`Self::visible_seq`]: they
+    /// replace what is there at that sequence, and a read at it sees them.
+    async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()>;
+
+    /// [`Self::write_batch`] at sequence `seq`, which must be at least
+    /// [`Self::visible_seq`]. When it returns, `seq` is the visible
+    /// sequence, and a read at it sees the whole batch; a read at an earlier
+    /// sequence sees none of it.
+    async fn write_batch_at(&self, seq: u64, batch: Vec<WriteOp>) -> StorageResult<()>;
+
+    /// The highest sequence written: a read at it sees every write so far.
+    fn visible_seq(&self) -> u64;
+
+    /// Reads as of sequence `seq`: of each key, the newest version written
+    /// at or below it. The versions such a read needs are kept only while
+    /// something keeps them (see the snapshot registry); this alone does
+    /// not.
+    fn read_at(&self, seq: u64) -> std::sync::Arc<dyn StorageRead>;
 
     /// A view of what the engine has flushed to disk, as of now. What is
     /// still in memory is not in it: flush first to have everything.

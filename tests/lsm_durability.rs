@@ -13,7 +13,7 @@ use roodb::io::{IoBackend, IoEngine};
 use roodb::storage::lsm::engine::{CrashPoint, LsmConfig};
 use roodb::storage::lsm::LsmEngine;
 use roodb::storage::traits::WriteOp;
-use roodb::storage::{StorageEngine, StorageError};
+use roodb::storage::{StorageEngine, StorageError, StorageRead};
 
 fn io() -> IoEngine {
     IoEngine::new(IoBackend::from_env().unwrap()).unwrap()
@@ -2364,4 +2364,145 @@ async fn a_range_forgotten_between_memtables_goes_to_disk_in_order() {
     let engine = LsmEngine::open(io(), cfg).await.unwrap();
     assert!(engine.scan(None, None).await.unwrap() == expected);
     engine.close().await.unwrap();
+}
+
+/// Read a whole streaming scan, `budget` bytes per chunk.
+async fn drain(mut scan: Box<dyn roodb::storage::StorageScan>, budget: usize) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    loop {
+        let chunk = scan.next_chunk(budget).await.unwrap();
+        if chunk.is_empty() {
+            return keys;
+        }
+        keys.extend(chunk.into_iter().map(|(key, _)| key));
+    }
+}
+
+/// Writes at sequences, read back at each sequence: from memory, from
+/// tables, and from both, by every kind of read.
+#[tokio::test]
+async fn reads_at_a_sequence_see_the_writes_up_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    let key = |i: u32| format!("k{i:04}").into_bytes();
+    let put = |i: u32, v: &str| WriteOp::Put(key(i), v.as_bytes().to_vec());
+
+    // 10: keys 0..200 = "a". 20: even keys = "b", flushed. 30: keys
+    // divisible by 3 deleted, key 500 = "c" (in memory).
+    engine
+        .write_batch_at(10, (0..200).map(|i| put(i, "a")).collect())
+        .await
+        .unwrap();
+    engine
+        .write_batch_at(20, (0..200).step_by(2).map(|i| put(i, "b")).collect())
+        .await
+        .unwrap();
+    engine.flush().await.unwrap();
+    let mut batch: Vec<WriteOp> = (0..200)
+        .step_by(3)
+        .map(|i| WriteOp::Delete(key(i)))
+        .collect();
+    batch.push(put(500, "c"));
+    engine.write_batch_at(30, batch).await.unwrap();
+    assert_eq!(engine.visible_seq(), 30);
+
+    // What each sequence should show.
+    let expected = |at: u64| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        for i in (0..200).chain([500]) {
+            let value = match (i, at) {
+                (_, 0..=9) => None,
+                (500, 10..=29) => None,
+                (500, _) => Some("c"),
+                (i, 30..) if i % 3 == 0 => None,
+                (i, 20..) if i % 2 == 0 => Some("b"),
+                _ => Some("a"),
+            };
+            if let Some(value) = value {
+                rows.push((key(i), value.as_bytes().to_vec()));
+            }
+        }
+        rows
+    };
+    for at in [5u64, 10, 15, 20, 25, 30] {
+        let read = engine.read_at(at);
+        let rows = expected(at);
+        let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(read.scan(None, None).await.unwrap(), rows, "scan at {at}");
+        // Small chunks end inside the table's blocks and the memtable.
+        assert_eq!(
+            drain(read.open_scan(None, None).await.unwrap(), 64).await,
+            keys,
+            "streaming at {at}"
+        );
+        let mut backward = drain(read.open_reverse_scan(None, None).await.unwrap(), 64).await;
+        backward.reverse();
+        assert_eq!(backward, keys, "reverse at {at}");
+        for i in [0u32, 1, 2, 3, 6, 7, 199, 500, 900] {
+            let want = rows
+                .iter()
+                .find(|(k, _)| *k == key(i))
+                .map(|(_, v)| v.clone());
+            assert_eq!(read.get(&key(i)).await.unwrap(), want, "get {i} at {at}");
+        }
+        let asked: Vec<Vec<u8>> = (0..12).map(key).collect();
+        let got = read.multi_get(&asked).await.unwrap();
+        for (i, got) in got.into_iter().enumerate() {
+            let want = rows
+                .iter()
+                .find(|(k, _)| *k == key(i as u32))
+                .map(|(_, v)| v.clone());
+            assert_eq!(got, want, "multi_get {i} at {at}");
+        }
+        // Neighbours are keys with a live version at the sequence.
+        let after = |k: &[u8]| keys.iter().find(|x| x.as_slice() > k).cloned();
+        let before = |k: &[u8]| keys.iter().rev().find(|x| x.as_slice() < k).cloned();
+        for i in [0u32, 2, 3, 5, 198, 199, 300] {
+            assert_eq!(
+                read.next_key(&key(i), b"z").await.unwrap(),
+                after(&key(i)),
+                "next after {i} at {at}"
+            );
+            assert_eq!(
+                read.prev_key(&key(i), b"").await.unwrap(),
+                before(&key(i)),
+                "prev before {i} at {at}"
+            );
+        }
+    }
+    // Reads of the engine itself see everything.
+    assert_eq!(engine.scan(None, None).await.unwrap(), expected(30));
+
+    // A write may not go back in sequence; a plain write lands at the
+    // visible sequence.
+    assert!(matches!(
+        engine.write_batch_at(29, vec![put(1, "x")]).await,
+        Err(StorageError::SequenceBehind {
+            seq: 29,
+            visible: 30
+        })
+    ));
+    engine.put(&key(1), b"plain").await.unwrap();
+    assert_eq!(engine.visible_seq(), 30);
+    assert_eq!(
+        engine.read_at(30).get(&key(1)).await.unwrap(),
+        Some(b"plain".to_vec())
+    );
+    assert_eq!(
+        engine.read_at(29).get(&key(1)).await.unwrap(),
+        Some(b"a".to_vec())
+    );
+
+    // After a restart, writing resumes from the highest sequence flushed.
+    engine.write_batch_at(40, vec![put(2, "d")]).await.unwrap();
+    engine.flush().await.unwrap();
+    engine.close().await.unwrap();
+    drop(engine);
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    assert_eq!(engine.visible_seq(), 40);
+    assert_eq!(
+        engine.read_at(39).get(&key(2)).await.unwrap(),
+        Some(b"b".to_vec())
+    );
+    assert_eq!(engine.get(&key(2)).await.unwrap(), Some(b"d".to_vec()));
 }

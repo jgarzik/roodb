@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -59,13 +59,14 @@ use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
 use crate::storage::lsm::Versioned;
 
-/// The sequence every write is stored at until writes carry their own: all
-/// versions are equal and a later write replaces an earlier one, as when
-/// each key had one version.
+/// The sequence ingested tables are written at.
 const UNSEQUENCED: u64 = 0;
+
+/// The sequence a read of everything written so far is made at.
+pub const LATEST: u64 = u64::MAX;
 use crate::storage::traits::{
     merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, SnapshotView, StorageEngine,
-    StorageScan, WriteOp,
+    StorageRead, StorageScan, WriteOp,
 };
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
@@ -307,7 +308,7 @@ impl Drop for TableView {
 #[async_trait]
 impl SnapshotView for TableView {
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        read_tables(&self.tables, &self.forgotten, key).await
+        read_tables(&self.tables, &self.forgotten, key, LATEST).await
     }
 
     async fn next_chunk(
@@ -333,12 +334,21 @@ impl SnapshotView for TableView {
     }
 }
 
-/// Look `key` up in `tables` (newest data first), leaving out what the
-/// `forgotten` ranges forget of them.
+/// Leave out the versions a read at `at` does not see: those written after
+/// it. Of the rest, the merge keeps each key's newest.
+fn drop_newer(entries: &mut Vec<Versioned>, at: u64) {
+    if at != LATEST {
+        entries.retain(|(_, seq, _)| *seq <= at);
+    }
+}
+
+/// Look `key` up in `tables` (newest data first) as a read at `at` sees
+/// them, leaving out what the `forgotten` ranges forget of them.
 async fn read_tables(
     tables: &[TableSource],
     forgotten: &[ForgottenRange],
     key: &[u8],
+    at: u64,
 ) -> StorageResult<Option<Vec<u8>>> {
     // At most one listed range holds the key. A table it applies to holds
     // nothing of the key that counts, and need not be read.
@@ -347,7 +357,7 @@ async fn read_tables(
         if range.is_some_and(|range| range.applies_to(source.filtered_seq)) {
             continue;
         }
-        if let Some(found) = source.table.get(key).await? {
+        if let Some(found) = source.table.get_at(key, at).await? {
             // A tombstone and a key that was never written read the same.
             return Ok(found);
         }
@@ -507,6 +517,13 @@ struct Inner {
     stopping: AtomicBool,
     /// Closed flag
     closed: AtomicBool,
+    /// The highest sequence written; a read at it sees every write so far.
+    /// Published once a batch is wholly in the memtable.
+    visible: AtomicU64,
+    /// Held while a write takes its sequence, is applied and is published,
+    /// so writes are published in sequence order and a write at the visible
+    /// sequence never lands under one applied but not yet published.
+    write_order: parking_lot::Mutex<()>,
 }
 
 impl LsmEngine {
@@ -645,6 +662,9 @@ impl Inner {
         let block_cache = Arc::new(BlockCache::new(total_cache_bytes));
 
         let mut reader_map: HashMap<Arc<str>, Arc<SstableReader>> = HashMap::new();
+        // What was flushed is what survived: the highest sequence among it
+        // is where writing resumes.
+        let mut visible = 0u64;
         for level in manifest.levels() {
             for info in &level.files {
                 let path = manifest.sstable_path(&info.name);
@@ -668,6 +688,7 @@ impl Inner {
                 if info.size < (total_cache_bytes / 4) as u64 {
                     reader.eager_load_blocks().await?;
                 }
+                visible = visible.max(reader.metadata().max_seq);
                 reader_map.insert(info.name.as_str().into(), Arc::new(reader));
             }
         }
@@ -695,6 +716,8 @@ impl Inner {
             background_error: parking_lot::Mutex::new(None),
             stopping: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            visible: AtomicU64::new(visible),
+            write_order: parking_lot::Mutex::new(()),
         })
     }
 
@@ -1047,7 +1070,7 @@ impl Inner {
     /// batch too) and stays with the memtable, hiding what is older, until
     /// the memtable's flush lists it in the manifest. Nothing reaches disk
     /// here.
-    async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
+    async fn write_batch(&self, seq: Option<u64>, batch: Vec<WriteOp>) -> StorageResult<()> {
         self.check_open()?;
         // Refuse what the table format cannot hold before any of the batch is
         // applied, so a batch is never half written.
@@ -1061,8 +1084,12 @@ impl Inner {
         }
         self.wait_for_flusher().await?;
         let full = {
+            let _order = self.write_order.lock();
+            let seq = self.take_seq(seq)?;
             let memtable = self.memtable.read();
-            memtable.apply_batch(UNSEQUENCED, batch) >= self.memtable_limit()
+            let size = memtable.apply_batch(seq, batch);
+            self.visible.store(seq, Ordering::Release);
+            size >= self.memtable_limit()
         };
         if forgets && !full {
             // The memtable may have shrunk.
@@ -1078,12 +1105,26 @@ impl Inner {
         check_entry_size(key.len(), value.map_or(0, <[u8]>::len))?;
         self.wait_for_flusher().await?;
         let full = {
+            let _order = self.write_order.lock();
+            let seq = self.take_seq(None)?;
             let memtable = self.memtable.read();
-            memtable.insert(key.to_vec(), UNSEQUENCED, value.map(<[u8]>::to_vec));
+            memtable.insert(key.to_vec(), seq, value.map(<[u8]>::to_vec));
             memtable.size() >= self.memtable_limit()
         };
         self.after_write(full);
         Ok(())
+    }
+
+    /// The sequence a write is stored at: `seq`, which may not be behind
+    /// the visible sequence, or the visible sequence itself. To be called
+    /// under `write_order`.
+    fn take_seq(&self, seq: Option<u64>) -> StorageResult<u64> {
+        let visible = self.visible.load(Ordering::Acquire);
+        match seq {
+            None => Ok(visible),
+            Some(seq) if seq >= visible => Ok(seq),
+            Some(seq) => Err(StorageError::SequenceBehind { seq, visible }),
+        }
     }
 
     /// Freeze the active memtable if the write filled it, and wake the
@@ -1266,6 +1307,7 @@ impl Inner {
         key: &[u8],
         forward: bool,
         bound: &[u8],
+        at: u64,
     ) -> StorageResult<Option<Vec<u8>>> {
         let sources = self.read_sources()?;
         let within = |found: &[u8]| {
@@ -1291,12 +1333,13 @@ impl Inner {
             source: Source<'_>,
             from: &[u8],
             forward: bool,
+            at: u64,
         ) -> StorageResult<Option<Found>> {
             match (source, forward) {
-                (Source::Memory(memtable), true) => Ok(memtable.next_after(from)),
-                (Source::Memory(memtable), false) => Ok(memtable.prev_before(from)),
-                (Source::Table(table), true) => table.next_after(from).await,
-                (Source::Table(table), false) => table.prev_before(from).await,
+                (Source::Memory(memtable), true) => Ok(memtable.next_after(from, at)),
+                (Source::Memory(memtable), false) => Ok(memtable.prev_before(from, at)),
+                (Source::Table(table), true) => table.next_after(from, at).await,
+                (Source::Table(table), false) => table.prev_before(from, at).await,
             }
         }
         /// The source's nearest entry beyond `from` that is not forgotten.
@@ -1305,17 +1348,18 @@ impl Inner {
             forgotten: Forgotten<'_>,
             from: &[u8],
             forward: bool,
+            at: u64,
         ) -> StorageResult<Option<Found>> {
-            let mut found = step(source, from, forward).await?;
+            let mut found = step(source, from, forward, at).await?;
             while let Some((key, _)) = &found {
                 let Some((start, end)) = forgotten.range_of(key) else {
                     break;
                 };
                 // Out of the range on its far side.
                 found = match (source, forward) {
-                    (Source::Memory(memtable), true) => memtable.first_from(end),
-                    (Source::Table(table), true) => table.first_from(end).await?,
-                    (_, false) => step(source, start, false).await?,
+                    (Source::Memory(memtable), true) => memtable.first_from(end, at),
+                    (Source::Table(table), true) => table.first_from(end, at).await?,
+                    (_, false) => step(source, start, false, at).await?,
                 };
             }
             Ok(found)
@@ -1345,16 +1389,16 @@ impl Inner {
                 None,
             ));
         }
-        for (source, forgotten, at) in &mut cursors {
-            *at = advance(*source, *forgotten, key, forward).await?;
+        for (source, forgotten, cursor) in &mut cursors {
+            *cursor = advance(*source, *forgotten, key, forward, at).await?;
         }
 
         loop {
             // The first cursor (newest source) among those on the nearest
             // key decides whether that key is live.
             let mut nearest: Option<&Found> = None;
-            for (_, _, at) in &cursors {
-                let Some(candidate) = at else { continue };
+            for (_, _, cursor) in &cursors {
+                let Some(candidate) = cursor else { continue };
                 let closer = match nearest {
                     None => true,
                     Some((best, _)) if forward => candidate.0 < *best,
@@ -1374,9 +1418,9 @@ impl Inner {
                 return Ok(Some(found));
             }
             // Deleted: every source that has this key moves past it.
-            for (source, forgotten, at) in &mut cursors {
-                if at.as_ref().is_some_and(|(k, _)| *k == found) {
-                    *at = advance(*source, *forgotten, &found, forward).await?;
+            for (source, forgotten, cursor) in &mut cursors {
+                if cursor.as_ref().is_some_and(|(k, _)| *k == found) {
+                    *cursor = advance(*source, *forgotten, &found, forward, at).await?;
                 }
             }
         }
@@ -1425,8 +1469,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Look a key up everywhere, newest data first.
-    async fn read_all(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+    /// Look a key up everywhere, newest data first, as a read at `at` sees
+    /// it.
+    async fn read_all(&self, key: &[u8], at: u64) -> StorageResult<Option<Vec<u8>>> {
         // Memtables first, and for most reads of recent data that is all.
         // Capturing them before the tables is safe: data only ever moves from
         // a memtable to a table, and a table is listed before its memtable is
@@ -1439,7 +1484,7 @@ impl Inner {
         };
         for memtable in std::iter::once(&active).chain(frozen.iter().rev()) {
             // A tombstone and a key that was never written read the same.
-            if let Some(result) = memtable.get(key) {
+            if let Some(result) = memtable.get(key, at) {
                 return Ok(result);
             }
             // Forgotten here, and not written since: whatever is older is
@@ -1448,13 +1493,14 @@ impl Inner {
                 return Ok(None);
             }
         }
-        self.read_durable(key).await
+        let (tables, forgotten) = self.tables_for(key)?;
+        read_tables(&tables, forgotten.as_slice(), key, at).await
     }
 
     /// Look a key up in the tables: what has been flushed.
     async fn read_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         let (tables, forgotten) = self.tables_for(key)?;
-        read_tables(&tables, forgotten.as_slice(), key).await
+        read_tables(&tables, forgotten.as_slice(), key, LATEST).await
     }
 
     /// The tables whose key range covers `key`, newest data first, and the
@@ -1493,12 +1539,17 @@ impl Inner {
 }
 
 impl Inner {
-    async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+    async fn get(&self, key: &[u8], at: u64) -> StorageResult<Option<Vec<u8>>> {
         self.check_open()?;
-        self.read_all(key).await
+        self.read_all(key, at).await
     }
 
-    async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<Vec<KeyValue>> {
+    async fn scan(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        at: u64,
+    ) -> StorageResult<Vec<KeyValue>> {
         self.check_open()?;
 
         let t_start = std::time::Instant::now();
@@ -1511,12 +1562,12 @@ impl Inner {
         // the memtables above it, and for a table by the listed ranges too.
         let mut merger = MergeIterator::new();
         let mut priority = 0;
-        let (entries, active_forgotten) = sources.active.scan_with_forgotten(start, end);
+        let (entries, active_forgotten) = sources.active.scan_with_forgotten(start, end, at);
         merger.add(entries, priority);
         let above = sources.forgotten_above(active_forgotten, start, end);
         for (mem, above) in sources.frozen.iter().rev().zip(&above) {
             priority += 1;
-            let mut entries = mem.scan(start, end);
+            let mut entries = mem.scan(start, end, at);
             Forgotten::of_memtable(above).strip(&mut entries);
             merger.add(entries, priority);
         }
@@ -1524,6 +1575,7 @@ impl Inner {
         for table in &sources.tables {
             priority += 1;
             let mut entries = table.table.scan_range_batched(start, end).await?;
+            drop_newer(&mut entries, at);
             Forgotten::of_table(below_all, &sources.forgotten, table).strip(&mut entries);
             merger.add(entries, priority);
         }
@@ -1547,6 +1599,7 @@ impl Inner {
         self: &Arc<Self>,
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
+        at: u64,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.check_open()?;
         if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
@@ -1560,6 +1613,7 @@ impl Inner {
             end,
             cursor: None,
             done: false,
+            at,
         }))
     }
 
@@ -1567,6 +1621,7 @@ impl Inner {
         self: &Arc<Self>,
         start: Option<Vec<u8>>,
         end: Option<Vec<u8>>,
+        at: u64,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.check_open()?;
         if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
@@ -1580,10 +1635,11 @@ impl Inner {
             end,
             cursor: None,
             done: false,
+            at,
         }))
     }
 
-    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+    async fn multi_get(&self, keys: &[Vec<u8>], at: u64) -> StorageResult<Vec<Option<Vec<u8>>>> {
         self.check_open()?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -1617,7 +1673,7 @@ impl Inner {
                 if resolved[u_idx].is_some() {
                     continue;
                 }
-                if let Some(val_opt) = mem.get(key) {
+                if let Some(val_opt) = mem.get(key, at) {
                     resolved[u_idx] = Some(val_opt);
                 } else if mem.forgets(key) {
                     resolved[u_idx] = Some(None);
@@ -1641,6 +1697,7 @@ impl Inner {
             unique_keys: &[&[u8]],
             pending: &mut Vec<usize>,
             resolved: &mut [Option<Option<Vec<u8>>>],
+            at: u64,
         ) -> StorageResult<()> {
             if pending.is_empty() || tables.is_empty() {
                 return Ok(());
@@ -1679,7 +1736,7 @@ impl Inner {
             }
             let futs = table_plans
                 .iter()
-                .map(|p| p.src.table.multi_get(&p.sub_keys));
+                .map(|p| p.src.table.multi_get(&p.sub_keys, at));
             let batch_results = futures_util::future::try_join_all(futs).await?;
             for (plan, results) in table_plans.into_iter().zip(batch_results) {
                 for (u_idx, hit) in plan.u_indices.into_iter().zip(results) {
@@ -1702,6 +1759,7 @@ impl Inner {
             &unique_keys,
             &mut pending,
             &mut resolved,
+            at,
         )
         .await?;
 
@@ -1713,6 +1771,7 @@ impl Inner {
                 &unique_keys,
                 &mut pending,
                 &mut resolved,
+                at,
             )
             .await?;
         }
@@ -1734,6 +1793,7 @@ impl Inner {
     fn open_multi_range(
         self: &Arc<Self>,
         ranges: Vec<StorageKeyRange>,
+        at: u64,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.check_open()?;
         let merged = merge_key_ranges(ranges);
@@ -1748,18 +1808,21 @@ impl Inner {
                 end: r.end,
                 cursor: None,
                 done: false,
+                at,
             }));
         }
         Ok(Box::new(LsmMultiRangeScan {
             engine: Arc::downgrade(self),
             ranges: merged.into(),
             current: None,
+            at,
         }))
     }
 
     fn open_reverse_multi_range(
         self: &Arc<Self>,
         ranges: Vec<StorageKeyRange>,
+        at: u64,
     ) -> StorageResult<Box<dyn StorageScan>> {
         self.check_open()?;
         let merged = merge_key_ranges(ranges);
@@ -1774,12 +1837,14 @@ impl Inner {
                 end: r.end,
                 cursor: None,
                 done: false,
+                at,
             }));
         }
         Ok(Box::new(LsmReverseMultiRangeScan {
             engine: Arc::downgrade(self),
             ranges: merged.into(),
             current: None,
+            at,
         }))
     }
 }
@@ -1789,6 +1854,8 @@ struct LsmReverseMultiRangeScan {
     engine: Weak<Inner>,
     ranges: std::collections::VecDeque<StorageKeyRange>,
     current: Option<LsmReverseScan>,
+    /// The sequence the scan reads at.
+    at: u64,
 }
 
 #[async_trait]
@@ -1811,6 +1878,7 @@ impl StorageScan for LsmReverseMultiRangeScan {
                 end: next_range.end,
                 cursor: None,
                 done: false,
+                at: self.at,
             });
         }
     }
@@ -1828,6 +1896,8 @@ struct LsmReverseScan {
     /// Exclusive upper bound for the next chunk (`None` uses `self.end`).
     cursor: Option<Vec<u8>>,
     done: bool,
+    /// The sequence the scan reads at.
+    at: u64,
 }
 
 impl LsmReverseScan {
@@ -1838,6 +1908,7 @@ impl LsmReverseScan {
             end: None,
             cursor: None,
             done: true,
+            at: LATEST,
         }
     }
 }
@@ -1867,8 +1938,9 @@ impl StorageScan for LsmReverseScan {
                 }
             }
 
-            let (active_entries, active_ended, active_forgotten) =
-                sources.active.scan_chunk_reverse(start, ub, budget);
+            let (active_entries, active_ended, active_forgotten) = sources
+                .active
+                .scan_chunk_reverse(start, ub, budget, self.at);
             let above = sources.forgotten_above(active_forgotten, start, ub);
             let mut mem_bound: Option<Vec<u8>> = if !active_ended {
                 active_entries.first().map(|(k, _, _)| k.clone())
@@ -1878,7 +1950,7 @@ impl StorageScan for LsmReverseScan {
             let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
             let mut frozen_chunks: Vec<Vec<Versioned>> = Vec::with_capacity(sources.frozen.len());
             for (idx, mem) in sources.frozen.iter().rev().enumerate() {
-                let (mut entries, ended, _) = mem.scan_chunk_reverse(start, ub, budget);
+                let (mut entries, ended, _) = mem.scan_chunk_reverse(start, ub, budget, self.at);
                 if !ended {
                     if let Some((first, _, _)) = entries.first() {
                         if mem_bound.as_ref().is_none_or(|b| first > b) {
@@ -1952,6 +2024,9 @@ impl StorageScan for LsmReverseScan {
                                 }
                             }
                         }
+                        // The bound is set by all the versions read; the
+                        // merge sees only those the scan can.
+                        drop_newer(&mut entries, self.at);
                         let hidden =
                             Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
                         if !hidden.above.is_empty() || !hidden.listed.is_empty() {
@@ -2021,6 +2096,8 @@ struct LsmMultiRangeScan {
     engine: Weak<Inner>,
     ranges: std::collections::VecDeque<StorageKeyRange>,
     current: Option<LsmScan>,
+    /// The sequence the scan reads at.
+    at: u64,
 }
 
 #[async_trait]
@@ -2043,6 +2120,7 @@ impl StorageScan for LsmMultiRangeScan {
                 end: next_range.end,
                 cursor: None,
                 done: false,
+                at: self.at,
             });
         }
     }
@@ -2060,6 +2138,8 @@ struct LsmScan {
     end: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
     done: bool,
+    /// The sequence the scan reads at.
+    at: u64,
 }
 
 impl LsmScan {
@@ -2070,6 +2150,7 @@ impl LsmScan {
             end: None,
             cursor: None,
             done: true,
+            at: LATEST,
         }
     }
 }
@@ -2096,8 +2177,9 @@ impl StorageScan for LsmScan {
             let end = self.end.as_deref();
 
             // Read bounded memtable chunks once for this cursor position.
-            let (active_entries, active_ended, active_forgotten) =
-                sources.active.scan_chunk(lb, inclusive, end, budget);
+            let (active_entries, active_ended, active_forgotten) = sources
+                .active
+                .scan_chunk(lb, inclusive, end, budget, self.at);
             let above = sources.forgotten_above(active_forgotten, lb, end);
             let mut mem_bound: Option<Vec<u8>> = if !active_ended {
                 active_entries.last().map(|(k, _, _)| k.clone())
@@ -2107,7 +2189,7 @@ impl StorageScan for LsmScan {
             let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
             let mut frozen_chunks: Vec<Vec<Versioned>> = Vec::with_capacity(sources.frozen.len());
             for (idx, mem) in sources.frozen.iter().rev().enumerate() {
-                let (mut entries, ended, _) = mem.scan_chunk(lb, inclusive, end, budget);
+                let (mut entries, ended, _) = mem.scan_chunk(lb, inclusive, end, budget, self.at);
                 if !ended {
                     if let Some((last, _, _)) = entries.last() {
                         if mem_bound.as_ref().is_none_or(|b| last < b) {
@@ -2188,6 +2270,9 @@ impl StorageScan for LsmScan {
                                 }
                             }
                         }
+                        // The bound is set by all the versions read; the
+                        // merge sees only those the scan can.
+                        drop_newer(&mut entries, self.at);
                         let hidden =
                             Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
                         if !hidden.above.is_empty() || !hidden.listed.is_empty() {
@@ -2251,12 +2336,92 @@ impl StorageScan for LsmScan {
     }
 }
 
+/// The reads of [`StorageRead`] for a type with an `Arc<Inner>` (`$inner`)
+/// and a sequence to read at (`$at`).
+macro_rules! lsm_reads {
+    ($ty:ty, |$s:ident| $inner:expr, $at:expr) => {
+        #[async_trait]
+        impl StorageRead for $ty {
+            async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $inner.get(key, $at).await
+            }
+
+            async fn scan(
+                &self,
+                start: Option<&[u8]>,
+                end: Option<&[u8]>,
+            ) -> StorageResult<Vec<KeyValue>> {
+                let $s = self;
+                $inner.scan(start, end, $at).await
+            }
+
+            async fn open_scan(
+                &self,
+                start: Option<Vec<u8>>,
+                end: Option<Vec<u8>>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $inner.open_scan(start, end, $at)
+            }
+
+            async fn open_reverse_scan(
+                &self,
+                start: Option<Vec<u8>>,
+                end: Option<Vec<u8>>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $inner.open_reverse_scan(start, end, $at)
+            }
+
+            async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+                let $s = self;
+                $inner.multi_get(keys, $at).await
+            }
+
+            async fn open_multi_range(
+                &self,
+                ranges: Vec<StorageKeyRange>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $inner.open_multi_range(ranges, $at)
+            }
+
+            async fn open_reverse_multi_range(
+                &self,
+                ranges: Vec<StorageKeyRange>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $inner.open_reverse_multi_range(ranges, $at)
+            }
+
+            async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $inner.check_open()?;
+                $inner.seek(key, true, high, $at).await
+            }
+
+            async fn prev_key(&self, key: &[u8], low: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $inner.check_open()?;
+                $inner.seek(key, false, low, $at).await
+            }
+        }
+    };
+}
+
+lsm_reads!(LsmEngine, |s| s.inner, LATEST);
+
+/// Reads of an engine as of one sequence: see [`StorageEngine::read_at`].
+struct LsmReadAt {
+    inner: Arc<Inner>,
+    at: u64,
+}
+
+lsm_reads!(LsmReadAt, |s| s.inner, s.at);
+
 #[async_trait]
 impl StorageEngine for LsmEngine {
-    async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.get(key).await
-    }
-
     async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         self.inner.check_open()?;
         // The tables and the ranges the manifest lists: a range forgotten
@@ -2274,45 +2439,22 @@ impl StorageEngine for LsmEngine {
     }
 
     async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
-        self.inner.write_batch(batch).await
+        self.inner.write_batch(None, batch).await
     }
 
-    async fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> StorageResult<Vec<KeyValue>> {
-        self.inner.scan(start, end).await
+    async fn write_batch_at(&self, seq: u64, batch: Vec<WriteOp>) -> StorageResult<()> {
+        self.inner.write_batch(Some(seq), batch).await
     }
 
-    async fn open_scan(
-        &self,
-        start: Option<Vec<u8>>,
-        end: Option<Vec<u8>>,
-    ) -> StorageResult<Box<dyn StorageScan>> {
-        self.inner.open_scan(start, end)
+    fn visible_seq(&self) -> u64 {
+        self.inner.visible.load(Ordering::Acquire)
     }
 
-    async fn open_reverse_scan(
-        &self,
-        start: Option<Vec<u8>>,
-        end: Option<Vec<u8>>,
-    ) -> StorageResult<Box<dyn StorageScan>> {
-        self.inner.open_reverse_scan(start, end)
-    }
-
-    async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        self.inner.multi_get(keys).await
-    }
-
-    async fn open_multi_range(
-        &self,
-        ranges: Vec<StorageKeyRange>,
-    ) -> StorageResult<Box<dyn StorageScan>> {
-        self.inner.open_multi_range(ranges)
-    }
-
-    async fn open_reverse_multi_range(
-        &self,
-        ranges: Vec<StorageKeyRange>,
-    ) -> StorageResult<Box<dyn StorageScan>> {
-        self.inner.open_reverse_multi_range(ranges)
+    fn read_at(&self, seq: u64) -> Arc<dyn StorageRead> {
+        Arc::new(LsmReadAt {
+            inner: Arc::clone(&self.inner),
+            at: seq,
+        })
     }
 
     async fn snapshot_view(&self) -> StorageResult<Arc<dyn SnapshotView>> {
@@ -2342,16 +2484,6 @@ impl StorageEngine for LsmEngine {
             finished: Vec::new(),
             committed: false,
         }))
-    }
-
-    async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.check_open()?;
-        self.inner.seek(key, true, high).await
-    }
-
-    async fn prev_key(&self, key: &[u8], low: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.check_open()?;
-        self.inner.seek(key, false, low).await
     }
 
     async fn flush(&self) -> StorageResult<()> {
@@ -2455,12 +2587,12 @@ mod tests {
         let frozen = engine.inner.imm_memtables.read().clone();
         assert_eq!(frozen.len(), 1, "the frozen memtable was flushed");
         assert_eq!(
-            frozen[0].scan(Some(b"b:"), Some(b"b;")).len(),
+            frozen[0].scan(Some(b"b:"), Some(b"b;"), LATEST).len(),
             PER_ROUND as usize
         );
         assert!(frozen[0].forgotten().is_empty());
         let active = engine.inner.memtable.read().clone();
-        assert!(active.scan(Some(b"b:"), Some(b"b;")).is_empty());
+        assert!(active.scan(Some(b"b:"), Some(b"b;"), LATEST).is_empty());
         assert_eq!(active.forgotten(), [(b"b:".to_vec(), b"b;".to_vec())]);
         assert!(engine.inner.manifest.read().forgotten().is_empty());
 

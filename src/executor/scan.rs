@@ -302,8 +302,6 @@ mod tests {
     use crate::executor::datum::Datum;
     use crate::executor::encoding::encode_pk_key;
     use crate::server::session::UserVariables;
-    use crate::storage::traits::{KeyValue, WriteOp};
-    use crate::storage::{StorageEngine, StorageResult};
     use crate::txn::TransactionManager;
     use parking_lot::RwLock;
     use std::collections::HashMap;
@@ -335,67 +333,9 @@ mod tests {
         Arc::new(RwLock::new(HashMap::new()))
     }
 
-    struct MockStorage {
-        data: Vec<KeyValue>,
-    }
-
-    #[async_trait::async_trait]
-    impl StorageEngine for MockStorage {
-        async fn get(&self, _key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            Ok(None)
-        }
-
-        async fn put(&self, _key: &[u8], _value: &[u8]) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn delete(&self, _key: &[u8]) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            self.get(key).await
-        }
-
-        async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => self.put(&key, &value).await?,
-                    WriteOp::Delete(key) => self.delete(&key).await?,
-                    WriteOp::ForgetRange { .. } => {}
-                }
-            }
-            Ok(())
-        }
-
-        async fn scan(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> StorageResult<Vec<KeyValue>> {
-            let filtered: Vec<_> = self
-                .data
-                .iter()
-                .filter(|(k, _)| {
-                    let after_start = start.is_none_or(|s| k.as_slice() >= s);
-                    let before_end = end.is_none_or(|e| k.as_slice() < e);
-                    after_start && before_end
-                })
-                .cloned()
-                .collect();
-            Ok(filtered)
-        }
-
-        async fn flush(&self) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn close(&self) -> StorageResult<()> {
-            Ok(())
-        }
-    }
-
-    fn make_test_mvcc() -> Arc<MvccStorage> {
+    /// Storage holding two users, and the engine under it (which must
+    /// outlive the storage's use).
+    async fn make_test_mvcc() -> (Arc<MvccStorage>, crate::storage::testing::TestEngine) {
         let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
         let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
 
@@ -410,14 +350,15 @@ mod tests {
             ),
         ];
 
-        let storage = Arc::new(MockStorage { data }) as Arc<dyn StorageEngine>;
+        let storage = crate::storage::testing::engine_with(data).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        Arc::new(MvccStorage::new(storage, txn_manager))
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
+        (mvcc, storage)
     }
 
     #[tokio::test]
     async fn test_table_scan_basic() {
-        let mvcc = make_test_mvcc();
+        let (mvcc, _storage) = make_test_mvcc().await;
         // No txn_context = use inner storage directly (legacy mode)
         let mut scan = TableScan::new(
             "users".into(),
@@ -467,9 +408,9 @@ mod tests {
             (encode_pk_key(tid("wide"), &[Datum::Int(1)]), rejected_bytes),
             (encode_pk_key(tid("wide"), &[Datum::Int(2)]), matching_bytes),
         ];
-        let storage = Arc::new(MockStorage { data }) as Arc<dyn StorageEngine>;
+        let storage = crate::storage::testing::engine_with(data).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(storage, txn_manager));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // WHERE status = 42 (col 1), SELECT id, payload (cols 0, 2)
         let filter = ResolvedExpr::BinaryOp {

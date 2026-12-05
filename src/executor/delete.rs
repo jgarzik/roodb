@@ -756,12 +756,11 @@ mod tests {
     use crate::executor::encoding::encode_pk_key;
     use crate::planner::logical::{BinaryOp, Literal, ResolvedColumn};
     use crate::server::session::UserVariables;
-    use crate::storage::traits::{KeyValue, WriteOp};
-    use crate::storage::{StorageEngine, StorageResult};
+    use crate::storage::traits::KeyValue;
     use crate::txn::TransactionManager;
     use parking_lot::RwLock;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// A table ID for a test's table, from its name.
     fn tid(name: &str) -> crate::executor::encoding::TableId {
@@ -787,82 +786,6 @@ mod tests {
 
     fn empty_vars() -> UserVariables {
         Arc::new(RwLock::new(HashMap::new()))
-    }
-
-    struct MockStorage {
-        data: Mutex<Vec<KeyValue>>,
-    }
-
-    impl MockStorage {
-        fn new(initial: Vec<KeyValue>) -> Self {
-            MockStorage {
-                data: Mutex::new(initial),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl StorageEngine for MockStorage {
-        async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            let data = self.data.lock().unwrap();
-            Ok(data.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-        }
-
-        async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            data.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        }
-
-        async fn delete(&self, key: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            data.retain(|(k, _)| k != key);
-            Ok(())
-        }
-
-        async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            self.get(key).await
-        }
-
-        async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => self.put(&key, &value).await?,
-                    WriteOp::Delete(key) => self.delete(&key).await?,
-                    WriteOp::ForgetRange { start, end } => {
-                        let mut data = self.data.lock().unwrap();
-                        data.retain(|(k, _)| *k < start || *k >= end);
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        async fn scan(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> StorageResult<Vec<KeyValue>> {
-            let data = self.data.lock().unwrap();
-            let filtered: Vec<_> = data
-                .iter()
-                .filter(|(k, _)| {
-                    let after_start = start.is_none_or(|s| k.as_slice() >= s);
-                    let before_end = end.is_none_or(|e| k.as_slice() < e);
-                    after_start && before_end
-                })
-                .cloned()
-                .collect();
-            Ok(filtered)
-        }
-
-        async fn flush(&self) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn close(&self) -> StorageResult<()> {
-            Ok(())
-        }
     }
 
     /// Encode data with MVCC header for test fixtures
@@ -900,12 +823,9 @@ mod tests {
             ),
         ];
 
-        let storage = Arc::new(MockStorage::new(initial));
+        let storage = crate::storage::testing::engine_with(initial).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // Delete where id > 1
         let filter = ResolvedExpr::BinaryOp {
@@ -973,12 +893,9 @@ mod tests {
             ),
         ];
 
-        let storage = Arc::new(MockStorage::new(initial));
+        let storage = crate::storage::testing::engine_with(initial).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
@@ -1034,12 +951,9 @@ mod tests {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        let storage = Arc::new(MockStorage::new(four_row_dataset()));
+        let storage = crate::storage::testing::engine_with(four_row_dataset()).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // DELETE FROM t1 ORDER BY name ASC LIMIT 2
         // Sorted by name: a(3), b(2), c(4), d(1) → delete first 2 → ids 3, 2
@@ -1088,12 +1002,9 @@ mod tests {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        let storage = Arc::new(MockStorage::new(four_row_dataset()));
+        let storage = crate::storage::testing::engine_with(four_row_dataset()).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // DELETE FROM t1 ORDER BY id DESC LIMIT 1 → delete id=4
         let order_col = ResolvedExpr::Column(ResolvedColumn {
