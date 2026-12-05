@@ -272,10 +272,19 @@ pub fn redact_secrets(sql: &str) -> std::borrow::Cow<'_, str> {
         if *tok != Tok::Literal || n == 0 {
             continue;
         }
-        let prev = &toks[n - 1].0;
-        let hide = (identified && (word(prev, "BY") || word(prev, "REPLACE")))
+        // A character set introducer (`_utf8mb4'pw'`) or `N'pw'` is part
+        // of the literal: what comes before is before it.
+        let introduced = matches!(&toks[n - 1].0, Tok::Word(w)
+            if w.starts_with('_') || w.eq_ignore_ascii_case("N"));
+        let at = if introduced { n - 1 } else { n };
+        if at == 0 {
+            continue;
+        }
+        let prev = &toks[at - 1].0;
+        let hide = ((identified || set_password) && word(prev, "REPLACE"))
+            || (identified && word(prev, "BY"))
             || (set_password && *prev == Tok::Punct('='))
-            || (*prev == Tok::Punct('(') && n >= 2 && word(&toks[n - 2].0, "PASSWORD"));
+            || (*prev == Tok::Punct('(') && at >= 2 && word(&toks[at - 2].0, "PASSWORD"));
         if hide {
             secret.push((*start, *end));
         }
@@ -376,6 +385,22 @@ mod tests {
                 "GRANT SELECT ON *.* TO u IDENTIFIED BY <secret>",
             ),
             ("SELECT PASSWORD('x')", "SELECT PASSWORD(<secret>)"),
+            (
+                "SET PASSWORD FOR 'u'@'%' = 'n3w' REPLACE 'oldpw'",
+                "SET PASSWORD FOR 'u'@'%' = <secret> REPLACE <secret>",
+            ),
+            (
+                "CREATE USER x IDENTIFIED BY _utf8mb4'pw'",
+                "CREATE USER x IDENTIFIED BY _utf8mb4<secret>",
+            ),
+            (
+                "ALTER USER x IDENTIFIED BY N'pw'",
+                "ALTER USER x IDENTIFIED BY N<secret>",
+            ),
+            (
+                "SET PASSWORD = _latin1 'pw' REPLACE n'old'",
+                "SET PASSWORD = _latin1 <secret> REPLACE n<secret>",
+            ),
         ] {
             assert_eq!(redact_secrets(sql), shown, "{sql}");
         }
