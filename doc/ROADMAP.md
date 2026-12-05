@@ -22,15 +22,54 @@ multi-core machines.
 
 ## TXN — Transaction semantics
 
+The plan, in order. Stages end with a review, a push and CI.
+
+**Stage 1: SQL foundation**
+- Expressions that wait (`SLEEP`, `GET_LOCK`, correlated subqueries, stored
+  functions): chosen at compile time and evaluated by an async evaluator,
+  the synchronous one staying the fast path. Correlated subqueries run in
+  the statement's own context (they now take another session's from a
+  thread-local, and a new OS thread per row). `SET @x = expr` through the
+  planner.
+- One transaction write set per session, with positions: statement
+  atomicity (a failed statement leaves nothing behind), one Raft proposal
+  per autocommit statement with its triggers; `ALTER` / `CREATE INDEX` /
+  `TRUNCATE` of a temporary table commit implicitly.
+- Lock waits (row, metadata) end on `KILL` or client cancel (1317).
+- `information_schema.processlist` and `SHOW PROCESSLIST`, with wait states.
+- `GET_LOCK` that waits (in the metadata lock table), `IS_USED_LOCK`,
+  `RELEASE_ALL_LOCKS`, MySQL's names, errors and timeouts.
+- Deadlock victims by MySQL's weights for metadata-type waits.
+- Transaction statements parsed by one grammar for every path;
+  `SET TRANSACTION` scopes, `transaction_isolation`,
+  `transaction_read_only`, `READ ONLY` (1792), 1568, status flags.
+
+**Stage 2: versioned storage**
+- Every stored entry tagged with a sequence number; reads at a sequence.
+- Snapshot registry; flush and compaction keep the versions readers need
+  and drop the rest.
 - Removal of the markers deleted rows and index entries leave behind, once
   no reader can need them (first: unique checks and gap searches read past
   them, and slow down as they pile up); old row versions kept for readers
   and removed likewise.
-- `REPEATABLE READ`: one snapshot for the whole transaction. Today every
-  statement takes a new one.
-- Savepoints; `COMMIT WORK`, `AND CHAIN`.
+- Commit sequence = Raft log index; Raft snapshots carry sequences; views
+  fenced against forgotten ranges and snapshot install.
+- SQL reads through a snapshot; the row header goes (native tombstones,
+  sequence as row version).
+- Lock-free read path (atomically swapped read state, skip-list memtable),
+  each kept only if measured faster.
+
+**Stage 3: snapshots and transactions**
+- `REPEATABLE READ`: one snapshot for the whole transaction (today every
+  statement takes a new one); `WITH CONSISTENT SNAPSHOT`.
+- `READ UNCOMMITTED` that reads uncommitted rows.
+- Savepoints, also over TDS (`SAVE TRAN`).
+- `COMMIT WORK`, `AND [NO] CHAIN`, `[NO] RELEASE`, `completion_type`.
+
+**Stage 4: locking**
 - `SERIALIZABLE`.
-- `LOCK TABLES`, `GET_LOCK`.
+- `LOCK TABLES`, `UNLOCK TABLES`.
+- Close: MySQL test extracts, docs, benchmarks against the phase's start.
 
 ## COL — Character sets and collations
 
@@ -174,10 +213,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `IF` in a function body returns NULL.
 
 **Session and metadata**
-- `SHOW WARNINGS` is always empty; `SHOW VARIABLES` and `SHOW PROCESSLIST`
-  are empty: the ID `KILL` takes comes only from that session's
-  `CONNECTION_ID()` or `@@SPID` (the registry of open connections,
-  `server/connections.rs`, has what PROCESSLIST lists).
+- `SHOW WARNINGS` is always empty; `SHOW VARIABLES` is empty.
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - `SET` of an unknown variable is accepted silently.
@@ -187,8 +223,11 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
   exchange (it takes no reply); `COM_CHANGE_USER` is refused.
 - An unknown command byte closes the connection without an error packet.
-- `KILL` and a client that goes away during a lock wait still run until
-  the wait ends (operator and DML loops are interrupted per batch in QEX).
+- `XA` transactions.
+- `FLUSH TABLES WITH READ LOCK`.
+- Trigger bodies see the `INSERT`'s `VALUES` evaluated a second time; a
+  projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
+  fixed for a statement; every error of `DO` is reported as out of range.
 
 ## OPT — Deep CPU and adaptive performance
 

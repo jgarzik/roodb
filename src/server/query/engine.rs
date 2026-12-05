@@ -241,6 +241,38 @@ fn read_lock_of(
     Ok(Some(ReadLock { mode, wait, of }))
 }
 
+/// Whether a plan is a query that returns rows (rather than a statement
+/// that changes something and reports a count).
+fn returns_rows(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::TableScan { .. }
+            | PhysicalPlan::PointGet { .. }
+            | PhysicalPlan::MultiGet { .. }
+            | PhysicalPlan::RangeScan { .. }
+            | PhysicalPlan::MultiRange { .. }
+            | PhysicalPlan::Empty { .. }
+            | PhysicalPlan::Filter { .. }
+            | PhysicalPlan::Project { .. }
+            | PhysicalPlan::Sort { .. }
+            | PhysicalPlan::Limit { .. }
+            | PhysicalPlan::HashDistinct { .. }
+            | PhysicalPlan::HashAggregate { .. }
+            | PhysicalPlan::NestedLoopJoin { .. }
+            | PhysicalPlan::HashJoin { .. }
+            | PhysicalPlan::Union { .. }
+            | PhysicalPlan::Window { .. }
+            | PhysicalPlan::SingleRow
+            | PhysicalPlan::Materialize { .. }
+            | PhysicalPlan::ShowGrants { .. }
+            | PhysicalPlan::ShowIndex { .. }
+            | PhysicalPlan::ShowCreateTable { .. }
+            | PhysicalPlan::AnalyzeTable { .. }
+            | PhysicalPlan::CheckTable { .. }
+            | PhysicalPlan::Explain { .. }
+    )
+}
+
 /// What a client is told when its transaction lost a conflict found at
 /// commit: the same as for a deadlock, since the remedy is the same.
 const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try restarting transaction";
@@ -1632,34 +1664,7 @@ impl QueryEngine {
         };
         let plan = &compiled.physical;
 
-        // Check if this is a query that returns rows
-        let returns_rows = matches!(
-            plan,
-            PhysicalPlan::TableScan { .. }
-                | PhysicalPlan::PointGet { .. }
-                | PhysicalPlan::MultiGet { .. }
-                | PhysicalPlan::RangeScan { .. }
-                | PhysicalPlan::MultiRange { .. }
-                | PhysicalPlan::Empty { .. }
-                | PhysicalPlan::Filter { .. }
-                | PhysicalPlan::Project { .. }
-                | PhysicalPlan::Sort { .. }
-                | PhysicalPlan::Limit { .. }
-                | PhysicalPlan::HashDistinct { .. }
-                | PhysicalPlan::HashAggregate { .. }
-                | PhysicalPlan::NestedLoopJoin { .. }
-                | PhysicalPlan::HashJoin { .. }
-                | PhysicalPlan::Union { .. }
-                | PhysicalPlan::Window { .. }
-                | PhysicalPlan::SingleRow
-                | PhysicalPlan::Materialize { .. }
-                | PhysicalPlan::ShowGrants { .. }
-                | PhysicalPlan::ShowIndex { .. }
-                | PhysicalPlan::ShowCreateTable { .. }
-                | PhysicalPlan::AnalyzeTable { .. }
-                | PhysicalPlan::CheckTable { .. }
-                | PhysicalPlan::Explain { .. }
-        );
+        let returns_rows = returns_rows(plan);
 
         // Check if this is DDL (no MVCC needed)
         let is_ddl = plan.is_ddl();
@@ -1670,46 +1675,17 @@ impl QueryEngine {
                 .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
                 .await;
         }
-        if !is_ddl {
-            self.ensure_transaction()?;
-        }
-
         // Reuse per-connection MVCC storage wrapper
         let mvcc = self.mvcc.clone();
 
-        // Determine transaction context
+        // A schema change runs outside any transaction; anything else in
+        // the transaction `begin_statement` gives it.
         let (txn_context, implicit_txn_id) = if is_ddl {
-            // DDL operations don't use MVCC
             (None, None)
-        } else if let Some(txn_id) = self.session.current_txn {
-            // Explicit transaction - use existing txn_id with pending changes for read-your-writes
-            let read_view = self.txn_manager.create_read_view(txn_id)?;
-            let pending = self.session.get_pending_changes();
-            (
-                Some(
-                    TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                        .with_locks(self.lock_handle()),
-                ),
-                None,
-            )
-        } else if (!returns_rows || self.read_lock.is_some()) && self.session.autocommit {
-            // Autocommit DML, or a locking read (which must wait for locks
-            // like anyone else, though it holds its own only until it is
-            // done) - create implicit transaction
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-            (
-                Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle())),
-                Some(txn.txn_id),
-            )
         } else {
-            // Read-only query in autocommit mode - create snapshot read view
-            // txn_id=0 special case: sees all committed transactions
-            let read_view = self.txn_manager.create_read_view(0)?;
-            (Some(TransactionContext::new(0, read_view)), None)
+            let read_lock = self.read_lock.clone();
+            let (context, implicit) = self.begin_statement(!returns_rows, read_lock)?;
+            (Some(context), implicit)
         };
 
         // Metadata locks. A schema change commits the open transaction and
@@ -1789,7 +1765,9 @@ impl QueryEngine {
                 | PhysicalPlan::Delete { table, .. } => Some(table),
                 _ => None,
             };
-            self.lock_used(owner, plan_use, write_target).await?;
+            let locking_read = self.read_lock.is_some();
+            self.lock_used(owner, plan_use, write_target, locking_read)
+                .await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -1828,10 +1806,7 @@ impl QueryEngine {
             self.send_result_set(&compiled.output_columns, &mut *executor)
                 .await?;
             if let Some(txn_id) = implicit_txn_id {
-                if self.implicit_txns.contains(&txn_id) {
-                    self.txn_manager.commit(txn_id).await?;
-                    self.implicit_txns.retain(|id| *id != txn_id);
-                }
+                self.end_implicit_txn(txn_id).await?;
             }
             Ok(())
         } else {
@@ -1907,10 +1882,8 @@ impl QueryEngine {
                 }
             }
 
-            // Commit implicit transaction if we created one
             if let Some(txn_id) = implicit_txn_id {
-                self.txn_manager.commit(txn_id).await?;
-                self.implicit_txns.retain(|id| *id != txn_id);
+                self.end_implicit_txn(txn_id).await?;
             }
 
             // Write DML results to session for LAST_INSERT_ID()/ROW_COUNT().
@@ -3616,8 +3589,64 @@ impl QueryEngine {
         self.session.is_read_only || !self.txn_manager.is_leader()
     }
 
-    /// The row locking a statement of this session does.
-    fn lock_handle(&self) -> crate::executor::context::LockHandle {
+    /// Start a statement that is not a schema change, wherever it comes
+    /// from (a client, a procedure or trigger body, a side of a UNION,
+    /// LOAD DATA): find the transaction it runs in and build the context
+    /// its executors read and write through. Returns the context, and the
+    /// ID of the implicit transaction opened for this statement alone, if
+    /// one was: the caller commits it with `end_implicit_txn` when the
+    /// statement is done; a failure leaves it to `abandon_implicit_txn`.
+    ///
+    /// - With autocommit off, a statement that finds no transaction open
+    ///   starts one.
+    /// - In an open transaction the statement runs in it: it sees the
+    ///   transaction's own changes and takes its locks for it.
+    /// - Otherwise a statement that `writes`, or reads with `read_lock`,
+    ///   runs in an implicit transaction of its own, so that it takes
+    ///   locks like any other transaction; a plain read takes none.
+    fn begin_statement(
+        &mut self,
+        writes: bool,
+        read_lock: Option<crate::executor::context::ReadLock>,
+    ) -> ProtocolResult<(TransactionContext, Option<u64>)> {
+        self.ensure_transaction()?;
+        if let Some(txn_id) = self.session.current_txn {
+            let read_view = self.txn_manager.create_read_view(txn_id)?;
+            let pending = self.session.get_pending_changes();
+            let context = TransactionContext::with_pending_changes(txn_id, read_view, pending)
+                .with_locks(self.lock_handle(read_lock));
+            return Ok((context, None));
+        }
+        if writes || read_lock.is_some() {
+            let txn = self
+                .txn_manager
+                .begin(self.session.isolation_level, self.read_only())?;
+            self.implicit_txns.push(txn.txn_id);
+            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
+            let context = TransactionContext::new(txn.txn_id, read_view)
+                .with_locks(self.lock_handle(read_lock));
+            return Ok((context, Some(txn.txn_id)));
+        }
+        let read_view = self.txn_manager.create_read_view(0)?;
+        Ok((TransactionContext::new(0, read_view), None))
+    }
+
+    /// Commit the implicit transaction `begin_statement` opened for a
+    /// statement that has finished, unless something has ended it already.
+    async fn end_implicit_txn(&mut self, txn_id: u64) -> ProtocolResult<()> {
+        if self.implicit_txns.contains(&txn_id) {
+            self.txn_manager.commit(txn_id).await?;
+            self.implicit_txns.retain(|id| *id != txn_id);
+        }
+        Ok(())
+    }
+
+    /// The row locking a statement of this session does; `read` is the
+    /// statement's `FOR UPDATE` / `FOR SHARE`, if it has one.
+    fn lock_handle(
+        &self,
+        read: Option<crate::executor::context::ReadLock>,
+    ) -> crate::executor::context::LockHandle {
         crate::executor::context::LockHandle {
             manager: self.txn_manager.locks().clone(),
             timeout: self.session.lock_wait_timeout,
@@ -3627,7 +3656,7 @@ impl QueryEngine {
                 self.session.isolation_level,
                 IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
             ),
-            read: self.read_lock.clone(),
+            read,
         }
     }
 
@@ -3641,18 +3670,18 @@ impl QueryEngine {
     /// Lock, shared, each table and view a statement uses, for `owner`: a
     /// schema change then waits until the owner has finished with them. A
     /// statement that finds a schema change holding or waiting for one of
-    /// them waits its turn.
+    /// them waits its turn. A locking read takes them as a writer does.
     async fn lock_used(
         &mut self,
         owner: u64,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
+        locking_read: bool,
     ) -> ProtocolResult<()> {
         if plan_use.used.is_empty() {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
-        let locking_read = self.read_lock.is_some();
         for (name, _) in plan_use.used.iter() {
             if locking_read || write_target == Some(name) {
                 self.mdl
@@ -3678,12 +3707,14 @@ impl QueryEngine {
         &mut self,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
+        locking_read: bool,
     ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use, write_target).await?;
+        self.lock_used(owner, plan_use, write_target, locking_read)
+            .await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -4104,6 +4135,16 @@ impl QueryEngine {
         if !is_union {
             return Ok(None);
         }
+        let read_lock = match read_lock_of(&stmt) {
+            Ok(read_lock) => read_lock,
+            Err(message) => {
+                return self
+                    .send_error(3568, "HY000", &message)
+                    .await
+                    .map(|_| Some(()))
+            }
+        };
+        let locking_read = read_lock.is_some();
 
         // Extract the parts of the UNION by splitting the SQL
         // This is a simplified approach — split on UNION keyword
@@ -4132,16 +4173,14 @@ impl QueryEngine {
                     .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None).await?;
+        self.lock_used_now(&plan_use, None, locking_read).await?;
 
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
 
-        // Create a read-only transaction context for UNION queries
-        let txn = self.txn_manager.begin(self.session.isolation_level, true)?;
-        let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-        let txn_context =
-            Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()));
+        // Every side of the UNION reads in the statement's transaction.
+        let (txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
+        let txn_context = Some(txn_context);
 
         // Execute first query
         let engine = ExecutorEngine::with_raft(
@@ -4197,7 +4236,7 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use, None).await?;
+                    self.lock_used_now(&plan_use, None, locking_read).await?;
                     plan
                 }
                 Err(e) => return self.send_sql_error(&e).await.map(|_| Some(())),
@@ -4302,8 +4341,9 @@ impl QueryEngine {
             }
         }
 
-        // Clean up read-only transaction
-        self.txn_manager.commit(txn.txn_id).await?;
+        if let Some(txn_id) = implicit_txn_id {
+            self.end_implicit_txn(txn_id).await?;
+        }
 
         // Send result set
         self.send_collected_result_set(&columns, all_rows).await?;
@@ -4500,7 +4540,7 @@ impl QueryEngine {
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
         let source_rows = if let Some(source_stmt) = source_opt {
-            self.lock_used_now(&plan_use, None).await?;
+            self.lock_used_now(&plan_use, None, false).await?;
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
                 Err(e) => {
@@ -4527,14 +4567,13 @@ impl QueryEngine {
             };
 
             let compiled = crate::executor::exec_expr::CompiledPlan::compile(physical);
-            let txn_ctx = if let Some(txn_id) = self.session.current_txn {
-                let read_view = self.txn_manager.create_read_view(txn_id)?;
-                let pending = self.session.get_pending_changes();
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-            } else {
-                let read_view = self.txn_manager.create_read_view(0)?;
-                TransactionContext::new(0, read_view)
-            };
+            // The source query reads in the session's transaction; the rows
+            // it gives go to the session's own storage, not through Raft.
+            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, None)?;
+            debug_assert!(
+                implicit_txn_id.is_none(),
+                "a plain read opens no transaction"
+            );
             let engine = ExecutorEngine::with_raft(
                 self.mvcc.clone(),
                 self.catalog.clone(),
@@ -6432,28 +6471,7 @@ impl QueryEngine {
             }
         }
 
-        self.ensure_transaction()?;
-
-        // Set up transaction context (explicit or implicit autocommit).
-        let (mut txn_context, implicit_txn_id) = if let Some(txn_id) = self.session.current_txn {
-            let read_view = self.txn_manager.create_read_view(txn_id)?;
-            let pending = self.session.get_pending_changes();
-            (
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                    .with_locks(self.lock_handle()),
-                None,
-            )
-        } else {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-            (
-                TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()),
-                Some(txn.txn_id),
-            )
-        };
+        let (mut txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
 
         // Acquire shared metadata lock on permanent tables before reading schema.
         let mdl_owner = if txn_context.txn_id != 0 {
@@ -7689,6 +7707,8 @@ impl QueryEngine {
     ) -> Result<Vec<crate::executor::row::Row>, String> {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
 
+        let read_lock = read_lock_of(&stmt)?;
+        let locking_read = read_lock.is_some();
         let (plan, plan_use) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
@@ -7704,28 +7724,34 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None)
+        self.lock_used_now(&plan_use, None, locking_read)
             .await
             .map_err(|e| e.to_string())?;
 
+        let (txn_context, implicit_txn_id) = self
+            .begin_statement(false, read_lock)
+            .map_err(|e| e.to_string())?;
+        let result = self.run_select_buffered(plan, txn_context).await;
+        match (&result, implicit_txn_id) {
+            (Ok(_), Some(txn_id)) => self
+                .end_implicit_txn(txn_id)
+                .await
+                .map_err(|e| e.to_string())?,
+            (Err(_), Some(_)) => self.abandon_implicit_txn().await,
+            (_, None) => {}
+        }
+        result
+    }
+
+    /// Run a planned query of `execute_select_buffered` in `txn_context`
+    /// and collect its rows.
+    async fn run_select_buffered(
+        &mut self,
+        plan: PhysicalPlan,
+        txn_context: TransactionContext,
+    ) -> Result<Vec<crate::executor::row::Row>, String> {
         let mvcc = self.mvcc.clone();
-        let txn_context = if let Some(txn_id) = self.session.current_txn {
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn_id)
-                .map_err(|e| e.to_string())?;
-            let pending = self.session.get_pending_changes();
-            Some(
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                    .with_locks(self.lock_handle()),
-            )
-        } else {
-            let read_view = self
-                .txn_manager
-                .create_read_view(0)
-                .map_err(|e| e.to_string())?;
-            Some(TransactionContext::new(0, read_view))
-        };
+        let txn_context = Some(txn_context);
 
         let engine = ExecutorEngine::with_raft(
             mvcc,
@@ -7775,11 +7801,13 @@ impl QueryEngine {
         // change landed between planning and locking (while holding the newly
         // acquired MDL so the retry cannot race again).
         let mut replans = 0u8;
-        let (plan, sp_deferred_temps, is_ddl) = loop {
+        let (plan, sp_deferred_temps, is_ddl, read_lock) = loop {
             let stmt = match crate::sql::Parser::parse_one(sql) {
                 Ok(s) => s,
                 Err(e) => return Err(e.to_string()),
             };
+            let read_lock = read_lock_of(&stmt)?;
+            let locking_read = read_lock.is_some();
 
             let (plan, plan_use) = {
                 let temp_map = self.temp.table_defs_snapshot();
@@ -7821,7 +7849,7 @@ impl QueryEngine {
                 self.lock_schema_change(&names)
                     .await
                     .map_err(|e| e.to_string())?;
-                break (plan, sp_deferred_temps, is_ddl);
+                break (plan, sp_deferred_temps, is_ddl, read_lock);
             } else {
                 let write_target = match &plan {
                     PhysicalPlan::Insert { table, .. }
@@ -7830,8 +7858,11 @@ impl QueryEngine {
                     | PhysicalPlan::Delete { table, .. } => Some(table),
                     _ => None,
                 };
-                match self.lock_used_now(&plan_use, write_target).await {
-                    Ok(()) => break (plan, sp_deferred_temps, is_ddl),
+                match self
+                    .lock_used_now(&plan_use, write_target, locking_read)
+                    .await
+                {
+                    Ok(()) => break (plan, sp_deferred_temps, is_ddl, read_lock),
                     Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
                         if replans < MAX_REPLANS =>
                     {
@@ -7842,46 +7873,15 @@ impl QueryEngine {
                 }
             }
         };
-        if !is_ddl {
-            self.ensure_transaction().map_err(|e| e.to_string())?;
-        }
         let mvcc = self.mvcc.clone();
 
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
-        } else if let Some(txn_id) = self.session.current_txn {
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn_id)
-                .map_err(|e| e.to_string())?;
-            let pending = self.session.get_pending_changes();
-            (
-                Some(
-                    TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                        .with_locks(self.lock_handle()),
-                ),
-                None,
-            )
-        } else if self.session.autocommit {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())
-                .map_err(|e| e.to_string())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn.txn_id)
-                .map_err(|e| e.to_string())?;
-            (
-                Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle())),
-                Some(txn.txn_id),
-            )
         } else {
-            let read_view = self
-                .txn_manager
-                .create_read_view(0)
+            let (context, implicit) = self
+                .begin_statement(!returns_rows(&plan), read_lock)
                 .map_err(|e| e.to_string())?;
-            (Some(TransactionContext::new(0, read_view)), None)
+            (Some(context), implicit)
         };
 
         let engine = ExecutorEngine::with_raft(
@@ -7924,11 +7924,9 @@ impl QueryEngine {
         }
 
         if let Some(txn_id) = implicit_txn_id {
-            self.txn_manager
-                .commit(txn_id)
+            self.end_implicit_txn(txn_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            self.implicit_txns.retain(|id| *id != txn_id);
         }
 
         Ok(affected)

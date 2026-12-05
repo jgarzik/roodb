@@ -873,7 +873,10 @@ supported.
     `SKIP LOCKED` it leaves locked rows out of the result. Rows are locked
     where the tables are read: rows that a `WHERE` on a non-key column
     rejects may be locked too. Outside a transaction the locks last only
-    until the statement returns.
+    until the statement returns. The same holds for a locking read in a
+    stored procedure's body.
+  - A `UNION` reads in the open transaction like any other query: it sees
+    the transaction's own uncommitted rows.
   - `LOCK TABLES` is a no-op.
 - **A duplicate key is reported by the statement.** An `INSERT` whose
   primary key already exists fails with error 1062 when it runs. If the

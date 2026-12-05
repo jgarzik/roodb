@@ -101,6 +101,16 @@ protocol front-end (RooDbConnection / TdsConnection)
 
 **Catalog Lock**: Held during planning phase only. Released before executor I/O.
 
+**Statement start**: every statement that is not a schema change gets its
+transaction and executor context from `QueryEngine::begin_statement`,
+whichever path it comes by (a client's statement, a prepared statement, a
+side of a `UNION`, `LOAD DATA`, the source of `CREATE TEMPORARY TABLE ...
+AS`, a statement of a procedure or trigger body): the open transaction if
+there is one (its own changes visible, its locks taken for it), else an
+implicit transaction for a statement that writes or locks, else a plain
+read that takes no locks. The statement's `FOR UPDATE` / `FOR SHARE` is
+passed in, not kept by the engine, so a body statement carries its own.
+
 ---
 
 ## Module Reference

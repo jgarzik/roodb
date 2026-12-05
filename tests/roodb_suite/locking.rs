@@ -1547,3 +1547,61 @@ async fn nowait_multiget_and_read_committed_point_get_release_locks() {
     assert_eq!(rc2, vec![(1,)]);
     b.query_drop("COMMIT").await.unwrap();
 }
+
+/// `SELECT ... FOR UPDATE` in a procedure's body locks the rows it reads,
+/// as it does outside one: another transaction that wants a row waits.
+#[tokio::test]
+async fn a_locking_read_inside_a_procedure_locks_its_rows() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    a.query_drop("CREATE TABLE plr (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO plr VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    a.query_drop(
+        "CREATE PROCEDURE hold_one() BEGIN SELECT v FROM plr WHERE id = 1 FOR UPDATE; END",
+    )
+    .await
+    .unwrap();
+
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("CALL hold_one()").await.unwrap();
+    let blocked = tokio::spawn(async move {
+        b.query_drop("UPDATE plr SET v = 5 WHERE id = 1")
+            .await
+            .map(|()| b)
+    });
+    until_waiting(&mut watcher, 1).await;
+    assert!(!blocked.is_finished());
+    a.query_drop("COMMIT").await.unwrap();
+    let mut b = blocked.await.unwrap().expect("the waiting update failed");
+    let rows: Vec<(i32, i32)> = b.query("SELECT id, v FROM plr ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 5), (2, 0)]);
+}
+
+/// A UNION inside a transaction reads in that transaction: it sees the
+/// transaction's own uncommitted rows, and opens no transaction of its own.
+#[tokio::test]
+async fn a_union_reads_in_the_open_transaction() {
+    let (_server, mut a, _b) = start().await;
+    a.query_drop("CREATE TABLE un (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO un VALUES (1)").await.unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO un VALUES (2)").await.unwrap();
+    let mut ids: Vec<i32> = a
+        .query("SELECT id FROM un WHERE id = 1 UNION ALL SELECT id FROM un WHERE id = 2")
+        .await
+        .unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2], "the union missed the transaction's own row");
+    a.query_drop("ROLLBACK").await.unwrap();
+    let ids: Vec<i32> = a
+        .query("SELECT id FROM un WHERE id = 1 UNION ALL SELECT id FROM un WHERE id = 2")
+        .await
+        .unwrap();
+    assert_eq!(ids, [1]);
+}
