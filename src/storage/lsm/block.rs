@@ -11,6 +11,7 @@
 //! +----------------------------+
 //! | Entry: key len (2B)        |
 //! |        value len (4B)      |  0xFFFFFFFF = tombstone
+//! |        sequence (8B)       |  of the write that made it
 //! |        key, value          |
 //! | ...                        |
 //! +----------------------------+
@@ -18,6 +19,9 @@
 //! | CRC32 (4B)                 |  over everything before it
 //! +----------------------------+
 //! ```
+//!
+//! Entries are in order of key, and for one key newest (highest sequence)
+//! first; the versions of a key may run on into the next block.
 
 use crate::io::PAGE_SIZE;
 use crate::storage::error::{StorageError, StorageResult};
@@ -31,8 +35,8 @@ pub const BLOCK_HEADER_SIZE: usize = 8;
 /// Block footer: CRC32.
 pub const BLOCK_FOOTER_SIZE: usize = 4;
 
-/// Entry header: key length (2) + value length (4).
-pub const ENTRY_HEADER_SIZE: usize = 6;
+/// Entry header: key length (2) + value length (4) + sequence (8).
+pub const ENTRY_HEADER_SIZE: usize = 14;
 
 /// Largest key the format can hold.
 pub const MAX_KEY_SIZE: usize = u16::MAX as usize;
@@ -62,25 +66,32 @@ pub fn check_entry_size(key_len: usize, value_len: usize) -> StorageResult<()> {
     Ok(())
 }
 
-/// A key-value entry in a block
+/// A key-value entry in a block: one version of the key.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub key: Vec<u8>,
+    /// The sequence of the write that made this version.
+    pub seq: u64,
     pub value: Option<Vec<u8>>, // None = tombstone
 }
 
 impl Entry {
     /// Create a new entry with a value
-    pub fn new(key: Vec<u8>, value: Vec<u8>) -> Self {
+    pub fn new(key: Vec<u8>, seq: u64, value: Vec<u8>) -> Self {
         Self {
             key,
+            seq,
             value: Some(value),
         }
     }
 
     /// Create a tombstone entry
-    pub fn tombstone(key: Vec<u8>) -> Self {
-        Self { key, value: None }
+    pub fn tombstone(key: Vec<u8>, seq: u64) -> Self {
+        Self {
+            key,
+            seq,
+            value: None,
+        }
     }
 
     /// Check if this is a tombstone
@@ -106,6 +117,7 @@ impl Entry {
         };
         out.extend_from_slice(&(self.key.len() as u16).to_be_bytes());
         out.extend_from_slice(&value_len.to_be_bytes());
+        out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.key);
         if let Some(v) = &self.value {
             out.extend_from_slice(v);
@@ -127,6 +139,7 @@ impl Entry {
 
         let key_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
         let value_len_raw = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        let seq = u64::from_be_bytes(buf[6..14].try_into().expect("8 bytes"));
 
         let is_tombstone = value_len_raw == TOMBSTONE_MARKER;
         let value_len = if is_tombstone {
@@ -150,7 +163,7 @@ impl Entry {
             Some(buf[ENTRY_HEADER_SIZE + key_len..total_len].to_vec())
         };
 
-        Ok((Self { key, value }, total_len))
+        Ok((Self { key, seq, value }, total_len))
     }
 }
 
@@ -195,6 +208,11 @@ impl BlockBuilder {
     /// Get the first key in the block
     pub fn first_key(&self) -> Option<&[u8]> {
         self.entries.first().map(|e| e.key.as_slice())
+    }
+
+    /// The sequence of the first entry in the block
+    pub fn first_seq(&self) -> Option<u64> {
+        self.entries.first().map(|e| e.seq)
     }
 
     /// Get the last key in the block
@@ -262,9 +280,21 @@ pub fn verify_block(buf: &[u8], offset: u64) -> StorageResult<()> {
     Ok(())
 }
 
-/// Look a key up in a verified block without decoding the other entries.
-/// `Some(None)` is a tombstone.
-pub fn find_in_block(buf: &[u8], key: &[u8]) -> StorageResult<Option<Option<Vec<u8>>>> {
+/// What a block says of a key's version.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The version: a value, or `None` for a tombstone.
+    Found(Option<Vec<u8>>),
+    /// The block shows that the key has no such version.
+    Absent,
+    /// The block ends before showing either: the next block's first entry
+    /// decides.
+    Beyond,
+}
+
+/// Look a key up in a verified block without decoding the other entries:
+/// its newest version with a sequence at most `at`.
+pub fn find_in_block(buf: &[u8], key: &[u8], at: u64) -> StorageResult<Lookup> {
     let truncated = || StorageError::InvalidSstable("entry truncated".to_string());
     if buf.len() < BLOCK_HEADER_SIZE + BLOCK_FOOTER_SIZE {
         return Err(truncated());
@@ -278,6 +308,7 @@ pub fn find_in_block(buf: &[u8], key: &[u8]) -> StorageResult<Option<Option<Vec<
             .ok_or_else(truncated)?;
         let key_len = u16::from_be_bytes([header[0], header[1]]) as usize;
         let value_len_raw = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
+        let seq = u64::from_be_bytes(header[6..14].try_into().expect("8 bytes"));
         let value_len = if value_len_raw == TOMBSTONE_MARKER {
             0
         } else {
@@ -291,18 +322,20 @@ pub fn find_in_block(buf: &[u8], key: &[u8]) -> StorageResult<Option<Option<Vec<
         }
         match buf[key_at..value_at].cmp(key) {
             std::cmp::Ordering::Less => pos = end,
+            // A version newer than asked for.
+            std::cmp::Ordering::Equal if seq > at => pos = end,
             std::cmp::Ordering::Equal => {
-                return Ok(Some(if value_len_raw == TOMBSTONE_MARKER {
+                return Ok(Lookup::Found(if value_len_raw == TOMBSTONE_MARKER {
                     None
                 } else {
                     Some(buf[value_at..end].to_vec())
                 }));
             }
             // Entries are sorted: the key is not here.
-            std::cmp::Ordering::Greater => return Ok(None),
+            std::cmp::Ordering::Greater => return Ok(Lookup::Absent),
         }
     }
-    Ok(None)
+    Ok(Lookup::Beyond)
 }
 
 impl BlockReader {
@@ -342,12 +375,10 @@ impl BlockReader {
         self.entries
     }
 
-    /// Search for a key (binary search)
+    /// The newest version of a key in the block (binary search)
     pub fn get(&self, key: &[u8]) -> Option<&Entry> {
-        self.entries
-            .binary_search_by(|e| e.key.as_slice().cmp(key))
-            .ok()
-            .map(|i| &self.entries[i])
+        let at = self.entries.partition_point(|e| e.key.as_slice() < key);
+        self.entries.get(at).filter(|e| e.key == key)
     }
 
     /// Get first key
@@ -367,28 +398,30 @@ mod tests {
 
     #[test]
     fn test_entry_encode_decode() {
-        let entry = Entry::new(b"key".to_vec(), b"value".to_vec());
+        let entry = Entry::new(b"key".to_vec(), 7, b"value".to_vec());
         let encoded = entry.encode();
         let (decoded, len) = Entry::decode(&encoded).unwrap();
 
         assert_eq!(decoded.key, b"key");
+        assert_eq!(decoded.seq, 7);
         assert_eq!(decoded.value, Some(b"value".to_vec()));
         assert_eq!(len, encoded.len());
     }
 
     #[test]
     fn test_tombstone_encode_decode() {
-        let entry = Entry::tombstone(b"deleted".to_vec());
+        let entry = Entry::tombstone(b"deleted".to_vec(), 9);
         let encoded = entry.encode();
         let (decoded, _) = Entry::decode(&encoded).unwrap();
 
         assert_eq!(decoded.key, b"deleted");
+        assert_eq!(decoded.seq, 9);
         assert!(decoded.is_tombstone());
     }
 
     #[test]
     fn empty_value_is_not_a_tombstone() {
-        let entry = Entry::new(b"k".to_vec(), Vec::new());
+        let entry = Entry::new(b"k".to_vec(), 0, Vec::new());
         let (decoded, _) = Entry::decode(&entry.encode()).unwrap();
         assert_eq!(decoded.value, Some(Vec::new()));
     }
@@ -396,9 +429,9 @@ mod tests {
     #[test]
     fn test_block_build_parse() {
         let mut builder = BlockBuilder::new();
-        builder.add(Entry::new(b"a".to_vec(), b"1".to_vec()));
-        builder.add(Entry::new(b"b".to_vec(), b"2".to_vec()));
-        builder.add(Entry::tombstone(b"c".to_vec()));
+        builder.add(Entry::new(b"a".to_vec(), 0, b"1".to_vec()));
+        builder.add(Entry::new(b"b".to_vec(), 0, b"2".to_vec()));
+        builder.add(Entry::tombstone(b"c".to_vec(), 0));
 
         let block = builder.build();
         assert_eq!(block.len(), BLOCK_SIZE);
@@ -416,7 +449,7 @@ mod tests {
         let mut builder = BlockBuilder::new();
         let mut added = 0;
         loop {
-            let entry = Entry::new(format!("key{added:05}").into_bytes(), vec![1u8; 90]);
+            let entry = Entry::new(format!("key{added:05}").into_bytes(), 0, vec![1u8; 90]);
             if !builder.add(entry) {
                 break;
             }
@@ -436,9 +469,9 @@ mod tests {
         for value_len in [4085usize, 4096, 65_534, 65_535, 70_000, 1_000_000] {
             let value: Vec<u8> = (0..value_len).map(|i| (i % 251) as u8).collect();
             let mut builder = BlockBuilder::new();
-            assert!(builder.add(Entry::new(b"big".to_vec(), value.clone())));
+            assert!(builder.add(Entry::new(b"big".to_vec(), 0, value.clone())));
             // The block is full now: the next entry starts a new one.
-            assert!(!builder.add(Entry::new(b"next".to_vec(), b"v".to_vec())));
+            assert!(!builder.add(Entry::new(b"next".to_vec(), 0, b"v".to_vec())));
 
             let block = builder.build();
             assert!(block.len().is_multiple_of(BLOCK_SIZE));
@@ -455,7 +488,7 @@ mod tests {
     #[test]
     fn test_block_crc_validation() {
         let mut builder = BlockBuilder::new();
-        builder.add(Entry::new(b"key".to_vec(), b"value".to_vec()));
+        builder.add(Entry::new(b"key".to_vec(), 0, b"value".to_vec()));
         let mut block = builder.build();
 
         // Corrupt data
@@ -468,7 +501,7 @@ mod tests {
     #[test]
     fn a_block_cut_short_is_rejected() {
         let mut builder = BlockBuilder::new();
-        builder.add(Entry::new(b"big".to_vec(), vec![3u8; 10_000]));
+        builder.add(Entry::new(b"big".to_vec(), 0, vec![3u8; 10_000]));
         let block = builder.build();
         assert!(BlockReader::parse(&block[..BLOCK_SIZE], 0).is_err());
         assert!(BlockReader::parse(&block[..100], 0).is_err());
@@ -477,26 +510,41 @@ mod tests {
     #[test]
     fn find_in_block_matches_full_parse() {
         let mut builder = BlockBuilder::new();
-        builder.add(Entry::new(b"b".to_vec(), b"1".to_vec()));
-        builder.add(Entry::tombstone(b"d".to_vec()));
-        builder.add(Entry::new(b"f".to_vec(), Vec::new()));
-        builder.add(Entry::new(b"h".to_vec(), vec![7u8; 500]));
+        builder.add(Entry::new(b"b".to_vec(), 0, b"1".to_vec()));
+        builder.add(Entry::tombstone(b"d".to_vec(), 0));
+        builder.add(Entry::new(b"f".to_vec(), 0, Vec::new()));
+        builder.add(Entry::new(b"h".to_vec(), 0, vec![7u8; 500]));
         let block = builder.build();
         verify_block(&block, 0).unwrap();
 
-        assert_eq!(
-            find_in_block(&block, b"b").unwrap(),
-            Some(Some(b"1".to_vec()))
-        );
-        assert_eq!(find_in_block(&block, b"d").unwrap(), Some(None));
-        assert_eq!(find_in_block(&block, b"f").unwrap(), Some(Some(Vec::new())));
-        assert_eq!(
-            find_in_block(&block, b"h").unwrap(),
-            Some(Some(vec![7u8; 500]))
-        );
-        for missing in [&b"a"[..], b"c", b"e", b"g", b"z"] {
-            assert_eq!(find_in_block(&block, missing).unwrap(), None);
+        let find = |key: &[u8]| find_in_block(&block, key, u64::MAX).unwrap();
+        assert_eq!(find(b"b"), Lookup::Found(Some(b"1".to_vec())));
+        assert_eq!(find(b"d"), Lookup::Found(None));
+        assert_eq!(find(b"f"), Lookup::Found(Some(Vec::new())));
+        assert_eq!(find(b"h"), Lookup::Found(Some(vec![7u8; 500])));
+        for missing in [&b"a"[..], b"c", b"e", b"g"] {
+            assert_eq!(find(missing), Lookup::Absent);
         }
+        assert_eq!(find(b"z"), Lookup::Beyond, "the next block decides");
+    }
+
+    #[test]
+    fn find_in_block_picks_the_version() {
+        let mut builder = BlockBuilder::new();
+        builder.add(Entry::new(b"k".to_vec(), 9, b"9".to_vec()));
+        builder.add(Entry::tombstone(b"k".to_vec(), 6));
+        builder.add(Entry::new(b"k".to_vec(), 3, b"3".to_vec()));
+        builder.add(Entry::new(b"m".to_vec(), 4, b"m".to_vec()));
+        let block = builder.build();
+        let find = |key: &[u8], at| find_in_block(&block, key, at).unwrap();
+        assert_eq!(find(b"k", u64::MAX), Lookup::Found(Some(b"9".to_vec())));
+        assert_eq!(find(b"k", 9), Lookup::Found(Some(b"9".to_vec())));
+        assert_eq!(find(b"k", 8), Lookup::Found(None));
+        assert_eq!(find(b"k", 5), Lookup::Found(Some(b"3".to_vec())));
+        assert_eq!(find(b"k", 2), Lookup::Absent, "older than every version");
+        assert_eq!(find(b"m", 3), Lookup::Beyond, "older versions may follow");
+        let reader = BlockReader::parse(&block, 0).unwrap();
+        assert_eq!(reader.get(b"k").unwrap().seq, 9, "the newest");
     }
 
     #[test]

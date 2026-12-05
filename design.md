@@ -600,8 +600,10 @@ LSM-Tree storage engine.
 └─────────────┘
 ```
 
+**Versions**: every stored entry is one version of its key, tagged with a 64-bit sequence: the key, the sequence, and a value or a tombstone. Entries are ordered by key, and for one key newest (highest sequence) first. A write at the sequence a version already has replaces it; of versions with equal sequences in different memtables or tables, the newer source's wins. Every write is currently stored at sequence 0, so each key has one version and reads see the newest.
+
 **Memtable** (`lsm/memtable.rs`):
-- `crossbeam_skiplist::SkipMap<Vec<u8>, Option<Vec<u8>>>` — lock-free concurrent skip list (None = tombstone)
+- `parking_lot::RwLock<BTreeMap<key, versions>>`: a key's newest version inline, older ones newest first beside it; a batch is applied under the write lock, so readers see all of it or none
 - Flush threshold: `total_cache_bytes / 2` (default 128MB budget → 64MB threshold)
 - Atomic size tracking
 
@@ -609,12 +611,12 @@ LSM-Tree storage engine.
 
 **Background work**: one task writes frozen memtables out (oldest first) and then compacts. The compaction task also clears away what forgotten ranges leave behind. Writers pause when four frozen memtables are waiting.
 
-**SSTable** (`lsm/sstable.rs`), format 3. Every region is a whole number of 4 KiB pages:
+**SSTable** (`lsm/sstable.rs`), format 4. Every region is a whole number of 4 KiB pages:
 ```
 | Data block 0   |  one page, or more for an oversized entry
 | Data block 1   |
 | ...            |
-| Index          |  per block: offset, length, first key; then the last key; CRC32
+| Index          |  per block: offset, length, first sequence, first key; then the last key; CRC32
 | Bloom filter   |
 | Footer (4KB)   |  index and bloom location, counts, CRC32, magic "LSMT", version
 ```
@@ -622,10 +624,11 @@ LSM-Tree storage engine.
 **Block Format** (`lsm/block.rs`):
 ```
 | Block Len (4B) | Num Entries (4B) | Entry... | Padding | CRC32 (4B) |
-Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
+Entry: | Key Len (2B) | Val Len (4B) | Sequence (8B) | Key | Value |
 ```
 - Tombstone: `Val Len = 0xFFFFFFFF`
 - A block is one page unless a single entry needs more; the index records each block's length.
+- A key's versions may run on from one block into the next. A lookup finds its block by key and sequence together (the index's first key and first sequence); a block that ends before the version asked for hands over to the next one, which then starts with it. The bloom filter holds each key once.
 
 **Operations**:
 - `get()`: Check memtable → immutables → SSTables (newest first)
@@ -642,7 +645,7 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 
 **Block Cache** (`lsm/block_cache.rs`): LRU block cache with dynamic sizing, split into up to 16 shards with a lock each. Part of the unified memory budget (128MB default) shared with memtables. Starts at full budget, shrinks as memtable grows (minimum 4MB).
 
-**Merge Iterator** (`lsm/merge_iter.rs`): Multi-way merge iterator for range scans across memtables and SSTables. Deduplicates by key, resolves to newest version.
+**Merge Iterator** (`lsm/merge_iter.rs`): Multi-way merge iterator for range scans across memtables and SSTables. Keeps one version per key: the highest sequence, and of equal sequences the newest source's.
 
 **Memory Budget**: Unified 128MB default (`DEFAULT_TOTAL_CACHE_BYTES`) shared between block cache and memtables. Block cache dynamically rebalances as memtable pressure changes.
 
@@ -656,7 +659,7 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 - Tombstones are carried down and dropped only when no deeper table overlaps the output's key range
 - What a forgotten range forgets of an input is left out of the output. When no level is over its limit, a table that may still hold such keys is compacted anyway: all of L0 into L1 if it is in L0, otherwise that table alone, rewritten in its own level (the last level included)
 
-**Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (3). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.
+**Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (4). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.
 
 **Forgotten ranges** (`WriteOp::ForgetRange` in `StorageEngine::write_batch`): a key range `[start, end)` that the engine is told to forget, on the caller's promise that nothing is written there again. It is how a whole table's or index's rows can go without a delete marker per row. Raft changesets carry `ChangeSet.forget: Vec<Forget>` (`Forget::Table(TableId)`), validated at apply so a table's range is only forgotten when the same changeset drops or replaces its table record and writes nothing new under that ID. `DROP TABLE` and `DROP DATABASE` use `Forget::Table` so drop log entries are O(1) in row count and cover all indexes under `table_range(id)`. `TRUNCATE TABLE` likewise switches the table record to a fresh `TableId` (`ChangeOp::SwitchTable` / `CatalogOp::Switch`), forgets the old ID's range, and drops the old `AUTO_INCREMENT` counter in one Raft entry. Measured via `bench/drop_l0.py` (60 transient tables × 6,000 rows + 40,000 retained rows sharing L0 SSTables, 240 B pad): `DROP TABLE` avg 0.90 ms (p95 1.85 ms, max 2.28 ms) with retained point-select avg 0.08 ms (p95 0.08 ms).
 

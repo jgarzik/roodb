@@ -18,7 +18,7 @@ pub const MANIFEST_FILE: &str = "MANIFEST";
 /// Version of the on-disk layout this build reads and writes: the manifest
 /// itself and the table format it points at. A directory written by a
 /// different version is refused rather than misread.
-pub const MANIFEST_VERSION: u32 = 3;
+pub const MANIFEST_VERSION: u32 = 4;
 
 /// SSTable file info
 #[derive(Debug, Clone, Serialize, Deserialize)]

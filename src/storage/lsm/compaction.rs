@@ -27,6 +27,7 @@ use crate::storage::error::StorageResult;
 use crate::storage::lsm::manifest::{forgetting_range, ForgottenRange, Manifest, SstableInfo};
 use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
+use crate::storage::lsm::Versioned;
 
 /// Level 0 is compacted once it holds this many files.
 pub const L0_COMPACTION_TRIGGER: usize = 4;
@@ -263,7 +264,7 @@ pub(crate) async fn merged_chunk(
     after: Option<&[u8]>,
     max_bytes: usize,
     forgotten: &[ForgottenRange],
-) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+) -> StorageResult<(Vec<Versioned>, bool)> {
     let mut after = after.map(<[u8]>::to_vec);
     loop {
         let stretch = merged_stretch(tables, after.as_deref(), max_bytes, forgotten).await?;
@@ -280,7 +281,7 @@ pub(crate) async fn merged_chunk(
 
 /// One step of [`merged_chunk`].
 struct Stretch {
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    entries: Vec<Versioned>,
     /// The last key the stretch covers: that of the last entry, or of a
     /// forgotten one after it. `None` if the tables hold nothing further.
     reached: Option<Vec<u8>>,
@@ -350,14 +351,14 @@ async fn merged_stretch(
         for (priority, source) in &chosen {
             let (mut entries, ended) = source.table.scan_after(after, max_bytes).await?;
             if !ended {
-                if let Some((last, _)) = entries.last() {
+                if let Some((last, _, _)) = entries.last() {
                     if bound.as_ref().is_none_or(|bound| last < bound) {
                         bound = Some(last.clone());
                     }
                 }
             }
             if !forgotten.is_empty() {
-                entries.retain(|(key, _)| {
+                entries.retain(|(key, _, _)| {
                     let gone = forgetting_range(forgotten, key, source.filtered_seq).is_some();
                     if gone {
                         left_out.push(key.clone());
@@ -374,10 +375,10 @@ async fn merged_stretch(
                     .as_ref()
                     .is_none_or(|next_start| key < next_start)
         };
-        merged.retain(|(key, _)| covered(key));
+        merged.retain(|(key, _, _)| covered(key));
         let reached = merged
             .last()
-            .map(|(key, _)| key)
+            .map(|(key, _, _)| key)
             .into_iter()
             .chain(left_out.iter().filter(|key| covered(key)))
             .max()
@@ -431,10 +432,10 @@ pub async fn execute_compaction(
             &job.forgotten,
         )
         .await?;
-        if let Some((last, _)) = entries.last() {
+        if let Some((last, _, _)) = entries.last() {
             after = Some(last.clone());
         }
-        for (key, value) in entries {
+        for (key, seq, value) in entries {
             if job.drop_tombstones && value.is_none() {
                 continue;
             }
@@ -448,7 +449,7 @@ pub async fn execute_compaction(
             writer
                 .as_mut()
                 .expect("created above")
-                .add(key, value)
+                .add(key, seq, value)
                 .await?;
         }
         if done {

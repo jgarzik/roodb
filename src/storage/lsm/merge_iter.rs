@@ -11,12 +11,17 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::storage::lsm::Versioned;
+
 /// An entry in the merge heap.
 ///
 /// Uses reversed ordering so that `BinaryHeap` (a max-heap) acts as a min-heap:
-/// smallest key first, and among equal keys, lowest priority first (newest data).
+/// smallest key first; among equal keys the highest sequence (the newest
+/// version), and among equal sequences the lowest priority (the newest
+/// source).
 struct HeapEntry {
     key: Vec<u8>,
+    seq: u64,
     /// Lower priority = newer data = wins deduplication
     priority: usize,
     /// Index into the `sources` vector
@@ -29,7 +34,7 @@ impl Eq for HeapEntry {}
 
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.priority == other.priority
+        self.key == other.key && self.seq == other.seq && self.priority == other.priority
     }
 }
 
@@ -39,6 +44,7 @@ impl Ord for HeapEntry {
         other
             .key
             .cmp(&self.key)
+            .then_with(|| self.seq.cmp(&other.seq))
             .then_with(|| other.priority.cmp(&self.priority))
     }
 }
@@ -49,14 +55,15 @@ impl PartialOrd for HeapEntry {
     }
 }
 
-/// A list of key-value entries (key bytes, optional value bytes).
-type EntryList = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+/// A list of versions of keys.
+type EntryList = Vec<Versioned>;
 
 /// K-way merge over pre-sorted sources using a min-heap.
 ///
-/// Each source must yield entries in ascending key order. The merge
-/// deduplicates by key, keeping the entry from the source with the
-/// lowest priority value (newest data).
+/// Each source must yield entries in order of key, and for one key newest
+/// first. The merge keeps one version of each key: the newest, and of
+/// versions with the same sequence, the one from the source with the lowest
+/// priority value (newest data).
 pub struct MergeIterator {
     sources: Vec<EntryList>,
     priorities: Vec<usize>,
@@ -83,8 +90,10 @@ impl MergeIterator {
 
         // Seed the heap with the first entry (take ownership of key)
         let key = std::mem::take(&mut self.sources[source][0].0);
+        let seq = self.sources[source][0].1;
         self.heap.push(HeapEntry {
             key,
+            seq,
             priority,
             source,
             position: 0,
@@ -104,8 +113,10 @@ impl MergeIterator {
             let next_pos = entry.position + 1;
             if next_pos < self.sources[entry.source].len() {
                 let key = std::mem::take(&mut self.sources[entry.source][next_pos].0);
+                let seq = self.sources[entry.source][next_pos].1;
                 self.heap.push(HeapEntry {
                     key,
+                    seq,
                     priority: self.priorities[entry.source],
                     source: entry.source,
                     position: next_pos,
@@ -114,7 +125,7 @@ impl MergeIterator {
 
             // Dedup: skip if same key as the last emitted entry
             let is_dup = match result.last() {
-                Some((ref last_key, _)) => *last_key == entry.key,
+                Some((ref last_key, _, _)) => *last_key == entry.key,
                 None => false,
             };
             if is_dup {
@@ -122,8 +133,8 @@ impl MergeIterator {
             }
 
             // Take ownership of the value from the source
-            let value = std::mem::take(&mut self.sources[entry.source][entry.position].1);
-            result.push((entry.key, value));
+            let value = std::mem::take(&mut self.sources[entry.source][entry.position].2);
+            result.push((entry.key, entry.seq, value));
         }
 
         result
@@ -135,7 +146,7 @@ impl MergeIterator {
     pub fn merge_live(self) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.merge()
             .into_iter()
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .filter_map(|(k, _, v)| v.map(|v| (k, v)))
             .collect()
     }
 }
@@ -155,9 +166,9 @@ mod tests {
         let mut m = MergeIterator::new();
         m.add(
             vec![
-                (b"a".to_vec(), Some(b"1".to_vec())),
-                (b"b".to_vec(), Some(b"2".to_vec())),
-                (b"c".to_vec(), Some(b"3".to_vec())),
+                (b"a".to_vec(), 0, Some(b"1".to_vec())),
+                (b"b".to_vec(), 0, Some(b"2".to_vec())),
+                (b"c".to_vec(), 0, Some(b"3".to_vec())),
             ],
             0,
         );
@@ -177,15 +188,15 @@ mod tests {
         let mut m = MergeIterator::new();
         m.add(
             vec![
-                (b"a".to_vec(), Some(b"1".to_vec())),
-                (b"c".to_vec(), Some(b"3".to_vec())),
+                (b"a".to_vec(), 0, Some(b"1".to_vec())),
+                (b"c".to_vec(), 0, Some(b"3".to_vec())),
             ],
             0,
         );
         m.add(
             vec![
-                (b"b".to_vec(), Some(b"2".to_vec())),
-                (b"d".to_vec(), Some(b"4".to_vec())),
+                (b"b".to_vec(), 0, Some(b"2".to_vec())),
+                (b"d".to_vec(), 0, Some(b"4".to_vec())),
             ],
             1,
         );
@@ -205,9 +216,9 @@ mod tests {
     fn test_dedup_newer_wins() {
         let mut m = MergeIterator::new();
         // Source 0 (newer): key "a" = "new"
-        m.add(vec![(b"a".to_vec(), Some(b"new".to_vec()))], 0);
+        m.add(vec![(b"a".to_vec(), 0, Some(b"new".to_vec()))], 0);
         // Source 1 (older): key "a" = "old"
-        m.add(vec![(b"a".to_vec(), Some(b"old".to_vec()))], 1);
+        m.add(vec![(b"a".to_vec(), 0, Some(b"old".to_vec()))], 1);
         let result = m.merge_live();
         assert_eq!(result, vec![(b"a".to_vec(), b"new".to_vec())]);
     }
@@ -216,9 +227,9 @@ mod tests {
     fn test_tombstone_hides_value() {
         let mut m = MergeIterator::new();
         // Source 0 (newer): tombstone for "a"
-        m.add(vec![(b"a".to_vec(), None)], 0);
+        m.add(vec![(b"a".to_vec(), 0, None)], 0);
         // Source 1 (older): value for "a"
-        m.add(vec![(b"a".to_vec(), Some(b"old".to_vec()))], 1);
+        m.add(vec![(b"a".to_vec(), 0, Some(b"old".to_vec()))], 1);
         let result = m.merge_live();
         assert!(result.is_empty());
     }
@@ -226,10 +237,10 @@ mod tests {
     #[test]
     fn test_tombstone_in_merge() {
         let mut m = MergeIterator::new();
-        m.add(vec![(b"a".to_vec(), None)], 0);
-        m.add(vec![(b"a".to_vec(), Some(b"old".to_vec()))], 1);
+        m.add(vec![(b"a".to_vec(), 0, None)], 0);
+        m.add(vec![(b"a".to_vec(), 0, Some(b"old".to_vec()))], 1);
         let result = m.merge();
-        assert_eq!(result, vec![(b"a".to_vec(), None)]);
+        assert_eq!(result, vec![(b"a".to_vec(), 0, None)]);
     }
 
     #[test]
@@ -254,17 +265,17 @@ mod tests {
         // Memtable (newest): overwrites "b", adds "d"
         m.add(
             vec![
-                (b"b".to_vec(), Some(b"b_new".to_vec())),
-                (b"d".to_vec(), Some(b"d_val".to_vec())),
+                (b"b".to_vec(), 0, Some(b"b_new".to_vec())),
+                (b"d".to_vec(), 0, Some(b"d_val".to_vec())),
             ],
             0,
         );
         // SSTable (older): original "a", "b", "c"
         m.add(
             vec![
-                (b"a".to_vec(), Some(b"a_val".to_vec())),
-                (b"b".to_vec(), Some(b"b_old".to_vec())),
-                (b"c".to_vec(), Some(b"c_val".to_vec())),
+                (b"a".to_vec(), 0, Some(b"a_val".to_vec())),
+                (b"b".to_vec(), 0, Some(b"b_old".to_vec())),
+                (b"c".to_vec(), 0, Some(b"c_val".to_vec())),
             ],
             1,
         );
@@ -284,7 +295,7 @@ mod tests {
     fn test_many_sources() {
         let mut m = MergeIterator::new();
         for i in 0..10u8 {
-            m.add(vec![(vec![i], Some(vec![i]))], i as usize);
+            m.add(vec![(vec![i], 0, Some(vec![i]))], i as usize);
         }
         let result = m.merge_live();
         assert_eq!(result.len(), 10);
@@ -297,10 +308,25 @@ mod tests {
     #[test]
     fn test_three_way_dedup() {
         let mut m = MergeIterator::new();
-        m.add(vec![(b"x".to_vec(), Some(b"mem".to_vec()))], 0);
-        m.add(vec![(b"x".to_vec(), Some(b"imm".to_vec()))], 1);
-        m.add(vec![(b"x".to_vec(), Some(b"sst".to_vec()))], 100);
+        m.add(vec![(b"x".to_vec(), 0, Some(b"mem".to_vec()))], 0);
+        m.add(vec![(b"x".to_vec(), 0, Some(b"imm".to_vec()))], 1);
+        m.add(vec![(b"x".to_vec(), 0, Some(b"sst".to_vec()))], 100);
         let result = m.merge_live();
         assert_eq!(result, vec![(b"x".to_vec(), b"mem".to_vec())]);
+    }
+
+    #[test]
+    fn the_newest_version_wins_whatever_the_source() {
+        let mut m = MergeIterator::new();
+        // The newer source holds the older version: the sequence decides.
+        m.add(vec![(b"a".to_vec(), 3, Some(b"old".to_vec()))], 0);
+        m.add(
+            vec![
+                (b"a".to_vec(), 7, Some(b"new".to_vec())),
+                (b"a".to_vec(), 2, Some(b"older".to_vec())),
+            ],
+            1,
+        );
+        assert_eq!(m.merge(), vec![(b"a".to_vec(), 7, Some(b"new".to_vec()))]);
     }
 }

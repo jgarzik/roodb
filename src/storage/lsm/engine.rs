@@ -57,6 +57,12 @@ use crate::storage::lsm::manifest::{
 use crate::storage::lsm::memtable::{KeyRange, Memtable};
 use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
+use crate::storage::lsm::Versioned;
+
+/// The sequence every write is stored at until writes carry their own: all
+/// versions are equal and a later write replaces an earlier one, as when
+/// each key had one version.
+const UNSEQUENCED: u64 = 0;
 use crate::storage::traits::{
     merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, SnapshotView, StorageEngine,
     StorageScan, WriteOp,
@@ -247,11 +253,11 @@ impl<'a> Forgotten<'a> {
     }
 
     /// Take the forgotten entries out of what the source gave.
-    fn strip(&self, entries: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+    fn strip(&self, entries: &mut Vec<Versioned>) {
         if self.above.is_empty() && self.listed.is_empty() {
             return;
         }
-        entries.retain(|(key, _)| self.range_of(key).is_none());
+        entries.retain(|(key, _, _)| self.range_of(key).is_none());
     }
 }
 
@@ -313,10 +319,10 @@ impl SnapshotView for TableView {
         loop {
             let (entries, done) =
                 merged_chunk(&self.tables, after.as_deref(), max_bytes, &self.forgotten).await?;
-            let last = entries.last().map(|(key, _)| key.clone());
+            let last = entries.last().map(|(key, _, _)| key.clone());
             let live: Vec<KeyValue> = entries
                 .into_iter()
-                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .filter_map(|(key, _, value)| value.map(|value| (key, value)))
                 .collect();
             if !live.is_empty() || done {
                 return Ok((live, done));
@@ -405,7 +411,7 @@ impl Ingest for TableIngest {
             *bytes += (key.len() + value.len()) as u64;
             let full = *bytes >= INGEST_FILE_BYTES;
             self.last_key.clone_from(&key);
-            writer.add(key, Some(value)).await?;
+            writer.add(key, UNSEQUENCED, Some(value)).await?;
             if full {
                 self.finish_file().await?;
             }
@@ -833,7 +839,7 @@ impl Inner {
 
     async fn install_flush(
         &self,
-        entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        entries: Vec<Versioned>,
         forgotten: &[KeyRange],
         table: Option<&(String, PathBuf)>,
         urgency: Urgency,
@@ -846,8 +852,8 @@ impl Inner {
             let max_key = last.0.clone();
 
             let mut writer = SstableWriter::create(&self.io, path, urgency).await?;
-            for (key, value) in entries {
-                writer.add(key, value).await?;
+            for (key, seq, value) in entries {
+                writer.add(key, seq, value).await?;
             }
             writer.finish().await?;
             self.crash_at(CrashPoint::FlushAfterTableWritten)?;
@@ -1056,7 +1062,7 @@ impl Inner {
         self.wait_for_flusher().await?;
         let full = {
             let memtable = self.memtable.read();
-            memtable.apply_batch(batch) >= self.memtable_limit()
+            memtable.apply_batch(UNSEQUENCED, batch) >= self.memtable_limit()
         };
         if forgets && !full {
             // The memtable may have shrunk.
@@ -1073,7 +1079,7 @@ impl Inner {
         self.wait_for_flusher().await?;
         let full = {
             let memtable = self.memtable.read();
-            memtable.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+            memtable.insert(key.to_vec(), UNSEQUENCED, value.map(<[u8]>::to_vec));
             memtable.size() >= self.memtable_limit()
         };
         self.after_write(full);
@@ -1865,17 +1871,16 @@ impl StorageScan for LsmReverseScan {
                 sources.active.scan_chunk_reverse(start, ub, budget);
             let above = sources.forgotten_above(active_forgotten, start, ub);
             let mut mem_bound: Option<Vec<u8>> = if !active_ended {
-                active_entries.first().map(|(k, _)| k.clone())
+                active_entries.first().map(|(k, _, _)| k.clone())
             } else {
                 None
             };
             let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
-            let mut frozen_chunks: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> =
-                Vec::with_capacity(sources.frozen.len());
+            let mut frozen_chunks: Vec<Vec<Versioned>> = Vec::with_capacity(sources.frozen.len());
             for (idx, mem) in sources.frozen.iter().rev().enumerate() {
                 let (mut entries, ended, _) = mem.scan_chunk_reverse(start, ub, budget);
                 if !ended {
-                    if let Some((first, _)) = entries.first() {
+                    if let Some((first, _, _)) = entries.first() {
                         if mem_bound.as_ref().is_none_or(|b| first > b) {
                             mem_bound = Some(first.clone());
                         }
@@ -1883,7 +1888,7 @@ impl StorageScan for LsmReverseScan {
                 }
                 let hidden = Forgotten::of_memtable(&above[idx]);
                 if !hidden.above.is_empty() {
-                    entries.retain(|(key, _)| {
+                    entries.retain(|(key, _, _)| {
                         let gone = hidden.range_of(key).is_some();
                         if gone {
                             mem_left_out.push(key.clone());
@@ -1941,7 +1946,7 @@ impl StorageScan for LsmReverseScan {
                     let fetched = futures_util::future::try_join_all(futs).await?;
                     for ((tbl_idx, src), (mut entries, ended)) in chosen.into_iter().zip(fetched) {
                         if !ended {
-                            if let Some((first, _)) = entries.first() {
+                            if let Some((first, _, _)) = entries.first() {
                                 if bound.as_ref().is_none_or(|b| first > b) {
                                     bound = Some(first.clone());
                                 }
@@ -1950,7 +1955,7 @@ impl StorageScan for LsmReverseScan {
                         let hidden =
                             Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
                         if !hidden.above.is_empty() || !hidden.listed.is_empty() {
-                            entries.retain(|(key, _)| {
+                            entries.retain(|(key, _, _)| {
                                 let gone = hidden.range_of(key).is_some();
                                 if gone {
                                     left_out.push(key.clone());
@@ -1967,10 +1972,10 @@ impl StorageScan for LsmReverseScan {
                     bound.as_ref().is_none_or(|b| key >= b)
                         && prev_end.as_ref().is_none_or(|pe| key > pe)
                 };
-                merged.retain(|(key, _)| covered(key));
+                merged.retain(|(key, _, _)| covered(key));
                 let reached = merged
                     .first()
-                    .map(|(k, _)| k)
+                    .map(|(k, _, _)| k)
                     .into_iter()
                     .chain(left_out.iter().filter(|k| covered(k)))
                     .min()
@@ -1986,7 +1991,7 @@ impl StorageScan for LsmReverseScan {
                     }
                     let mut live: Vec<KeyValue> = merged
                         .into_iter()
-                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .filter_map(|(k, _, v)| v.map(|v| (k, v)))
                         .collect();
                     live.reverse();
                     if !live.is_empty() || self.done {
@@ -2095,17 +2100,16 @@ impl StorageScan for LsmScan {
                 sources.active.scan_chunk(lb, inclusive, end, budget);
             let above = sources.forgotten_above(active_forgotten, lb, end);
             let mut mem_bound: Option<Vec<u8>> = if !active_ended {
-                active_entries.last().map(|(k, _)| k.clone())
+                active_entries.last().map(|(k, _, _)| k.clone())
             } else {
                 None
             };
             let mut mem_left_out: Vec<Vec<u8>> = Vec::new();
-            let mut frozen_chunks: Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>> =
-                Vec::with_capacity(sources.frozen.len());
+            let mut frozen_chunks: Vec<Vec<Versioned>> = Vec::with_capacity(sources.frozen.len());
             for (idx, mem) in sources.frozen.iter().rev().enumerate() {
                 let (mut entries, ended, _) = mem.scan_chunk(lb, inclusive, end, budget);
                 if !ended {
-                    if let Some((last, _)) = entries.last() {
+                    if let Some((last, _, _)) = entries.last() {
                         if mem_bound.as_ref().is_none_or(|b| last < b) {
                             mem_bound = Some(last.clone());
                         }
@@ -2113,7 +2117,7 @@ impl StorageScan for LsmScan {
                 }
                 let hidden = Forgotten::of_memtable(&above[idx]);
                 if !hidden.above.is_empty() {
-                    entries.retain(|(key, _)| {
+                    entries.retain(|(key, _, _)| {
                         let gone = hidden.range_of(key).is_some();
                         if gone {
                             mem_left_out.push(key.clone());
@@ -2178,7 +2182,7 @@ impl StorageScan for LsmScan {
                     let fetched = futures_util::future::try_join_all(futs).await?;
                     for ((tbl_idx, src), (mut entries, ended)) in chosen.into_iter().zip(fetched) {
                         if !ended {
-                            if let Some((last, _)) = entries.last() {
+                            if let Some((last, _, _)) = entries.last() {
                                 if bound.as_ref().is_none_or(|b| last < b) {
                                     bound = Some(last.clone());
                                 }
@@ -2187,7 +2191,7 @@ impl StorageScan for LsmScan {
                         let hidden =
                             Forgotten::of_table(table_forgotten_above, &sources.forgotten, src);
                         if !hidden.above.is_empty() || !hidden.listed.is_empty() {
-                            entries.retain(|(key, _)| {
+                            entries.retain(|(key, _, _)| {
                                 let gone = hidden.range_of(key).is_some();
                                 if gone {
                                     left_out.push(key.clone());
@@ -2204,10 +2208,10 @@ impl StorageScan for LsmScan {
                     bound.as_ref().is_none_or(|b| key <= b)
                         && next_start.as_ref().is_none_or(|ns| key < ns)
                 };
-                merged.retain(|(key, _)| covered(key));
+                merged.retain(|(key, _, _)| covered(key));
                 let reached = merged
                     .last()
-                    .map(|(k, _)| k)
+                    .map(|(k, _, _)| k)
                     .into_iter()
                     .chain(left_out.iter().filter(|k| covered(k)))
                     .max()
@@ -2223,7 +2227,7 @@ impl StorageScan for LsmScan {
                     }
                     let live: Vec<KeyValue> = merged
                         .into_iter()
-                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .filter_map(|(k, _, v)| v.map(|v| (k, v)))
                         .collect();
                     if !live.is_empty() || self.done {
                         return Ok(live);

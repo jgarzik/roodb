@@ -25,7 +25,8 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 2: versioned storage**
-- Every stored entry tagged with a sequence number; reads at a sequence.
+- Writes stored at their own sequence (every entry carries one, all 0 for
+  now); reads at a sequence.
 - Snapshot registry; flush and compaction keep the versions readers need
   and drop the rest.
 - Removal of the markers deleted rows and index entries leave behind, once
@@ -112,7 +113,7 @@ Only `root` can log in, and `root` bypasses every check.
 ## MIG — Data directory format versions and migration
 
 A data directory written by an earlier build cannot be opened. `MANIFEST`
-(version 2), table files (version 3) and log segments (version 1) carry a
+(version 4), table files (version 4) and log segments (version 1) carry a
 version and are refused on a mismatch, with a message that says to delete
 the directory. The schema version marker (`m:schema_version`) is written
 by `roodb_init` and compared at startup (refusing mismatches). Row values, the MVCC row header, row
