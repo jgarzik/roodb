@@ -898,9 +898,14 @@ supported.
   primary key already exists fails with error 1062 when it runs. If the
   existing row belongs to a transaction that has not finished, the insert
   waits to see whether it commits.
-- **Deadlock.** If transactions wait for each other in a cycle, the one
-  whose request would close the cycle fails with error 1213 (SQLSTATE
-  40001) and its whole transaction is rolled back. Retry it.
+- **Deadlock.** If sessions wait for each other in a cycle (through rows,
+  tables or `GET_LOCK` names), one wait is ended, chosen as MySQL chooses
+  among metadata lock waits: the lightest loses, a wait for a row or a
+  table's data being lighter than one for a user lock (`GET_LOCK`), which
+  is lighter than a schema change's; on a tie, the request that would
+  close the cycle. Its statement fails with error 1213 (SQLSTATE 40001)
+  and its whole transaction is rolled back (a `GET_LOCK` fails with 3058
+  instead, and nothing is rolled back); the others wait on. Retry it.
 - **Lock wait timeout.** A statement that waits longer than
   `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION | GLOBAL]
   innodb_lock_wait_timeout = n`; the global form needs `root`) fails with

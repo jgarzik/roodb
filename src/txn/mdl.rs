@@ -92,11 +92,6 @@ pub use crate::catalog::TableName;
 /// are a namespace of their own.
 pub const USER_LOCK_DATABASE: &str = "\0user-level lock";
 
-/// The bit that marks a session's owner of its user-level locks; the low
-/// 32 bits are its connection ID. (Statement owners use bit 62;
-/// transaction IDs are far below both.)
-const USER_LOCK_OWNER: u64 = 1 << 61;
-
 /// The name a user-level lock called `name` is taken on.
 fn user_lock_name(name: &str) -> TableName {
     TableName {
@@ -379,7 +374,7 @@ impl MdlSession {
 
     /// The owner of this session's user-level locks.
     fn user_owner(&self) -> u64 {
-        USER_LOCK_OWNER | u64::from(self.connection_id)
+        super::lock::owner::user_locks(self.connection_id)
     }
 
     /// `GET_LOCK(name, timeout)`: take the user-level lock `name` (already
@@ -1043,6 +1038,7 @@ impl MetadataLocks {
         // What granting the request changes for the owner. That cannot
         // alter while it waits: a transaction does one thing at a time.
         let taken;
+        let (victim_tx, victim) = oneshot::channel();
         let (id, granted) = {
             let mut state = self.state.lock();
             if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
@@ -1069,8 +1065,19 @@ impl MetadataLocks {
                 return Ok(taken);
             }
             // The wait is recorded with the row locks before the request
-            // joins the queue, and refused there if it would close a cycle.
-            if !self.row_locks.begin_outside_wait(owner, &blockers) {
+            // joins the queue. If it would close a cycle, the victim is
+            // chosen there: this request is refused, or another wait ends.
+            let weight = if name.database == USER_LOCK_DATABASE {
+                super::lock::weight::USER_LOCK
+            } else if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
+                super::lock::weight::DDL
+            } else {
+                super::lock::weight::DML
+            };
+            if !self
+                .row_locks
+                .begin_outside_wait(owner, &blockers, weight, victim_tx)
+            {
                 // Nothing was taken or queued: if the name's gate was
                 // closed for this request alone, it opens again.
                 state.forget_if_idle(name);
@@ -1122,6 +1129,9 @@ impl MetadataLocks {
                 Err(_) => MdlError::Timeout,
             },
             () = crate::executor::cancel::interrupted() => MdlError::Interrupted,
+            // Chosen as the victim of a deadlock another request would have
+            // closed. (A wait the row locks no longer record cannot be.)
+            Ok(()) = victim => MdlError::Deadlock,
         };
         drop(waiting);
         guard.done = true;
@@ -1352,6 +1362,56 @@ mod tests {
         assert_eq!(m.counts(), (1, 0));
     }
 
+    /// A schema change that would close a cycle with a session waiting for
+    /// a user-level lock: the user lock's wait (weight 50) loses to the
+    /// schema change's (100), which waits on, as in MySQL. The cycle is
+    /// only seen session by session: the schema change waits for B's
+    /// transaction, B's user lock for A's user-lock owner.
+    #[tokio::test]
+    async fn the_lighter_wait_loses_a_deadlock() {
+        let (rows, m) = locks();
+        let (a, b) = (m.session(1), m.session(2));
+        assert_eq!(a.get_user_lock("u", LONG).await, Ok(true));
+        rows.bind_session(10, 2);
+        m.lock(10, &name("t"), Shared, LONG).await.unwrap();
+        let b_waits = {
+            let b = b.clone();
+            tokio::spawn(async move { b.get_user_lock("u", LONG).await })
+        };
+        until_waiting(&m, 1).await;
+        let ddl = spawn_lock(&m, super::super::lock::owner::statement(1), "t", Exclusive);
+        assert_eq!(b_waits.await.unwrap(), Err(MdlError::Deadlock));
+        // B keeps its transaction's lock until it ends.
+        until_waiting(&m, 1).await;
+        m.release_all(10);
+        ddl.await.unwrap().unwrap();
+    }
+
+    /// A row lock's wait (weight 25) loses to a schema change's, whichever
+    /// closes the cycle.
+    #[tokio::test]
+    async fn a_row_lock_wait_loses_to_a_schema_change() {
+        let (rows, m) = locks();
+        rows.bind_session(10, 2);
+        rows.bind_session(20, 1);
+        m.lock(10, &name("t"), Shared, LONG).await.unwrap();
+        rows.lock_record(20, b"k", LockMode::Exclusive, LONG)
+            .await
+            .unwrap();
+        let row_wait = {
+            let rows = rows.clone();
+            tokio::spawn(async move { rows.lock_record(10, b"k", LockMode::Exclusive, LONG).await })
+        };
+        while rows.counts().2 < 1 {
+            tokio::task::yield_now().await;
+        }
+        let ddl = spawn_lock(&m, super::super::lock::owner::statement(1), "t", Exclusive);
+        assert_eq!(row_wait.await.unwrap(), Err(LockError::Deadlock));
+        m.release_all(10);
+        rows.release_all(10);
+        ddl.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_deadlock_over_two_names_is_refused_to_the_one_who_would_close_it() {
         let (_, m) = locks();
@@ -1558,7 +1618,9 @@ mod tests {
         rows.lock_record(1, b"k", LockMode::Exclusive, LONG)
             .await
             .unwrap();
-        m.lock(2, &name("t"), Shared, LONG).await.unwrap();
+        m.lock(2, &name("t"), MdlMode::SharedNoWrite, LONG)
+            .await
+            .unwrap();
 
         let row = {
             let rows = rows.clone();
@@ -1567,8 +1629,10 @@ mod tests {
         while rows.counts().2 < 1 {
             tokio::task::yield_now().await;
         }
+        // A write's wait weighs what the row lock's does: on the tie, the
+        // request that closes the cycle is refused.
         assert_eq!(
-            m.lock(1, &name("t"), Exclusive, LONG).await,
+            m.lock(1, &name("t"), MdlMode::SharedWrite, LONG).await,
             Err(MdlError::Deadlock)
         );
         assert_eq!(m.counts(), (1, 0));

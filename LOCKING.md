@@ -234,7 +234,8 @@ let mut catalog = self.catalog.write();
 other's behalf: shared and exclusive record locks on row keys, gap locks on
 open key intervals, and insert intentions that wait for gap locks. Requests
 on a record are granted in arrival order; a request that would close a cycle
-of waiting transactions is refused (deadlock), and a wait can time out.
+of waiting sessions ends the lightest wait on it (deadlock; see below), and
+a wait can time out.
 Everything a transaction holds is released together when it ends.
 
 The whole table is guarded by one `parking_lot::Mutex`, held only to inspect
@@ -410,10 +411,26 @@ the wait is recorded there (`LockManager::begin_outside_wait`: owner, and
 the owners it waits for), and whenever the metadata lock table changes, the
 waits of the requests still queued on the names that changed are brought up
 to date in one step (`LockManager::update_outside_waits`). The search for a
-cycle (`closes_cycle`) follows row waits and these recorded waits alike, and
-runs under the row lock mutex whichever kind of lock is being asked for. The
-request that would close the cycle is the one refused: `MdlError::Deadlock`
-if it is a metadata request, `LockError::Deadlock` if it is a row request.
+cycle (`find_cycle`) follows row waits and these recorded waits alike, and
+runs under the row lock mutex whichever kind of lock is being asked for.
+
+Its nodes are sessions, not owners: a session's transaction (tied to it by
+`bind_session` when it begins, `TransactionManager::begin_for`), its
+statement owner and its user-lock owner (`lock::owner`) are one node, since
+while any of them waits the session does nothing for the others. A cycle
+can run through a session's user lock and its transaction's table lock.
+
+The victim (`resolve_deadlock`) is chosen by MySQL's weights for metadata
+lock waits (`lock::weight`): a row wait or a shared/shared-write table wait
+25, a user lock 50, a schema change (`SharedNoWrite`, `Exclusive`) 100; the
+lightest wait on the cycle loses, the requester on a tie. If the requester
+loses, it is refused as before (`MdlError::Deadlock`, `LockError::Deadlock`).
+Otherwise the victim's wait is ended there and then, under the row lock
+mutex alone: a row waiter is taken out of the queue and told
+`Err(Deadlock)` on its channel; a metadata waiter is told on the channel it
+gave `begin_outside_wait`, and takes its request out of the metadata queue
+itself. The search then runs again (another cycle may remain), and the
+requester waits.
 
 **Mutex order.** The metadata lock table is guarded by one
 `parking_lot::Mutex`, the row lock table by another. The order is metadata

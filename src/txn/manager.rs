@@ -193,6 +193,21 @@ impl TransactionManager {
         Ok(txn)
     }
 
+    /// Begin a transaction of connection `connection`'s session: as
+    /// `begin`, and tied to the session in the deadlock search (whose
+    /// other owners, its statements and user-level locks, wait for the
+    /// session as a whole).
+    pub fn begin_for(
+        &self,
+        connection: u32,
+        isolation_level: IsolationLevel,
+        is_read_only: bool,
+    ) -> TransactionResult<Transaction> {
+        let txn = self.begin(isolation_level, is_read_only)?;
+        self.locks.bind_session(txn.txn_id, connection);
+        Ok(txn)
+    }
+
     /// Commit a transaction
     ///
     /// Marks the transaction as committed and adds to committed set.

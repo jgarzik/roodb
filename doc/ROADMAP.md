@@ -27,7 +27,6 @@ The plan, in order. Stages end with a review, a push and CI.
 **Stage 1: SQL foundation**
 - `GET_LOCK` that waits (in the metadata lock table), `IS_USED_LOCK`,
   `RELEASE_ALL_LOCKS`, MySQL's names, errors and timeouts.
-- Deadlock victims by MySQL's weights for metadata-type waits.
 - Transaction statements parsed by one grammar for every path;
   `SET TRANSACTION` scopes, `transaction_isolation`,
   `transaction_read_only`, `READ ONLY` (1792), 1568, status flags.

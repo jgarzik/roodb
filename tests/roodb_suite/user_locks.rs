@@ -247,3 +247,52 @@ async fn disconnect_and_reset_release_user_locks() {
         Some(1)
     );
 }
+
+/// MySQL's choice of deadlock victim (probed on 8.0.46): B's transaction
+/// has read `ul_dv` and B waits for A's user lock; A's `ALTER` of `ul_dv`
+/// would close the cycle. The user lock's wait weighs less than the schema
+/// change's, so B's `GET_LOCK` fails (3058) and the `ALTER` waits on until
+/// B's transaction ends. The cycle runs through two owners of each session
+/// (A's statement and user lock, B's transaction and user lock).
+#[tokio::test]
+async fn a_schema_change_outweighs_a_user_lock_wait() {
+    let server = TestServer::start("user_locks_victim").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    let mut observer = server.connect().await;
+    a.query_drop("DROP TABLE IF EXISTS ul_dv").await.unwrap();
+    a.query_drop("CREATE TABLE ul_dv (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert_eq!(int(&mut a, "SELECT GET_LOCK('u', 0)").await, Some(1));
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("SELECT * FROM ul_dv").await.unwrap();
+    let b_id = connection_id(&mut b).await;
+    let b_waiting = tokio::spawn(async move {
+        let r = b.query_drop("SELECT GET_LOCK('u', 600)").await;
+        (b, r)
+    });
+    until_state(&mut observer, b_id, "User lock").await;
+
+    let a_id = connection_id(&mut a).await;
+    let altering = tokio::spawn(async move {
+        let r = a.query_drop("ALTER TABLE ul_dv ADD COLUMN c INT").await;
+        (a, r)
+    });
+    let (mut b, r) = tokio::time::timeout(CEILING, b_waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(error_code(&r.unwrap_err()), 3058);
+    // The ALTER waits for B's transaction, which goes on.
+    until_state(&mut observer, a_id, "Waiting for table metadata lock").await;
+    b.query_drop("SELECT * FROM ul_dv").await.unwrap();
+    b.query_drop("COMMIT").await.unwrap();
+    let (mut a, r) = tokio::time::timeout(CEILING, altering)
+        .await
+        .unwrap()
+        .unwrap();
+    r.unwrap();
+    assert_eq!(int(&mut a, "SELECT RELEASE_LOCK('u')").await, Some(1));
+    a.query_drop("DROP TABLE ul_dv").await.unwrap();
+}

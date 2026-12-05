@@ -3001,10 +3001,11 @@ impl QueryEngine {
 
         // Read-only mode (replica) requires read-only transactions
         let read_only = self.read_only();
-        match self
-            .txn_manager
-            .begin(self.session.isolation_level, read_only)
-        {
+        match self.txn_manager.begin_for(
+            self.connection_id,
+            self.session.isolation_level,
+            read_only,
+        ) {
             Ok(txn) => {
                 self.session.begin_transaction(txn.txn_id);
                 self.nested_begins = 1;
@@ -3714,9 +3715,11 @@ impl QueryEngine {
             return Ok((context, None));
         }
         if writes || read_lock.is_some() {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
+            let txn = self.txn_manager.begin_for(
+                self.connection_id,
+                self.session.isolation_level,
+                self.read_only(),
+            )?;
             self.implicit_txn = Some(txn.txn_id);
             let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
             let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
@@ -3776,7 +3779,7 @@ impl QueryEngine {
     /// is: the session itself. (Out of the way of transaction IDs, which
     /// count up from one.)
     fn lock_owner(&self) -> u64 {
-        (1 << 62) | u64::from(self.connection_id)
+        crate::txn::owner::statement(self.connection_id)
     }
 
     /// Lock, shared, each table and view a statement uses, for `owner`: a
@@ -4025,9 +4028,11 @@ impl QueryEngine {
     /// starts one; it stays open until COMMIT or ROLLBACK.
     fn ensure_transaction(&mut self) -> ProtocolResult<()> {
         if !self.session.autocommit && self.session.current_txn.is_none() {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
+            let txn = self.txn_manager.begin_for(
+                self.connection_id,
+                self.session.isolation_level,
+                self.read_only(),
+            )?;
             self.session.begin_transaction(txn.txn_id);
             // A new transaction is one level deep, whatever depth the last
             // one ended at.

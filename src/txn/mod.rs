@@ -19,7 +19,7 @@ mod undo_log;
 pub mod write_set;
 
 pub use auto_inc::AutoIncrement;
-pub use lock::{LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
+pub use lock::{owner, LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
 pub use manager::TransactionManager;
 pub use mdl::{
     MdlError, MdlMode, MdlSession, MdlTarget, MetadataLocks, DEFAULT_METADATA_LOCK_WAIT_SECS,
