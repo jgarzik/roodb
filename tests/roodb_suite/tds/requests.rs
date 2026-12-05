@@ -260,6 +260,9 @@ async fn test_transaction_manager_requests() {
     let tokens = client.transaction_request(TM_ROLLBACK_XACT, &own).await;
     assert!(errors(&tokens).is_empty(), "{tokens:?}");
     assert_eq!(env_changes(&tokens), vec![ENV_ROLLBACK_TRAN], "{tokens:?}");
+    // With no transaction open, a named rollback has nothing to do.
+    let tokens = client.transaction_request(TM_ROLLBACK_XACT, &unknown).await;
+    assert!(errors(&tokens).is_empty(), "{tokens:?}");
 
     // Rows 2 and 3 were committed; rows 1, 4 and 5 were rolled back.
     for (id, expect_duplicate) in [(1, false), (2, true), (3, true), (4, false), (5, false)] {

@@ -1226,8 +1226,8 @@ by themselves is understood in addition:
 | `BEGIN TRAN[SACTION] [name]` | `BEGIN` |
 | `COMMIT [TRAN[SACTION] [name] \| WORK]` | `COMMIT` |
 | `ROLLBACK [TRAN[SACTION] \| WORK]` | `ROLLBACK` |
-| `SAVE TRAN[SACTION] name` | `SAVEPOINT name`, as T-SQL has it: a name may be set more than once (the latest is the one rolled back to), and outside a transaction it is error 628. Names may be `[bracketed]`; a variable (`@name`) is refused. The driver API's save request (`TM_SAVE_XACT`) does the same |
-| `ROLLBACK TRAN[SACTION] name` | Back to the latest savepoint of that name, which stays, the transaction staying open; error 6401 if there is none. If `name` is the one the outermost `BEGIN TRAN name` (or the driver's begin request) gave the transaction, the whole transaction is rolled back, as in SQL Server. The driver API's named rollback does the same |
+| `SAVE TRAN[SACTION] name` | `SAVEPOINT name`, as T-SQL has it: names are case-sensitive, a name may be set more than once (the latest is the one rolled back to), and outside a transaction it is error 628. Names may be `[bracketed]`; a variable (`@name`) is refused. The driver API's save request (`TM_SAVE_XACT`) does the same |
+| `ROLLBACK TRAN[SACTION] name` | Back to the latest savepoint of that name, which stays, the transaction staying open; error 6401 if there is none. If `name` is the one the outermost `BEGIN TRAN name` (or the driver's begin request) gave the transaction, the whole transaction is rolled back, as in SQL Server. With no transaction open it does nothing, as `ROLLBACK TRAN` does. The driver API's named rollback does the same |
 | `IF @@TRANCOUNT > 0 statement` | Runs the statement only inside a transaction |
 | Nested `BEGIN TRAN` | Adds a level (`@@TRANCOUNT` counts them). An inner `COMMIT` only closes its level; the outermost commits. `ROLLBACK` at any level undoes the whole transaction |
 | `SET IMPLICIT_TRANSACTIONS {ON \| OFF}` | `SET autocommit = 0` / `1` |

@@ -102,10 +102,14 @@ pub struct Savepoint {
 }
 
 impl Savepoint {
-    /// Whether this is the savepoint `name` names (names are not
-    /// case-sensitive).
-    pub fn is(&self, name: &str) -> bool {
-        self.name.to_lowercase() == name.to_lowercase()
+    /// Whether this is the savepoint `name` names: in MySQL whatever the
+    /// case, in T-SQL (`exact`) only as written.
+    pub fn is(&self, name: &str, exact: bool) -> bool {
+        if exact {
+            self.name == name
+        } else {
+            self.name.to_lowercase() == name.to_lowercase()
+        }
     }
 }
 

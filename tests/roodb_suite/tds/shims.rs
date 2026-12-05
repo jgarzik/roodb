@@ -428,6 +428,16 @@ async fn test_savepoints() {
         run(&mut client, "SAVE TRAN [my sp]").await;
         run(&mut client, &insert(6)).await;
         run(&mut client, "ROLLBACK TRAN [my sp]").await;
+        // Savepoint names are case-sensitive in T-SQL, always.
+        run(&mut client, "SAVE TRAN Upper").await;
+        assert_eq!(
+            error_number(&mut client, "ROLLBACK TRAN upper").await,
+            6401,
+            "{name}"
+        );
+        run(&mut client, "ROLLBACK TRAN Upper").await;
+        // A savepoint needs a name: a syntax error.
+        assert_eq!(error_number(&mut client, "SAVE TRAN").await, 102, "{name}");
         // Still open, and committed by COMMIT.
         run(&mut client, "COMMIT TRAN").await;
         assert_eq!(count(&mut client, &table).await, 1, "{name}");
@@ -444,6 +454,10 @@ async fn test_savepoints() {
             628,
             "{name}"
         );
+
+        // With no transaction open a named rollback, like an unnamed one,
+        // has nothing to do.
+        run(&mut client, "ROLLBACK TRAN no_such").await;
 
         run(&mut client, &format!("DROP TABLE {table}")).await;
     }

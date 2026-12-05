@@ -3241,7 +3241,7 @@ impl QueryEngine {
         if self.begin_commits_open {
             self.session
                 .savepoints
-                .retain(|s| !(s.level == level && s.is(&name)));
+                .retain(|s| !(s.level == level && s.is(&name, false)));
         }
         let at = self.session.writes().lock().mark();
         self.session
@@ -3258,7 +3258,7 @@ impl QueryEngine {
         self.session
             .savepoints
             .iter()
-            .rposition(|s| s.level == level && s.is(name))
+            .rposition(|s| s.level == level && s.is(name, !self.begin_commits_open))
             .ok_or_else(|| {
                 if self.begin_commits_open {
                     QueryError::new(1305, "42000", format!("SAVEPOINT {name} does not exist"))

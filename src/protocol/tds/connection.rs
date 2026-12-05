@@ -502,9 +502,6 @@ struct EndTransaction {
     begin_next: Option<u8>,
 }
 
-/// Parse the arguments of a commit or rollback request: a name (length
-/// byte in UTF-16 units, then the text), a flags byte, and, when the
-/// flags ask for a follow-on transaction, its isolation level and name.
 /// A transaction manager request's name: its length in UTF-16 units (one
 /// byte), then the text. `None` when it is empty or absent.
 fn parse_name(args: &[u8]) -> Result<Option<String>, TdsError> {
@@ -525,6 +522,9 @@ fn parse_name(args: &[u8]) -> Result<Option<String>, TdsError> {
     String::from_utf16(&units).map(Some).map_err(|_| bad())
 }
 
+/// Parse the arguments of a commit or rollback request: a name (length
+/// byte in UTF-16 units, then the text), a flags byte, and, when the
+/// flags ask for a follow-on transaction, its isolation level and name.
 fn parse_end_transaction(args: &[u8]) -> Result<EndTransaction, TdsError> {
     let bad = || TdsError::Protocol("malformed transaction request");
     // Old clients send no arguments at all.
@@ -1171,9 +1171,12 @@ impl TdsConnection {
                 let rollback = kind == TM_ROLLBACK_XACT;
                 let end = parse_end_transaction(args)?;
                 // A named rollback goes back to a savepoint, unless it names
-                // the transaction itself; a commit's name means nothing, as
+                // the transaction itself or there is no transaction to go
+                // back in (as `ROLLBACK TRAN name`); a commit's name means
+                // nothing, as
                 // `COMMIT TRAN name`'s does not.
-                if let Some(name) = end.name.filter(|_| rollback) {
+                let in_transaction = self.engine.session.in_transaction();
+                if let Some(name) = end.name.filter(|_| rollback && in_transaction) {
                     if self.open_transaction_name() != Some(name.as_str()) {
                         self.execute(&format!("ROLLBACK TO SAVEPOINT {}", quote_name(&name)))
                             .await?;

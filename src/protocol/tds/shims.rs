@@ -369,16 +369,26 @@ pub fn translate(statement: &str, ctx: &ShimContext<'_>) -> Action {
         (["ROLLBACK", t], _) if is_tran(t) => Action::Run("ROLLBACK".to_string()),
         // A named rollback is a rollback to a savepoint, unless it names
         // the transaction itself.
+        // With no transaction open there is nothing to go back to: as
+        // an unnamed rollback.
+        (["ROLLBACK", t, ..], _) if is_tran(t) && !ctx.in_transaction => {
+            Action::Run("ROLLBACK".to_string())
+        }
         (["ROLLBACK", t, ..], _) if is_tran(t) => match transaction_name(text) {
-            Some(name) if ctx.transaction_name.is_some_and(|own| own == name) => {
+            TranName::Named(name) if ctx.transaction_name.is_some_and(|own| own == name) => {
                 Action::Run("ROLLBACK".to_string())
             }
-            Some(name) => Action::Run(format!("ROLLBACK TO SAVEPOINT {}", quote_name(&name))),
-            None => Action::Refuse("Savepoint names in variables are not supported"),
+            TranName::Named(name) => {
+                Action::Run(format!("ROLLBACK TO SAVEPOINT {}", quote_name(&name)))
+            }
+            TranName::Variable => Action::Refuse(NAMES_IN_VARIABLES),
+            // Left for the parser to call a syntax error.
+            TranName::Unreadable => Action::Run(text.to_string()),
         },
         (["SAVE", t, ..], _) if is_tran(t) => match transaction_name(text) {
-            Some(name) => Action::Run(format!("SAVEPOINT {}", quote_name(&name))),
-            None => Action::Refuse("Savepoint names in variables are not supported"),
+            TranName::Named(name) => Action::Run(format!("SAVEPOINT {}", quote_name(&name))),
+            TranName::Variable => Action::Refuse(NAMES_IN_VARIABLES),
+            TranName::Unreadable => Action::Run(text.to_string()),
         },
 
         // Implicit transactions are the inverse of autocommit
@@ -408,29 +418,44 @@ pub fn translate(statement: &str, ctx: &ShimContext<'_>) -> Action {
     }
 }
 
-/// `USE [name]`, T-SQL's bracket quoting as `SqlConnection.ChangeDatabase`
-/// sends it, rewritten with backquotes. Inside brackets `]]` stands for `]`;
-/// anything else is left for the engine to judge.
+const NAMES_IN_VARIABLES: &str = "Savepoint names in variables are not supported";
+
+/// The name in `BEGIN | SAVE | ROLLBACK TRAN[SACTION] name`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TranName {
+    /// A plain identifier, `[bracketed]` or `"quoted"`, unquoted.
+    Named(String),
+    /// A variable (`@name`), which is not supported.
+    Variable,
+    /// None, or not one name.
+    Unreadable,
+}
+
 /// The transaction or savepoint name of `BEGIN | SAVE | ROLLBACK
-/// TRAN[SACTION] name`: a plain identifier, `[bracketed]` or `"quoted"`.
-/// `None` if there is none, or it is a variable (`@name`).
-pub fn transaction_name(statement: &str) -> Option<String> {
+/// TRAN[SACTION] name`.
+pub fn transaction_name(statement: &str) -> TranName {
     let mut rest = statement.trim().trim_end_matches(';').trim_end();
     for _ in 0..2 {
         rest = rest.trim_start();
-        rest = &rest[rest.find(char::is_whitespace)?..];
+        let Some(end) = rest.find(char::is_whitespace) else {
+            return TranName::Unreadable;
+        };
+        rest = &rest[end..];
     }
     let name = rest.trim();
     if let Some(inner) = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-        return Some(inner.replace("]]", "]"));
+        return TranName::Named(inner.replace("]]", "]"));
     }
     if let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        return Some(inner.replace("\"\"", "\""));
+        return TranName::Named(inner.replace("\"\"", "\""));
     }
-    if name.is_empty() || name.starts_with('@') || name.contains(char::is_whitespace) {
-        return None;
+    if name.starts_with('@') {
+        return TranName::Variable;
     }
-    Some(name.to_string())
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return TranName::Unreadable;
+    }
+    TranName::Named(name.to_string())
 }
 
 /// The name `BEGIN TRAN[SACTION] name` gives its transaction, if
@@ -444,7 +469,10 @@ pub fn begin_transaction_name(statement: &str) -> Option<String> {
     {
         return None;
     }
-    transaction_name(statement)
+    match transaction_name(statement) {
+        TranName::Named(name) => Some(name),
+        TranName::Variable | TranName::Unreadable => None,
+    }
 }
 
 /// `name` as a MySQL identifier.
@@ -452,6 +480,9 @@ pub fn quote_name(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+/// `USE [name]`, T-SQL's bracket quoting as `SqlConnection.ChangeDatabase`
+/// sends it, rewritten with backquotes. Inside brackets `]]` stands for `]`;
+/// anything else is left for the engine to judge.
 fn bracketed_use(text: &str) -> Option<String> {
     let (word, rest) = text.split_once(char::is_whitespace)?;
     if !word.eq_ignore_ascii_case("USE") {
@@ -566,6 +597,10 @@ mod tests {
             translate("SAVE TRAN @sp", &ctx(true)),
             Action::Refuse(_)
         ));
+        // No name: for the parser to refuse.
+        assert_eq!(translate("SAVE TRAN", &ctx(true)), run("SAVE TRAN"));
+        // No transaction: nothing to roll back to.
+        assert_eq!(translate("ROLLBACK TRAN sp1", &ctx(false)), run("ROLLBACK"));
         // Rolling back to the transaction's own name rolls it all back
         let named = ShimContext {
             transaction_name: Some("t1"),
