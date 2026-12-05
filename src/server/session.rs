@@ -106,7 +106,19 @@ pub struct Session {
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Transaction isolation level for this session
+    /// (`@@SESSION.transaction_isolation`)
     pub isolation_level: IsolationLevel,
+    /// Whether this session's transactions are read-only
+    /// (`@@SESSION.transaction_read_only`)
+    pub transaction_read_only: bool,
+    /// The characteristics `SET TRANSACTION` (no scope) gave the next
+    /// transaction. As in MySQL they hold until a transaction ends by
+    /// COMMIT, ROLLBACK or an implicit commit; autocommit statements use
+    /// them and leave them.
+    pub next_transaction: crate::sql::txn_stmt::Characteristics,
+    /// The characteristics of the transaction begun last: the open one, or
+    /// the autocommit statement's.
+    pub active: crate::txn::TxnTraits,
     /// How long a statement waits for a row lock another transaction holds
     /// (`innodb_lock_wait_timeout`).
     pub lock_wait_timeout: std::time::Duration,
@@ -153,6 +165,9 @@ impl Session {
             current_txn: None,
             autocommit: true,
             isolation_level: IsolationLevel::default(),
+            transaction_read_only: false,
+            next_transaction: Default::default(),
+            active: Default::default(),
             lock_wait_timeout: std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS),
             metadata_lock_wait: std::time::Duration::from_secs(
                 crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS,
@@ -215,6 +230,8 @@ impl Session {
     pub fn reset(&mut self) {
         self.autocommit = true;
         self.isolation_level = IsolationLevel::default();
+        self.transaction_read_only = false;
+        self.next_transaction = Default::default();
         self.lock_wait_timeout = std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS);
         self.metadata_lock_wait =
             std::time::Duration::from_secs(crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS);

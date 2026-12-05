@@ -561,6 +561,15 @@ SQL parsing and semantic analysis.
 - Validates expression types
 - Infers result types for operations
 
+**Transaction statements** (`txn_stmt.rs`):
+- A small grammar over its own tokens for MySQL's transaction statements
+  (`BEGIN [WORK]`, `START TRANSACTION` modes, `COMMIT` / `ROLLBACK`
+  `[WORK] [AND [NO] CHAIN] [[NO] RELEASE]`, savepoints, `SET [GLOBAL |
+  SESSION | LOCAL] TRANSACTION`), whose details the general parser drops
+- `parse()` → `TxnStmt`, or `None` for any other statement; the engine
+  runs the result (`QueryEngine::run_txn_stmt`) for client text, prepared
+  statements and procedure bodies alike
+
 **Privileges** (`privileges.rs`):
 - MySQL-compatible privilege checking with hierarchical scope: global (`*.*`), database (`db.*`), table (`db.table`)
 - `Privilege` enum: All, Select, Insert, Update, Delete, Create, Drop, Alter, Index, GrantOption

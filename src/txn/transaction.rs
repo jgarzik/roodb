@@ -129,6 +129,14 @@ pub struct Transaction {
     pub is_read_only: bool,
 }
 
+/// A transaction's characteristics (`SET TRANSACTION`, `START TRANSACTION
+/// READ ONLY`): its isolation level and whether it may change data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxnTraits {
+    pub isolation: IsolationLevel,
+    pub read_only: bool,
+}
+
 impl Transaction {
     /// Create a new transaction
     pub fn new(txn_id: u64, isolation_level: IsolationLevel, is_read_only: bool) -> Self {

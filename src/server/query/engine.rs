@@ -102,6 +102,9 @@ pub struct QueryEngine {
     /// The session's metadata locks: shared on the tables its statements
     /// use, exclusive on those its schema changes change.
     mdl: Arc<crate::txn::MdlSession>,
+    /// `COMMIT ... RELEASE` / `ROLLBACK ... RELEASE` ran: the protocol
+    /// closes the connection once the reply has gone.
+    pub(crate) close_after_reply: bool,
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
@@ -370,6 +373,9 @@ impl QueryEngine {
         let mut session = Session::new(connection_id);
         session.lock_wait_timeout = ctx.txn_manager.locks().default_wait();
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
+        let traits = ctx.txn_manager.default_traits();
+        session.isolation_level = traits.isolation;
+        session.transaction_read_only = traits.read_only;
         session.init_eval_flags();
         let interrupt = Interrupt::new();
         // As MySQL shows a TCP client's host: `ip:port`.
@@ -401,6 +407,7 @@ impl QueryEngine {
             rows_as_ok: false,
             implicit_txn: None,
             mdl,
+            close_after_reply: false,
             replans: 0,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
@@ -646,14 +653,15 @@ impl QueryEngine {
     ) -> ProtocolResult<()> {
         // Handle transaction/SET commands that bypass the resolve/plan pipeline
         match parsed_stmt {
-            sqlparser::ast::Statement::StartTransaction { .. } => {
-                return self.handle_begin().await;
-            }
-            sqlparser::ast::Statement::Commit { .. } => {
-                return self.handle_commit().await;
-            }
-            sqlparser::ast::Statement::Rollback { .. } => {
-                return self.handle_rollback().await;
+            sqlparser::ast::Statement::StartTransaction { .. }
+            | sqlparser::ast::Statement::Commit { .. }
+            | sqlparser::ast::Statement::Rollback { .. }
+            | sqlparser::ast::Statement::Savepoint { .. }
+            | sqlparser::ast::Statement::ReleaseSavepoint { .. } => {
+                let sql = parsed_stmt.to_string();
+                if self.try_handle_transaction_command(&sql).await?.is_some() {
+                    return Ok(());
+                }
             }
             sqlparser::ast::Statement::Set(_) => {
                 // Handle SET statements via the text path
@@ -2871,60 +2879,25 @@ impl QueryEngine {
         {
             return Ok(None);
         }
+        // BEGIN, START TRANSACTION, COMMIT, ROLLBACK, savepoints and
+        // SET [scope] TRANSACTION: one grammar for every path.
+        if let Some(parsed) = crate::sql::txn_stmt::parse(sql_trimmed) {
+            let result = match parsed {
+                Ok(stmt) => self.run_txn_stmt(stmt).await,
+                Err(e) => Err(QueryError::new(
+                    codes::ER_SYNTAX_ERROR,
+                    states::SYNTAX_ERROR,
+                    e.message(),
+                )),
+            };
+            return self.send_txn_result(result).await.map(Some);
+        }
         let sql_upper = sql_trimmed.to_uppercase();
-
-        // BEGIN / START TRANSACTION
-        if sql_upper == "BEGIN" || sql_upper.starts_with("START TRANSACTION") {
-            return self.handle_begin().await.map(Some);
-        }
-
-        // COMMIT
-        if sql_upper == "COMMIT" {
-            return self.handle_commit().await.map(Some);
-        }
-
-        // ROLLBACK
-        if sql_upper == "ROLLBACK" {
-            return self.handle_rollback().await.map(Some);
-        }
 
         // SET autocommit = 0/1
         if sql_upper.starts_with("SET AUTOCOMMIT") || sql_upper.starts_with("SET @@AUTOCOMMIT") {
             let value = sql_upper.contains('1') || sql_upper.contains("ON");
             return self.handle_set_autocommit(value).await.map(Some);
-        }
-
-        // SET TRANSACTION ISOLATION LEVEL
-        if sql_upper.starts_with("SET TRANSACTION ISOLATION LEVEL")
-            || sql_upper.starts_with("SET SESSION TRANSACTION ISOLATION LEVEL")
-        {
-            let level = if sql_upper.contains("READ UNCOMMITTED") {
-                IsolationLevel::ReadUncommitted
-            } else if sql_upper.contains("READ COMMITTED") {
-                IsolationLevel::ReadCommitted
-            } else if sql_upper.contains("REPEATABLE READ") {
-                IsolationLevel::RepeatableRead
-            } else if sql_upper.contains("SERIALIZABLE") {
-                // Serializable isolation is not implemented
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        "SERIALIZABLE isolation level is not implemented",
-                    )
-                    .await
-                    .map(|_| Some(()));
-            } else {
-                return self
-                    .send_error(
-                        codes::ER_SYNTAX_ERROR,
-                        states::SYNTAX_ERROR,
-                        "Unknown isolation level",
-                    )
-                    .await
-                    .map(|_| Some(()));
-            };
-            return self.handle_set_isolation_level(level).await.map(Some);
         }
 
         // SET [SESSION | GLOBAL] innodb_lock_wait_timeout = seconds
@@ -2981,7 +2954,79 @@ impl QueryEngine {
     }
 
     /// Handle BEGIN / START TRANSACTION
-    async fn handle_begin(&mut self) -> ProtocolResult<()> {
+    /// Report how a transaction statement went.
+    async fn send_txn_result(&mut self, result: Result<(), QueryError>) -> ProtocolResult<()> {
+        match result {
+            Ok(()) => self.send_ok().await,
+            Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+        }
+    }
+
+    /// Run a transaction statement (`sql::txn_stmt`), from whichever path
+    /// it came: a client's text, a prepared statement, a routine's body.
+    /// The caller reports the result.
+    pub(crate) async fn run_txn_stmt(
+        &mut self,
+        stmt: crate::sql::txn_stmt::TxnStmt,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::TxnStmt;
+        match stmt {
+            // WITH CONSISTENT SNAPSHOT: every statement reads at a snapshot
+            // of its own for now, so there is nothing to take early.
+            TxnStmt::Start { access, .. } => self.start_transaction(access).await,
+            TxnStmt::Commit(completion) => self.finish_transaction(false, completion).await,
+            TxnStmt::Rollback(completion) => self.finish_transaction(true, completion).await,
+            TxnStmt::Savepoint(_)
+            | TxnStmt::RollbackToSavepoint(_)
+            | TxnStmt::ReleaseSavepoint(_) => Err(QueryError::new(
+                1235,
+                "42000",
+                "This version of RooDB doesn't yet support 'SAVEPOINT'",
+            )),
+            TxnStmt::SetTransaction {
+                scope,
+                characteristics,
+            } => self.set_transaction(scope, characteristics),
+        }
+    }
+
+    /// The characteristics the next transaction gets: the session's, as
+    /// `SET TRANSACTION` (no scope) changed them for it, as `access` (from
+    /// `START TRANSACTION`) changes them in turn.
+    fn next_traits(&self, access: Option<crate::sql::txn_stmt::Access>) -> crate::txn::TxnTraits {
+        use crate::sql::txn_stmt::Access;
+        let next = self.session.next_transaction;
+        crate::txn::TxnTraits {
+            isolation: next.isolation.unwrap_or(self.session.isolation_level),
+            read_only: match access.or(next.access) {
+                Some(Access::ReadOnly) => true,
+                Some(Access::ReadWrite) => false,
+                None => self.session.transaction_read_only,
+            },
+        }
+    }
+
+    /// Begin a transaction of this session with `traits`: the open one, or
+    /// an autocommit statement's.
+    fn begin_txn(
+        &mut self,
+        traits: crate::txn::TxnTraits,
+    ) -> crate::txn::TransactionResult<crate::txn::Transaction> {
+        let txn = self.txn_manager.begin_for(
+            self.connection_id,
+            traits.isolation,
+            // A secondary's transactions only read, whatever they say.
+            traits.read_only || self.read_only(),
+        )?;
+        self.session.active = traits;
+        Ok(txn)
+    }
+
+    /// `BEGIN`, `START TRANSACTION [modes]`.
+    async fn start_transaction(
+        &mut self,
+        access: Option<crate::sql::txn_stmt::Access>,
+    ) -> Result<(), QueryError> {
         if self.session.in_transaction() {
             // T-SQL transactions nest: a second BEGIN TRAN leaves the first
             // uncommitted and only adds a level, which its COMMIT takes
@@ -2989,45 +3034,138 @@ impl QueryEngine {
             // a ROLLBACK at any level undoes everything.
             if !self.begin_commits_open {
                 self.nested_begins = self.transaction_depth() + 1;
-                return self.send_ok().await;
+                return Ok(());
             }
             // In MySQL, starting a transaction ends the one that is open
             // by committing it. Clients rely on it: after a statement fails
             // inside a transaction they simply begin again.
             if let Err(e) = self.commit_open_transaction().await {
-                return self.send_commit_error(&e).await;
+                let (code, state, message) = commit_error(&e);
+                return Err(QueryError::new(code, state, message));
             }
         }
+        let traits = self.next_traits(access);
+        self.open_transaction(traits)
+    }
 
-        // Read-only mode (replica) requires read-only transactions
-        let read_only = self.read_only();
-        match self.txn_manager.begin_for(
-            self.connection_id,
-            self.session.isolation_level,
-            read_only,
-        ) {
+    /// Open the session's transaction with `traits`.
+    fn open_transaction(&mut self, traits: crate::txn::TxnTraits) -> Result<(), QueryError> {
+        match self.begin_txn(traits) {
             Ok(txn) => {
                 self.session.begin_transaction(txn.txn_id);
                 self.nested_begins = 1;
                 debug!(
                     connection_id = self.connection_id,
                     txn_id = txn.txn_id,
-                    read_only = read_only,
+                    ?traits,
                     "Started transaction"
                 );
+                Ok(())
             }
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &e.to_string(),
-                    )
-                    .await;
+            Err(e) => Err(QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                e.to_string(),
+            )),
+        }
+    }
+
+    /// `COMMIT` or `ROLLBACK` (`rollback`), `[AND [NO] CHAIN] [[NO]
+    /// RELEASE]`: end the open transaction (if any); `AND CHAIN` opens a
+    /// new one with the same characteristics, `RELEASE` closes the
+    /// connection after the reply.
+    async fn finish_transaction(
+        &mut self,
+        rollback: bool,
+        completion: crate::sql::txn_stmt::Completion,
+    ) -> Result<(), QueryError> {
+        // The COMMIT of an inner T-SQL level only closes that level.
+        if !rollback && !self.begin_commits_open && self.transaction_depth() > 1 {
+            self.nested_begins = self.transaction_depth() - 1;
+            return Ok(());
+        }
+        let traits = if self.session.in_transaction() {
+            self.session.active
+        } else {
+            self.next_traits(None)
+        };
+        if rollback {
+            self.roll_back_transaction().await?;
+        } else if let Err(e) = self.commit_open_transaction().await {
+            let (code, state, message) = commit_error(&e);
+            return Err(QueryError::new(code, state, message));
+        }
+        // The characteristics SET TRANSACTION gave the next transaction
+        // are used up by this one's end.
+        self.session.next_transaction = Default::default();
+        if completion.chain == Some(true) {
+            self.open_transaction(traits)?;
+        }
+        if completion.release == Some(true) {
+            self.close_after_reply = true;
+        }
+        Ok(())
+    }
+
+    /// `SET [GLOBAL | SESSION] TRANSACTION characteristics`.
+    fn set_transaction(
+        &mut self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        characteristics: crate::sql::txn_stmt::Characteristics,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{Access, TxnScope};
+        if characteristics.isolation == Some(IsolationLevel::Serializable) {
+            return Err(QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                "SERIALIZABLE isolation level is not implemented",
+            ));
+        }
+        let read_only = characteristics.access.map(|a| a == Access::ReadOnly);
+        match scope {
+            TxnScope::Next => {
+                if self.session.in_transaction() {
+                    return Err(QueryError::new(
+                        codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
+                        "25001",
+                        "Transaction characteristics can't be changed while a transaction is in \
+                         progress",
+                    ));
+                }
+                let next = &mut self.session.next_transaction;
+                next.isolation = characteristics.isolation.or(next.isolation);
+                next.access = characteristics.access.or(next.access);
+            }
+            TxnScope::Session => {
+                if let Some(level) = characteristics.isolation {
+                    self.session.set_isolation_level(level);
+                }
+                if let Some(read_only) = read_only {
+                    self.session.transaction_read_only = read_only;
+                }
+            }
+            TxnScope::Global => {
+                // A server-wide setting is the administrator's to change.
+                if self.session.user != "root" {
+                    return Err(QueryError::new(
+                        1227,
+                        "42000",
+                        "Access denied; you need (at least one of) the SUPER or \
+                         SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
+                    ));
+                }
+                // For sessions that start from now on, as in MySQL.
+                let mut traits = self.txn_manager.default_traits();
+                if let Some(level) = characteristics.isolation {
+                    traits.isolation = level;
+                }
+                if let Some(read_only) = read_only {
+                    traits.read_only = read_only;
+                }
+                self.txn_manager.set_default_traits(traits);
             }
         }
-
-        self.send_ok().await
+        Ok(())
     }
 
     /// Bring this session's copy of the stored functions up to date.
@@ -3715,11 +3853,8 @@ impl QueryEngine {
             return Ok((context, None));
         }
         if writes || read_lock.is_some() {
-            let txn = self.txn_manager.begin_for(
-                self.connection_id,
-                self.session.isolation_level,
-                self.read_only(),
-            )?;
+            let traits = self.next_traits(None);
+            let txn = self.begin_txn(traits)?;
             self.implicit_txn = Some(txn.txn_id);
             let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
             let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
@@ -3768,7 +3903,7 @@ impl QueryEngine {
             // READ COMMITTED locks rows only; REPEATABLE READ also locks the
             // ranges it has read against inserts.
             gap_locks: !matches!(
-                self.session.isolation_level,
+                self.session.active.isolation,
                 IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
             ),
             read,
@@ -4028,11 +4163,8 @@ impl QueryEngine {
     /// starts one; it stays open until COMMIT or ROLLBACK.
     fn ensure_transaction(&mut self) -> ProtocolResult<()> {
         if !self.session.autocommit && self.session.current_txn.is_none() {
-            let txn = self.txn_manager.begin_for(
-                self.connection_id,
-                self.session.isolation_level,
-                self.read_only(),
-            )?;
+            let traits = self.next_traits(None);
+            let txn = self.begin_txn(traits)?;
             self.session.begin_transaction(txn.txn_id);
             // A new transaction is one level deep, whatever depth the last
             // one ended at.
@@ -4044,6 +4176,7 @@ impl QueryEngine {
     /// Roll the session's open transaction back, if it has one: its
     /// uncommitted changes are dropped and its locks released.
     async fn roll_back_open_transaction(&mut self) {
+        self.session.next_transaction = Default::default();
         self.session.clear_pending_changes();
         if let Some(txn_id) = self.session.current_txn {
             match self.txn_manager.rollback(txn_id).await {
@@ -4058,6 +4191,9 @@ impl QueryEngine {
     /// Commit the session's open transaction, if it has one. On failure the
     /// transaction has been rolled back.
     async fn commit_open_transaction(&mut self) -> Result<(), String> {
+        // A commit, explicit or implicit (a schema change's, a BEGIN's),
+        // uses up what SET TRANSACTION gave the next transaction.
+        self.session.next_transaction = Default::default();
         let Some(txn_id) = self.session.current_txn else {
             return Ok(());
         };
@@ -4130,31 +4266,17 @@ impl QueryEngine {
         }
     }
 
-    /// Handle COMMIT
-    async fn handle_commit(&mut self) -> ProtocolResult<()> {
-        // The COMMIT of an inner level only closes that level.
-        if !self.begin_commits_open && self.transaction_depth() > 1 {
-            self.nested_begins = self.transaction_depth() - 1;
-            return self.send_ok().await;
-        }
-        // COMMIT without BEGIN is a no-op
-        match self.commit_open_transaction().await {
-            Ok(()) => self.send_ok().await,
-            Err(e) => self.send_commit_error(&e).await,
-        }
-    }
-
-    /// Handle ROLLBACK
-    async fn handle_rollback(&mut self) -> ProtocolResult<()> {
+    /// `ROLLBACK`: undo the open transaction, if any.
+    async fn roll_back_transaction(&mut self) -> Result<(), QueryError> {
         // Clear any pending changes (not proposed to Raft)
         self.session.clear_pending_changes();
-
         if let Some(txn_id) = self.session.current_txn {
-            match self.txn_manager.rollback(txn_id).await {
+            let result = self.txn_manager.rollback(txn_id).await;
+            self.end_session_transaction();
+            match result {
                 // Not found: it was rolled back already, when this node
                 // stopped being the primary. That is what was asked for.
                 Ok(()) | Err(crate::txn::TransactionError::NotFound(_)) => {
-                    self.end_session_transaction();
                     debug!(
                         connection_id = self.connection_id,
                         txn_id = txn_id,
@@ -4162,19 +4284,15 @@ impl QueryEngine {
                     );
                 }
                 Err(e) => {
-                    self.end_session_transaction();
-                    return self
-                        .send_error(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            &e.to_string(),
-                        )
-                        .await;
+                    return Err(QueryError::new(
+                        codes::ER_UNKNOWN_ERROR,
+                        states::GENERAL_ERROR,
+                        e.to_string(),
+                    ))
                 }
             }
         }
-        // ROLLBACK without BEGIN is a no-op
-        self.send_ok().await
+        Ok(())
     }
 
     /// Handle SET autocommit = value
@@ -4193,28 +4311,6 @@ impl QueryEngine {
             connection_id = self.connection_id,
             autocommit = value,
             "Set autocommit"
-        );
-        self.send_ok().await
-    }
-
-    /// Handle SET TRANSACTION ISOLATION LEVEL
-    async fn handle_set_isolation_level(&mut self, level: IsolationLevel) -> ProtocolResult<()> {
-        // Can only change isolation level outside of a transaction
-        if self.session.in_transaction() {
-            return self
-                .send_error(
-                    codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
-                    states::GENERAL_ERROR,
-                    "Cannot change isolation level inside a transaction",
-                )
-                .await;
-        }
-
-        self.session.set_isolation_level(level);
-        debug!(
-            connection_id = self.connection_id,
-            isolation_level = ?level,
-            "Set isolation level"
         );
         self.send_ok().await
     }
@@ -7899,6 +7995,12 @@ impl QueryEngine {
     }
 
     async fn execute_sql_silent_inner(&mut self, sql: &str) -> Result<u64, String> {
+        // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
+        if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
+            let stmt = parsed.map_err(|e| e.message())?;
+            self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+            return Ok(0);
+        }
         // Handle SET @var = expr (user variable assignment) — not handled by the planner
         {
             let upper = sql.trim().to_uppercase();
@@ -8062,6 +8164,9 @@ impl QueryEngine {
         self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();
         self.session.metadata_lock_wait = self.txn_manager.metadata_locks().default_wait();
+        let traits = self.txn_manager.default_traits();
+        self.session.isolation_level = traits.isolation;
+        self.session.transaction_read_only = traits.read_only;
     }
 
     /// Transaction status of the session, reported with every result.

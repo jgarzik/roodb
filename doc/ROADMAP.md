@@ -25,11 +25,9 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 1: SQL foundation**
-- `GET_LOCK` that waits (in the metadata lock table), `IS_USED_LOCK`,
-  `RELEASE_ALL_LOCKS`, MySQL's names, errors and timeouts.
-- Transaction statements parsed by one grammar for every path;
-  `SET TRANSACTION` scopes, `transaction_isolation`,
-  `transaction_read_only`, `READ ONLY` (1792), 1568, status flags.
+- `transaction_isolation`, `transaction_read_only`, `completion_type`,
+  `autocommit` as variables with MySQL's scopes; `READ ONLY` enforced
+  (1792); the read-only status flag.
 
 **Stage 2: versioned storage**
 - Every stored entry tagged with a sequence number; reads at a sequence.
@@ -51,7 +49,6 @@ The plan, in order. Stages end with a review, a push and CI.
   statement takes a new one); `WITH CONSISTENT SNAPSHOT`.
 - `READ UNCOMMITTED` that reads uncommitted rows.
 - Savepoints, also over TDS (`SAVE TRAN`).
-- `COMMIT WORK`, `AND [NO] CHAIN`, `[NO] RELEASE`, `completion_type`.
 
 **Stage 4: locking**
 - `SERIALIZABLE`.

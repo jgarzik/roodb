@@ -831,15 +831,15 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 
 | Statement | Description |
 |-----------|-------------|
-| `BEGIN`, `START TRANSACTION` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modifiers such as `READ ONLY` and `WITH CONSISTENT SNAPSHOT` are accepted and ignored |
-| `COMMIT` | Commit. Without an open transaction, no effect |
-| `ROLLBACK` | Discard the transaction's changes |
+| `BEGIN [WORK]`, `START TRANSACTION [mode [, mode] ...]` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modes: `READ ONLY`, `READ WRITE` (not both), `WITH CONSISTENT SNAPSHOT` (accepted; every statement reads at a snapshot of its own for now) |
+| `COMMIT [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Commit (without an open transaction, no effect). `AND CHAIN` opens a new transaction with the same isolation level and access mode; `RELEASE` closes the connection after the reply (not with `AND CHAIN`) |
+| `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
 | `SET autocommit = {0 \| 1 \| ON \| OFF}` | See below |
-| `SET [SESSION] TRANSACTION ISOLATION LEVEL level` | `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`; not inside a transaction. `SERIALIZABLE` is refused |
+| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit (autocommit statements use it and leave it), as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later. `SERIALIZABLE` is refused |
 
-`BEGIN WORK`, `COMMIT WORK`, `ROLLBACK WORK`, `AND CHAIN`, savepoints
-(`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) and `XA` are not
-supported.
+The same statements run as prepared statements and in procedure bodies.
+Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
+1235 for now, and `XA` is not supported.
 
 ### How transactions behave
 
@@ -1244,7 +1244,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads. `LOCK TABLES` locks nothing.
-- No savepoints, no `XA`, no `COMMIT WORK` / `AND CHAIN`.
+- No savepoints, no `XA`.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
 

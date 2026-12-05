@@ -152,6 +152,26 @@ async fn test_idle_attention_is_acknowledged() {
     server.shutdown().await;
 }
 
+/// A transaction manager BEGIN at an isolation level the server refuses
+/// (4, SERIALIZABLE, for now) is reported and begins nothing; it leaves the
+/// session's level as it was, so the next BEGIN works.
+#[tokio::test]
+async fn test_a_refused_isolation_level_begins_nothing() {
+    let server = TestServer::start("tds_raw_tm_level").await;
+    let mut client = RawTds::login_root(&server).await;
+    let tokens = client.transaction_request(TM_BEGIN_XACT, &[4, 0]).await;
+    assert_eq!(errors(&tokens).len(), 1, "{tokens:?}");
+    assert!(env_changes(&tokens).is_empty(), "{tokens:?}");
+    for level in [0u8, 2] {
+        let tokens = client.transaction_request(TM_BEGIN_XACT, &[level, 0]).await;
+        assert!(errors(&tokens).is_empty(), "level {level}: {tokens:?}");
+        assert_eq!(env_changes(&tokens), vec![ENV_BEGIN_TRAN]);
+        let tokens = client.transaction_request(TM_COMMIT_XACT, &[0, 0]).await;
+        assert_eq!(env_changes(&tokens), vec![ENV_COMMIT_TRAN], "{tokens:?}");
+    }
+    server.shutdown().await;
+}
+
 /// Transaction manager requests, as drivers send for BeginTransaction /
 /// Commit / Rollback.
 #[tokio::test]

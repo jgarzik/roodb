@@ -27,7 +27,7 @@ pub use mdl::{
 pub use mvcc_storage::{MvccScan, MvccStorage, MvccVersionedScan};
 pub use purge::PurgeTask;
 pub use read_view::ReadView;
-pub use transaction::{IsolationLevel, Transaction, TransactionState};
+pub use transaction::{IsolationLevel, Transaction, TransactionState, TxnTraits};
 pub use undo_log::{UndoLog, UndoRecord, UndoType};
 pub use write_set::WriteSet;
 

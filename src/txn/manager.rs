@@ -37,6 +37,9 @@ pub struct TransactionManager {
     /// Timeout configuration
     timeout_config: RwLock<TimeoutConfig>,
 
+    /// The transaction characteristics new sessions start with.
+    default_traits: parking_lot::Mutex<crate::txn::TxnTraits>,
+
     /// The highest transaction ID the Raft state machine has applied, or a
     /// bound above it. IDs handed out here must stay ahead of it: rows carry
     /// the ID of the transaction that wrote them, and a row whose ID is not
@@ -96,7 +99,19 @@ impl TransactionManager {
             metadata_locks: crate::txn::MetadataLocks::new(locks.clone()),
             locks,
             auto_increment: Arc::new(crate::txn::AutoIncrement::new()),
+            default_traits: parking_lot::Mutex::new(crate::txn::TxnTraits::default()),
         }
+    }
+
+    /// The characteristics sessions start with (`SET GLOBAL TRANSACTION`,
+    /// `@@GLOBAL.transaction_isolation`, `@@GLOBAL.transaction_read_only`).
+    pub fn default_traits(&self) -> crate::txn::TxnTraits {
+        *self.default_traits.lock()
+    }
+
+    /// Change the characteristics sessions that start from now on get.
+    pub fn set_default_traits(&self, traits: crate::txn::TxnTraits) {
+        *self.default_traits.lock() = traits;
     }
 
     /// The metadata locks of this node's sessions.

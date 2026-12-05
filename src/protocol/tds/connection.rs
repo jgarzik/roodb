@@ -667,6 +667,11 @@ impl TdsConnection {
                 }
                 _ => return Err(TdsError::Protocol("unexpected message type")),
             }
+            // COMMIT ... RELEASE: the reply has gone; now the connection
+            // closes.
+            if self.engine.close_after_reply {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -1134,7 +1139,10 @@ impl TdsConnection {
     }
 
     /// Start a transaction at the isolation level a transaction manager
-    /// request names (0 keeps the session's level).
+    /// request names (0 keeps the session's level). The level becomes the
+    /// session's, as SQL Server's does, through the same statement a
+    /// client would send: a level the server refuses is reported, leaves
+    /// the session as it was, and begins nothing.
     async fn begin_transaction(&mut self, isolation: u8) -> Result<(), TdsError> {
         let level = match isolation {
             1 => Some(IsolationLevel::ReadUncommitted),
@@ -1145,7 +1153,18 @@ impl TdsConnection {
             _ => None,
         };
         if let Some(level) = level {
-            self.engine.session.set_isolation_level(level);
+            use crate::sql::txn_stmt::{Characteristics, TxnScope, TxnStmt};
+            let set = TxnStmt::SetTransaction {
+                scope: TxnScope::Session,
+                characteristics: Characteristics {
+                    isolation: Some(level),
+                    access: None,
+                },
+            };
+            if let Err(e) = self.engine.run_txn_stmt(set).await {
+                self.engine.out.error(&e);
+                return Ok(());
+            }
         }
         self.execute("BEGIN").await
     }

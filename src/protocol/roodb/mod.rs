@@ -315,6 +315,11 @@ where
             match handled {
                 Ok(true) => {
                     self.out().finish().await?;
+                    // COMMIT ... RELEASE: the reply has gone; now the
+                    // connection closes.
+                    if self.engine.close_after_reply {
+                        return Ok(());
+                    }
                     let cmd_ns = metrics::elapsed_ns(cmd_start);
                     tracing::debug!(
                         target: "roodb::perf",
