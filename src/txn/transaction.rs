@@ -137,6 +137,49 @@ pub struct TxnTraits {
     pub read_only: bool,
 }
 
+/// What a `COMMIT` or `ROLLBACK` that says neither `CHAIN` nor `RELEASE`
+/// does after ending the transaction (`completion_type`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompletionType {
+    /// Nothing more.
+    #[default]
+    NoChain,
+    /// Begin a new transaction with the same characteristics.
+    Chain,
+    /// Close the connection.
+    Release,
+}
+
+impl CompletionType {
+    /// The value as MySQL names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoChain => "NO_CHAIN",
+            Self::Chain => "CHAIN",
+            Self::Release => "RELEASE",
+        }
+    }
+}
+
+/// What a session starts with: the `GLOBAL` values of the transaction
+/// variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionDefaults {
+    pub traits: TxnTraits,
+    pub autocommit: bool,
+    pub completion: CompletionType,
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            traits: TxnTraits::default(),
+            autocommit: true,
+            completion: CompletionType::NoChain,
+        }
+    }
+}
+
 impl Transaction {
     /// Create a new transaction
     pub fn new(txn_id: u64, isolation_level: IsolationLevel, is_read_only: bool) -> Self {

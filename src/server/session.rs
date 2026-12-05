@@ -119,6 +119,9 @@ pub struct Session {
     /// The characteristics of the transaction begun last: the open one, or
     /// the autocommit statement's.
     pub active: crate::txn::TxnTraits,
+    /// What a COMMIT or ROLLBACK that names neither CHAIN nor RELEASE does
+    /// after (`@@SESSION.completion_type`).
+    pub completion_type: crate::txn::CompletionType,
     /// How long a statement waits for a row lock another transaction holds
     /// (`innodb_lock_wait_timeout`).
     pub lock_wait_timeout: std::time::Duration,
@@ -168,6 +171,7 @@ impl Session {
             transaction_read_only: false,
             next_transaction: Default::default(),
             active: Default::default(),
+            completion_type: Default::default(),
             lock_wait_timeout: std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS),
             metadata_lock_wait: std::time::Duration::from_secs(
                 crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS,
@@ -223,6 +227,15 @@ impl Session {
         }
     }
 
+    /// Take the `GLOBAL` values of the transaction variables, as a session
+    /// does at login and reset.
+    pub fn apply_defaults(&mut self, defaults: crate::txn::SessionDefaults) {
+        self.isolation_level = defaults.traits.isolation;
+        self.transaction_read_only = defaults.traits.read_only;
+        self.autocommit = defaults.autocommit;
+        self.completion_type = defaults.completion;
+    }
+
     /// Return the session to its state at login: variables, SQL modes,
     /// autocommit, isolation level, warnings and SQL-level prepared
     /// statements. The user, the selected database and any open
@@ -232,6 +245,7 @@ impl Session {
         self.isolation_level = IsolationLevel::default();
         self.transaction_read_only = false;
         self.next_transaction = Default::default();
+        self.completion_type = Default::default();
         self.lock_wait_timeout = std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS);
         self.metadata_lock_wait =
             std::time::Duration::from_secs(crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS);

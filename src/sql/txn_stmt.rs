@@ -103,10 +103,12 @@ enum Tok {
     Word(String),
     /// A backquoted name, without its quotes.
     Quoted(String),
+    /// A quoted string, without its quotes, escapes undone.
+    Str(String),
     Comma,
     Semicolon,
-    /// Anything else, which no transaction statement has.
-    Other,
+    /// Any other character (`@`, `.`, `=`, `:`, `-`, ...).
+    Punct(char),
 }
 
 /// The tokens of `sql` with the byte offset each starts at; spaces and
@@ -150,6 +152,33 @@ fn tokens(sql: &str) -> Vec<(Tok, usize)> {
                 }
             }
             out.push((Tok::Quoted(name), start));
+        } else if c == b'\'' || c == b'"' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match bytes.get(i) {
+                    None => break,
+                    Some(&b) if b == c && bytes.get(i + 1) == Some(&c) => {
+                        text.push(c as char);
+                        i += 2;
+                    }
+                    Some(&b) if b == c => {
+                        i += 1;
+                        break;
+                    }
+                    Some(b'\\') if i + 1 < bytes.len() => {
+                        let ch = sql[i + 1..].chars().next().unwrap_or('\0');
+                        text.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                    Some(_) => {
+                        let ch = sql[i..].chars().next().unwrap_or('\0');
+                        text.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            out.push((Tok::Str(text), start));
         } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 {
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric()
@@ -166,7 +195,7 @@ fn tokens(sql: &str) -> Vec<(Tok, usize)> {
                 match c {
                     b',' => Tok::Comma,
                     b';' => Tok::Semicolon,
-                    _ => Tok::Other,
+                    _ => Tok::Punct(c as char),
                 },
                 start,
             ));
@@ -426,6 +455,215 @@ pub fn parse(sql: &str) -> Option<Result<TxnStmt, SyntaxError>> {
     Some(stmt.and_then(|stmt| p.end().map(|()| stmt)))
 }
 
+/// A transaction variable `SET` can assign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnVar {
+    Autocommit,
+    TransactionIsolation,
+    TransactionReadOnly,
+    CompletionType,
+}
+
+impl TxnVar {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "autocommit" => Self::Autocommit,
+            "transaction_isolation" => Self::TransactionIsolation,
+            "transaction_read_only" => Self::TransactionReadOnly,
+            "completion_type" => Self::CompletionType,
+            _ => return None,
+        })
+    }
+
+    /// The variable's name, as MySQL reports it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Autocommit => "autocommit",
+            Self::TransactionIsolation => "transaction_isolation",
+            Self::TransactionReadOnly => "transaction_read_only",
+            Self::CompletionType => "completion_type",
+        }
+    }
+}
+
+/// The value assigned to a variable, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarValue {
+    /// `DEFAULT`.
+    Default,
+    /// A name (`ON`, `CHAIN`, ...) or a quoted string.
+    Text(String),
+    /// A whole number.
+    Int(i64),
+    /// Anything else (a fraction, an expression): no transaction variable
+    /// takes it.
+    Other(String),
+}
+
+impl VarValue {
+    /// The value as MySQL quotes it in error 1231.
+    pub fn shown(&self) -> String {
+        match self {
+            Self::Default => "DEFAULT".to_string(),
+            Self::Text(text) | Self::Other(text) => text.clone(),
+            Self::Int(n) => n.to_string(),
+        }
+    }
+}
+
+/// One assignment of a `SET` statement to a transaction variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarAssignment {
+    /// `GLOBAL`, `SESSION` (also `LOCAL` and no scope), or, for `SET
+    /// @@transaction_isolation` and `@@transaction_read_only`, the next
+    /// transaction only, as MySQL takes them.
+    pub scope: TxnScope,
+    pub var: TxnVar,
+    pub value: VarValue,
+}
+
+impl Parser<'_> {
+    fn peek_punct(&self, c: char) -> bool {
+        matches!(self.toks.get(self.at), Some((Tok::Punct(p), _)) if *p == c)
+    }
+
+    /// `@@[GLOBAL. | SESSION. | LOCAL.]name` or `[GLOBAL | SESSION | LOCAL]
+    /// name`, `= value`; `scope` is the keyword scope in force. `None` if it
+    /// does not assign a transaction variable.
+    fn assignment(&mut self, scope: &mut TxnScope) -> Option<VarAssignment> {
+        let mut this_scope = *scope;
+        let mut at_at = false;
+        if self.peek_punct('@') {
+            self.at += 1;
+            if !self.peek_punct('@') {
+                return None;
+            }
+            self.at += 1;
+            at_at = true;
+            if matches!(self.toks.get(self.at + 1), Some((Tok::Punct('.'), _))) {
+                this_scope = if self.eat("GLOBAL") {
+                    TxnScope::Global
+                } else if self.eat("SESSION") || self.eat("LOCAL") {
+                    TxnScope::Session
+                } else {
+                    return None;
+                };
+                self.at += 1;
+                at_at = false;
+            } else {
+                this_scope = TxnScope::Session;
+            }
+        } else if self.eat("GLOBAL") {
+            *scope = TxnScope::Global;
+            this_scope = TxnScope::Global;
+        } else if self.eat("SESSION") || self.eat("LOCAL") {
+            *scope = TxnScope::Session;
+            this_scope = TxnScope::Session;
+        }
+        let var = match self.toks.get(self.at) {
+            Some((Tok::Word(w), _)) => TxnVar::named(w)?,
+            _ => return None,
+        };
+        self.at += 1;
+        // `SET @@transaction_isolation` (no scope) is for the next
+        // transaction only, as `SET TRANSACTION` is.
+        if at_at
+            && matches!(
+                var,
+                TxnVar::TransactionIsolation | TxnVar::TransactionReadOnly
+            )
+        {
+            this_scope = TxnScope::Next;
+        }
+        if self.peek_punct(':') {
+            self.at += 1;
+        }
+        if !self.peek_punct('=') {
+            return None;
+        }
+        self.at += 1;
+        let value = self.value()?;
+        Some(VarAssignment {
+            scope: this_scope,
+            var,
+            value,
+        })
+    }
+
+    fn value(&mut self) -> Option<VarValue> {
+        let start = self.at;
+        let negative = self.peek_punct('-');
+        if negative {
+            self.at += 1;
+        }
+        let value = match self.toks.get(self.at)? {
+            (Tok::Str(text), _) => VarValue::Text(text.clone()),
+            (Tok::Word(w), _) if w.eq_ignore_ascii_case("DEFAULT") && !negative => {
+                VarValue::Default
+            }
+            // TRUE and FALSE are the numbers 1 and 0.
+            (Tok::Word(w), _) if w.eq_ignore_ascii_case("TRUE") && !negative => VarValue::Int(1),
+            (Tok::Word(w), _) if w.eq_ignore_ascii_case("FALSE") && !negative => VarValue::Int(0),
+            (Tok::Word(w), _) => match w.parse::<i64>() {
+                Ok(n) => VarValue::Int(if negative { -n } else { n }),
+                Err(_) if !negative && !w.starts_with(|c: char| c.is_ascii_digit()) => {
+                    VarValue::Text(w.clone())
+                }
+                Err(_) => VarValue::Other(w.clone()),
+            },
+            // `@x`, `(1)`, ...: an expression, gathered below.
+            (Tok::Comma | Tok::Semicolon, _) => return None,
+            _ => VarValue::Other(String::new()),
+        };
+        self.at += 1;
+        // A value is one token (and its sign); more before the next comma
+        // makes it something else (`1.5`, `1 + 1`).
+        if matches!(&value, VarValue::Other(text) if text.is_empty())
+            || !matches!(
+                self.toks.get(self.at),
+                None | Some((Tok::Comma, _)) | Some((Tok::Semicolon, _))
+            )
+        {
+            let from = self.toks[start].1;
+            let mut to = self.at;
+            while !matches!(
+                self.toks.get(to),
+                None | Some((Tok::Comma, _)) | Some((Tok::Semicolon, _))
+            ) {
+                to += 1;
+            }
+            let end = self.toks.get(to).map_or(self.sql.len(), |t| t.1);
+            self.at = to;
+            return Some(VarValue::Other(self.sql[from..end].trim().to_string()));
+        }
+        Some(value)
+    }
+}
+
+/// `sql` as a `SET` of transaction variables only (`autocommit`,
+/// `transaction_isolation`, `transaction_read_only`, `completion_type`),
+/// each `[GLOBAL | SESSION | LOCAL] name = value` or `@@[scope.]name =
+/// value`; a scope keyword holds for the assignments after it. `None` if
+/// it is not a `SET`, or assigns anything else.
+pub fn parse_set_variables(sql: &str) -> Option<Vec<VarAssignment>> {
+    let toks = tokens(sql);
+    match toks.first() {
+        Some((Tok::Word(w), _)) if w.eq_ignore_ascii_case("SET") => {}
+        _ => return None,
+    }
+    let mut p = Parser { sql, toks, at: 1 };
+    let mut scope = TxnScope::Session;
+    let mut assignments = Vec::new();
+    loop {
+        assignments.push(p.assignment(&mut scope)?);
+        if !p.eat_comma() {
+            break;
+        }
+    }
+    p.end().ok()?;
+    Some(assignments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +811,74 @@ mod tests {
     fn comments_are_skipped() {
         assert_eq!(ok("/* c */ BEGIN -- x\n"), PLAIN);
         assert_eq!(ok("COMMIT # done"), TxnStmt::Commit(Completion::default()));
+    }
+
+    #[test]
+    fn variable_assignments() {
+        let a = |scope, var, value| VarAssignment { scope, var, value };
+        assert_eq!(
+            parse_set_variables("SET autocommit = 0").unwrap(),
+            [a(TxnScope::Session, TxnVar::Autocommit, VarValue::Int(0))]
+        );
+        assert_eq!(
+            parse_set_variables(
+                "SET @@transaction_isolation = 'READ-COMMITTED', @@SESSION.transaction_read_only := ON"
+            )
+            .unwrap(),
+            [
+                a(
+                    TxnScope::Next,
+                    TxnVar::TransactionIsolation,
+                    VarValue::Text("READ-COMMITTED".into())
+                ),
+                a(
+                    TxnScope::Session,
+                    TxnVar::TransactionReadOnly,
+                    VarValue::Text("ON".into())
+                )
+            ]
+        );
+        // A scope keyword holds for what follows it.
+        assert_eq!(
+            parse_set_variables("SET GLOBAL completion_type = DEFAULT, autocommit = -1").unwrap(),
+            [
+                a(TxnScope::Global, TxnVar::CompletionType, VarValue::Default),
+                a(TxnScope::Global, TxnVar::Autocommit, VarValue::Int(-1))
+            ]
+        );
+        assert_eq!(
+            parse_set_variables("SET @@global.autocommit = 1.5").unwrap(),
+            [a(
+                TxnScope::Global,
+                TxnVar::Autocommit,
+                VarValue::Other("1.5".into())
+            )]
+        );
+        assert_eq!(
+            parse_set_variables("SET autocommit = @on, completion_type = TRUE").unwrap(),
+            [
+                a(
+                    TxnScope::Session,
+                    TxnVar::Autocommit,
+                    VarValue::Other("@on".into())
+                ),
+                a(TxnScope::Session, TxnVar::CompletionType, VarValue::Int(1))
+            ]
+        );
+        assert_eq!(
+            parse_set_variables("set @@autocommit=1;").unwrap(),
+            [a(TxnScope::Session, TxnVar::Autocommit, VarValue::Int(1))]
+        );
+        for sql in [
+            "SET autocommit = 1, @x = 2",
+            "SET sql_mode = ''",
+            "SET @x = 1",
+            "SET TRANSACTION READ ONLY",
+            "SET NAMES utf8mb4",
+            "SET PERSIST autocommit = 1",
+            "SELECT 1",
+        ] {
+            assert!(parse_set_variables(sql).is_none(), "{sql}");
+        }
     }
 }

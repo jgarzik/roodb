@@ -46,6 +46,7 @@ pub mod status_flags {
     pub const SERVER_STATUS_METADATA_CHANGED: u16 = 0x0400;
     pub const SERVER_QUERY_WAS_SLOW: u16 = 0x0800;
     pub const SERVER_PS_OUT_PARAMS: u16 = 0x1000;
+    pub const SERVER_STATUS_IN_TRANS_READONLY: u16 = 0x2000;
 }
 
 /// Authentication plugin name

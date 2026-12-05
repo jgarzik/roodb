@@ -836,12 +836,24 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 | Statement | Description |
 |-----------|-------------|
 | `BEGIN [WORK]`, `START TRANSACTION [mode [, mode] ...]` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modes: `READ ONLY`, `READ WRITE` (not both), `WITH CONSISTENT SNAPSHOT` (accepted; every statement reads at a snapshot of its own for now) |
-| `COMMIT [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Commit (without an open transaction, no effect). `AND CHAIN` opens a new transaction with the same isolation level and access mode; `RELEASE` closes the connection after the reply (not with `AND CHAIN`) |
+| `COMMIT [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Commit (without an open transaction, no effect). `AND CHAIN` opens a new transaction with the same isolation level and access mode; `RELEASE` closes the connection after the reply (not with `AND CHAIN`). Without either, `completion_type` decides: `NO_CHAIN` (0, the default), `CHAIN` (1) or `RELEASE` (2) |
 | `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
-| `SET autocommit = {0 \| 1 \| ON \| OFF}` | See below |
+| `SET [scope] autocommit = value` | See below |
+| `SET [scope] {transaction_isolation \| transaction_read_only \| completion_type} = value` | As MySQL's variables: see [SET](#set) |
 | `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit (autocommit statements use it and leave it), as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later. `SERIALIZABLE` is refused |
 
 The same statements run as prepared statements and in procedure bodies.
+
+A `READ ONLY` transaction (`START TRANSACTION READ ONLY`, or
+`transaction_read_only` set for the session or the next transaction)
+changes no table but the session's temporary ones, as in MySQL: `INSERT`,
+`UPDATE`, `DELETE`, `REPLACE` and `LOAD DATA` into a lasting table, even
+of no rows, and `SELECT ... FOR UPDATE` of one fail with error 1792
+(SQLSTATE 25006); `FOR SHARE` reads are allowed. So do `CREATE TEMPORARY
+TABLE` and `DROP TEMPORARY TABLE`. A schema change commits the open
+transaction first and is then refused if the session is read-only. The
+OK and EOF packets of a read-only transaction carry the
+`SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
 Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
 1235 for now, and `XA` is not supported.
 
@@ -966,7 +978,10 @@ Savepoints (`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) are error
   `SET autocommit = 0` every statement runs in a transaction: the first
   statement opens one, it lasts until `COMMIT` or `ROLLBACK`, and the next
   statement opens another. `SET autocommit = 1` commits the open
-  transaction. `@@autocommit` reports the session's setting.
+  transaction. `@@autocommit` reports the session's setting,
+  `@@global.autocommit` what sessions start with. Values: `0`, `1`, `ON`,
+  `OFF` (any case) or an expression giving one; others are error 1231, a
+  fraction 1232. Not in a trigger (1445).
 
 ## Users and Privileges
 
@@ -1053,6 +1068,7 @@ made.
 |-----------|-----------|
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
+| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'` or 0–2 (`SERIALIZABLE`, 3, is refused); `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. A value a variable does not take is error 1231, a fraction 1232, and then none of the statement's assignments is made. Mixed with other variables in one `SET`, these are ignored like them |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
 | `SET NAMES ...`, `SET CHARACTER SET ...` | Accepted, no effect |
 | Any other `SET ...` (including unknown variables, `SET GLOBAL ...`, `SET PASSWORD ...`) | Accepted, **no effect** |
@@ -1062,18 +1078,17 @@ made.
 A statement that contains `@@name` is answered with one row holding the
 value of each `@@` variable it mentions, and nothing else: the rest of the
 statement is not evaluated (`SELECT 1, @@version` returns one column). This
-also applies to `@@` inside a string literal. `@@global.` and `@@session.`
-prefixes are accepted.
+also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
+`@@local.` prefixes are accepted.
 
 | Variable | Value |
 |----------|-------|
 | `version` | `8.0.0-RooDB` |
 | `version_comment` | `RooDB` |
 | `sql_mode` | Session value; initially `ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES` |
-| `autocommit` | Session value |
+| `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL |
 | `innodb_lock_wait_timeout` | Session value, seconds; initially 50 |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
-| `transaction_isolation`, `tx_isolation` | `REPEATABLE-READ` (fixed) |
 | `max_allowed_packet` | `16777216` |
 | `character_set_client`, `character_set_connection`, `character_set_results` | `utf8mb4` |
 | `collation_connection` | `utf8mb4_general_ci` |

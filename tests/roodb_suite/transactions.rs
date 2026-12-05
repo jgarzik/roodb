@@ -7,6 +7,7 @@ use mysql_async::prelude::*;
 use mysql_async::Conn;
 
 use crate::roodb_suite::TestServer;
+use crate::test_utils::process::ServerProcess;
 
 fn error_code(e: &mysql_async::Error) -> u16 {
     match e {
@@ -201,4 +202,292 @@ async fn no_transaction_control_in_triggers() {
     .unwrap();
     c.query_drop("DROP TRIGGER tg_t").await.unwrap();
     c.query_drop("DROP TABLE tg").await.unwrap();
+}
+
+async fn one(conn: &mut Conn, sql: &str) -> String {
+    conn.query_first::<String, _>(sql).await.unwrap().unwrap()
+}
+
+/// `autocommit`, `transaction_isolation`, `transaction_read_only` and
+/// `completion_type` as variables, with MySQL's scopes and checks (probed
+/// on 8.0.46). GLOBAL values: `global_values_start_sessions`, on a server
+/// of its own.
+#[tokio::test]
+async fn transaction_variables() {
+    let server = TestServer::start("txn_vars").await;
+    let mut c = server.connect().await;
+
+    c.query_drop("SET transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap();
+    assert_eq!(
+        one(&mut c, "SELECT @@transaction_isolation").await,
+        "READ-COMMITTED"
+    );
+    assert_eq!(
+        one(&mut c, "SELECT @@global.transaction_isolation").await,
+        "REPEATABLE-READ"
+    );
+    // @@ without a scope is for the next transaction only, unseen.
+    c.query_drop("SET @@transaction_isolation = 'READ-UNCOMMITTED'")
+        .await
+        .unwrap();
+    assert_eq!(
+        one(&mut c, "SELECT @@session.transaction_isolation").await,
+        "READ-COMMITTED"
+    );
+    // Index values, several assignments, a quoted name in any case.
+    c.query_drop("SET transaction_isolation = 2, @@session.completion_type = 'chain'")
+        .await
+        .unwrap();
+    assert_eq!(
+        one(&mut c, "SELECT @@transaction_isolation").await,
+        "REPEATABLE-READ"
+    );
+    assert_eq!(one(&mut c, "SELECT @@completion_type").await, "CHAIN");
+    assert_eq!(
+        one(&mut c, "SELECT @@global.completion_type").await,
+        "NO_CHAIN"
+    );
+    c.query_drop("SET completion_type = DEFAULT, transaction_isolation = DEFAULT")
+        .await
+        .unwrap();
+    assert_eq!(one(&mut c, "SELECT @@completion_type").await, "NO_CHAIN");
+
+    // Values the variables do not take: 1231; a fraction: 1232.
+    for (sql, code) in [
+        ("SET transaction_isolation = 'read committed'", 1231),
+        ("SET transaction_isolation = 4", 1231),
+        ("SET transaction_read_only = 2", 1231),
+        ("SET transaction_read_only = 'true'", 1231),
+        ("SET completion_type = 3", 1231),
+        ("SET autocommit = 1.0", 1232),
+        ("SET completion_type = 1.5", 1232),
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(error_code(&e), code, "{sql}");
+    }
+    // A refused value sets nothing, not even what came before it.
+    let e = c
+        .query_drop("SET completion_type = 1, autocommit = 7")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1231);
+    assert_eq!(one(&mut c, "SELECT @@completion_type").await, "NO_CHAIN");
+
+    // autocommit: ON/OFF in any case, an expression, DEFAULT.
+    c.query_drop("SET autocommit = 'off'").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "0");
+    assert_eq!(one(&mut c, "SELECT @@global.autocommit").await, "1");
+    c.query_drop("SET @on = 1").await.unwrap();
+    c.query_drop("SET autocommit = @on").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+    c.query_drop("SET autocommit = 0").await.unwrap();
+    c.query_drop("SET autocommit = DEFAULT").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT @@autocommit").await, "1");
+
+    // Inside a transaction: SESSION yes, the next transaction's no.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("SET @@session.transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap();
+    c.query_drop("SET transaction_read_only = 1").await.unwrap();
+    let e = c
+        .query_drop("SET @@transaction_read_only = 0")
+        .await
+        .unwrap_err();
+    assert_eq!((error_code(&e), error_state(&e).as_str()), (1568, "25001"));
+    assert_eq!(one(&mut c, "SELECT @@transaction_read_only").await, "1");
+    c.query_drop("COMMIT").await.unwrap();
+    c.query_drop("SET transaction_read_only = OFF, transaction_isolation = DEFAULT")
+        .await
+        .unwrap();
+}
+
+/// A READ ONLY transaction (1792, SQLSTATE 25006, as MySQL 8.0.46 has it):
+/// no change to a lasting table, even of no rows, and no `FOR UPDATE` of
+/// one; a temporary table and `FOR SHARE` are allowed. With the session
+/// read-only, temporary tables can be neither created nor dropped, and a
+/// schema change commits and is then refused.
+#[tokio::test]
+async fn read_only_transactions() {
+    let server = TestServer::start("txn_read_only").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "ro").await;
+    c.query_drop("CREATE TEMPORARY TABLE rot (id INT)")
+        .await
+        .unwrap();
+    let refused = |e: mysql_async::Error| (error_code(&e), error_state(&e));
+
+    c.query_drop("DROP PROCEDURE IF EXISTS ro_p").await.unwrap();
+    c.query_drop("CREATE PROCEDURE ro_p() BEGIN INSERT INTO ro VALUES (9); END")
+        .await
+        .unwrap();
+    c.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    for sql in [
+        "DELETE FROM ro WHERE 1 = 0",
+        "UPDATE ro SET id = 1 WHERE 1 = 0",
+        "INSERT INTO ro SELECT id FROM ro",
+        "SELECT * FROM ro FOR UPDATE",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(refused(e), (1792, "25006".to_string()), "{sql}");
+    }
+    c.query_drop("INSERT INTO rot VALUES (1)").await.unwrap();
+    c.query_drop("SELECT * FROM rot FOR UPDATE").await.unwrap();
+    c.query_drop("SELECT * FROM ro FOR SHARE").await.unwrap();
+    // A procedure body is held to it too.
+    let e = c.query_drop("CALL ro_p()").await.unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("Cannot execute statement in a READ ONLY transaction"),
+        "{e}"
+    );
+    c.query_drop("COMMIT").await.unwrap();
+    // The transaction's mode was for it alone.
+    c.query_drop("INSERT INTO ro VALUES (1)").await.unwrap();
+
+    c.query_drop("SET SESSION transaction_read_only = 1")
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO ro VALUES (2)",
+        "SELECT * FROM ro FOR UPDATE",
+        "CREATE TEMPORARY TABLE rot2 (id INT)",
+        "DROP TEMPORARY TABLE rot",
+        "CREATE TABLE ro3 (id INT)",
+        "DROP TABLE ro",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(refused(e), (1792, "25006".to_string()), "{sql}");
+    }
+    c.query_drop("INSERT INTO rot VALUES (2)").await.unwrap();
+    // START TRANSACTION READ WRITE overrides the session.
+    c.query_drop("START TRANSACTION READ WRITE").await.unwrap();
+    c.query_drop("INSERT INTO ro VALUES (2)").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    c.query_drop("SET SESSION transaction_read_only = 0")
+        .await
+        .unwrap();
+
+    // For the next transaction: autocommit statements use it and leave it
+    // (as in MySQL); a COMMIT uses it up.
+    c.query_drop("SET @@transaction_read_only = 1")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let e = c.query_drop("INSERT INTO ro VALUES (3)").await.unwrap_err();
+        assert_eq!(error_code(&e), 1792);
+    }
+    c.query_drop("COMMIT").await.unwrap();
+    c.query_drop("INSERT INTO ro VALUES (3)").await.unwrap();
+
+    // A schema change ends a READ ONLY transaction first, then is checked
+    // against the session, which is read-write.
+    c.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    c.query_drop("CREATE TABLE ro4 (id INT)").await.unwrap();
+    c.query_drop("DROP TABLE ro4").await.unwrap();
+
+    assert_eq!(ids(&mut c, "ro").await, [1, 2, 3]);
+    c.query_drop("DROP PROCEDURE ro_p").await.unwrap();
+    c.query_drop("DROP TABLE ro").await.unwrap();
+}
+
+/// `completion_type`: what a COMMIT or ROLLBACK that names neither CHAIN
+/// nor RELEASE does after.
+#[tokio::test]
+async fn completion_type_chains_and_releases() {
+    let server = TestServer::start("txn_completion").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "tct").await;
+    c.query_drop("SET completion_type = CHAIN").await.unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO tct VALUES (1)").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+    // A new transaction is open: this is undone by the ROLLBACK, which
+    // chains in turn.
+    c.query_drop("INSERT INTO tct VALUES (2)").await.unwrap();
+    c.query_drop("ROLLBACK").await.unwrap();
+    c.query_drop("INSERT INTO tct VALUES (3)").await.unwrap();
+    // AND NO CHAIN says otherwise.
+    c.query_drop("COMMIT AND NO CHAIN").await.unwrap();
+    c.query_drop("SET completion_type = NO_CHAIN")
+        .await
+        .unwrap();
+    assert_eq!(ids(&mut c, "tct").await, [1, 3]);
+
+    let mut s = server.connect().await;
+    s.query_drop("SET completion_type = 2").await.unwrap();
+    s.query_drop("BEGIN").await.unwrap();
+    s.query_drop("INSERT INTO tct VALUES (4)").await.unwrap();
+    s.query_drop("COMMIT").await.unwrap();
+    assert!(s.query_drop("SELECT 1").await.is_err());
+    assert_eq!(ids(&mut c, "tct").await, [1, 3, 4]);
+    c.query_drop("DROP TABLE tct").await.unwrap();
+}
+
+/// The GLOBAL values are what a session starts with, at login and at a
+/// reset; a session already open keeps its own. On a server of its own:
+/// the shared one's other sessions must not see them.
+#[tokio::test]
+async fn global_values_start_sessions() {
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut a = Conn::new(server.opts()).await.unwrap();
+    fresh(&mut a, "tgl").await;
+    a.query_drop(
+        "SET GLOBAL autocommit = 0, GLOBAL completion_type = CHAIN, \
+         @@global.transaction_isolation = 'READ-COMMITTED', GLOBAL transaction_read_only = ON",
+    )
+    .await
+    .unwrap();
+    assert_eq!(one(&mut a, "SELECT @@autocommit").await, "1");
+    assert_eq!(
+        one(&mut a, "SELECT @@global.completion_type").await,
+        "CHAIN"
+    );
+
+    let mut b = Conn::new(server.opts()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            [
+                one(&mut b, "SELECT @@autocommit").await,
+                one(&mut b, "SELECT @@completion_type").await,
+                one(&mut b, "SELECT @@transaction_isolation").await,
+                one(&mut b, "SELECT @@transaction_read_only").await,
+            ],
+            ["0", "CHAIN", "READ-COMMITTED", "1"]
+        );
+        let e = b
+            .query_drop("INSERT INTO tgl VALUES (1)")
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), 1792);
+        b.query_drop("ROLLBACK").await.unwrap();
+        // A reset starts the session over, from the GLOBAL values.
+        b.query_drop("SET SESSION transaction_read_only = 0, autocommit = 1")
+            .await
+            .unwrap();
+        b.reset().await.unwrap();
+    }
+
+    // DEFAULT at GLOBAL scope: the server's own defaults.
+    a.query_drop(
+        "SET GLOBAL autocommit = DEFAULT, GLOBAL completion_type = DEFAULT, \
+         GLOBAL transaction_isolation = DEFAULT, GLOBAL transaction_read_only = DEFAULT",
+    )
+    .await
+    .unwrap();
+    let mut c = Conn::new(server.opts()).await.unwrap();
+    assert_eq!(
+        [
+            one(&mut c, "SELECT @@autocommit").await,
+            one(&mut c, "SELECT @@completion_type").await,
+            one(&mut c, "SELECT @@transaction_isolation").await,
+            one(&mut c, "SELECT @@transaction_read_only").await,
+        ],
+        ["1", "NO_CHAIN", "REPEATABLE-READ", "0"]
+    );
+    c.query_drop("INSERT INTO tgl VALUES (1)").await.unwrap();
+    server.stop();
 }

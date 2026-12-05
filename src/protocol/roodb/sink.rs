@@ -125,6 +125,9 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
         if status.in_transaction {
             bits |= status_flags::SERVER_STATUS_IN_TRANS;
         }
+        if status.read_only_transaction {
+            bits |= status_flags::SERVER_STATUS_IN_TRANS_READONLY;
+        }
         if more_results {
             bits |= status_flags::SERVER_MORE_RESULTS_EXISTS;
         }
@@ -227,5 +230,30 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_transaction_is_flagged() {
+        let status = Status {
+            in_transaction: true,
+            autocommit: true,
+            read_only_transaction: true,
+        };
+        let bits = RooDbSink::<tokio::io::Sink>::status_bits(status, false);
+        assert_eq!(
+            bits,
+            status_flags::SERVER_STATUS_IN_TRANS
+                | status_flags::SERVER_STATUS_AUTOCOMMIT
+                | status_flags::SERVER_STATUS_IN_TRANS_READONLY
+        );
+        assert_eq!(
+            RooDbSink::<tokio::io::Sink>::status_bits(Status::AUTOCOMMIT, false),
+            status_flags::SERVER_STATUS_AUTOCOMMIT
+        );
     }
 }

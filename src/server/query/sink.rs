@@ -17,6 +17,8 @@ pub struct Status {
     pub in_transaction: bool,
     /// Autocommit is enabled
     pub autocommit: bool,
+    /// The open transaction is read-only
+    pub read_only_transaction: bool,
 }
 
 impl Status {
@@ -24,6 +26,7 @@ impl Status {
     pub const AUTOCOMMIT: Status = Status {
         in_transaction: false,
         autocommit: true,
+        read_only_transaction: false,
     };
 }
 

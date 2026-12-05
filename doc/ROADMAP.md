@@ -24,11 +24,6 @@ multi-core machines.
 
 The plan, in order. Stages end with a review, a push and CI.
 
-**Stage 1: SQL foundation**
-- `transaction_isolation`, `transaction_read_only`, `completion_type`,
-  `autocommit` as variables with MySQL's scopes; `READ ONLY` enforced
-  (1792); the read-only status flag.
-
 **Stage 2: versioned storage**
 - Every stored entry tagged with a sequence number; reads at a sequence.
 - Snapshot registry; flush and compaction keep the versions readers need

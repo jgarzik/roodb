@@ -569,6 +569,13 @@ SQL parsing and semantic analysis.
 - `parse()` → `TxnStmt`, or `None` for any other statement; the engine
   runs the result (`QueryEngine::run_txn_stmt`) for client text, prepared
   statements and procedure bodies alike
+- `parse_set_variables()`: a `SET` of the transaction variables only
+  (`autocommit`, `transaction_isolation`, `transaction_read_only`,
+  `completion_type`), each with its scope (`GLOBAL`, `SESSION`, or the
+  next transaction for `SET @@transaction_isolation`); the engine checks
+  every value before setting any (`QueryEngine::set_variables`). The
+  GLOBAL values live in `TransactionManager::defaults` (`SessionDefaults`)
+  and are what a session starts with, at login and reset
 
 **Privileges** (`privileges.rs`):
 - MySQL-compatible privilege checking with hierarchical scope: global (`*.*`), database (`db.*`), table (`db.table`)

@@ -293,6 +293,23 @@ use crate::raft::NOT_PRIMARY;
 
 /// What COMMIT gets when the transaction was rolled back because its node
 /// stopped being the primary (MySQL Group Replication's error 3101).
+/// A transaction variable's value, checked.
+#[derive(Debug, Clone, Copy)]
+enum TxnVarValue {
+    Isolation(IsolationLevel),
+    Flag(bool),
+    Completion(crate::txn::CompletionType),
+}
+
+/// MySQL's error 1792.
+fn read_only_transaction_error() -> QueryError {
+    QueryError::new(
+        1792,
+        "25006",
+        "Cannot execute statement in a READ ONLY transaction.",
+    )
+}
+
 /// Whether `sql` starts or ends a transaction (`BEGIN`, `START
 /// TRANSACTION`, `COMMIT`, `ROLLBACK`; not savepoints, which a trigger may
 /// use).
@@ -420,9 +437,7 @@ impl QueryEngine {
         let mut session = Session::new(connection_id);
         session.lock_wait_timeout = ctx.txn_manager.locks().default_wait();
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
-        let traits = ctx.txn_manager.default_traits();
-        session.isolation_level = traits.isolation;
-        session.transaction_read_only = traits.read_only;
+        session.apply_defaults(ctx.txn_manager.defaults());
         session.init_eval_flags();
         let interrupt = Interrupt::new();
         // As MySQL shows a TCP client's host: `ip:port`.
@@ -1867,6 +1882,10 @@ impl QueryEngine {
                 .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
                 .await;
         }
+        if !is_ddl && self.writes_in_read_only(plan, plan_use, self.read_lock.as_ref()) {
+            let e = read_only_transaction_error();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         // Reuse per-connection MVCC storage wrapper
         let mvcc = self.mvcc.clone();
 
@@ -2940,13 +2959,13 @@ impl QueryEngine {
             };
             return self.send_txn_result(result).await.map(Some);
         }
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        // SET autocommit = 0/1
-        if sql_upper.starts_with("SET AUTOCOMMIT") || sql_upper.starts_with("SET @@AUTOCOMMIT") {
-            let value = sql_upper.contains('1') || sql_upper.contains("ON");
-            return self.handle_set_autocommit(value).await.map(Some);
+        // SET of autocommit, transaction_isolation, transaction_read_only,
+        // completion_type.
+        if let Some(assignments) = crate::sql::txn_stmt::parse_set_variables(sql_trimmed) {
+            let result = self.set_variables(assignments).await;
+            return self.send_txn_result(result).await.map(Some);
         }
+        let sql_upper = sql_trimmed.to_uppercase();
 
         // SET [SESSION | GLOBAL] innodb_lock_wait_timeout = seconds
         if let Some((which, global, seconds)) = parse_set_lock_wait_timeout(&sql_upper) {
@@ -3146,10 +3165,19 @@ impl QueryEngine {
         // The characteristics SET TRANSACTION gave the next transaction
         // are used up by this one's end.
         self.session.next_transaction = Default::default();
-        if completion.chain == Some(true) {
+        // What the statement does not say, completion_type does.
+        use crate::txn::CompletionType;
+        let default = self.session.completion_type;
+        if completion
+            .chain
+            .unwrap_or(default == CompletionType::Chain && completion.release != Some(true))
+        {
             self.open_transaction(traits)?;
         }
-        if completion.release == Some(true) {
+        if completion
+            .release
+            .unwrap_or(default == CompletionType::Release && completion.chain != Some(true))
+        {
             self.close_after_reply = true;
         }
         Ok(())
@@ -3193,24 +3221,16 @@ impl QueryEngine {
                 }
             }
             TxnScope::Global => {
-                // A server-wide setting is the administrator's to change.
-                if self.session.user != "root" {
-                    return Err(QueryError::new(
-                        1227,
-                        "42000",
-                        "Access denied; you need (at least one of) the SUPER or \
-                         SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
-                    ));
-                }
+                self.require_global_admin()?;
                 // For sessions that start from now on, as in MySQL.
-                let mut traits = self.txn_manager.default_traits();
-                if let Some(level) = characteristics.isolation {
-                    traits.isolation = level;
-                }
-                if let Some(read_only) = read_only {
-                    traits.read_only = read_only;
-                }
-                self.txn_manager.set_default_traits(traits);
+                self.txn_manager.update_defaults(|d| {
+                    if let Some(level) = characteristics.isolation {
+                        d.traits.isolation = level;
+                    }
+                    if let Some(read_only) = read_only {
+                        d.traits.read_only = read_only;
+                    }
+                });
             }
         }
         Ok(())
@@ -3271,6 +3291,25 @@ impl QueryEngine {
     /// truncating, or dropping them touches neither the shared catalog, the
     /// metadata lock table, nor the Raft log.
     async fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
+        // A read-only transaction drops no table, not even its own (MySQL
+        // 1792).
+        if matches!(
+            plan,
+            PhysicalPlan::DropTable {
+                temporary: true,
+                ..
+            } | PhysicalPlan::DropMultipleTables {
+                temporary: true,
+                ..
+            }
+        ) && self.statement_read_only()
+        {
+            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
         match plan {
             PhysicalPlan::DropTable {
                 name,
@@ -4169,6 +4208,13 @@ impl QueryEngine {
                 .await?;
             return Ok(false);
         }
+        // Checked once the transaction is over: against the session's
+        // setting (MySQL 1792).
+        if self.next_traits(None).read_only {
+            let e = read_only_transaction_error();
+            self.send_error(e.code, &e.sqlstate, &e.message).await?;
+            return Ok(false);
+        }
         match self.lock_schema_change(&names).await {
             Ok(()) => Ok(true),
             Err(e) => {
@@ -4291,12 +4337,6 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Report a commit that failed.
-    async fn send_commit_error(&mut self, e: &str) -> ProtocolResult<()> {
-        let (code, state, message) = commit_error(e);
-        self.send_error(code, state, &message).await
-    }
-
     /// Commit the open transaction, as a schema change to a temporary table
     /// (ALTER TABLE, CREATE or DROP INDEX, TRUNCATE TABLE) does first in
     /// MySQL; a schema change to an ordinary table does the same.
@@ -4356,23 +4396,272 @@ impl QueryEngine {
     }
 
     /// Handle SET autocommit = value
-    async fn handle_set_autocommit(&mut self, value: bool) -> ProtocolResult<()> {
-        // Turning autocommit on commits the open transaction, changes and
-        // all. (Turning it off opens nothing yet: the next statement does.)
+    /// `SET autocommit`. Turning it on commits the open transaction,
+    /// changes and all. (Turning it off opens nothing yet: the next
+    /// statement does.)
+    async fn set_autocommit(&mut self, value: bool) -> Result<(), QueryError> {
         if value && !self.session.autocommit {
             if let Err(e) = self.commit_open_transaction().await {
                 self.session.set_autocommit(value);
-                return self.send_commit_error(&e).await;
+                let (code, state, message) = commit_error(&e);
+                return Err(QueryError::new(code, state, message));
             }
         }
-
         self.session.set_autocommit(value);
         debug!(
             connection_id = self.connection_id,
             autocommit = value,
             "Set autocommit"
         );
-        self.send_ok().await
+        Ok(())
+    }
+
+    /// `SET` of the transaction variables: every value is checked before
+    /// any is set, as in MySQL.
+    async fn set_variables(
+        &mut self,
+        assignments: Vec<crate::sql::txn_stmt::VarAssignment>,
+    ) -> Result<(), QueryError> {
+        let mut checked = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let value = self.txn_var_value(&assignment).await?;
+            checked.push((assignment.scope, assignment.var, value));
+        }
+        for (scope, var, value) in checked {
+            self.set_txn_var(scope, var, value).await?;
+        }
+        Ok(())
+    }
+
+    /// The value `assignment` gives its variable, checked as MySQL checks
+    /// it: 1231 for a value the variable does not take, 1232 for one of the
+    /// wrong type (a fraction).
+    async fn txn_var_value(
+        &mut self,
+        assignment: &crate::sql::txn_stmt::VarAssignment,
+    ) -> Result<TxnVarValue, QueryError> {
+        use crate::sql::txn_stmt::{TxnScope, TxnVar, VarValue};
+        let var = assignment.var;
+        let value = match &assignment.value {
+            VarValue::Default => {
+                // GLOBAL: the server's own default; SESSION: the GLOBAL
+                // value; the next transaction: the session's.
+                let defaults = match assignment.scope {
+                    TxnScope::Global => crate::txn::SessionDefaults::default(),
+                    TxnScope::Session => self.txn_manager.defaults(),
+                    TxnScope::Next => crate::txn::SessionDefaults {
+                        traits: crate::txn::TxnTraits {
+                            isolation: self.session.isolation_level,
+                            read_only: self.session.transaction_read_only,
+                        },
+                        autocommit: self.session.autocommit,
+                        completion: self.session.completion_type,
+                    },
+                };
+                return Ok(match var {
+                    TxnVar::Autocommit => TxnVarValue::Flag(defaults.autocommit),
+                    TxnVar::TransactionIsolation => {
+                        TxnVarValue::Isolation(defaults.traits.isolation)
+                    }
+                    TxnVar::TransactionReadOnly => TxnVarValue::Flag(defaults.traits.read_only),
+                    TxnVar::CompletionType => TxnVarValue::Completion(defaults.completion),
+                });
+            }
+            VarValue::Other(expr) => self.evaluate_var_expr(var, expr).await?,
+            other => other.clone(),
+        };
+        let refused = || {
+            QueryError::new(
+                1231,
+                "42000",
+                format!(
+                    "Variable '{}' can't be set to the value of '{}'",
+                    var.name(),
+                    value.shown()
+                ),
+            )
+        };
+        let index = match &value {
+            VarValue::Int(n) => Some(*n),
+            _ => None,
+        };
+        let text = match &value {
+            VarValue::Text(t) => t.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        match var {
+            TxnVar::TransactionIsolation => {
+                use IsolationLevel as L;
+                let level = match (index, text.as_str()) {
+                    (Some(0), _) | (None, "READ-UNCOMMITTED") => L::ReadUncommitted,
+                    (Some(1), _) | (None, "READ-COMMITTED") => L::ReadCommitted,
+                    (Some(2), _) | (None, "REPEATABLE-READ") => L::RepeatableRead,
+                    (Some(3), _) | (None, "SERIALIZABLE") => L::Serializable,
+                    _ => return Err(refused()),
+                };
+                Ok(TxnVarValue::Isolation(level))
+            }
+            TxnVar::Autocommit | TxnVar::TransactionReadOnly => match (index, text.as_str()) {
+                (Some(0), _) | (None, "OFF") => Ok(TxnVarValue::Flag(false)),
+                (Some(1), _) | (None, "ON") => Ok(TxnVarValue::Flag(true)),
+                _ => Err(refused()),
+            },
+            TxnVar::CompletionType => {
+                use crate::txn::CompletionType as C;
+                match (index, text.as_str()) {
+                    (Some(0), _) | (None, "NO_CHAIN") => Ok(TxnVarValue::Completion(C::NoChain)),
+                    (Some(1), _) | (None, "CHAIN") => Ok(TxnVarValue::Completion(C::Chain)),
+                    (Some(2), _) | (None, "RELEASE") => Ok(TxnVarValue::Completion(C::Release)),
+                    _ => Err(refused()),
+                }
+            }
+        }
+    }
+
+    /// A value given as an expression (`@x`, `1 + 0`, `1.5`), evaluated.
+    async fn evaluate_var_expr(
+        &mut self,
+        var: crate::sql::txn_stmt::TxnVar,
+        expr: &str,
+    ) -> Result<crate::sql::txn_stmt::VarValue, QueryError> {
+        use crate::sql::txn_stmt::VarValue;
+        let rows = self
+            .execute_select_buffered(&format!("SELECT {expr}"))
+            .await
+            .map_err(|message| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", message))?;
+        let datum = rows
+            .first()
+            .and_then(|row| row.values().first().cloned())
+            .unwrap_or(Datum::Null);
+        Ok(match datum {
+            Datum::Int(n) => VarValue::Int(n),
+            Datum::UnsignedInt(n) => VarValue::Int(i64::try_from(n).unwrap_or(i64::MAX)),
+            Datum::Bool(b) => VarValue::Int(i64::from(b)),
+            Datum::String(text) => VarValue::Text(text),
+            Datum::Bytes(bytes) => VarValue::Text(String::from_utf8_lossy(&bytes).into_owned()),
+            Datum::Null => VarValue::Text("NULL".to_string()),
+            _ => {
+                return Err(QueryError::new(
+                    1232,
+                    "42000",
+                    format!("Incorrect argument type to variable '{}'", var.name()),
+                ))
+            }
+        })
+    }
+
+    /// Set a transaction variable to a checked value.
+    async fn set_txn_var(
+        &mut self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        var: crate::sql::txn_stmt::TxnVar,
+        value: TxnVarValue,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{Access, Characteristics, TxnScope};
+        match value {
+            TxnVarValue::Isolation(level) => self.set_transaction(
+                scope,
+                Characteristics {
+                    isolation: Some(level),
+                    access: None,
+                },
+            ),
+            TxnVarValue::Flag(read_only)
+                if var == crate::sql::txn_stmt::TxnVar::TransactionReadOnly =>
+            {
+                self.set_transaction(
+                    scope,
+                    Characteristics {
+                        isolation: None,
+                        access: Some(if read_only {
+                            Access::ReadOnly
+                        } else {
+                            Access::ReadWrite
+                        }),
+                    },
+                )
+            }
+            TxnVarValue::Flag(on) => {
+                // A trigger runs inside the statement that fired it.
+                if self.trigger_depth > 0 {
+                    return Err(QueryError::new(
+                        1445,
+                        "HY000",
+                        "Not allowed to set autocommit from a stored function or trigger",
+                    ));
+                }
+                if scope == TxnScope::Global {
+                    self.require_global_admin()?;
+                    self.txn_manager.update_defaults(|d| d.autocommit = on);
+                    Ok(())
+                } else {
+                    self.set_autocommit(on).await
+                }
+            }
+            TxnVarValue::Completion(completion) => {
+                if scope == TxnScope::Global {
+                    self.require_global_admin()?;
+                    self.txn_manager
+                        .update_defaults(|d| d.completion = completion);
+                } else {
+                    self.session.completion_type = completion;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A server-wide setting is the administrator's to change.
+    fn require_global_admin(&self) -> Result<(), QueryError> {
+        if self.session.user == "root" {
+            return Ok(());
+        }
+        Err(QueryError::new(
+            1227,
+            "42000",
+            "Access denied; you need (at least one of) the SUPER or \
+             SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
+        ))
+    }
+
+    /// Whether the statement about to run runs in a read-only transaction:
+    /// the open one (or the statement's this one is nested in), or else
+    /// the one it would begin.
+    fn statement_read_only(&self) -> bool {
+        if self.session.in_transaction() || self.implicit_txn.is_some() {
+            self.session.active.read_only
+        } else {
+            self.next_traits(None).read_only
+        }
+    }
+
+    /// Whether `plan`, run in a read-only transaction, is refused with
+    /// 1792: it changes a lasting table, or locks one's rows `FOR UPDATE`
+    /// (temporary tables are the session's own and exempt, as in MySQL).
+    fn writes_in_read_only(
+        &self,
+        plan: &PhysicalPlan,
+        plan_use: &PlanUse,
+        read_lock: Option<&crate::executor::context::ReadLock>,
+    ) -> bool {
+        if !self.statement_read_only() {
+            return false;
+        }
+        let target = match plan {
+            PhysicalPlan::Insert { table, .. }
+            | PhysicalPlan::InsertSelect { table, .. }
+            | PhysicalPlan::Update { table, .. }
+            | PhysicalPlan::Delete { table, .. } => Some(table),
+            _ => None,
+        };
+        if let Some(table) = target {
+            return !self.temp.is_temp_table(table);
+        }
+        read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
+            && plan_use
+                .used
+                .iter()
+                .any(|(name, _)| !self.temp.is_temp_table(name))
     }
 
     /// Handle UNION queries by parsing with sqlparser, executing each side,
@@ -4680,6 +4969,16 @@ impl QueryEngine {
                     .map(|_| Some(()));
             }
         };
+
+        // A read-only transaction creates no table, not even its own
+        // (MySQL 1792).
+        if self.statement_read_only() {
+            let e = read_only_transaction_error();
+            return self
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await
+                .map(|_| Some(()));
+        }
 
         // Resolve, type-check, and gather MDL/privilege requirements (drop catalog guard before await)
         let resolved_res = (|| {
@@ -5894,13 +6193,21 @@ impl QueryEngine {
 
         // Extract variable names from the query
         lazy_static::lazy_static! {
-            static ref VAR_RE: Regex = Regex::new(r"@@(?:global\.|session\.)?(\w+)").unwrap();
+            static ref VAR_RE: Regex =
+                Regex::new(r"(?i)@@(global\.|session\.|local\.)?(\w+)").unwrap();
         }
 
-        let vars: Vec<&str> = VAR_RE
+        // (scope as written, name); GLOBAL or not.
+        let vars: Vec<(&str, &str)> = VAR_RE
             .captures_iter(sql)
-            .map(|c| c.get(1).unwrap().as_str())
+            .map(|c| {
+                (
+                    c.get(1).map_or("", |m| m.as_str()),
+                    c.get(2).unwrap().as_str(),
+                )
+            })
             .collect();
+        let defaults = self.txn_manager.defaults();
 
         if vars.is_empty() {
             return Ok(None);
@@ -5916,8 +6223,10 @@ impl QueryEngine {
         let mut datums: Vec<Datum> = Vec::new();
         let mut col_names: Vec<String> = Vec::new();
 
-        for var in &vars {
+        for (scope, var) in &vars {
             let var_lower = var.to_lowercase();
+            let global = scope.eq_ignore_ascii_case("global.");
+            let flag = |on: bool| Datum::String(if on { "1" } else { "0" }.to_string());
             let datum = match var_lower.as_str() {
                 "max_allowed_packet" => Datum::String("16777216".to_string()),
                 "wait_timeout" => Datum::String("28800".to_string()),
@@ -5932,12 +6241,36 @@ impl QueryEngine {
                 "sql_mode" => Datum::String(self.session.sql_mode_string()),
                 "time_zone" => Datum::String("SYSTEM".to_string()),
                 "system_time_zone" => Datum::String("UTC".to_string()),
-                "transaction_isolation" | "tx_isolation" => {
-                    Datum::String("REPEATABLE-READ".to_string())
-                }
-                "autocommit" => {
-                    Datum::String(if self.session.autocommit { "1" } else { "0" }.to_string())
-                }
+                // The session's value, not what SET TRANSACTION gave the
+                // next transaction alone, as in MySQL.
+                "transaction_isolation" => Datum::String(
+                    if global {
+                        defaults.traits.isolation
+                    } else {
+                        self.session.isolation_level
+                    }
+                    .to_sql()
+                    .to_string(),
+                ),
+                "transaction_read_only" => flag(if global {
+                    defaults.traits.read_only
+                } else {
+                    self.session.transaction_read_only
+                }),
+                "completion_type" => Datum::String(
+                    if global {
+                        defaults.completion
+                    } else {
+                        self.session.completion_type
+                    }
+                    .name()
+                    .to_string(),
+                ),
+                "autocommit" => flag(if global {
+                    defaults.autocommit
+                } else {
+                    self.session.autocommit
+                }),
                 "innodb_lock_wait_timeout" => {
                     Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
                 }
@@ -5955,7 +6288,7 @@ impl QueryEngine {
                 "have_openssl" | "have_ssl" => Datum::String("YES".to_string()),
                 _ => Datum::String(String::new()), // Unknown variable, return empty string
             };
-            col_names.push(format!("@@{}", var_lower));
+            col_names.push(format!("@@{}{}", scope.to_lowercase(), var_lower));
             datums.push(datum);
         }
 
@@ -6754,6 +7087,10 @@ impl QueryEngine {
             }
         }
 
+        if !is_temp && self.statement_read_only() {
+            let e = read_only_transaction_error();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         let start = self.statement_start();
         let (txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
         let mut txn_context = txn_context.current();
@@ -8073,6 +8410,12 @@ impl QueryEngine {
             self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
             return Ok(0);
         }
+        if let Some(assignments) = crate::sql::txn_stmt::parse_set_variables(sql) {
+            self.set_variables(assignments)
+                .await
+                .map_err(|e| e.message)?;
+            return Ok(0);
+        }
         // Handle SET @var = expr (user variable assignment) — not handled by the planner
         {
             let upper = sql.trim().to_uppercase();
@@ -8131,11 +8474,19 @@ impl QueryEngine {
                     }
                 }
                 self.commit_open_transaction().await?;
+                // Checked once the transaction is over: against the
+                // session's setting.
+                if self.next_traits(None).read_only {
+                    return Err(read_only_transaction_error().message);
+                }
                 self.lock_schema_change(&names)
                     .await
                     .map_err(|e| e.to_string())?;
                 break (plan, sp_deferred_temps, is_ddl, read_lock);
             } else {
+                if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
+                    return Err(read_only_transaction_error().message);
+                }
                 let write_target = match &plan {
                     PhysicalPlan::Insert { table, .. }
                     | PhysicalPlan::InsertSelect { table, .. }
@@ -8236,9 +8587,7 @@ impl QueryEngine {
         self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();
         self.session.metadata_lock_wait = self.txn_manager.metadata_locks().default_wait();
-        let traits = self.txn_manager.default_traits();
-        self.session.isolation_level = traits.isolation;
-        self.session.transaction_read_only = traits.read_only;
+        self.session.apply_defaults(self.txn_manager.defaults());
     }
 
     /// Transaction status of the session, reported with every result.
@@ -8246,6 +8595,7 @@ impl QueryEngine {
         Status {
             in_transaction: self.session.in_transaction(),
             autocommit: self.session.autocommit,
+            read_only_transaction: self.session.in_transaction() && self.session.active.read_only,
         }
     }
 
