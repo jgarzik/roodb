@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub mod locking;
 pub mod metadata_locks;
 pub mod prepared;
+pub mod processlist;
 pub mod protocol_tests;
 pub mod queries;
 pub mod raft_cluster;

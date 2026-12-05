@@ -998,7 +998,8 @@ checked.
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; populated by statements such as `LOAD DATA INFILE` and otherwise empty |
 | `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
-| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | `VARIABLES` and `PROCESSLIST` are empty; `STATUS` reports live lock counts |
+| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` is empty; `STATUS` reports live lock counts |
+| `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. A user sees their own connections, `root` all. Also `information_schema.PROCESSLIST` |
 | `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
 
 Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
@@ -1016,6 +1017,7 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
 - `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
 - `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
+- `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
 
 Creating tables in `information_schema` is refused (error 1044). Queries
 targeting `performance_schema.*` return an empty result set for client
@@ -1277,7 +1279,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Unknown `SET` statements succeed without effect; system variables other
   than `sql_mode` are fixed values, and a statement containing `@@` returns
   only those variables.
-- `SHOW VARIABLES` and `SHOW PROCESSLIST` are empty; `SHOW STATUS` reports
+- `SHOW VARIABLES` is empty; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
   `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`).
 - `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`

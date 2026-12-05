@@ -1,6 +1,6 @@
 //! Statement execution for one client session.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -360,10 +360,11 @@ impl QueryEngine {
     /// Create the engine for a new session, reporting results to `out`.
     pub fn new(
         connection_id: u32,
-        client_ip: IpAddr,
+        peer_addr: SocketAddr,
         ctx: &ServerContext,
         out: Box<dyn ResponseSink>,
     ) -> Self {
+        let client_ip = peer_addr.ip();
         let temp = Arc::new(SessionStorage::new(ctx.storage.clone()));
         let mvcc = Arc::new(MvccStorage::new(temp.clone(), ctx.txn_manager.clone()));
         let mut session = Session::new(connection_id);
@@ -371,7 +372,11 @@ impl QueryEngine {
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
         session.init_eval_flags();
         let interrupt = Interrupt::new();
-        let registration = ctx.connections.register(connection_id, interrupt.clone());
+        // As MySQL shows a TCP client's host: `ip:port`.
+        let host = format!("{}:{}", client_ip, peer_addr.port());
+        let registration = ctx
+            .connections
+            .register(connection_id, host, interrupt.clone());
         Self {
             interrupt,
             connections: ctx.connections.clone(),
@@ -412,6 +417,7 @@ impl QueryEngine {
     pub fn set_user(&mut self, user: &str) {
         self.session.set_user(user.to_string());
         self.registration.set_user(user);
+        self.registration.idle(self.session.database.as_deref());
     }
 
     /// `KILL [CONNECTION | QUERY] id`, also `COM_PROCESS_KILL`: interrupt
@@ -426,7 +432,7 @@ impl QueryEngine {
                 format!("Unknown thread id: {id}"),
             ));
         };
-        if target.user != self.session.user && self.session.user != "root" {
+        if target.user() != self.session.user && self.session.user != "root" {
             return Err(QueryError::new(
                 codes::ER_KILL_DENIED_ERROR,
                 states::GENERAL_ERROR,
@@ -449,6 +455,34 @@ impl QueryEngine {
     /// while none was running has nothing to interrupt.
     fn start_statement(&mut self) {
         self.interrupt.take(reason::KILL_QUERY);
+    }
+}
+
+/// The stage MySQL's `SHOW PROCESSLIST` shows for a statement while it
+/// runs (and waits for a row lock): `updating` for `UPDATE` and `DELETE`,
+/// `update` for `INSERT` and `REPLACE`, `init` for `SHOW PROCESSLIST`,
+/// otherwise `executing`.
+fn stage_of(sql: &str) -> &'static str {
+    let mut words = sql
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(')
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|w| !w.is_empty());
+    let first = words.next().unwrap_or("");
+    if first.eq_ignore_ascii_case("UPDATE") || first.eq_ignore_ascii_case("DELETE") {
+        "updating"
+    } else if first.eq_ignore_ascii_case("INSERT") || first.eq_ignore_ascii_case("REPLACE") {
+        "update"
+    } else if first.eq_ignore_ascii_case("SHOW") {
+        let second = words.next().unwrap_or("");
+        let third = words.next().unwrap_or("");
+        let processlist = |w: &str| w.trim_end_matches(';').eq_ignore_ascii_case("PROCESSLIST");
+        if processlist(second) || (second.eq_ignore_ascii_case("FULL") && processlist(third)) {
+            "init"
+        } else {
+            "executing"
+        }
+    } else {
+        "executing"
     }
 }
 
@@ -497,6 +531,11 @@ impl QueryEngine {
         params: &[Datum],
     ) -> ProtocolResult<()> {
         self.start_statement();
+        if let Some(ps) = self.prepared_stmts.get(statement_id) {
+            let stage = stage_of(&ps.sql);
+            self.registration
+                .begin("Execute", stage, &ps.sql, self.session.database.as_deref());
+        }
         let start = self.statement_start();
         let result = match self.execute_prepared_statement(statement_id, params).await {
             // As for a statement sent as text: its failure is reported,
@@ -858,6 +897,12 @@ impl QueryEngine {
     /// body needs.)
     pub(crate) async fn handle_statement(&mut self, sql: &str) -> ProtocolResult<()> {
         self.start_statement();
+        self.registration.begin(
+            "Query",
+            stage_of(sql),
+            sql,
+            self.session.database.as_deref(),
+        );
         let start = self.statement_start();
         let result = match self.handle_query(sql).await {
             Err(e) if e.fails_statement_only() => {
@@ -886,6 +931,7 @@ impl QueryEngine {
         }
         self.mdl.release_all_but(self.session.current_txn);
         self.replans = 0;
+        self.registration.idle(self.session.database.as_deref());
     }
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
@@ -1888,7 +1934,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor, start)
@@ -1918,7 +1965,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -4251,7 +4299,8 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
@@ -4329,7 +4378,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
@@ -4648,7 +4698,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
                 let mut exec = engine
@@ -4882,6 +4933,55 @@ impl QueryEngine {
     }
 
     /// Send a result set from in-memory column names and rows
+    /// The open connections this session may see, as rows of
+    /// `SHOW PROCESSLIST`, with `info` shaping each statement's text. A
+    /// user sees their own connections; `root` (in place of MySQL's PROCESS
+    /// privilege) every one.
+    fn processlist_rows(&self, info: impl Fn(&str) -> String) -> Vec<crate::executor::row::Row> {
+        let user = &self.session.user;
+        self.connections
+            .processes(user, user == "root")
+            .iter()
+            .map(|p| p.row(&info))
+            .collect()
+    }
+
+    /// The connections this session may see, for
+    /// `information_schema.PROCESSLIST`.
+    fn process_list(&self) -> crate::server::connections::ProcessList {
+        crate::server::connections::ProcessList::new(
+            self.connections.clone(),
+            self.session.user.clone(),
+        )
+    }
+
+    /// Send a result set of `rows` under columns of the given names and types.
+    async fn send_typed_result_set(
+        &mut self,
+        columns: &[(&str, crate::catalog::DataType)],
+        rows: Vec<crate::executor::row::Row>,
+    ) -> ProtocolResult<()> {
+        let columns: Vec<crate::planner::logical::OutputColumn> = columns
+            .iter()
+            .enumerate()
+            .map(
+                |(i, (name, data_type))| crate::planner::logical::OutputColumn {
+                    id: i,
+                    name: (*name).to_string(),
+                    data_type: data_type.clone(),
+                    nullable: true,
+                },
+            )
+            .collect();
+        self.begin_rows(&columns);
+        for row in &rows {
+            self.put_row(row);
+        }
+        let status = self.status();
+        self.end_rows(status);
+        Ok(())
+    }
+
     async fn send_custom_result_set(
         &mut self,
         col_names: &[&str],
@@ -5254,12 +5354,30 @@ impl QueryEngine {
         else if sql_upper.starts_with("SHOW PROCESSLIST")
             || sql_upper.starts_with("SHOW FULL PROCESSLIST")
         {
-            let rows: Vec<Vec<String>> = Vec::new();
-            self.send_custom_result_set(
+            // As in MySQL: without FULL, Info shows the first 100
+            // characters of the statement. A user sees their own
+            // connections; `root` (in place of the PROCESS privilege) all.
+            let full = sql_upper.starts_with("SHOW FULL");
+            use crate::catalog::DataType;
+            let rows = self.processlist_rows(|info| {
+                if full {
+                    info.to_string()
+                } else {
+                    info.chars().take(100).collect()
+                }
+            });
+            self.send_typed_result_set(
                 &[
-                    "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
+                    ("Id", DataType::BigIntUnsigned),
+                    ("User", DataType::Varchar(32)),
+                    ("Host", DataType::Varchar(261)),
+                    ("db", DataType::Varchar(64)),
+                    ("Command", DataType::Varchar(16)),
+                    ("Time", DataType::Int),
+                    ("State", DataType::Varchar(64)),
+                    ("Info", DataType::Varchar(65535)),
                 ],
-                &rows,
+                rows,
             )
             .await
             .map(Some)
@@ -7743,7 +7861,8 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -7875,7 +7994,8 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -8550,7 +8670,7 @@ mod tests {
         let ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
         let engine = QueryEngine::new(
             1,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3307),
             &ctx,
             Box::new(RecordingSink::new(errors)),
         );

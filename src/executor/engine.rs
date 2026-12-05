@@ -123,6 +123,8 @@ pub struct ExecutorEngine {
     catalog: Arc<RwLock<Catalog>>,
     /// Session-local temporary tables (shadows `catalog` when present)
     temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
+    /// The connections the session may see (`information_schema.PROCESSLIST`)
+    processes: Option<crate::server::connections::ProcessList>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -143,6 +145,7 @@ impl ExecutorEngine {
             mvcc,
             catalog,
             temp: None,
+            processes: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -161,6 +164,7 @@ impl ExecutorEngine {
             mvcc,
             catalog,
             temp: None,
+            processes: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -178,6 +182,7 @@ impl ExecutorEngine {
             mvcc,
             catalog,
             temp: None,
+            processes: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -192,6 +197,13 @@ impl ExecutorEngine {
         temp: Arc<crate::server::temp_store::SessionStorage>,
     ) -> Self {
         self.temp = Some(temp);
+        self
+    }
+
+    /// Let `information_schema.PROCESSLIST` list `processes`.
+    #[must_use]
+    pub fn with_processes(mut self, processes: crate::server::connections::ProcessList) -> Self {
+        self.processes = Some(processes);
         self
     }
 
@@ -743,6 +755,7 @@ impl ExecutorEngine {
                             compiled_filter,
                             Arc::clone(params),
                             self.user_variables.clone(),
+                            self.processes.clone(),
                         )));
                     }
                 }

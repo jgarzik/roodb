@@ -16,7 +16,7 @@
 
 use crate::executor::cancel::{reason, Interrupt};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
@@ -150,7 +150,7 @@ pub async fn serve(
     }
 
     // Transport setup and login must finish within the handshake timeout.
-    let login = establish(stream, peer_addr.ip(), connection_id, &acceptors, &ctx);
+    let login = establish(stream, peer_addr, connection_id, &acceptors, &ctx);
     let mut conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, login).await {
         Ok(Ok(Some(conn))) => conn,
         Ok(Ok(None)) => {
@@ -284,7 +284,7 @@ fn negotiate_packet_size(requested: u32) -> usize {
 /// client was refused.
 async fn establish(
     stream: TcpStream,
-    client_ip: IpAddr,
+    peer_addr: SocketAddr,
     connection_id: u32,
     acceptors: &TdsAcceptors,
     ctx: &ServerContext,
@@ -315,11 +315,13 @@ async fn establish(
         return Ok(None);
     }
 
-    let authenticated =
-        auth::authenticate(&ctx.storage, &login.username, client_ip, |stored_hash| {
-            auth::verify_cleartext_password(&login.password, stored_hash)
-        })
-        .await;
+    let authenticated = auth::authenticate(
+        &ctx.storage,
+        &login.username,
+        peer_addr.ip(),
+        |stored_hash| auth::verify_cleartext_password(&login.password, stored_hash),
+    )
+    .await;
     match authenticated {
         Ok(()) => {}
         Err(AuthError::Denied) => {
@@ -344,7 +346,7 @@ async fn establish(
 
     let (read_half, write_half) = tokio::io::split(tls);
     let sink: Sink = TdsSink::new(write_half);
-    let mut engine = QueryEngine::new(connection_id, client_ip, ctx, Box::new(sink));
+    let mut engine = QueryEngine::new(connection_id, peer_addr, ctx, Box::new(sink));
     // T-SQL transactions nest; see `QueryEngine::handle_begin`.
     engine.begin_commits_open = false;
     engine.set_user(&login.username);

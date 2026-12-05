@@ -424,6 +424,17 @@ error 1317); a
 killed connection's idle loop wakes on it and closes without sending the
 statement's result.
 
+**Process list**: each entry of the registry also holds the connection's
+`Activity` (user, `ip:port` host, database, command, stage, statement text,
+since when), which its `QueryEngine` updates as requests begin
+(`handle_statement`, `execute_prepared`) and end (`end_of_statement`). A
+wait records what it waits for in the connection's `Interrupt`
+(`cancel::waiting`, a guard: metadata locks, `SLEEP`), and that shows as
+the State in its place. `SHOW [FULL] PROCESSLIST` reads the registry
+directly; `information_schema.PROCESSLIST` through the executor, which an
+`ExecutorEngine` gets as a `ProcessList` (the registry and the viewer's
+user: `root` sees all).
+
 **Additional Files**:
 - `prepared.rs` — Prepared statement lifecycle (prepare, execute, close)
 - `metrics.rs` — Protocol-level metrics (packets, bytes, errors)

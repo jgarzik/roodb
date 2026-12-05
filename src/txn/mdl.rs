@@ -958,6 +958,8 @@ impl MetadataLocks {
         };
         // The wait ends when the lock is granted, when the time runs out,
         // or when the connection's work is interrupted.
+        let waiting =
+            crate::executor::cancel::waiting(crate::executor::cancel::Wait::TableMetadataLock);
         let gave_up = tokio::select! {
             biased;
             granted = tokio::time::timeout(timeout, granted) => match granted {
@@ -975,6 +977,7 @@ impl MetadataLocks {
             },
             () = crate::executor::cancel::interrupted() => MdlError::Interrupted,
         };
+        drop(waiting);
         guard.done = true;
         // Granted at the very moment the wait gave up: the lock is held,
         // and that is what the caller is told.

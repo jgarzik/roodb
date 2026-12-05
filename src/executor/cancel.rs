@@ -7,6 +7,9 @@
 //! and a connection runs inside [`scope`], so that work which waits (a
 //! `SLEEP` in an expression) can ask [`requested`] or wait for
 //! [`interrupted`]. Without a scope nothing is ever interrupted.
+//!
+//! A wait also records what it waits for ([`waiting`]), for
+//! `SHOW PROCESSLIST` to show as the connection's state.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -44,6 +47,38 @@ pub struct Interrupt {
     /// Wakes everything of the connection's work that is waiting for an
     /// interruption ([`interrupted`]).
     waiters: Notify,
+    /// What the connection's work is waiting for (a [`Wait`]), if anything.
+    wait: AtomicU8,
+}
+
+/// What a connection's work can be waiting for, as MySQL names it in
+/// `SHOW PROCESSLIST`'s State.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wait {
+    /// A metadata lock: a table a schema change waits for, or a table a
+    /// schema change holds or waits to change.
+    TableMetadataLock = 1,
+    /// `SLEEP`.
+    UserSleep = 2,
+}
+
+impl Wait {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::TableMetadataLock),
+            2 => Some(Self::UserSleep),
+            _ => None,
+        }
+    }
+
+    /// The State MySQL shows for this wait.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::TableMetadataLock => "Waiting for table metadata lock",
+            Self::UserSleep => "User sleep",
+        }
+    }
 }
 
 impl Interrupt {
@@ -97,6 +132,11 @@ impl Interrupt {
         self.sleep_interrupted.swap(false, Ordering::Relaxed)
     }
 
+    /// The State of what the connection's work is waiting for, if anything.
+    pub fn wait_state(&self) -> Option<&'static str> {
+        Wait::from_u8(self.wait.load(Ordering::Relaxed)).map(Wait::state)
+    }
+
     /// Wait until the connection is killed (`KILL CONNECTION`).
     pub async fn killed(&self) {
         while !self.has(reason::KILL_CONNECTION) {
@@ -113,6 +153,32 @@ tokio::task_local! {
 /// state.
 pub async fn scope<F: Future>(interrupt: Arc<Interrupt>, future: F) -> F::Output {
     CURRENT.scope(interrupt, future).await
+}
+
+/// Record that the running connection's work waits for `wait`, until the
+/// returned guard is dropped (which restores what was recorded before).
+/// Outside a [`scope`], nothing is recorded.
+pub fn waiting(wait: Wait) -> Waiting {
+    let previous = CURRENT
+        .try_with(|interrupt| {
+            let previous = interrupt.wait.swap(wait as u8, Ordering::Relaxed);
+            (interrupt.clone(), previous)
+        })
+        .ok();
+    Waiting { previous }
+}
+
+/// See [`waiting`].
+pub struct Waiting {
+    previous: Option<(Arc<Interrupt>, u8)>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some((interrupt, previous)) = self.previous.take() {
+            interrupt.wait.store(previous, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Whether the running connection's work has been interrupted.
@@ -145,6 +211,7 @@ pub async fn sleep(duration: Option<Duration>) -> bool {
         note_sleep_interrupted();
         return true;
     }
+    let _waiting = waiting(Wait::UserSleep);
     tokio::select! {
         biased;
         () = interrupted() => {
@@ -188,6 +255,7 @@ const POLL: Duration = Duration::from_millis(10);
 /// for the wait, so that other connections on it carry on.
 pub fn wait(duration: Option<Duration>) -> bool {
     let deadline = duration.and_then(|d| Instant::now().checked_add(d));
+    let _waiting = waiting(Wait::UserSleep);
     let wait = || loop {
         if requested() {
             note_sleep_interrupted();

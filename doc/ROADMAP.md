@@ -25,7 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 1: SQL foundation**
-- `information_schema.processlist` and `SHOW PROCESSLIST`, with wait states.
 - `GET_LOCK` that waits (in the metadata lock table), `IS_USED_LOCK`,
   `RELEASE_ALL_LOCKS`, MySQL's names, errors and timeouts.
 - Deadlock victims by MySQL's weights for metadata-type waits.
