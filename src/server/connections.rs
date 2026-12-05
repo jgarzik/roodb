@@ -185,6 +185,115 @@ impl Connections {
     }
 }
 
+/// `sql` with each password in it replaced by `<secret>`, as MySQL shows
+/// such statements: the string after `IDENTIFIED [WITH plugin] BY` and
+/// `REPLACE` (in a statement that says `IDENTIFIED`), after `=` in
+/// `SET PASSWORD`, and the argument of `PASSWORD(...)`.
+pub fn redact_secrets(sql: &str) -> std::borrow::Cow<'_, str> {
+    // Nearly every statement says neither word: it is shown as it is,
+    // without being taken apart.
+    let mentions = |w: &str| {
+        sql.as_bytes()
+            .windows(w.len())
+            .any(|win| win.eq_ignore_ascii_case(w.as_bytes()))
+    };
+    if !mentions("IDENTIFIED") && !mentions("PASSWORD") {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    #[derive(PartialEq)]
+    enum Tok<'a> {
+        Word(&'a str),
+        Punct(char),
+        Literal,
+    }
+    // Significant tokens with their byte spans; comments and space skipped.
+    let bytes = sql.as_bytes();
+    let mut toks: Vec<(Tok, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'\'' || c == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == c {
+                    if bytes.get(i + 1) == Some(&c) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            toks.push((Tok::Literal, start, i.min(bytes.len())));
+        } else if c == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            toks.push((Tok::Word(""), start, i));
+        } else if c == b'#' || (c == b'-' && sql[i..].starts_with("-- ")) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && sql[i..].starts_with("/*") {
+            i = sql[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| i + 2 + end + 2);
+        } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'$'
+                    || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            toks.push((Tok::Word(&sql[start..i]), start, i));
+        } else {
+            toks.push((Tok::Punct(c as char), i, i + 1));
+            i += 1;
+        }
+    }
+    let word = |t: &Tok, w: &str| matches!(t, Tok::Word(x) if x.eq_ignore_ascii_case(w));
+    let identified = toks.iter().any(|(t, _, _)| word(t, "IDENTIFIED"));
+    let set_password = toks.len() >= 2 && word(&toks[0].0, "SET") && word(&toks[1].0, "PASSWORD");
+    let mut secret = Vec::new();
+    for (n, (tok, start, end)) in toks.iter().enumerate() {
+        if *tok != Tok::Literal || n == 0 {
+            continue;
+        }
+        let prev = &toks[n - 1].0;
+        let hide = (identified && (word(prev, "BY") || word(prev, "REPLACE")))
+            || (set_password && *prev == Tok::Punct('='))
+            || (*prev == Tok::Punct('(') && n >= 2 && word(&toks[n - 2].0, "PASSWORD"));
+        if hide {
+            secret.push((*start, *end));
+        }
+    }
+    if secret.is_empty() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for (start, end) in secret {
+        out.push_str(&sql[at..start]);
+        out.push_str("<secret>");
+        at = end;
+    }
+    out.push_str(&sql[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// A connection's place in [`Connections`], for as long as it is open.
 pub struct Registration {
     connections: Arc<Connections>,
@@ -198,12 +307,13 @@ impl Registration {
         self.activity.lock().user = user.to_string();
     }
 
-    /// A request begins: `command` running `info` in stage `state`.
+    /// A request begins: `command` running `info` in stage `state`. Any
+    /// password in `info` is shown as `<secret>`, as MySQL does.
     pub fn begin(&self, command: &'static str, state: &'static str, info: &str, db: Option<&str>) {
         let mut activity = self.activity.lock();
         activity.command = command;
         activity.state = state;
-        activity.info = Some(Arc::from(info));
+        activity.info = Some(Arc::from(redact_secrets(info)));
         activity.since = Instant::now();
         if activity.db.as_deref() != db {
             activity.db = db.map(str::to_string);
@@ -243,6 +353,40 @@ mod tests {
         assert!(connections.get(u64::MAX).is_none());
         drop(registration);
         assert!(connections.get(7).is_none());
+    }
+
+    #[test]
+    fn secrets_are_not_shown() {
+        for (sql, shown) in [
+            (
+                "CREATE USER 'u'@'%' IDENTIFIED BY 'pw1'",
+                "CREATE USER 'u'@'%' IDENTIFIED BY <secret>",
+            ),
+            (
+                "alter user u identified with mysql_native_password by \"p'w\" replace 'old'",
+                "alter user u identified with mysql_native_password by <secret> replace <secret>",
+            ),
+            (
+                "SET PASSWORD FOR 'u'@'%' = 'pw2'",
+                "SET PASSWORD FOR 'u'@'%' = <secret>",
+            ),
+            ("SET PASSWORD = 'pw3'", "SET PASSWORD = <secret>"),
+            (
+                "GRANT SELECT ON *.* TO u IDENTIFIED BY 'it''s'",
+                "GRANT SELECT ON *.* TO u IDENTIFIED BY <secret>",
+            ),
+            ("SELECT PASSWORD('x')", "SELECT PASSWORD(<secret>)"),
+        ] {
+            assert_eq!(redact_secrets(sql), shown, "{sql}");
+        }
+        // Nothing to hide: the text as it is.
+        for sql in [
+            "SELECT 'IDENTIFIED BY' FROM t ORDER BY 'x'",
+            "SELECT * FROM t WHERE password = 'a'",
+            "UPDATE t SET v = 'BY' WHERE id = 1",
+        ] {
+            assert_eq!(redact_secrets(sql), sql);
+        }
     }
 
     #[test]

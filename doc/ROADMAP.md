@@ -95,6 +95,10 @@ Only `root` can log in, and `root` bypasses every check.
   place of the name `root`.
   - `KILL` of another user's connection: `CONNECTION_ADMIN` or `SUPER`
     (now the name `root`).
+  - Seeing other users' connections in `SHOW PROCESSLIST`: `PROCESS`
+    (now the name `root`).
+  - A connection's owner is its account (`user@host`), not its user name,
+    for `KILL` and the process list.
 - Enforcement at one choke point for planned statements, and in every
   statement handled outside the planner (views, procedures, functions,
   triggers, `LOAD DATA`, `SET GLOBAL`).
