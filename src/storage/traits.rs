@@ -243,7 +243,8 @@ impl<E: StorageEngine + ?Sized> Ingest for BatchIngest<E> {
 /// Reads of ordered key-value storage: point lookups and range scans.
 ///
 /// An engine reads what has been written so far ([`StorageEngine`] itself),
-/// or as of a past sequence ([`StorageEngine::read_at`]).
+/// or as of one sequence however it changes afterwards
+/// ([`StorageEngine::snapshot`]).
 #[async_trait]
 pub trait StorageRead: Send + Sync {
     /// Get a value by key
@@ -361,6 +362,40 @@ pub trait StorageRead: Send + Sync {
     }
 }
 
+/// Reads as of one sequence: see [`StorageEngine::snapshot`]. Clones share
+/// the snapshot; the versions it reads are kept until the last is gone.
+#[derive(Clone)]
+pub struct Snapshot {
+    seq: u64,
+    reader: std::sync::Arc<dyn StorageRead>,
+}
+
+impl Snapshot {
+    /// A snapshot at `seq`, read through `reader`, which keeps what it
+    /// reads for as long as it lives.
+    pub fn new(seq: u64, reader: std::sync::Arc<dyn StorageRead>) -> Self {
+        Self { seq, reader }
+    }
+
+    /// The sequence the snapshot reads at.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The reads, as a shareable handle.
+    pub fn reader(&self) -> std::sync::Arc<dyn StorageRead> {
+        std::sync::Arc::clone(&self.reader)
+    }
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = dyn StorageRead;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.reader
+    }
+}
+
 /// Abstract storage engine interface
 ///
 /// Provides ordered key-value storage with point lookups, range scans
@@ -427,11 +462,12 @@ pub trait StorageEngine: StorageRead {
     /// The highest sequence written: a read at it sees every write so far.
     fn visible_seq(&self) -> u64;
 
-    /// Reads as of sequence `seq`: of each key, the newest version written
-    /// at or below it. The versions such a read needs are kept only while
-    /// something keeps them (see the snapshot registry); this alone does
-    /// not.
-    fn read_at(&self, seq: u64) -> std::sync::Arc<dyn StorageRead>;
+    /// Reads as of the visible sequence, which stay as they are however
+    /// the engine changes afterwards: of each key, the newest version
+    /// written at or below the snapshot's sequence. The versions those
+    /// reads need are kept for as long as the snapshot (or a clone of it,
+    /// or a scan opened through it) lives.
+    fn snapshot(&self) -> Snapshot;
 
     /// A view of what the engine has flushed to disk, as of now. What is
     /// still in memory is not in it: flush first to have everything.

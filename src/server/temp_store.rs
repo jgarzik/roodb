@@ -1390,7 +1390,7 @@ overlay_reads!(SessionStorage, |s| Overlay {
     shared: &*s.shared,
 });
 
-/// A session's reads as of a sequence: see [`StorageEngine::read_at`].
+/// A session's snapshot: see [`StorageEngine::snapshot`].
 struct SessionReadAt {
     temp: Arc<RwLock<TempState>>,
     has_temp: Arc<AtomicBool>,
@@ -1494,12 +1494,16 @@ impl StorageEngine for SessionStorage {
         self.shared.visible_seq()
     }
 
-    fn read_at(&self, seq: u64) -> Arc<dyn StorageRead> {
-        Arc::new(SessionReadAt {
-            temp: Arc::clone(&self.temp),
-            has_temp: Arc::clone(&self.has_temp),
-            shared: self.shared.read_at(seq),
-        })
+    fn snapshot(&self) -> crate::storage::Snapshot {
+        let shared = self.shared.snapshot();
+        crate::storage::Snapshot::new(
+            shared.seq(),
+            Arc::new(SessionReadAt {
+                temp: Arc::clone(&self.temp),
+                has_temp: Arc::clone(&self.has_temp),
+                shared: shared.reader(),
+            }),
+        )
     }
 
     async fn flush(&self) -> StorageResult<()> {
@@ -1565,9 +1569,9 @@ mod tests {
         fn visible_seq(&self) -> u64 {
             0
         }
-        /// The shared engine's reads, whatever the sequence.
-        fn read_at(&self, _seq: u64) -> Arc<dyn StorageRead> {
-            Arc::new(Untouched)
+        /// The shared engine's reads, at sequence 0.
+        fn snapshot(&self) -> crate::storage::Snapshot {
+            crate::storage::Snapshot::new(0, Arc::new(Untouched))
         }
         async fn flush(&self) -> StorageResult<()> {
             Ok(())
@@ -1643,10 +1647,10 @@ mod tests {
         );
     }
 
-    /// A read as of a sequence goes to the shared engine at that sequence,
-    /// with the session's temporary rows over it as they are now.
+    /// A snapshot reads the shared engine's snapshot, with the session's
+    /// temporary rows over it as they are now.
     #[tokio::test]
-    async fn reads_at_a_sequence_keep_temporary_rows() {
+    async fn snapshots_keep_temporary_rows() {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
         storage.apply(
@@ -1654,7 +1658,8 @@ mod tests {
             vec![RowChange::insert(key("tmp", 1), b"one".to_vec())],
             false,
         );
-        let past = storage.read_at(3);
+        let past = storage.snapshot();
+        assert_eq!(past.seq(), 0);
         assert_eq!(
             &past.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
             b"one"

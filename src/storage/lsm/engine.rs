@@ -50,12 +50,13 @@ use crate::storage::lsm::compaction::{
     apply_compaction, execute_compaction, pick_compaction, CompactionJob, CompactionLimits,
     L0_COMPACTION_TRIGGER, L1_BASE_SIZE, LAST_LEVEL,
 };
-use crate::storage::lsm::compaction::{merged_chunk, TableSource};
+use crate::storage::lsm::compaction::{merged_chunk, TableSource, VersionGc};
 use crate::storage::lsm::manifest::{
     forgetting_range, forgotten_range, persist, ForgottenRange, Manifest, SstableInfo,
 };
 use crate::storage::lsm::memtable::{KeyRange, Memtable};
 use crate::storage::lsm::merge_iter::MergeIterator;
+use crate::storage::lsm::registry::{Pin, SnapshotRegistry};
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
 use crate::storage::lsm::Versioned;
 
@@ -65,8 +66,8 @@ const UNSEQUENCED: u64 = 0;
 /// The sequence a read of everything written so far is made at.
 pub const LATEST: u64 = u64::MAX;
 use crate::storage::traits::{
-    merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, SnapshotView, StorageEngine,
-    StorageRead, StorageScan, WriteOp,
+    merge_key_ranges, Ingest, KeyRange as StorageKeyRange, KeyValue, Snapshot, SnapshotView,
+    StorageEngine, StorageRead, StorageScan, WriteOp,
 };
 
 /// Default total memory budget: 128MB (block cache + memtables share this pool)
@@ -318,8 +319,14 @@ impl SnapshotView for TableView {
     ) -> StorageResult<(Vec<KeyValue>, bool)> {
         let mut after = after.map(<[u8]>::to_vec);
         loop {
-            let (entries, done) =
-                merged_chunk(&self.tables, after.as_deref(), max_bytes, &self.forgotten).await?;
+            let (entries, _, done) = merged_chunk(
+                &self.tables,
+                after.as_deref(),
+                max_bytes,
+                &self.forgotten,
+                VersionGc::NEWEST,
+            )
+            .await?;
             let last = entries.last().map(|(key, _, _)| key.clone());
             let live: Vec<KeyValue> = entries
                 .into_iter()
@@ -524,6 +531,9 @@ struct Inner {
     /// so writes are published in sequence order and a write at the visible
     /// sequence never lands under one applied but not yet published.
     write_order: parking_lot::Mutex<()>,
+    /// The sequences snapshots read at: flush and compaction keep the
+    /// versions they need.
+    registry: Arc<SnapshotRegistry>,
 }
 
 impl LsmEngine {
@@ -718,7 +728,14 @@ impl Inner {
             closed: AtomicBool::new(false),
             visible: AtomicU64::new(visible),
             write_order: parking_lot::Mutex::new(()),
+            registry: Arc::new(SnapshotRegistry::new()),
         })
+    }
+
+    /// The oldest sequence a snapshot reads at, or may yet: see
+    /// [`SnapshotRegistry::horizon`].
+    fn horizon(&self) -> u64 {
+        self.registry.horizon(&self.visible)
     }
 
     /// Tell the background tasks to exit.
@@ -838,7 +855,13 @@ impl Inner {
     /// memtable), and a range forgotten in this memtable has already taken
     /// the entries that preceded it.
     async fn flush_memtable(&self, mem: &Memtable, urgency: Urgency) -> StorageResult<()> {
-        let entries = mem.iter();
+        // Of what no snapshot reads, each key's newest version is enough.
+        // Tombstones stay: older tables may hold what they hide.
+        let gc = VersionGc {
+            horizon: self.horizon(),
+            drop_tombstones: false,
+        };
+        let entries = gc.collect(mem.iter());
         let forgotten = mem.forgotten();
         let table = if entries.is_empty() {
             None
@@ -1045,7 +1068,7 @@ impl Inner {
 
     /// Write a compaction's output and install it in the manifest.
     async fn run_compaction(&self, job: &CompactionJob) -> StorageResult<()> {
-        let output = execute_compaction(&self.io, job).await?;
+        let output = execute_compaction(&self.io, job, self.horizon()).await?;
         self.crash_at(CrashPoint::CompactionAfterOutputWritten)?;
 
         // The output becomes visible, and durable, before any input is
@@ -2362,7 +2385,7 @@ macro_rules! lsm_reads {
                 end: Option<Vec<u8>>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                $inner.open_scan(start, end, $at)
+                Ok($s.hold($inner.open_scan(start, end, $at)?))
             }
 
             async fn open_reverse_scan(
@@ -2371,7 +2394,7 @@ macro_rules! lsm_reads {
                 end: Option<Vec<u8>>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                $inner.open_reverse_scan(start, end, $at)
+                Ok($s.hold($inner.open_reverse_scan(start, end, $at)?))
             }
 
             async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
@@ -2384,7 +2407,7 @@ macro_rules! lsm_reads {
                 ranges: Vec<StorageKeyRange>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                $inner.open_multi_range(ranges, $at)
+                Ok($s.hold($inner.open_multi_range(ranges, $at)?))
             }
 
             async fn open_reverse_multi_range(
@@ -2392,7 +2415,7 @@ macro_rules! lsm_reads {
                 ranges: Vec<StorageKeyRange>,
             ) -> StorageResult<Box<dyn StorageScan>> {
                 let $s = self;
-                $inner.open_reverse_multi_range(ranges, $at)
+                Ok($s.hold($inner.open_reverse_multi_range(ranges, $at)?))
             }
 
             async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
@@ -2410,15 +2433,47 @@ macro_rules! lsm_reads {
     };
 }
 
-lsm_reads!(LsmEngine, |s| s.inner, LATEST);
-
-/// Reads of an engine as of one sequence: see [`StorageEngine::read_at`].
-struct LsmReadAt {
-    inner: Arc<Inner>,
-    at: u64,
+impl LsmEngine {
+    /// A scan of the latest contents needs nothing kept.
+    fn hold(&self, scan: Box<dyn StorageScan>) -> Box<dyn StorageScan> {
+        scan
+    }
 }
 
-lsm_reads!(LsmReadAt, |s| s.inner, s.at);
+lsm_reads!(LsmEngine, |s| s.inner, LATEST);
+
+/// Reads of an engine as of one sequence, which the registration keeps:
+/// see [`StorageEngine::snapshot`].
+struct LsmSnapshot {
+    inner: Arc<Inner>,
+    pin: Arc<Pin>,
+}
+
+impl LsmSnapshot {
+    /// A scan opened through a snapshot keeps its versions too, however
+    /// long it outlives the snapshot.
+    fn hold(&self, scan: Box<dyn StorageScan>) -> Box<dyn StorageScan> {
+        Box::new(PinnedScan {
+            scan,
+            _pin: Arc::clone(&self.pin),
+        })
+    }
+}
+
+lsm_reads!(LsmSnapshot, |s| s.inner, s.pin.seq());
+
+/// A scan and the registration that keeps what it reads.
+struct PinnedScan {
+    scan: Box<dyn StorageScan>,
+    _pin: Arc<Pin>,
+}
+
+#[async_trait]
+impl StorageScan for PinnedScan {
+    async fn next_chunk(&mut self, max_bytes: usize) -> StorageResult<Vec<KeyValue>> {
+        self.scan.next_chunk(max_bytes).await
+    }
+}
 
 #[async_trait]
 impl StorageEngine for LsmEngine {
@@ -2450,11 +2505,15 @@ impl StorageEngine for LsmEngine {
         self.inner.visible.load(Ordering::Acquire)
     }
 
-    fn read_at(&self, seq: u64) -> Arc<dyn StorageRead> {
-        Arc::new(LsmReadAt {
-            inner: Arc::clone(&self.inner),
-            at: seq,
-        })
+    fn snapshot(&self) -> Snapshot {
+        let pin = Arc::new(self.inner.registry.pin(&self.inner.visible));
+        Snapshot::new(
+            pin.seq(),
+            Arc::new(LsmSnapshot {
+                inner: Arc::clone(&self.inner),
+                pin,
+            }),
+        )
     }
 
     async fn snapshot_view(&self) -> StorageResult<Arc<dyn SnapshotView>> {
@@ -2513,6 +2572,107 @@ impl StorageEngine for LsmEngine {
 mod tests {
     use super::*;
     use crate::io::IoBackend;
+
+    /// Every version in the engine's tables, by key and newest first.
+    async fn table_versions(engine: &LsmEngine) -> Vec<(Vec<u8>, u64, Option<Vec<u8>>)> {
+        let readers: Vec<_> = engine.inner.reader_cache.read().values().cloned().collect();
+        let mut all = Vec::new();
+        for reader in readers {
+            all.extend(reader.scan().await.unwrap());
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        all
+    }
+
+    /// Flush and compaction keep each version a snapshot reads, and of the
+    /// rest each key's newest; tombstones go once nothing reads under them
+    /// and no deeper table holds the key.
+    #[tokio::test]
+    async fn flush_and_compaction_keep_what_snapshots_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            dir: dir.path().to_path_buf(),
+            // Two tables in level 0 are compacted into level 1.
+            l0_compaction_trigger: 2,
+            ..Default::default()
+        };
+        let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+        let engine = LsmEngine::open(io, config).await.unwrap();
+        let put = |k: &str, v: &str| WriteOp::Put(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+        let del = |k: &str| WriteOp::Delete(k.as_bytes().to_vec());
+        let v = |k: &str, seq: u64, value: Option<&str>| {
+            (
+                k.as_bytes().to_vec(),
+                seq,
+                value.map(|v| v.as_bytes().to_vec()),
+            )
+        };
+
+        engine
+            .write_batch_at(1, vec![put("a", "1"), put("b", "1")])
+            .await
+            .unwrap();
+        let at1 = engine.snapshot();
+        engine.write_batch_at(2, vec![put("a", "2")]).await.unwrap();
+        engine
+            .write_batch_at(3, vec![put("a", "3"), del("b")])
+            .await
+            .unwrap();
+        let at3 = engine.snapshot();
+        engine.write_batch_at(4, vec![put("a", "4")]).await.unwrap();
+        engine.write_batch_at(5, vec![put("a", "5")]).await.unwrap();
+        // Horizon 1: a@2 is read by no one (at3 sees a@3), but with
+        // nothing below the horizon replaced, everything above it stays.
+        engine.flush().await.unwrap();
+        assert_eq!(
+            table_versions(&engine).await,
+            vec![
+                v("a", 5, Some("5")),
+                v("a", 4, Some("4")),
+                v("a", 3, Some("3")),
+                v("a", 2, Some("2")),
+                v("a", 1, Some("1")),
+                v("b", 3, None),
+                v("b", 1, Some("1")),
+            ]
+        );
+
+        // at1 goes: horizon 3. A second table, and the two are compacted
+        // into level 1, where nothing lies deeper: b's tombstone, newest at
+        // the horizon, has nothing left to hide.
+        drop(at1);
+        engine.write_batch_at(6, vec![put("c", "6")]).await.unwrap();
+        engine.flush().await.unwrap();
+        engine.inner.compact(false).await.unwrap();
+        assert_eq!(
+            table_versions(&engine).await,
+            vec![
+                v("a", 5, Some("5")),
+                v("a", 4, Some("4")),
+                v("a", 3, Some("3")),
+                v("c", 6, Some("6")),
+            ]
+        );
+        assert_eq!(at3.get(b"a").await.unwrap(), Some(b"3".to_vec()));
+        assert_eq!(at3.get(b"b").await.unwrap(), None);
+        assert_eq!(at3.get(b"c").await.unwrap(), None);
+
+        // Nothing reads in the past: each key's newest is all that stays.
+        drop(at3);
+        engine.write_batch_at(7, vec![put("a", "7")]).await.unwrap();
+        engine.flush().await.unwrap();
+        engine.write_batch_at(8, vec![put("z", "8")]).await.unwrap();
+        engine.flush().await.unwrap();
+        engine.inner.compact(false).await.unwrap();
+        assert_eq!(
+            table_versions(&engine).await,
+            vec![
+                v("a", 7, Some("7")),
+                v("c", 6, Some("6")),
+                v("z", 8, Some("8"))
+            ]
+        );
+    }
 
     /// Keys of three tables side by side, `a:`, `b:` and `c:`, spread over
     /// the active memtable, a frozen memtable and tables in several levels.

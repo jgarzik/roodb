@@ -46,7 +46,7 @@ Distributed SQL database in Rust. TLS-only networking, Raft consensus, MVCC tran
 **Implication**: CPU-heavy scans and operators yield cooperatively at batch boundaries (and check `Interrupt` for `KILL`/disconnect), bounding tail latency for concurrent short queries on the same connection thread.
 
 **Shared State** (via `Arc<>`):
-- `StorageEngine` - LSM storage backend (its reads are the `StorageRead` trait, which `StorageEngine::read_at` also gives for a past sequence)
+- `StorageEngine` - LSM storage backend (its reads are the `StorageRead` trait, which a `Snapshot` from `StorageEngine::snapshot` also gives, as of one sequence)
 - `Catalog` - schema metadata (wrapped in `RwLock`)
 - `TransactionManager` - MVCC coordination
 - `RaftNode` - consensus and replication
@@ -168,9 +168,9 @@ live sessions' temporary tables. `Resolver`, `PhysicalPlanner` (via
 `SchemaView`), and `ExecutorEngine` consult the session's `SessionStorage`
 overlay before the shared `Catalog`; stored views ignore the overlay so
 they always resolve against permanent tables. Temporary rows have one
-version: a session's read at a past sequence (`SessionStorage::read_at`)
-reads the shared engine at that sequence with the session's temporary rows
-over it as they are now. Triggers and views cannot be
+version: a session's snapshot (`SessionStorage::snapshot`) reads a
+snapshot of the shared engine with the session's temporary rows over it as
+they are now. Triggers and views cannot be
 created on temporary tables, nor triggers on system tables.
 
 **Types**:
@@ -605,7 +605,9 @@ LSM-Tree storage engine.
 
 **Versions**: every stored entry is one version of its key, tagged with a 64-bit sequence: the key, the sequence, and a value or a tombstone. Entries are ordered by key, and for one key newest (highest sequence) first. A write at the sequence a version already has replaces it; of versions with equal sequences in different memtables or tables, the newer source's wins.
 
-**Sequences**: `write_batch_at(seq, batch)` stores a batch at `seq`, which may not be below the engine's visible sequence (`StorageError::SequenceBehind`); `write_batch`, `put` and `delete` store at the visible sequence itself, replacing what is there. A write takes its sequence, is applied to the memtable and published as the visible sequence under one short mutex (`write_order`), so writes are published in sequence order and a read at the visible sequence sees each batch whole. Reads of the engine see everything written; `read_at(seq)` gives the same reads (`StorageRead`) as of `seq`: each source drops the versions above it and the merge keeps each key's newest of the rest. A neighbour search (`next_key` / `prev_key`) steps over keys with nothing visible at the sequence. On open the visible sequence is the highest any table holds (each table's footer records its own). Nothing yet keeps old versions for such reads: flush writes every version a memtable holds, but compaction keeps only each key's newest (the snapshot registry, next, decides what must be kept). Nothing writes at a sequence of its own yet either: the Raft apply path, which will write at the log index, still uses `write_batch`.
+**Sequences**: `write_batch_at(seq, batch)` stores a batch at `seq`, which may not be below the engine's visible sequence (`StorageError::SequenceBehind`); `write_batch`, `put` and `delete` store at the visible sequence itself, replacing what is there. A write takes its sequence, is applied to the memtable and published as the visible sequence under one short mutex (`write_order`), so writes are published in sequence order and a read at the visible sequence sees each batch whole. Reads of the engine see everything written; `snapshot()` gives a `Snapshot`, the same reads (`StorageRead`) as of the visible sequence, which stay as they are however the engine changes: each source drops the versions above its sequence and the merge keeps each key's newest of the rest. A neighbour search (`next_key` / `prev_key`) steps over keys with nothing visible at the sequence. On open the visible sequence is the highest any table holds (each table's footer records its own). Nothing writes at a sequence of its own yet: the Raft apply path, which will write at the log index, still uses `write_batch`, whose writes at the visible sequence a snapshot at that sequence does see.
+
+**Snapshot registry** (`lsm/registry.rs`): a snapshot registers its sequence for as long as it, a clone of it, or a scan opened through it lives (`Pin`, counted per sequence in 32 lock stripes). The *horizon* is the oldest sequence registered, or the visible sequence if none is. Flush and compaction work it out when they start and keep every version above it, and of the rest each key's newest - the version a read at the horizon sees (`VersionGc`). Flush keeps tombstones; compaction drops one that is a key's newest at or below the horizon when no deeper table overlaps the output. A snapshot registering just as a horizon is worked out could be missed, so a horizon, once worked out, is published as a floor that only grows, and the registrations are looked at again; a snapshot that finds the floor above the sequence it registered starts again at the visible sequence. With `SeqCst` on both sides, either the second look sees the snapshot or the snapshot sees the floor. A snapshot held open keeps every version written since, as InnoDB's history list does; nothing cuts it short.
 
 **Memtable** (`lsm/memtable.rs`):
 - `parking_lot::RwLock<BTreeMap<key, versions>>`: a key's newest version inline, older ones newest first beside it; a batch is applied under the write lock, so readers see all of it or none
@@ -662,7 +664,8 @@ Entry: | Key Len (2B) | Val Len (4B) | Sequence (8B) | Key | Value |
 - Deepest level: 6
 - Process: pick a level over its limit → merge its files with the overlapping files one level down → write one new SSTable → update manifest → delete inputs
 - The merge reads its inputs and writes its output about 4 MiB at a time (`merged_chunk`, shared with the snapshot view), so a compaction's memory does not grow with its tables
-- Tombstones are carried down and dropped only when no deeper table overlaps the output's key range
+- Every version above the snapshot horizon is kept; at or below it, each key's newest (see Snapshot registry)
+- Tombstones are carried down and dropped only when at or below the horizon and no deeper table overlaps the output's key range
 - What a forgotten range forgets of an input is left out of the output. When no level is over its limit, a table that may still hold such keys is compacted anyway: all of L0 into L1 if it is in L0, otherwise that table alone, rewritten in its own level (the last level included)
 
 **Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (4). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.

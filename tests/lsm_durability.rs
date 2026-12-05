@@ -2378,25 +2378,33 @@ async fn drain(mut scan: Box<dyn roodb::storage::StorageScan>, budget: usize) ->
     }
 }
 
-/// Writes at sequences, read back at each sequence: from memory, from
-/// tables, and from both, by every kind of read.
+/// Writes at sequences, read back through a snapshot taken after each:
+/// from memory, from tables, and from both, by every kind of read. The
+/// snapshots keep their versions through flush and compaction.
 #[tokio::test]
-async fn reads_at_a_sequence_see_the_writes_up_to_it() {
+async fn snapshots_see_the_writes_up_to_their_sequence() {
     let dir = tempfile::tempdir().unwrap();
+    let config = |dir: &std::path::Path| LsmConfig {
+        l0_compaction_trigger: 2,
+        ..config(dir)
+    };
     let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
     let key = |i: u32| format!("k{i:04}").into_bytes();
     let put = |i: u32, v: &str| WriteOp::Put(key(i), v.as_bytes().to_vec());
 
     // 10: keys 0..200 = "a". 20: even keys = "b", flushed. 30: keys
     // divisible by 3 deleted, key 500 = "c" (in memory).
+    let mut snapshots = vec![engine.snapshot()];
     engine
         .write_batch_at(10, (0..200).map(|i| put(i, "a")).collect())
         .await
         .unwrap();
+    snapshots.push(engine.snapshot());
     engine
         .write_batch_at(20, (0..200).step_by(2).map(|i| put(i, "b")).collect())
         .await
         .unwrap();
+    snapshots.push(engine.snapshot());
     engine.flush().await.unwrap();
     let mut batch: Vec<WriteOp> = (0..200)
         .step_by(3)
@@ -2405,6 +2413,10 @@ async fn reads_at_a_sequence_see_the_writes_up_to_it() {
     batch.push(put(500, "c"));
     engine.write_batch_at(30, batch).await.unwrap();
     assert_eq!(engine.visible_seq(), 30);
+    snapshots.push(engine.snapshot());
+    // Everything in tables (two of them, which the engine compacts
+    // together as soon as it likes).
+    engine.flush().await.unwrap();
 
     // What each sequence should show.
     let expected = |at: u64| -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -2424,8 +2436,8 @@ async fn reads_at_a_sequence_see_the_writes_up_to_it() {
         }
         rows
     };
-    for at in [5u64, 10, 15, 20, 25, 30] {
-        let read = engine.read_at(at);
+    for read in &snapshots {
+        let at = read.seq();
         let rows = expected(at);
         let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(read.scan(None, None).await.unwrap(), rows, "scan at {at}");
@@ -2485,13 +2497,14 @@ async fn reads_at_a_sequence_see_the_writes_up_to_it() {
     engine.put(&key(1), b"plain").await.unwrap();
     assert_eq!(engine.visible_seq(), 30);
     assert_eq!(
-        engine.read_at(30).get(&key(1)).await.unwrap(),
+        engine.snapshot().get(&key(1)).await.unwrap(),
         Some(b"plain".to_vec())
     );
     assert_eq!(
-        engine.read_at(29).get(&key(1)).await.unwrap(),
+        snapshots[2].get(&key(1)).await.unwrap(),
         Some(b"a".to_vec())
     );
+    drop(snapshots);
 
     // After a restart, writing resumes from the highest sequence flushed.
     engine.write_batch_at(40, vec![put(2, "d")]).await.unwrap();
@@ -2500,9 +2513,7 @@ async fn reads_at_a_sequence_see_the_writes_up_to_it() {
     drop(engine);
     let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
     assert_eq!(engine.visible_seq(), 40);
-    assert_eq!(
-        engine.read_at(39).get(&key(2)).await.unwrap(),
-        Some(b"b".to_vec())
-    );
-    assert_eq!(engine.get(&key(2)).await.unwrap(), Some(b"d".to_vec()));
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.seq(), 40);
+    assert_eq!(snapshot.get(&key(2)).await.unwrap(), Some(b"d".to_vec()));
 }

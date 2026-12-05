@@ -25,12 +25,9 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 2: versioned storage**
-- Snapshot registry; flush and compaction keep the versions readers need
-  and drop the rest.
 - Removal of the markers deleted rows and index entries leave behind, once
   no reader can need them (first: unique checks and gap searches read past
-  them, and slow down as they pile up); old row versions kept for readers
-  and removed likewise.
+  them, and slow down as they pile up).
 - Commit sequence = Raft log index; Raft snapshots carry sequences; views
   fenced against forgotten ranges and snapshot install.
 - SQL reads through a snapshot; the row header goes (native tombstones,

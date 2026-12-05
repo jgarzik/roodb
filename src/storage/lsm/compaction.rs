@@ -254,8 +254,10 @@ pub(crate) struct TableSource {
 /// The next stretch of the merge of `tables` (newest data first): entries
 /// with keys greater than `after` (from the start if `None`), in key order,
 /// about `max_bytes` of them, deleted keys included as `None`. Where several
-/// tables hold a key, the first of them decides. The flag says whether
-/// these were the last.
+/// tables hold a key with one sequence, the first of them decides; which
+/// versions of a key are given is for `gc` to say. Also returned: the last
+/// key the chunk covers (where to go on from, though `gc` may have left
+/// it out), and whether nothing lies beyond.
 ///
 /// What one of the `forgotten` ranges forgets of a table is left out, as if
 /// the table did not hold it.
@@ -264,18 +266,62 @@ pub(crate) async fn merged_chunk(
     after: Option<&[u8]>,
     max_bytes: usize,
     forgotten: &[ForgottenRange],
-) -> StorageResult<(Vec<Versioned>, bool)> {
+    gc: VersionGc,
+) -> StorageResult<(Vec<Versioned>, Option<Vec<u8>>, bool)> {
     let mut after = after.map(<[u8]>::to_vec);
     loop {
-        let stretch = merged_stretch(tables, after.as_deref(), max_bytes, forgotten).await?;
+        let stretch = merged_stretch(tables, after.as_deref(), max_bytes, forgotten, gc).await?;
         if !stretch.entries.is_empty() || stretch.done {
-            return Ok((stretch.entries, stretch.done));
+            return Ok((stretch.entries, stretch.reached, stretch.done));
         }
-        // Everything in this stretch was forgotten: go on from its end.
+        // Everything in this stretch was forgotten or collected: go on from
+        // its end.
         match stretch.reached {
             Some(reached) => after = Some(reached),
-            None => return Ok((stretch.entries, true)),
+            None => return Ok((stretch.entries, None, true)),
         }
+    }
+}
+
+/// Which versions flush and compaction keep: every version above the
+/// horizon (some read may need it), and of the rest only each key's newest,
+/// the version a read at the horizon sees. That one goes too if it is a
+/// tombstone and `drop_tombstones` says nothing deeper can hold the key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VersionGc {
+    pub horizon: u64,
+    pub drop_tombstones: bool,
+}
+
+impl VersionGc {
+    /// Keep the newest version of each key, and every tombstone: what a
+    /// view of the latest contents needs.
+    pub const NEWEST: Self = Self {
+        horizon: u64::MAX,
+        drop_tombstones: false,
+    };
+
+    /// Apply to entries in order of key and newest first, every version of
+    /// a key present.
+    pub fn collect(&self, entries: Vec<Versioned>) -> Vec<Versioned> {
+        let mut out = Vec::with_capacity(entries.len());
+        // The key whose version at or below the horizon has been dealt with.
+        let mut settled: Option<Vec<u8>> = None;
+        for (key, seq, value) in entries {
+            if seq > self.horizon {
+                out.push((key, seq, value));
+                continue;
+            }
+            if settled.as_ref() == Some(&key) {
+                continue;
+            }
+            settled = Some(key.clone());
+            if value.is_none() && self.drop_tombstones {
+                continue;
+            }
+            out.push((key, seq, value));
+        }
+        out
     }
 }
 
@@ -297,6 +343,7 @@ async fn merged_stretch(
     after: Option<&[u8]>,
     max_bytes: usize,
     forgotten: &[ForgottenRange],
+    gc: VersionGc,
 ) -> StorageResult<Stretch> {
     let nothing_left = Stretch {
         entries: Vec::new(),
@@ -368,7 +415,9 @@ async fn merged_stretch(
             }
             merger.add(entries, *priority);
         }
-        let mut merged = merger.merge();
+        // Table chunks end between keys, so every version of a covered key
+        // is here.
+        let mut merged = merger.merge_versions();
         let covered = |key: &Vec<u8>| {
             bound.as_ref().is_none_or(|bound| key <= bound)
                 && next_start
@@ -376,9 +425,10 @@ async fn merged_stretch(
                     .is_none_or(|next_start| key < next_start)
         };
         merged.retain(|(key, _, _)| covered(key));
-        let reached = merged
-            .last()
-            .map(|(key, _, _)| key)
+        let reached_merged = merged.last().map(|(key, _, _)| key.clone());
+        let merged = gc.collect(merged);
+        let reached = reached_merged
+            .as_ref()
             .into_iter()
             .chain(left_out.iter().filter(|key| covered(key)))
             .max()
@@ -409,7 +459,12 @@ async fn merged_stretch(
 pub async fn execute_compaction(
     engine: &IoEngine,
     job: &CompactionJob,
+    horizon: u64,
 ) -> StorageResult<Option<SstableInfo>> {
+    let gc = VersionGc {
+        horizon,
+        drop_tombstones: job.drop_tombstones,
+    };
     let mut inputs = Vec::with_capacity(job.input_paths.len());
     let files = job.source_files.iter().chain(&job.target_files);
     for (path, file) in job.input_paths.iter().zip(files) {
@@ -425,20 +480,18 @@ pub async fn execute_compaction(
     let mut max_key: Vec<u8> = Vec::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let (entries, done) = merged_chunk(
+        let (entries, reached, done) = merged_chunk(
             &inputs,
             after.as_deref(),
             COMPACTION_CHUNK_BYTES,
             &job.forgotten,
+            gc,
         )
         .await?;
-        if let Some((last, _, _)) = entries.last() {
-            after = Some(last.clone());
+        if reached.is_some() {
+            after = reached;
         }
         for (key, seq, value) in entries {
-            if job.drop_tombstones && value.is_none() {
-                continue;
-            }
             if writer.is_none() {
                 writer = Some(
                     SstableWriter::create(engine, &job.output_path, Urgency::Background).await?,

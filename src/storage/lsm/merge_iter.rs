@@ -105,8 +105,19 @@ impl MergeIterator {
     /// Returns entries in ascending key order. For duplicate keys,
     /// keeps the entry with the lowest priority (newest). Tombstones
     /// (`None` values) are included — use [`merge_live`] to strip them.
-    pub fn merge(mut self) -> EntryList {
-        let mut result = Vec::new();
+    pub fn merge(self) -> EntryList {
+        self.merge_keeping(false)
+    }
+
+    /// Merge all sources keeping every version: in order of key and newest
+    /// first, one entry per (key, sequence) - of equal ones, that of the
+    /// source with the lowest priority value.
+    pub fn merge_versions(self) -> EntryList {
+        self.merge_keeping(true)
+    }
+
+    fn merge_keeping(mut self, versions: bool) -> EntryList {
+        let mut result: EntryList = Vec::new();
 
         while let Some(entry) = self.heap.pop() {
             // Advance: seed next entry from this source
@@ -125,7 +136,9 @@ impl MergeIterator {
 
             // Dedup: skip if same key as the last emitted entry
             let is_dup = match result.last() {
-                Some((ref last_key, _, _)) => *last_key == entry.key,
+                Some((ref last_key, last_seq, _)) => {
+                    *last_key == entry.key && (!versions || *last_seq == entry.seq)
+                }
                 None => false,
             };
             if is_dup {
@@ -328,5 +341,34 @@ mod tests {
             1,
         );
         assert_eq!(m.merge(), vec![(b"a".to_vec(), 7, Some(b"new".to_vec()))]);
+    }
+
+    #[test]
+    fn merge_versions_keeps_each_version_once() {
+        let mut m = MergeIterator::new();
+        m.add(
+            vec![
+                (b"a".to_vec(), 9, None),
+                (b"a".to_vec(), 4, Some(b"new4".to_vec())),
+            ],
+            0,
+        );
+        m.add(
+            vec![
+                (b"a".to_vec(), 4, Some(b"old4".to_vec())),
+                (b"a".to_vec(), 2, Some(b"two".to_vec())),
+                (b"b".to_vec(), 1, Some(b"b".to_vec())),
+            ],
+            1,
+        );
+        assert_eq!(
+            m.merge_versions(),
+            vec![
+                (b"a".to_vec(), 9, None),
+                (b"a".to_vec(), 4, Some(b"new4".to_vec())),
+                (b"a".to_vec(), 2, Some(b"two".to_vec())),
+                (b"b".to_vec(), 1, Some(b"b".to_vec())),
+            ]
+        );
     }
 }
