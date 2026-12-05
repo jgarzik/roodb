@@ -37,6 +37,29 @@ async fn connection_id(conn: &mut Conn) -> u64 {
         .unwrap()
 }
 
+/// Wait until connection `id` shows `state` in the process list: a test
+/// that wants a SLEEP's own interruption (it returns 1) must not kill the
+/// statement before the SLEEP has begun (it would fail with 1317).
+async fn until_state(observer: &mut Conn, id: u64, state: &str) {
+    let deadline = tokio::time::Instant::now() + CEILING;
+    loop {
+        let shown: Option<Option<String>> = observer
+            .query_first(format!(
+                "SELECT state FROM information_schema.processlist WHERE id = {id}"
+            ))
+            .await
+            .unwrap();
+        if shown.flatten().as_deref() == Some(state) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection {id} never showed {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Repeat `KILL QUERY id` until `running` ends: a KILL QUERY that arrives
 /// before the statement starts has nothing to interrupt.
 async fn kill_query_until_done<T>(
@@ -110,6 +133,7 @@ async fn test_kill_query_interrupts_sleep() {
         let slept: mysql_async::Result<Option<i64>> = a.query_first("SELECT SLEEP(120)").await;
         (slept, a)
     });
+    until_state(&mut b, id, "User sleep").await;
     let (slept, mut a) = kill_query_until_done(&mut b, id, sleeper).await;
     assert_eq!(slept.unwrap(), Some(1));
 
@@ -253,6 +277,7 @@ async fn test_kill_query_of_a_tds_session() {
         let slept: i64 = row.get(0).unwrap();
         (slept, tds)
     });
+    until_state(&mut b, spid as u64, "User sleep").await;
     let (slept, mut tds) = kill_query_until_done(&mut b, spid as u64, sleeper).await;
     assert_eq!(slept, 1);
 
