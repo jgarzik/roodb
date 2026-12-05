@@ -113,6 +113,34 @@ impl Savepoint {
     }
 }
 
+/// A table the session holds by `LOCK TABLES`, or one such a lock brought
+/// with it: a view's tables, the tables a written table's triggers use.
+#[derive(Debug, Clone)]
+pub struct TableLock {
+    pub table: crate::catalog::TableName,
+    /// What statements must call it to use this lock: its alias, or its
+    /// own name.
+    pub alias: String,
+    /// `WRITE`, else `READ`.
+    pub write: bool,
+    /// Brought by another lock rather than named.
+    pub implicit: bool,
+    /// For a view: the tables and views it reads. Each use of the view
+    /// uses an implicit lock of each of them too.
+    pub covers: Vec<crate::catalog::TableName>,
+    /// A temporary table of the session: locked by nobody else anyway.
+    pub temporary: bool,
+}
+
+/// The session's `LOCK TABLES` (see [`Session::locked_tables`]).
+#[derive(Debug, Clone, Default)]
+pub struct LockedTables {
+    pub locks: Vec<TableLock>,
+    /// On a secondary, which takes no locks against the primary's
+    /// writes: the snapshot plain reads go through until `UNLOCK TABLES`.
+    pub view: Option<TxnView>,
+}
+
 /// A transaction's snapshot (see [`Session::txn_view`]).
 #[derive(Debug, Clone)]
 pub struct TxnView {
@@ -144,6 +172,11 @@ pub struct Session {
     /// The open transaction's savepoints, oldest first. Dropped when the
     /// transaction ends.
     pub savepoints: Vec<Savepoint>,
+    /// What `LOCK TABLES` holds, while it does ("locked tables mode"):
+    /// statements may then use those tables alone, and as locked. Until
+    /// `UNLOCK TABLES`, another `LOCK TABLES`, `START TRANSACTION`, a
+    /// reset or the end of the connection.
+    pub locked_tables: Option<LockedTables>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Transaction isolation level for this session
@@ -209,6 +242,7 @@ impl Session {
             current_txn: None,
             txn_view: None,
             savepoints: Vec::new(),
+            locked_tables: None,
             autocommit: true,
             isolation_level: IsolationLevel::default(),
             transaction_read_only: false,

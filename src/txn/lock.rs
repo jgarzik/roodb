@@ -65,6 +65,8 @@ pub mod owner {
     const STATEMENT: u64 = 1 << 62;
     /// The bit of the owner of a session's user-level locks (`GET_LOCK`).
     const USER_LOCKS: u64 = 1 << 61;
+    /// The bit of the owner of a session's table locks (`LOCK TABLES`).
+    const TABLE_LOCKS: u64 = 1 << 60;
 
     /// The owner of `connection`'s statements outside a transaction.
     pub fn statement(connection: u32) -> u64 {
@@ -76,9 +78,29 @@ pub mod owner {
         USER_LOCKS | u64::from(connection)
     }
 
-    /// The connection a statement or user-lock owner belongs to.
+    /// The owner of `connection`'s table locks.
+    pub fn table_locks(connection: u32) -> u64 {
+        TABLE_LOCKS | u64::from(connection)
+    }
+
+    /// The connection a statement, user-lock or table-lock owner belongs
+    /// to.
     pub fn connection(owner: u64) -> Option<u32> {
-        (owner & (STATEMENT | USER_LOCKS) != 0).then_some(owner as u32)
+        (owner & (STATEMENT | USER_LOCKS | TABLE_LOCKS) != 0).then_some(owner as u32)
+    }
+
+    /// Whether `owner` holds locks that outlive transactions: a session's
+    /// user-level or table locks.
+    pub fn outlives_transactions(owner: u64) -> bool {
+        owner & (USER_LOCKS | TABLE_LOCKS) != 0
+    }
+
+    /// Whether `a` and `b` are owners of one connection's that its
+    /// identity is part of: a statement's, the user locks', the table
+    /// locks'. One session's locks of these do not stand in each other's
+    /// way, as a MySQL session's tickets do not.
+    pub fn same_connection(a: u64, b: u64) -> bool {
+        connection(a).is_some() && connection(a) == connection(b)
     }
 }
 

@@ -167,6 +167,7 @@ async fn a_secondary_is_read_only() {
         "DROP TABLE formed",
         "ALTER TABLE formed ADD COLUMN v INT",
         "SELECT id FROM formed FOR UPDATE",
+        "LOCK TABLES formed WRITE",
     ] {
         let err = secondary
             .query_drop(sql)
@@ -184,6 +185,10 @@ async fn a_secondary_is_read_only() {
     serializable.query_drop("BEGIN").await.unwrap();
     let rows: Vec<i32> = serializable.query("SELECT id FROM formed").await.unwrap();
     assert_eq!(rows, [1]);
+    // LOCK TABLES ... READ keeps nothing from the primary here; what the
+    // session reads stands still instead, until UNLOCK TABLES.
+    let mut locked = connect(&second).await;
+    locked.query_drop("LOCK TABLES formed READ").await.unwrap();
     // And the primary is not affected.
     primary
         .query_drop("INSERT INTO formed VALUES (2)")
@@ -202,6 +207,17 @@ async fn a_secondary_is_read_only() {
         .unwrap();
     assert_eq!(rows, [1]);
     serializable.query_drop("COMMIT").await.unwrap();
+    let rows: Vec<i32> = locked
+        .query("SELECT id FROM formed ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1]);
+    locked.query_drop("UNLOCK TABLES").await.unwrap();
+    let rows: Vec<i32> = locked
+        .query("SELECT id FROM formed ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1, 2]);
     let rows: Vec<i32> = serializable
         .query("SELECT id FROM formed ORDER BY id")
         .await
@@ -678,6 +694,23 @@ async fn the_primary_role_can_be_moved() {
     open.query_drop("INSERT INTO formed VALUES (40)")
         .await
         .unwrap();
+    // Sessions holding table locks or user-level locks there are
+    // disconnected when the role moves: their locks keep nothing from the
+    // node that leads then.
+    conn.query_drop("CREATE TABLE held (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let mut table_locks = connect(&first).await;
+    table_locks
+        .query_drop("LOCK TABLES held READ")
+        .await
+        .unwrap();
+    let mut user_lock = connect(&first).await;
+    let got: Option<i64> = user_lock
+        .query_first("SELECT GET_LOCK('kept', 0)")
+        .await
+        .unwrap();
+    assert_eq!(got, Some(1));
 
     // Ask whichever node is primary to hand the role to node 2, until the
     // node that takes writes says node 2 is the primary. Raft hands the
@@ -722,6 +755,13 @@ async fn the_primary_role_can_be_moved() {
     open.query_drop("ROLLBACK")
         .await
         .expect("ROLLBACK of a transaction already rolled back");
+    for (what, mut session) in [("table locks", table_locks), ("a user lock", user_lock)] {
+        match session.query_drop("SELECT 1").await {
+            Err(mysql_async::Error::Server(e)) => panic!("{what}: {e}"),
+            Err(_) => {}
+            Ok(()) => panic!("the session holding {what} was not disconnected"),
+        }
+    }
 }
 
 /// Two nodes that ask to join at the same moment are both admitted and

@@ -64,6 +64,22 @@ pub struct PreparedStatementManager {
     next_id: u32,
 }
 
+/// MySQL's 1295 for a statement that cannot be prepared: `LOCK TABLES`
+/// and `UNLOCK TABLES`.
+pub(crate) fn refuse_unpreparable(sql: &str) -> ProtocolResult<()> {
+    use crate::sql::txn_stmt::{parse, TxnStmt};
+    match parse(sql) {
+        Some(Ok(TxnStmt::LockTables(_) | TxnStmt::UnlockTables)) => {
+            Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
+                super::error::codes::ER_UNSUPPORTED_PS,
+                "HY000",
+                "This command is not supported in the prepared statement protocol yet",
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl PreparedStatementManager {
     /// Create a new (empty) manager.
     pub fn new() -> Self {
@@ -75,6 +91,7 @@ impl PreparedStatementManager {
 
     /// Parse `sql`, count placeholders, store, and return the metadata.
     pub fn prepare(&mut self, sql: &str) -> ProtocolResult<&PreparedStatement> {
+        refuse_unpreparable(sql)?;
         let dialect = MySqlDialect {};
         let mut ast = SqlParser::parse_sql(&dialect, sql)
             .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string())))?;

@@ -344,11 +344,12 @@ impl MdlSession {
         self.release_where(|held| held == owner);
     }
 
-    /// Release everything this session holds for every owner but `keep`:
-    /// at the end of a statement, whatever was locked for the statement
-    /// alone goes, and what the open transaction holds stays.
-    pub fn release_all_but(&self, keep: Option<u64>) {
-        self.release_where(|held| Some(held) != keep);
+    /// Release everything this session holds for every owner but those in
+    /// `keep`: at the end of a statement, whatever was locked for the
+    /// statement alone goes, and what the open transaction and the table
+    /// locks hold stays.
+    pub fn release_all_but(&self, keep: &[u64]) {
+        self.release_where(|held| !keep.contains(&held));
     }
 
     /// Release what the owners that `goes` picks hold.
@@ -605,9 +606,10 @@ impl Table {
     /// this request. Empty means it can be granted now. `before` limits the
     /// earlier requests considered to those ahead of that waiter.
     fn blockers(&self, owner: u64, mode: MdlMode, before: Option<u64>) -> Vec<u64> {
+        use super::lock::owner::same_connection;
         let mut blockers = Vec::new();
         for &(holder, held) in &self.holders {
-            if holder != owner && !mode.compatible(held) {
+            if holder != owner && !same_connection(holder, owner) && !mode.compatible(held) {
                 blockers.push(holder);
             }
         }
@@ -618,7 +620,10 @@ impl Table {
                 if Some(waiter.id) == before {
                     break;
                 }
-                if waiter.owner != owner && !mode.compatible(waiter.mode) {
+                if waiter.owner != owner
+                    && !same_connection(waiter.owner, owner)
+                    && !mode.compatible(waiter.mode)
+                {
                     blockers.push(waiter.owner);
                 }
             }
@@ -1067,6 +1072,24 @@ impl MetadataLocks {
             .get(&user_lock_name(name))
             .and_then(|table| table.holders.first())
             .map(|(owner, _)| *owner as u32)
+    }
+
+    /// The connections holding user-level or table locks: what a node
+    /// that stops leading must disconnect, as their locks no longer keep
+    /// anything from the node that leads now.
+    pub fn connections_holding_session_locks(&self) -> Vec<u32> {
+        let state = self.state.lock();
+        let mut connections: Vec<u32> = state
+            .held
+            .iter()
+            .filter(|(owner, names)| {
+                !names.is_empty() && super::lock::owner::outlives_transactions(**owner)
+            })
+            .filter_map(|(owner, _)| super::lock::owner::connection(*owner))
+            .collect();
+        connections.sort_unstable();
+        connections.dedup();
+        connections
     }
 
     /// Number of locks held, and of requests waiting.
@@ -2228,6 +2251,34 @@ mod tests {
         other.release(2);
         ddl.await.unwrap().unwrap();
         holder.release(10);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_sessions_own_owners_do_not_wait_for_each_other() {
+        use crate::txn::owner;
+        let (_, m) = locks();
+        let (one, two) = (m.session(41), m.session(42));
+        let t = name("t");
+        one.lock_all(
+            owner::table_locks(41),
+            &[(t.clone(), MdlMode::SharedNoReadWrite)],
+            LONG,
+        )
+        .await
+        .unwrap();
+        // The same connection's schema change gets in beside its table lock.
+        one.lock_all(owner::statement(41), &[(t.clone(), Exclusive)], SHORT)
+            .await
+            .unwrap();
+        one.release(owner::statement(41));
+        // Another connection's does not.
+        assert_eq!(
+            two.lock_all(owner::statement(42), &[(t.clone(), Exclusive)], SHORT)
+                .await,
+            Err(MdlError::Timeout)
+        );
+        one.release(owner::table_locks(41));
         assert_eq!(m.counts(), (0, 0));
     }
 }

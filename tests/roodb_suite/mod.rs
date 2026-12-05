@@ -21,6 +21,7 @@ pub mod errors;
 pub mod expressions;
 pub mod kill;
 pub mod lifecycle;
+pub mod lock_tables;
 pub mod locking;
 pub mod metadata_locks;
 pub mod prepared;

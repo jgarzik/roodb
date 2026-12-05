@@ -621,9 +621,57 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | `FLUSH ...` | Accepted, no effect |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary, as `root`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary, as `root`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
-| `LOCK TABLES ...`, `UNLOCK TABLES` | Accepted, no effect |
+| `LOCK TABLE[S] t [[AS] alias] {READ [LOCAL] \| [LOW_PRIORITY] WRITE} [, ...]` | As MySQL's (see [Table locks](#table-locks)) |
+| `UNLOCK TABLE[S]` | Gives up the session's table locks, committing the open transaction if it held any |
 | `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill their own connections, `root` any; an unknown `id` is error 1094, another user's 1095. Stopping happens between result rows, inside `SLEEP`, and while waiting for a row or metadata lock. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
 | `OPTIMIZE TABLE`, `REPAIR TABLE`, `HANDLER`, `XA` | Not supported |
+
+### Table locks
+
+`LOCK TABLES` behaves as in MySQL 8.0:
+
+- **What it does first.** It commits the open transaction and gives up
+  the table locks the session held. Then it locks every table named, or
+  none (a missing table is 1146, an alias given twice 1066; a temporary
+  table may be named and needs no lock).
+- **What others may do.** `READ` lets other sessions read the table, lock
+  it `READ` and read it `FOR SHARE`. Writers, `FOR UPDATE`, `LOCK TABLES
+  ... WRITE` and schema changes wait (up to `lock_wait_timeout`, then
+  1205). `WRITE` lets others read only the definition (`SHOW CREATE
+  TABLE`, `SHOW COLUMNS`).
+- **What the session may do.** A statement may use only the tables locked,
+  under the name each was locked as (its alias, if it has one); each lock
+  serves one use in a statement. A table used twice needs a second lock
+  under an alias: `LOCK TABLES t WRITE, t AS x READ` allows `INSERT INTO
+  t SELECT ... FROM t AS x`. Anything else is 1100 "Table 'x' was not
+  locked with LOCK TABLES". A table locked `READ` cannot be written or read
+  `FOR UPDATE`: 1099. All 1100 errors come before any 1099. `WITH` queries,
+  derived tables, temporary tables and `information_schema` need no lock.
+- **Views and triggers.** A view's lock brings a lock on each table it
+  reads (`WRITE` if the view is locked `WRITE`), used up by each use of the
+  view, and usable directly. A table locked `WRITE` brings locks on the
+  tables its triggers use: `WRITE` where a trigger writes them, `READ`
+  where it only reads them. Writing a table needs locks on the tables its
+  triggers for that statement use.
+- **Schema changes.** Under `WRITE` a table can be altered, truncated,
+  indexed, renamed (the lock moves to the new name) and dropped (its lock
+  goes; the name stays locked to others until `UNLOCK TABLES`). Under
+  `READ` these are 1099. Creating a table is 1100. Creating or dropping
+  views, routines or databases is 1192. Account statements are 1100 for
+  `user`.
+- **How locks end.** `UNLOCK TABLES` gives them up and commits the open
+  transaction, but only if locks were held. Starting a transaction (`BEGIN`,
+  `START TRANSACTION`), another `LOCK TABLES`, `COM_RESET_CONNECTION` and
+  disconnecting also end them. `COMMIT` and `ROLLBACK` do not.
+- **Syntax.** `READ LOCAL` is `READ`. `LOW_PRIORITY WRITE` is `WRITE`, with
+  warning 1287. Neither statement can be prepared (1295) or be in a stored
+  routine (1314).
+- **Clusters.** On a secondary, `WRITE` is 1290. `READ` keeps nothing from
+  the primary's writes; instead the session reads one snapshot, taken at
+  `LOCK TABLES`, until `UNLOCK TABLES`. When a primary stops leading, the
+  sessions on it holding table locks or `GET_LOCK` locks are disconnected.
+- **Privileges.** `SELECT` on each table named (the `LOCK TABLES`
+  privilege is not separate).
 
 ## Expressions & Operators
 
@@ -960,7 +1008,7 @@ sets are gone when it ends, and it cannot roll back to one set outside it
     stored procedure's body.
   - A `UNION` reads in the open transaction like any other query: it sees
     the transaction's own uncommitted rows.
-  - `LOCK TABLES` is a no-op.
+  - Table locks (`LOCK TABLES`): see below.
 - **A duplicate key is reported by the statement.** An `INSERT` whose
   primary key already exists fails with error 1062 when it runs. If the
   existing row belongs to a transaction that has not finished, the insert
@@ -1316,7 +1364,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
-  way) and by locking reads. `LOCK TABLES` locks nothing.
+  way) and by locking reads.
 - No `XA`.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).

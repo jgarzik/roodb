@@ -25,7 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 4: locking**
-- `LOCK TABLES`, `UNLOCK TABLES`.
 - Close: MySQL test extracts, docs, benchmarks against the phase's start.
 
 ## COL — Character sets and collations
@@ -169,6 +168,8 @@ finds. Known already, from an audit of SQL.md against a running server:
   insert; `INSERT ... SELECT` fires nothing.
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
+- A table named twice in one `FROM` under one name (`FROM t, t`) is
+  accepted (MySQL: 1066); holding table locks it is 1100.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 
 **Stored routines**

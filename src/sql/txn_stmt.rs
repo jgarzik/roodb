@@ -76,6 +76,23 @@ pub enum TxnStmt {
         scope: TxnScope,
         characteristics: Characteristics,
     },
+    /// `LOCK TABLE[S] table [[AS] alias] lock_type [, ...]`.
+    LockTables(Vec<TableLockSpec>),
+    /// `UNLOCK TABLE[S]`.
+    UnlockTables,
+}
+
+/// One table of `LOCK TABLES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLockSpec {
+    /// `database.` if given.
+    pub database: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
+    /// `WRITE` (or `LOW_PRIORITY WRITE`), else `READ [LOCAL]`.
+    pub write: bool,
+    /// `LOW_PRIORITY WRITE`, deprecated: a warning, otherwise `WRITE`.
+    pub low_priority: bool,
 }
 
 /// A transaction statement that is not well formed (MySQL's error 1064):
@@ -361,6 +378,51 @@ impl Parser<'_> {
         }
     }
 
+    /// What follows `LOCK TABLE[S]`.
+    fn lock_tables(&mut self) -> Result<TxnStmt, SyntaxError> {
+        let mut specs = Vec::new();
+        loop {
+            let first = self.name()?;
+            let (database, table) = if matches!(self.toks.get(self.at), Some((Tok::Punct('.'), _)))
+            {
+                self.at += 1;
+                (Some(first), self.name()?)
+            } else {
+                (None, first)
+            };
+            // An alias, unless the lock type comes next (those words are
+            // reserved: they cannot be aliases without AS and quotes).
+            let alias = if self.eat("AS") {
+                Some(self.name()?)
+            } else if self.peek_is("READ") || self.peek_is("WRITE") || self.peek_is("LOW_PRIORITY")
+            {
+                None
+            } else {
+                Some(self.name()?)
+            };
+            let (write, low_priority) = if self.eat("READ") {
+                self.eat("LOCAL");
+                (false, false)
+            } else if self.eat("LOW_PRIORITY") {
+                self.expect("WRITE")?;
+                (true, true)
+            } else {
+                self.expect("WRITE")?;
+                (true, false)
+            };
+            specs.push(TableLockSpec {
+                database,
+                table,
+                alias,
+                write,
+                low_priority,
+            });
+            if !self.eat_comma() {
+                return Ok(TxnStmt::LockTables(specs));
+            }
+        }
+    }
+
     fn set_transaction(&mut self, scope: TxnScope) -> Result<TxnStmt, SyntaxError> {
         let mut characteristics = Characteristics::default();
         loop {
@@ -430,6 +492,19 @@ pub fn parse(sql: &str) -> Option<Result<TxnStmt, SyntaxError>> {
             }
         }
         "SAVEPOINT" => p.name().map(TxnStmt::Savepoint),
+        // `LOCK INSTANCE FOR BACKUP` and the like are not ours.
+        "LOCK" => {
+            if !(p.eat("TABLES") || p.eat("TABLE")) {
+                return None;
+            }
+            p.lock_tables()
+        }
+        "UNLOCK" => {
+            if !(p.eat("TABLES") || p.eat("TABLE")) {
+                return None;
+            }
+            Ok(TxnStmt::UnlockTables)
+        }
         "RELEASE" => {
             if !p.eat("SAVEPOINT") {
                 return None;
@@ -1019,5 +1094,45 @@ mod tests {
         assert!(at.iter().all(|&i| &sql[i..i + 1] == "?"));
         assert_eq!(at[0], sql.find("= ?").unwrap() + 2);
         assert_eq!(at[1], sql.rfind("c = ?").unwrap() + 4);
+    }
+
+    #[test]
+    fn lock_tables() {
+        let spec =
+            |database: Option<&str>, table: &str, alias: Option<&str>, write, low_priority| {
+                TableLockSpec {
+                    database: database.map(str::to_string),
+                    table: table.to_string(),
+                    alias: alias.map(str::to_string),
+                    write,
+                    low_priority,
+                }
+            };
+        assert_eq!(
+            parse(
+                "LOCK TABLES t1 READ, db.t2 AS a WRITE, t3 b READ LOCAL, `t 4` LOW_PRIORITY WRITE;"
+            ),
+            Some(Ok(TxnStmt::LockTables(vec![
+                spec(None, "t1", None, false, false),
+                spec(Some("db"), "t2", Some("a"), true, false),
+                spec(None, "t3", Some("b"), false, false),
+                spec(None, "t 4", None, true, true),
+            ])))
+        );
+        assert_eq!(
+            parse("lock table t write"),
+            Some(Ok(TxnStmt::LockTables(vec![spec(
+                None, "t", None, true, false
+            )])))
+        );
+        assert_eq!(parse("UNLOCK TABLES"), Some(Ok(TxnStmt::UnlockTables)));
+        assert_eq!(parse("unlock table;"), Some(Ok(TxnStmt::UnlockTables)));
+        assert_eq!(near("LOCK TABLES t"), "");
+        assert_eq!(near("LOCK TABLES t READ WRITE"), "WRITE");
+        assert_eq!(near("LOCK TABLES t LOW_PRIORITY READ"), "READ");
+        assert_eq!(near("LOCK TABLES t READ,"), "");
+        assert_eq!(near("UNLOCK TABLES t"), "t");
+        assert_eq!(parse("LOCK INSTANCE FOR BACKUP"), None);
+        assert_eq!(parse("UNLOCK INSTANCE"), None);
     }
 }

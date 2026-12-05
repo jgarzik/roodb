@@ -378,7 +378,8 @@ table layout it started with.
   for a statement that reads a table's definition alone (`SHOW CREATE
   TABLE`, `SHOW INDEX`: `PhysicalPlan::reads_definition_only`); `Shared`
   (`SR`) for one that reads its rows; `SharedWrite` (`SW`) for one that
-  writes them or reads them locking; `SharedReadOnly` (`SRO`) for `LOCK
+  writes them or reads them `FOR UPDATE` (a read `FOR SHARE`
+  takes `Shared`, as in MySQL); `SharedReadOnly` (`SRO`) for `LOCK
   TABLES ... READ`; `SharedNoWrite` (`SNW`) for a `LOCK=SHARED` rebuild;
   `SharedNoReadWrite` (`SNRW`) for `LOCK TABLES ... WRITE`; `Exclusive`
   (`X`) for a schema change. Which may be held together is MySQL's matrix
@@ -428,6 +429,21 @@ table layout it started with.
   implicit transaction. A session that holds a name for one of its owners
   is given it shared for another at once (`lock_shared_beside`), without
   queueing behind a schema change that is itself waiting for the session.
+  Owners that carry the connection's identity (a statement's, the user
+  locks', the table locks': `owner::same_connection`) never wait for each
+  other, as one MySQL session's tickets do not: a schema change made under
+  `LOCK TABLES ... WRITE` is not held back by the table lock itself.
+- **Table locks** (`LOCK TABLES`, `server/query/engine/lock_tables.rs`)
+  are held by the session's table-lock owner (`owner::table_locks`: bit 60
+  with the connection ID): `SharedReadOnly` for `READ`, `SharedNoReadWrite`
+  for `WRITE`, taken in one `lock_all`. The end of a statement keeps them
+  (`release_all_but` with the transaction and table-lock owners); `UNLOCK
+  TABLES`, `START TRANSACTION`, another `LOCK TABLES`, a reset and the
+  session's drop release them. The session's list of what it locked
+  (`Session::locked_tables`) is what statements are checked against; the
+  metadata locks are what other sessions meet. A node that stops leading
+  disconnects sessions holding table or user locks
+  (`MetadataLocks::connections_holding_session_locks`).
 - **Ending.** `release_all(owner)` releases everything the owner holds and
   abandons a request it is waiting for. A wait can time out
   (`MdlError::Timeout`), and a request whose future is dropped while it

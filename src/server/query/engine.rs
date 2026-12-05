@@ -135,24 +135,26 @@ enum TableUse {
     Definition,
     /// Their rows, read.
     Read,
-    /// Their rows, read and locked (`FOR UPDATE` / `FOR SHARE`).
+    /// Their rows, read and locked for update (`FOR UPDATE`). A read `FOR
+    /// SHARE` (and SERIALIZABLE's plain read) is `Read`, as in MySQL: it
+    /// takes `SR`, which `LOCK TABLES ... READ` lets in.
     LockingRead,
 }
 
 impl TableUse {
-    fn reading(locking_read: bool) -> Self {
-        if locking_read {
+    fn reading(read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
+        if read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive) {
             TableUse::LockingRead
         } else {
             TableUse::Read
         }
     }
 
-    fn of(plan: &PhysicalPlan, locking_read: bool) -> Self {
+    fn of(plan: &PhysicalPlan, read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
         if plan.reads_definition_only() {
             TableUse::Definition
         } else {
-            TableUse::reading(locking_read)
+            TableUse::reading(read_lock)
         }
     }
 }
@@ -323,6 +325,8 @@ const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try resta
 
 /// What a write gets on a node that is not the primary.
 use crate::raft::NOT_PRIMARY;
+
+mod lock_tables;
 
 /// A transaction variable's value, checked.
 #[derive(Debug, Clone, Copy)]
@@ -796,6 +800,9 @@ impl QueryEngine {
             _ => None,
         };
 
+        if let Err(e) = self.check_locked_tables(&ps.parsed_stmt) {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         self.read_lock = match read_lock_of(&ps.parsed_stmt) {
             Ok(read_lock) => read_lock,
             Err(message) => return self.send_error(3568, "HY000", &message).await,
@@ -1140,7 +1147,7 @@ impl QueryEngine {
             warn!("Discarding changes an autocommit statement left behind");
             self.session.clear_pending_changes();
         }
-        self.mdl.release_all_but(self.session.current_txn);
+        self.mdl.release_all_but(&self.lasting_lock_owners());
         self.replans = 0;
         self.registration.idle(self.session.database.as_deref());
     }
@@ -1158,6 +1165,17 @@ impl QueryEngine {
         // Check for transaction commands first
         if let Some(()) = self.try_handle_transaction_command(sql).await? {
             return Ok(());
+        }
+
+        // Holding table locks, a statement may use the tables locked alone.
+        // Checked here, before the statement is taken apart by any of the
+        // paths below; what the parser cannot read is checked by none.
+        if self.session.locked_tables.is_some() {
+            if let Ok(stmt) = Parser::parse_one(sql) {
+                if let Err(e) = self.check_locked_tables(&stmt) {
+                    return self.send_error(e.code, &e.sqlstate, &e.message).await;
+                }
+            }
         }
 
         // Check for USE database command
@@ -1328,7 +1346,6 @@ impl QueryEngine {
         // Handle parsed statements that are no-ops or intercepted
         // Extract data from the statement before calling mutable methods
         enum Intercept {
-            NoOp,
             CreateProc {
                 name: sqlparser::ast::ObjectName,
                 params: Option<Vec<sqlparser::ast::ProcedureParam>>,
@@ -1360,7 +1377,6 @@ impl QueryEngine {
         let action = {
             use sqlparser::ast::Statement as S;
             match stmt {
-                S::LockTables { .. } | S::UnlockTables => Intercept::NoOp,
                 S::CreateProcedure {
                     name, params, body, ..
                 } => Intercept::CreateProc {
@@ -1411,7 +1427,6 @@ impl QueryEngine {
         };
 
         let stmt = match action {
-            Intercept::NoOp => return self.send_ok().await,
             Intercept::Kill { id, query_only } => {
                 return match self.kill(id, query_only) {
                     Ok(()) => self.send_ok().await,
@@ -2083,6 +2098,9 @@ impl QueryEngine {
         // it was when the plan was made: a schema change may have got in
         // between the planning and the locking.
         if is_ddl {
+            if let Err(e) = self.check_locked_schema_change(plan) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
             let names = self.schema_change_names(plan);
             let took_exclusive_for_alter = names.iter().any(|(n, m)| {
                 matches!(plan, PhysicalPlan::AlterTable { table, .. } if n == table)
@@ -2117,15 +2135,16 @@ impl QueryEngine {
                         })
                     };
                     if needs_rebuild {
-                        return self
-                            .execute_alter_table_rebuild(
-                                table,
-                                ops,
-                                *algorithm,
-                                *lock,
-                                took_exclusive_for_alter,
-                            )
-                            .await;
+                        self.execute_alter_table_rebuild(
+                            table,
+                            ops,
+                            *algorithm,
+                            *lock,
+                            took_exclusive_for_alter,
+                        )
+                        .await?;
+                        self.after_locked_schema_change(plan).await;
+                        return Ok(());
                     }
                     if !took_exclusive_for_alter {
                         // Predicted rebuild before locking, but schema changed:
@@ -2153,8 +2172,7 @@ impl QueryEngine {
                 | PhysicalPlan::Delete { table, .. } => Some(table),
                 _ => None,
             };
-            let locking_read = self.read_lock.is_some();
-            let how = TableUse::of(plan, locking_read);
+            let how = TableUse::of(plan, self.read_lock.as_ref());
             self.lock_used(owner, plan_use, write_target, how).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
@@ -2254,6 +2272,9 @@ impl QueryEngine {
             executor.close().await?;
             for temp_name in deferred_temp_drops {
                 self.drop_own_temp_table(&temp_name);
+            }
+            if is_ddl {
+                self.after_locked_schema_change(plan).await;
             }
 
             // Fire triggers for INSERT operations
@@ -2407,7 +2428,10 @@ impl QueryEngine {
             .await
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
-        let held_exclusive = lock == AlterLock::Exclusive;
+        // Locked WRITE by LOCK TABLES, the table is the session's alone:
+        // no other session gets in during the backfill anyway, and the
+        // job's own lock would wait for the session's.
+        let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
         self.finish_online_add_indexes(job, held_exclusive).await
     }
 
@@ -2625,7 +2649,7 @@ impl QueryEngine {
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
         if let Some(job) = job {
-            let held_exclusive = lock == AlterLock::Exclusive;
+            let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
             self.finish_online_add_indexes(job, held_exclusive).await
         } else {
             self.send_ok().await
@@ -2663,6 +2687,9 @@ impl QueryEngine {
         use crate::catalog::system_tables::{
             is_system_database, is_system_table, is_system_table_id,
         };
+        // As for an online index: under LOCK TABLES ... WRITE the table is
+        // the session's alone.
+        let held_exclusive_mdl = held_exclusive_mdl || self.locked_for_write(table);
         use crate::catalog::TriggerDef;
         use crate::executor::ddl::apply_alter_table_ops_for_rebuild;
         use crate::executor::ExecutorError;
@@ -3124,6 +3151,8 @@ impl QueryEngine {
             && !first_word.eq_ignore_ascii_case("SAVEPOINT")
             && !first_word.eq_ignore_ascii_case("RELEASE")
             && !first_word.eq_ignore_ascii_case("SET")
+            && !first_word.eq_ignore_ascii_case("LOCK")
+            && !first_word.eq_ignore_ascii_case("UNLOCK")
         {
             return Ok(None);
         }
@@ -3227,6 +3256,9 @@ impl QueryEngine {
                 consistent_snapshot,
             } => {
                 self.start_transaction(access).await?;
+                // As in MySQL, a transaction started gives up the table
+                // locks.
+                self.release_table_locks();
                 if consistent_snapshot {
                     self.take_consistent_snapshot();
                 }
@@ -3241,6 +3273,8 @@ impl QueryEngine {
                 scope,
                 characteristics,
             } => self.set_transaction(scope, characteristics),
+            TxnStmt::LockTables(specs) => self.lock_tables(specs).await,
+            TxnStmt::UnlockTables => self.unlock_tables().await,
         }
     }
 
@@ -4296,14 +4330,21 @@ impl QueryEngine {
         } else {
             return Ok(());
         };
-        if level == IsolationLevel::ReadUncommitted {
-            context.reading_uncommitted(self.connections.uncommitted_except(self.connection_id));
-            return Ok(());
-        }
-        if !in_transaction || !self.keeps_snapshot() {
-            return Ok(());
-        }
-        let pinned = self.txn_view();
+        // A secondary's LOCK TABLES ... READ: the snapshot taken then,
+        // whatever the level.
+        let pinned = if let Some(pinned) = self.locked_tables_view() {
+            pinned
+        } else {
+            if level == IsolationLevel::ReadUncommitted {
+                context
+                    .reading_uncommitted(self.connections.uncommitted_except(self.connection_id));
+                return Ok(());
+            }
+            if !in_transaction || !self.keeps_snapshot() {
+                return Ok(());
+            }
+            self.txn_view()
+        };
         let now = self
             .catalog_version
             .load(std::sync::atomic::Ordering::Acquire);
@@ -5225,6 +5266,8 @@ impl QueryEngine {
             }
         };
         let locking_read = read_lock.is_some();
+        // Each side's tables, as a plain read (or `FOR UPDATE`) uses them.
+        let side_use = TableUse::reading(read_lock.as_ref());
 
         // Extract the parts of the UNION by splitting the SQL
         // This is a simplified approach — split on UNION keyword
@@ -5253,7 +5296,7 @@ impl QueryEngine {
                     .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None, TableUse::reading(locking_read))
+        self.lock_used_now(&plan_use, None, TableUse::reading(read_lock.as_ref()))
             .await?;
 
         let columns = plan.output_columns();
@@ -5339,8 +5382,16 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use, None, TableUse::of(&plan, locking_read))
-                        .await?;
+                    self.lock_used_now(
+                        &plan_use,
+                        None,
+                        if plan.reads_definition_only() {
+                            TableUse::Definition
+                        } else {
+                            side_use
+                        },
+                    )
+                    .await?;
                     if !locking_read {
                         if let Some(context) = txn_context.as_mut() {
                             self.consistent_read(context, &plan_use).await?;
@@ -5817,6 +5868,10 @@ impl QueryEngine {
                 } else {
                     sql_text
                 };
+                if let Err(e) = super::prepared::refuse_unpreparable(sql_text) {
+                    self.send_error_from_protocol_error(&e).await?;
+                    return Ok(Some(()));
+                }
                 self.session
                     .sql_prepared_stmts
                     .insert(stmt_name, sql_text.to_string());
@@ -7490,6 +7545,25 @@ impl QueryEngine {
         raw_sql: &str,
     ) -> ProtocolResult<()> {
         let (database, proc_name) = self.routine_name(&name.to_string())?;
+        // As in MySQL: a body may not lock or unlock tables (1314).
+        let mut refused = None;
+        let _ = sqlparser::ast::visit_statements(ast_body, |stmt| {
+            refused = match stmt {
+                sqlparser::ast::Statement::LockTables { .. } => Some("LOCK"),
+                sqlparser::ast::Statement::UnlockTables => Some("UNLOCK"),
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            std::ops::ControlFlow::Break(())
+        });
+        if let Some(what) = refused {
+            let e = lock_tables::not_in_routine(what);
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        // Holding table locks, no routine may be created (1192).
+        if self.session.locked_tables.is_some() {
+            let e = lock_tables::locked_or_active();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         // Creating a routine is a schema change: the open transaction is
         // committed first.
         if !self.begin_schema_change(Vec::new()).await? {
@@ -7631,6 +7705,9 @@ impl QueryEngine {
         };
         let table = TableName::new(&db, &stmt.table_name);
         let is_temp = self.temp.is_temp_table(&table);
+        if let Err(e) = self.check_locked_write(&table) {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
 
         // Enforce INSERT (and DELETE for REPLACE) privileges on permanent tables.
         if !is_temp {
@@ -8873,6 +8950,7 @@ impl QueryEngine {
         sql: &str,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
+        self.check_locked_tables(&stmt).map_err(|e| e.message)?;
 
         let read_lock = read_lock_of(&stmt)?;
         let locking_read = read_lock.is_some();
@@ -8891,7 +8969,7 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None, TableUse::reading(locking_read))
+        self.lock_used_now(&plan_use, None, TableUse::reading(read_lock.as_ref()))
             .await
             .map_err(|e| e.to_string())?;
 
@@ -8966,6 +9044,16 @@ impl QueryEngine {
         // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
         if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
             let stmt = parsed.map_err(|e| e.message())?;
+            // Refused when the routine is created; a body has none.
+            match stmt {
+                crate::sql::txn_stmt::TxnStmt::LockTables(_) => {
+                    return Err(lock_tables::not_in_routine("LOCK").message);
+                }
+                crate::sql::txn_stmt::TxnStmt::UnlockTables => {
+                    return Err(lock_tables::not_in_routine("UNLOCK").message);
+                }
+                _ => {}
+            }
             // Not inside a trigger, even through a procedure it calls.
             if self.trigger_depth > 0 && ends_transaction(sql) {
                 return Err(COMMIT_IN_TRIGGER.to_string());
@@ -9000,8 +9088,8 @@ impl QueryEngine {
                 Ok(s) => s,
                 Err(e) => return Err(e.to_string()),
             };
+            self.check_locked_tables(&stmt).map_err(|e| e.message)?;
             let read_lock = read_lock_of(&stmt)?;
-            let locking_read = read_lock.is_some();
 
             let (plan, plan_use) = {
                 let temp_map = self.temp.table_defs_snapshot();
@@ -9033,6 +9121,8 @@ impl QueryEngine {
             // A schema change commits the open transaction and takes the names
             // it changes; anything else takes what it uses shared.
             if is_ddl {
+                self.check_locked_schema_change(&plan)
+                    .map_err(|e| e.message)?;
                 let mut names = self.schema_change_names(&plan);
                 for (_, mode) in &mut names {
                     if *mode == crate::txn::MdlMode::SharedNoWrite {
@@ -9065,7 +9155,11 @@ impl QueryEngine {
                     _ => None,
                 };
                 match self
-                    .lock_used_now(&plan_use, write_target, TableUse::of(&plan, locking_read))
+                    .lock_used_now(
+                        &plan_use,
+                        write_target,
+                        TableUse::of(&plan, read_lock.as_ref()),
+                    )
                     .await
                 {
                     Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock),
@@ -9105,6 +9199,8 @@ impl QueryEngine {
         )
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list());
+        // A schema change made holding table locks moves them after.
+        let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -9122,6 +9218,9 @@ impl QueryEngine {
         executor.close().await.map_err(|e| e.to_string())?;
         for temp_name in sp_deferred_temps {
             self.drop_own_temp_table(&temp_name);
+        }
+        if let Some(plan) = locked_change {
+            self.after_locked_schema_change(&plan).await;
         }
 
         // Under autocommit, a statement that opened its own implicit
@@ -9156,8 +9255,9 @@ impl QueryEngine {
         }
         self.cleanup_temp_tables().await;
         self.prepared_stmts.clear();
-        // As at a reconnect, user-level locks (GET_LOCK) go.
+        // As at a reconnect, user-level locks (GET_LOCK) and table locks go.
         self.mdl.release_user_locks();
+        self.release_table_locks();
         self.session.reset();
         // The reset cleared the session's copy of the stored functions.
         self.functions_seen = None;

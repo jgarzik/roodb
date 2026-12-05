@@ -136,9 +136,12 @@ impl RooDbServer {
     /// Keep the transaction manager told whether this node is the primary
     /// (the leader of its cluster). When it stops being one, its open
     /// transactions are rolled back: their locks and buffered changes mean
-    /// nothing to the node that leads now.
+    /// nothing to the node that leads now. Nor do user-level and table
+    /// locks: the sessions holding them are disconnected, so that none
+    /// goes on believing it holds what no longer keeps anyone out.
     fn follow_leadership(&self) {
         let txn_manager = self.ctx.txn_manager.clone();
+        let connections = self.ctx.connections.clone();
         self.ctx.raft_node.watch_leadership(move |leads| {
             txn_manager.set_leader(leads);
             if leads {
@@ -147,7 +150,21 @@ impl RooDbServer {
                 tracing::info!("This node is the primary");
             } else {
                 let aborted = txn_manager.abort_all();
-                tracing::info!(aborted, "This node is a secondary: read-only");
+                let holders = txn_manager
+                    .metadata_locks()
+                    .connections_holding_session_locks();
+                for id in &holders {
+                    if let Some(connection) = connections.get(u64::from(*id)) {
+                        connection
+                            .interrupt
+                            .raise(crate::executor::cancel::reason::KILL_CONNECTION);
+                    }
+                }
+                tracing::info!(
+                    aborted,
+                    disconnected = holders.len(),
+                    "This node is a secondary: read-only"
+                );
             }
         });
     }
