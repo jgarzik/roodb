@@ -366,7 +366,8 @@ no `--join`, and the option is ignored if given.
   The others are **secondaries**: they apply what the primary commits and
   answer reads from their own state, which can be slightly behind. A
   secondary refuses anything that writes or locks with error 1290, the
-  error of a read-only MySQL server. This is the single-primary model of
+  error of a read-only MySQL server. (A `SERIALIZABLE` transaction there
+  takes no locks: it reads one snapshot, as `REPEATABLE READ` does.) This is the single-primary model of
   MySQL Group Replication; point writers at the primary.
 - When the primary fails or is cut off, the remaining nodes elect a new one
   (150-300 ms election timeout, 50 ms heartbeat), provided a majority of the

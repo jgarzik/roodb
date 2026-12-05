@@ -1634,3 +1634,134 @@ async fn a_failed_locking_union_releases_its_locks() {
         .unwrap();
     assert_eq!(locks.unwrap().1, "0", "the failed union kept its row locks");
 }
+
+/// Whether `sql` on `conn` (with a one-second lock wait timeout) finds a
+/// row lock in its way: it fails with 1205.
+async fn blocked(conn: &mut Conn, sql: &str) -> bool {
+    match conn.query_drop(sql).await {
+        Ok(()) => false,
+        Err(e) if error_code(&e) == 1205 => true,
+        Err(e) => panic!("`{sql}`: {e}"),
+    }
+}
+
+/// SERIALIZABLE as InnoDB has it (probed on MySQL 8.0.46): inside a
+/// transaction - BEGIN, autocommit off, READ ONLY alike - a plain SELECT
+/// is a locking read `FOR SHARE`: it locks the rows it reads (subqueries
+/// and views too) and the gaps around missing keys, so writers wait until
+/// the transaction ends. An autocommit SELECT locks nothing. The level is
+/// set and reported like the others.
+#[tokio::test]
+async fn serializable_reads_lock_what_they_read() {
+    let (_server, mut a, mut b) = start().await;
+    for t in ["sz1", "sz2"] {
+        a.query_drop(format!("CREATE TABLE {t} (id INT PRIMARY KEY, v INT)"))
+            .await
+            .unwrap();
+        a.query_drop(format!("INSERT INTO {t} VALUES (1, 1), (5, 5)"))
+            .await
+            .unwrap();
+    }
+    a.query_drop("CREATE VIEW szv AS SELECT * FROM sz2")
+        .await
+        .unwrap();
+    b.query_drop("SET SESSION innodb_lock_wait_timeout = 1")
+        .await
+        .unwrap();
+    a.query_drop("SET SESSION transaction_isolation = 'SERIALIZABLE'")
+        .await
+        .unwrap();
+    let level: Option<String> = a
+        .query_first("SELECT @@transaction_isolation")
+        .await
+        .unwrap();
+    assert_eq!(level.as_deref(), Some("SERIALIZABLE"));
+    for set in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET @@transaction_isolation = 3",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        a.query_drop(set).await.unwrap();
+    }
+
+    // Autocommit: no locks.
+    let row: Option<(i32, i32)> = a
+        .query_first("SELECT id, v FROM sz1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(row, Some((1, 1)));
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 2 WHERE id = 1").await);
+
+    // In a transaction: the row read, and the gap of a missing key.
+    a.query_drop("BEGIN").await.unwrap();
+    let row: Option<(i32, i32)> = a
+        .query_first("SELECT id, v FROM sz1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(row, Some((1, 2)));
+    let none: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 3")
+        .await
+        .unwrap();
+    assert_eq!(none, None);
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 3 WHERE id = 1").await);
+    assert!(blocked(&mut b, "INSERT INTO sz1 VALUES (3, 3)").await);
+    // Shared: another reader is not held up.
+    let shared: Option<i32> = b
+        .query_first("SELECT v FROM sz1 WHERE id = 1 FOR SHARE")
+        .await
+        .unwrap();
+    assert_eq!(shared, Some(2));
+    a.query_drop("COMMIT").await.unwrap();
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 4 WHERE id = 1").await);
+
+    // A subquery's table and a view's.
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<i32> = a
+        .query("SELECT id FROM sz2 WHERE id IN (SELECT id FROM sz1) ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1, 5]);
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 6 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<(i32, i32)> = a.query("SELECT id, v FROM szv ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 1), (5, 5)]);
+    assert!(blocked(&mut b, "UPDATE sz2 SET v = 6 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    // A query in SET.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("SET @szx = (SELECT v FROM sz2 WHERE id = 1)")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz2 SET v = 6 WHERE id = 1").await);
+    a.query_drop("COMMIT").await.unwrap();
+
+    // Autocommit off, and a READ ONLY transaction, lock as well.
+    a.query_drop("SET autocommit = 0").await.unwrap();
+    let _: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 5")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 7 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    a.query_drop("SET autocommit = 1").await.unwrap();
+    a.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    let _: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 5")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 8 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 9 WHERE id = 5").await);
+
+    // A temporary table, and no table at all: nothing to lock.
+    a.query_drop("CREATE TEMPORARY TABLE szt (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<i32> = a.query("SELECT id FROM szt").await.unwrap();
+    assert!(rows.is_empty());
+    a.query_drop("SELECT 1").await.unwrap();
+    a.query_drop("COMMIT").await.unwrap();
+}

@@ -369,15 +369,6 @@ fn param_literal(param: &Datum) -> Option<String> {
     }
 }
 
-/// SERIALIZABLE, until it is implemented.
-fn serializable_refused() -> QueryError {
-    QueryError::new(
-        codes::ER_UNKNOWN_ERROR,
-        states::GENERAL_ERROR,
-        "SERIALIZABLE isolation level is not implemented",
-    )
-}
-
 /// MySQL's error 1568: the next transaction's characteristics, set inside
 /// a transaction.
 fn characteristics_locked() -> QueryError {
@@ -3458,9 +3449,6 @@ impl QueryEngine {
         characteristics: crate::sql::txn_stmt::Characteristics,
     ) -> Result<(), QueryError> {
         use crate::sql::txn_stmt::{Access, TxnScope};
-        if characteristics.isolation == Some(IsolationLevel::Serializable) {
-            return Err(serializable_refused());
-        }
         let read_only = characteristics.access.map(|a| a == Access::ReadOnly);
         match scope {
             TxnScope::Next => {
@@ -4199,9 +4187,31 @@ impl QueryEngine {
     }
 
     /// Whether the open transaction's plain reads all go through one
-    /// snapshot: under REPEATABLE READ.
+    /// snapshot: under REPEATABLE READ, and under SERIALIZABLE on a
+    /// secondary, which takes no locks (`serializable_lock`).
     fn keeps_snapshot(&self) -> bool {
-        self.session.active.isolation == IsolationLevel::RepeatableRead
+        match self.session.active.isolation {
+            IsolationLevel::RepeatableRead => true,
+            IsolationLevel::Serializable => self.read_only(),
+            _ => false,
+        }
+    }
+
+    /// The lock a plain read takes in a SERIALIZABLE transaction: InnoDB
+    /// reads it `FOR SHARE`, every table it reads (subqueries and views
+    /// included), gaps too. An autocommit read outside a transaction
+    /// locks nothing, nor does a secondary, which takes no locks at all:
+    /// its transaction reads one snapshot instead (`keeps_snapshot`).
+    fn serializable_lock(&self) -> Option<crate::executor::context::ReadLock> {
+        use crate::executor::context::{LockWait, ReadLock};
+        (self.session.current_txn.is_some()
+            && self.session.active.isolation == IsolationLevel::Serializable
+            && !self.read_only())
+        .then(|| ReadLock {
+            mode: crate::txn::LockMode::Shared,
+            wait: LockWait::Wait,
+            of: Vec::new(),
+        })
     }
 
     /// The open transaction's snapshot, taken now if it has none yet.
@@ -4332,6 +4342,10 @@ impl QueryEngine {
     ) -> ProtocolResult<(TransactionContext, Option<u64>)> {
         self.ensure_transaction()?;
         let writes_to = self.session.writes().clone();
+        let read_lock = match read_lock {
+            None if !writes => self.serializable_lock(),
+            given => given,
+        };
         // The open transaction, or the implicit one of the statement this
         // one is nested in.
         if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
@@ -4835,7 +4849,7 @@ impl QueryEngine {
         let mut checked = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let value = self.txn_var_value(&assignment).await?;
-            self.check_txn_var(assignment.scope, assignment.var, value)?;
+            self.check_txn_var(assignment.scope, assignment.var)?;
             checked.push((assignment.scope, assignment.var, value));
         }
         for (scope, var, value) in checked {
@@ -4984,18 +4998,14 @@ impl QueryEngine {
         })
     }
 
-    /// Whether a variable may be set to `value` here and now: what setting
-    /// it would refuse, refused before anything is set.
+    /// Whether a variable may be set here and now: what setting it would
+    /// refuse, refused before anything is set.
     fn check_txn_var(
         &self,
         scope: crate::sql::txn_stmt::TxnScope,
         var: crate::sql::txn_stmt::TxnVar,
-        value: TxnVarValue,
     ) -> Result<(), QueryError> {
         use crate::sql::txn_stmt::{TxnScope, TxnVar};
-        if matches!(value, TxnVarValue::Isolation(IsolationLevel::Serializable)) {
-            return Err(serializable_refused());
-        }
         if scope == TxnScope::Next && self.session.in_transaction() {
             return Err(characteristics_locked());
         }

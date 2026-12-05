@@ -25,7 +25,6 @@ multi-core machines.
 The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 4: locking**
-- `SERIALIZABLE`.
 - `LOCK TABLES`, `UNLOCK TABLES`.
 - Close: MySQL test extracts, docs, benchmarks against the phase's start.
 

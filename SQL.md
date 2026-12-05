@@ -840,7 +840,7 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 | `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
 | `SET [scope] autocommit = value` | See below |
 | `SET [scope] {transaction_isolation \| transaction_read_only \| completion_type} = value` | As MySQL's variables: see [SET](#set) |
-| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit (autocommit statements use it and leave it), as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later. `SERIALIZABLE` is refused |
+| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit (autocommit statements use it and leave it), as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
 
 The same statements run as prepared statements and in procedure bodies.
 
@@ -891,6 +891,15 @@ sets are gone when it ends, and it cannot roll back to one set outside it
     statement that reads no table (`SELECT 1`) takes no snapshot.
   - Statements that change rows, and locking reads (`FOR UPDATE`, `FOR
     SHARE`), work on rows as they are now and take no snapshot.
+  - Under `SERIALIZABLE`, inside a transaction (`BEGIN`, or autocommit
+    off; `READ ONLY` too) every plain read is a locking read `FOR SHARE`,
+    as in InnoDB: it reads the rows as they are now and locks them, and
+    the gaps around them, against other sessions' changes until the
+    transaction ends, in subqueries and views too (not in `UPDATE`,
+    `DELETE` or `INSERT ... SELECT`). Outside a transaction a read is as
+    under `REPEATABLE READ` and locks nothing. On a secondary, which
+    takes no locks, a `SERIALIZABLE` transaction reads one snapshot, as
+    under `REPEATABLE READ`.
   - Under `READ COMMITTED` every statement takes a snapshot of its own: a
     row read twice in one transaction can differ, and new rows can appear.
   - Under `READ UNCOMMITTED` a plain read takes no snapshot: it reads the
@@ -1109,7 +1118,7 @@ made.
 |-----------|-----------|
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
-| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'` or 0–2 (`SERIALIZABLE`, 3, is refused); `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
+| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
 | `SET NAMES ...`, `SET CHARACTER SET ...` | Accepted, no effect |
 | Any other `SET ...` (including unknown variables, `SET GLOBAL ...`, `SET PASSWORD ...`) | Accepted, **no effect** |
@@ -1301,7 +1310,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Transactions**
 
-- `SERIALIZABLE` is refused.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads. `LOCK TABLES` locks nothing.

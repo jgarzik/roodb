@@ -6,10 +6,10 @@
 //!
 //! | Level | Behavior today |
 //! |-------|----------------|
-//! | `READ UNCOMMITTED` | As READ COMMITTED: reads committed rows only |
+//! | `READ UNCOMMITTED` | Plain reads see the latest committed rows with other sessions' uncommitted changes over them; no gap locks |
 //! | `READ COMMITTED` | Each statement reads a snapshot taken when it starts; no gap locks |
-//! | `REPEATABLE READ` | Each statement reads a snapshot taken when it starts (one snapshot per transaction is not implemented yet); gap locks |
-//! | `SERIALIZABLE` | Refused (`TransactionError::UnsupportedIsolationLevel`) |
+//! | `REPEATABLE READ` | A transaction's plain reads go through one snapshot, taken at its first read; gap locks |
+//! | `SERIALIZABLE` | In a transaction, plain reads are locking reads `FOR SHARE` (on a secondary, one snapshot instead); gap locks |
 //!
 //! ## How It Works
 //!

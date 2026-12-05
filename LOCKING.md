@@ -291,7 +291,10 @@ may want that key, and comes first.
 (`TableScan`, `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`) through
 `TransactionContext::open_row_stream` / `open_multi_range_stream` /
 `locked_read` / `locked_multi_get`: gap first, then each row, each read as it
-stands after it is locked.
+stands after it is locked. In a SERIALIZABLE transaction a plain read is
+one of these, `FOR SHARE` (`QueryEngine::serializable_lock`, applied in
+`begin_statement` to any statement that only reads), except on a
+secondary, which takes no locks.
 `MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
 `locked_multi_get_dml`) sorts and deduplicates storage keys before taking
 row locks in ascending key order, preventing cyclic lock-order deadlocks

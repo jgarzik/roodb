@@ -174,11 +174,16 @@ async fn a_secondary_is_read_only() {
             .expect_err("a secondary accepted a write");
         assert_eq!(error_code(&err), 1290, "{sql}: {err}");
     }
-    // Reading is fine, in a transaction too.
-    secondary.query_drop("BEGIN").await.unwrap();
-    let rows: Vec<i32> = secondary.query("SELECT id FROM formed").await.unwrap();
+    // Reading is fine, in a transaction too. A SERIALIZABLE transaction
+    // takes no locks here: it reads one snapshot, as REPEATABLE READ does.
+    let mut serializable = connect(&second).await;
+    serializable
+        .query_drop("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .unwrap();
+    serializable.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<i32> = serializable.query("SELECT id FROM formed").await.unwrap();
     assert_eq!(rows, [1]);
-    secondary.query_drop("COMMIT").await.unwrap();
     // And the primary is not affected.
     primary
         .query_drop("INSERT INTO formed VALUES (2)")
@@ -191,6 +196,17 @@ async fn a_secondary_is_read_only() {
         &[1, 2],
     )
     .await;
+    let rows: Vec<i32> = serializable
+        .query("SELECT id FROM formed ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1]);
+    serializable.query_drop("COMMIT").await.unwrap();
+    let rows: Vec<i32> = serializable
+        .query("SELECT id FROM formed ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1, 2]);
 }
 
 /// The primary is killed: another node takes over, nothing that was
