@@ -331,6 +331,11 @@ so each index's gap range is isolated to its own key space.
   primary-key DML acquires `(clustered row → secondary index)`, opposite-order
   concurrent access can form a cycle in `LockManager`'s wait-for graph and is
   resolved immediately as deadlock error 1213.
+- `innodb_deadlock_detect` OFF (`LockManager::set_detect_deadlocks`, global)
+  skips `resolve_deadlock` for row lock requests: a cycle then ends when a
+  wait in it reaches `innodb_lock_wait_timeout` (1205). Metadata lock
+  requests still look for cycles through row waits, as MySQL's metadata
+  lock subsystem does regardless of the InnoDB setting.
 
 ### Metadata locks (`src/txn/mdl.rs`)
 

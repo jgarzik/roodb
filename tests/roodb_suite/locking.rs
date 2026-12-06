@@ -184,6 +184,83 @@ async fn a_deadlock_rolls_one_transaction_back() {
     assert_eq!(rows, [(1, 1), (2, 1)]);
 }
 
+/// With innodb_deadlock_detect OFF (global only, as in MySQL) a row lock
+/// cycle is not looked for: the waits end by innodb_lock_wait_timeout
+/// (1205), each transaction staying open (deadlock_detect.test).
+#[tokio::test]
+async fn without_deadlock_detection_a_cycle_times_out() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    let detect: Option<i64> = a
+        .query_first("SELECT @@innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(1));
+    for (sql, code) in [
+        ("SET innodb_deadlock_detect = OFF", 1229),
+        ("SET SESSION innodb_deadlock_detect = OFF", 1229),
+        ("SELECT @@session.innodb_deadlock_detect", 1238),
+        ("SET GLOBAL innodb_deadlock_detect = 2", 1231),
+    ] {
+        let err = a.query_drop(sql).await.expect_err(sql);
+        assert_eq!(error_code(&err), code, "{sql}: {err}");
+    }
+    a.query_drop("SET GLOBAL innodb_deadlock_detect = OFF")
+        .await
+        .unwrap();
+    let detect: Option<i64> = b
+        .query_first("SELECT @@global.innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(0));
+
+    a.query_drop("CREATE TABLE nodl (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO nodl VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    for conn in [&mut a, &mut b] {
+        conn.query_drop("SET innodb_lock_wait_timeout = 1")
+            .await
+            .unwrap();
+        conn.query_drop("BEGIN").await.unwrap();
+    }
+    a.query_drop("SELECT * FROM nodl WHERE id = 1 FOR UPDATE")
+        .await
+        .unwrap();
+    b.query_drop("SELECT * FROM nodl WHERE id = 2 FOR UPDATE")
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        let result = a
+            .query_drop("SELECT * FROM nodl WHERE id = 2 FOR UPDATE")
+            .await;
+        (a, result)
+    });
+    until_waiting(&mut watcher, 1).await;
+    let second = b
+        .query_drop("SELECT * FROM nodl WHERE id = 1 FOR UPDATE")
+        .await;
+    let (mut a, first) = first.await.unwrap();
+    // Both waits time out (the second may wait until the first gives up).
+    for result in [first, second] {
+        let err = result.expect_err("a wait in the cycle was granted");
+        assert_eq!(error_code(&err), 1205, "{err}");
+    }
+    a.query_drop("ROLLBACK").await.unwrap();
+    b.query_drop("ROLLBACK").await.unwrap();
+
+    a.query_drop("SET GLOBAL innodb_deadlock_detect = DEFAULT")
+        .await
+        .unwrap();
+    let detect: Option<i64> = b
+        .query_first("SELECT @@innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(1));
+}
+
 /// A wait that outlasts innodb_lock_wait_timeout fails with 1205; the
 /// transaction it belongs to stays open.
 #[tokio::test]

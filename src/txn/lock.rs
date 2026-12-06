@@ -410,6 +410,10 @@ pub struct LockManager {
     /// How long a new session waits for a lock, in seconds
     /// (`innodb_lock_wait_timeout`, global).
     default_wait_secs: std::sync::atomic::AtomicU64,
+    /// Whether a request that would wait looks for a deadlock first
+    /// (`innodb_deadlock_detect`, global). Off, a cycle ends only when a
+    /// wait in it times out.
+    detect_deadlocks: std::sync::atomic::AtomicBool,
 }
 
 /// MySQL's default for `innodb_lock_wait_timeout`.
@@ -420,6 +424,7 @@ impl Default for LockManager {
         Self {
             state: Mutex::new(State::default()),
             default_wait_secs: std::sync::atomic::AtomicU64::new(DEFAULT_LOCK_WAIT_SECS),
+            detect_deadlocks: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -467,6 +472,18 @@ impl LockManager {
     pub fn set_default_wait(&self, wait: Duration) {
         self.default_wait_secs
             .store(wait.as_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether waits look for deadlocks (`innodb_deadlock_detect`).
+    pub fn detects_deadlocks(&self) -> bool {
+        self.detect_deadlocks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set `innodb_deadlock_detect`: for requests that wait from now on.
+    pub fn set_detect_deadlocks(&self, on: bool) {
+        self.detect_deadlocks
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Lock one row for `txn`, waiting up to `timeout` for transactions
@@ -605,6 +622,9 @@ impl LockManager {
                         state.grant_record(txn, key, mode);
                     }
                     return Ok(new);
+                }
+                if !self.detects_deadlocks() {
+                    break;
                 }
                 match state.resolve_deadlock(txn, weight::DML, &blockers) {
                     Resolution::Clear => break,

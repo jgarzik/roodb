@@ -629,6 +629,42 @@ fn parse_set_lock_wait_timeout(sql_upper: &str) -> Option<(LockWait, bool, u64)>
     Some((which, global, seconds.clamp(1, most)))
 }
 
+/// `SET [GLOBAL | SESSION] innodb_deadlock_detect = value` (also the
+/// `@@` forms): whether the scope is GLOBAL, and the value as written
+/// (unquoted).
+fn parse_set_deadlock_detect(sql: &str) -> Option<(bool, String)> {
+    let rest = sql.trim().trim_end_matches(';').trim();
+    let rest = rest
+        .get(..4)
+        .filter(|set| set.eq_ignore_ascii_case("SET "))
+        .map(|_| &rest[4..])?;
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim().to_ascii_uppercase();
+    let (global, name) = if let Some(n) = name.strip_prefix("GLOBAL ") {
+        (true, n.trim())
+    } else if let Some(n) = name.strip_prefix("@@GLOBAL.") {
+        (true, n)
+    } else if let Some(n) = name
+        .strip_prefix("SESSION ")
+        .or_else(|| name.strip_prefix("LOCAL "))
+    {
+        (false, n.trim())
+    } else if let Some(n) = name
+        .strip_prefix("@@SESSION.")
+        .or_else(|| name.strip_prefix("@@LOCAL."))
+        .or_else(|| name.strip_prefix("@@"))
+    {
+        (false, n)
+    } else {
+        (false, name.as_str())
+    };
+    if name != "INNODB_DEADLOCK_DETECT" {
+        return None;
+    }
+    let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+    Some((global, value.to_string()))
+}
+
 /// Which lock wait a `SET` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockWait {
@@ -3386,6 +3422,44 @@ impl QueryEngine {
             };
         }
         let sql_upper = sql_trimmed.to_uppercase();
+
+        // SET GLOBAL innodb_deadlock_detect = {ON | OFF | DEFAULT}
+        if let Some((global, value)) = parse_set_deadlock_detect(sql_trimmed) {
+            if !global {
+                return self
+                    .send_error(
+                        1229,
+                        "HY000",
+                        "Variable 'innodb_deadlock_detect' is a GLOBAL variable and should \
+                         be set with SET GLOBAL",
+                    )
+                    .await
+                    .map(Some);
+            }
+            if self.session.user != "root" {
+                return self
+                    .send_error(
+                        1227,
+                        "42000",
+                        "Access denied; you need (at least one of) the SUPER or \
+                         SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
+                    )
+                    .await
+                    .map(Some);
+            }
+            let on = match value.to_ascii_uppercase().as_str() {
+                "ON" | "1" | "TRUE" | "DEFAULT" => true,
+                "OFF" | "0" | "FALSE" => false,
+                _ => {
+                    let message = format!(
+                        "Variable 'innodb_deadlock_detect' can't be set to the value of '{value}'"
+                    );
+                    return self.send_error(1231, "42000", &message).await.map(Some);
+                }
+            };
+            self.txn_manager.locks().set_detect_deadlocks(on);
+            return self.send_ok().await.map(Some);
+        }
 
         // SET [SESSION | GLOBAL] innodb_lock_wait_timeout = seconds
         if let Some((which, global, seconds)) = parse_set_lock_wait_timeout(&sql_upper) {
@@ -7127,6 +7201,19 @@ impl QueryEngine {
                 }),
                 "innodb_lock_wait_timeout" => {
                     Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
+                }
+                "innodb_deadlock_detect" => {
+                    if !scope.is_empty() && !global {
+                        return self
+                            .send_error(
+                                1238,
+                                "HY000",
+                                "Variable 'innodb_deadlock_detect' is a GLOBAL variable",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    flag(self.txn_manager.locks().detects_deadlocks())
                 }
                 "lock_wait_timeout" => {
                     Datum::String(self.session.metadata_lock_wait.as_secs().to_string())

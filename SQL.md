@@ -1035,6 +1035,10 @@ sets are gone when it ends, and it cannot roll back to one set outside it
   close the cycle. Its statement fails with error 1213 (SQLSTATE 40001)
   and its whole transaction is rolled back (a `GET_LOCK` fails with 3058
   instead, and nothing is rolled back); the others wait on. Retry it.
+  With `SET GLOBAL innodb_deadlock_detect = OFF` (`root` only; `ON` is the
+  default) a request for a row lock does not look for a cycle: the waits
+  in it end by the lock wait timeout. Cycles through tables and `GET_LOCK`
+  names are still found, as in MySQL.
 - **Lock wait timeout.** A statement that waits longer than
   `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION | GLOBAL]
   innodb_lock_wait_timeout = n`; the global form needs `root`) fails with
@@ -1207,6 +1211,7 @@ also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
 | `sql_mode` | Session value; initially `ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES` |
 | `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL |
 | `innodb_lock_wait_timeout` | Session value, seconds; initially 50 |
+| `innodb_deadlock_detect` | Global only (`@@session.` is 1238, a session `SET` 1229); `1` unless set `OFF` |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
 | `max_allowed_packet` | `16777216` |
 | `character_set_client`, `character_set_connection`, `character_set_results` | `utf8mb4` |
