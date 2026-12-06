@@ -172,6 +172,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A table can be created under the name of a view.
 - A table named twice in one `FROM` under one name (`FROM t, t`) is
   accepted (MySQL: 1066); holding table locks it is 1100.
+- A write prepared in a `READ ONLY` transaction is refused (1792) when it
+  is executed; MySQL refuses the `PREPARE`.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 
 **Stored routines**

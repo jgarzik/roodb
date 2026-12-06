@@ -140,6 +140,38 @@ async fn set_transaction_scopes() {
         .unwrap();
 }
 
+/// What `SET TRANSACTION` gives the next transaction is used up by the next
+/// statement outside a transaction that uses a table, as in MySQL (probed
+/// on 8.0.46): not by one refused for it, nor by one that uses no table.
+#[tokio::test]
+async fn an_autocommit_statement_uses_up_set_transaction() {
+    let server = TestServer::start("txn_one_shot").await;
+    let mut c = server.connect().await;
+    fresh(&mut c, "tos").await;
+    c.query_drop("SET TRANSACTION READ ONLY").await.unwrap();
+    for _ in 0..2 {
+        let e = c
+            .query_drop("INSERT INTO tos VALUES (2)")
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), 1792);
+    }
+    let _: Vec<String> = c.query("SELECT 'no table'").await.unwrap();
+    let e = c
+        .query_drop("INSERT INTO tos VALUES (4)")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1792);
+    let _: Vec<i64> = c.query("SELECT id FROM tos").await.unwrap();
+    c.query_drop("INSERT INTO tos VALUES (5)").await.unwrap();
+    assert_eq!(ids(&mut c, "tos").await, [5]);
+
+    // A transaction opened later is not read-only either.
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO tos VALUES (6)").await.unwrap();
+    c.query_drop("COMMIT").await.unwrap();
+}
+
 /// Transaction statements work as prepared statements and in procedure
 /// bodies.
 #[tokio::test]

@@ -889,7 +889,7 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 | `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
 | `SET [scope] autocommit = value` | See below |
 | `SET [scope] {transaction_isolation \| transaction_read_only \| completion_type} = value` | As MySQL's variables: see [SET](#set) |
-| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit (autocommit statements use it and leave it), as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
+| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit, or until a statement outside a transaction that uses a table has run (it is a transaction of its own); one refused before it used a table (1792, say), or that used none, leaves it, as in MySQL. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
 
 The same statements run as prepared statements and in procedure bodies.
 

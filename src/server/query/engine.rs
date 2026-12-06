@@ -111,6 +111,10 @@ pub struct QueryEngine {
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
+    /// The statement now being run has used a table outside a transaction:
+    /// it was a transaction of its own, and used up what `SET TRANSACTION`
+    /// gave the next one (`end_of_statement`).
+    ran_as_transaction: bool,
     /// The catalog's version, readable without the catalog's lock.
     catalog_version: Arc<std::sync::atomic::AtomicU64>,
     /// Where results are reported
@@ -611,6 +615,7 @@ impl QueryEngine {
             close_after_reply: false,
             trigger_depth: 0,
             replans: 0,
+            ran_as_transaction: false,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
@@ -1148,6 +1153,13 @@ impl QueryEngine {
             self.session.clear_pending_changes();
         }
         self.mdl.release_all_but(&self.lasting_lock_owners());
+        // A statement that used a table outside a transaction was the next
+        // transaction: what SET TRANSACTION gave that is used up, as in
+        // MySQL. One refused before it used a table, or that used none,
+        // leaves it.
+        if std::mem::take(&mut self.ran_as_transaction) && self.session.current_txn.is_none() {
+            self.session.next_transaction = Default::default();
+        }
         self.replans = 0;
         self.registration.idle(self.session.database.as_deref());
     }
@@ -4509,6 +4521,9 @@ impl QueryEngine {
         write_target: Option<&TableName>,
         how: TableUse,
     ) -> ProtocolResult<()> {
+        if self.session.current_txn.is_none() && (!plan_use.used.is_empty() || plan_use.uses_temp) {
+            self.ran_as_transaction = true;
+        }
         if plan_use.used.is_empty() {
             return Ok(());
         }
