@@ -202,6 +202,7 @@ pub mod codes {
     pub const ER_CANT_CHANGE_TX_CHARACTERISTICS: u16 = 1568;
     pub const ER_UNSUPPORTED_PS: u16 = 1295;
     pub const ER_SP_DOES_NOT_EXIST: u16 = 1305;
+    pub const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
     pub const ER_NO_SYSTEM_TABLE_ACCESS: u16 = 3554;
 }
 

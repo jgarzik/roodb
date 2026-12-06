@@ -581,3 +581,66 @@ async fn test_prepared_execute_clears_earlier_warnings() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `EXECUTE name [USING @var, ...]` is read token by token, as MySQL
+/// reads it: a name ending in "using" is a name, a backquoted name is
+/// one word, statement names ignore case, a USING list that is not
+/// user variables is error 1064, and an unknown name is error 1243.
+#[tokio::test]
+async fn test_sql_execute_reads_name_and_using_list() {
+    let server = TestServer::start("sql_execute_using_list").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "PREPARE myusing FROM 'SELECT ?'",
+        "PREPARE `two words` FROM 'SELECT ?, ?, ?'",
+        "SET @a = 7, @b = 'x', @c = 9",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let got: Option<i64> = conn.query_first("EXECUTE myusing USING @a").await.unwrap();
+    assert_eq!(got, Some(7));
+    let got: Option<i64> = conn.query_first("EXECUTE MyUsing USING @a;").await.unwrap();
+    assert_eq!(got, Some(7));
+    let row: (i64, String, i64) = conn
+        .query_first("EXECUTE `two words` USING @a,@'b' , @`C`")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, (7, "x".to_string(), 9));
+    for bad in [
+        "EXECUTE myusing USING 5",
+        "EXECUTE myusing USING @a @b",
+        "EXECUTE myusing USING @a,",
+        "EXECUTE myusing USING",
+        "EXECUTE myusing extra",
+        "EXECUTE 'myusing'",
+        "DEALLOCATE PREPARE myusing extra",
+    ] {
+        match conn.query_drop(bad).await {
+            Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1064, "{bad}: {e:?}"),
+            other => panic!("{bad}: expected error 1064, got {other:?}"),
+        }
+    }
+    // A backquoted name is deallocated by its own name.
+    conn.query_drop("DEALLOCATE PREPARE `two words`")
+        .await
+        .unwrap();
+    match conn.query_drop("EXECUTE `two words` USING @a").await {
+        Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1243, "{e:?}"),
+        other => panic!("expected error 1243, got {other:?}"),
+    }
+    conn.query_drop("DROP PREPARE MYUSING").await.unwrap();
+    match conn.query_drop("EXECUTE myusing USING @a").await {
+        Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1243, "{e:?}"),
+        other => panic!("expected error 1243, got {other:?}"),
+    }
+    // Deallocating a name not prepared is an error too, as in MySQL.
+    match conn.query_drop("DEALLOCATE PREPARE myusing").await {
+        Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1243, "{e:?}"),
+        other => panic!("expected error 1243, got {other:?}"),
+    }
+    drop(conn);
+    server.shutdown().await;
+}

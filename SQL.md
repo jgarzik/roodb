@@ -1266,6 +1266,11 @@ quotes and backslash escapes undone), or the value of a user variable.
 Each `?` placeholder (not one inside a string or a comment) is replaced,
 in order, by the value of the corresponding user variable.
 
+A statement's name is one word, plain or backquoted, and ignores case.
+The `USING` list names only user variables (`@a`, `` @`a` ``, `@'a'`);
+anything else is error 1064. Executing or deallocating a name not
+prepared is error 1243.
+
 ## System Tables
 
 Schema and accounts are stored in `mysql.*` tables, which can be queried

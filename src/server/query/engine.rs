@@ -6174,13 +6174,25 @@ impl QueryEngine {
         {
             return Ok(None);
         }
-        let upper = trimmed.to_uppercase();
+        let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("PREPARE ") {
             // PREPARE stmt_name FROM 'sql_text'
             let rest = trimmed[8..].trim();
-            if let Some(from_pos) = rest.to_uppercase().find(" FROM ") {
-                let stmt_name = rest[..from_pos].trim().to_string();
+            if let Some(from_pos) = rest.to_ascii_uppercase().find(" FROM ") {
+                let name_text = &rest[..from_pos];
+                let Some(stmt_name) = prepare_name(name_text) else {
+                    self.send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &crate::sql::txn_stmt::SyntaxError {
+                            near: rest.to_string(),
+                        }
+                        .message(),
+                    )
+                    .await?;
+                    return Ok(Some(()));
+                };
                 let source = rest[from_pos + 6..].trim().trim_end_matches(';').trim();
                 // A string literal, read as MySQL reads it, or a user
                 // variable holding the text.
@@ -6210,54 +6222,59 @@ impl QueryEngine {
                 self.send_ok().await?;
                 return Ok(Some(()));
             }
-        } else if upper.starts_with("EXECUTE ") {
+        } else {
             // EXECUTE stmt_name [USING @var1, @var2, ...]
-            let rest = trimmed[8..].trim();
-            let parts: Vec<&str> = rest.splitn(2, |c: char| c.is_whitespace()).collect();
-            let stmt_name = parts[0].trim_end_matches(';').to_string();
-            if let Some(sql_text) = self.session.sql_prepared_stmts.get(&stmt_name).cloned() {
-                // Bind the USING variables' values to the ? placeholders.
-                let mut values = Vec::new();
-                if let Some(using_part) = rest.to_uppercase().find("USING ") {
-                    let vars_str = &rest[using_part + 6..];
-                    let user_vars = self.session.user_variables();
-                    let user_vars = user_vars.read();
-                    for var_name in vars_str.split(',') {
-                        let var_key = var_name
-                            .trim()
-                            .trim_end_matches(';')
-                            .trim_start_matches('@')
-                            .to_lowercase();
-                        values.push(user_vars.get(&var_key).cloned());
-                    }
+            // {DEALLOCATE | DROP} PREPARE stmt_name
+            match sql_ps_command(trimmed) {
+                None => {}
+                Some(Err(near)) => {
+                    self.send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &crate::sql::txn_stmt::SyntaxError { near }.message(),
+                    )
+                    .await?;
+                    return Ok(Some(()));
                 }
-                let final_sql = crate::executor::procedure::bind_placeholders(&sql_text, &values);
-                return self.handle_query(&final_sql).await.map(|_| Some(()));
-            } else {
-                self.send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &format!(
-                        "Unknown prepared statement handler ({}) given to EXECUTE",
-                        stmt_name
-                    ),
-                )
-                .await?;
-                return Ok(Some(()));
+                Some(Ok(SqlPsCommand::Execute { name, vars })) => {
+                    let Some(sql_text) = self.session.sql_prepared_stmts.get(&name).cloned() else {
+                        self.send_error(
+                            codes::ER_UNKNOWN_STMT_HANDLER,
+                            states::GENERAL_ERROR,
+                            &format!(
+                                "Unknown prepared statement handler ({name}) given to EXECUTE"
+                            ),
+                        )
+                        .await?;
+                        return Ok(Some(()));
+                    };
+                    // Bind the USING variables' values to the ? placeholders.
+                    let values: Vec<_> = {
+                        let user_vars = self.session.user_variables();
+                        let user_vars = user_vars.read();
+                        vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                    };
+                    let final_sql =
+                        crate::executor::procedure::bind_placeholders(&sql_text, &values);
+                    return self.handle_query(&final_sql).await.map(|_| Some(()));
+                }
+                Some(Ok(SqlPsCommand::Deallocate(name))) => {
+                    if self.session.sql_prepared_stmts.remove(&name).is_some() {
+                        self.send_ok().await?;
+                    } else {
+                        self.send_error(
+                            codes::ER_UNKNOWN_STMT_HANDLER,
+                            states::GENERAL_ERROR,
+                            &format!(
+                                "Unknown prepared statement handler ({name}) given to \
+                                 DEALLOCATE PREPARE"
+                            ),
+                        )
+                        .await?;
+                    }
+                    return Ok(Some(()));
+                }
             }
-        } else if upper.starts_with("DEALLOCATE PREPARE ") || upper.starts_with("DROP PREPARE ") {
-            let prefix_len = if upper.starts_with("DEALLOCATE") {
-                19
-            } else {
-                13
-            };
-            let stmt_name = trimmed[prefix_len..]
-                .trim()
-                .trim_end_matches(';')
-                .to_string();
-            self.session.sql_prepared_stmts.remove(&stmt_name);
-            self.send_ok().await?;
-            return Ok(Some(()));
         }
 
         Ok(None)
@@ -10527,6 +10544,143 @@ fn prepare_source(source: &str) -> Option<PrepareSource> {
             let name = word.value.trim_start_matches('@');
             (!name.is_empty()).then(|| PrepareSource::Variable(name.to_lowercase()))
         }
+        _ => None,
+    }
+}
+
+/// `EXECUTE` or `{DEALLOCATE | DROP} PREPARE`, read as MySQL reads it.
+#[derive(Debug, PartialEq)]
+enum SqlPsCommand {
+    /// `EXECUTE name [USING @var [, @var] ...]`: the statement's name
+    /// (lower-cased) and the user variables (lower-cased, without `@`).
+    Execute { name: String, vars: Vec<String> },
+    /// `{DEALLOCATE | DROP} PREPARE name`: the name, lower-cased.
+    Deallocate(String),
+}
+
+/// `sql` read as `EXECUTE` or `{DEALLOCATE | DROP} PREPARE`: `None` when
+/// it is neither, `Some(Err(near))` when it is one but not well formed
+/// (MySQL's error 1064; `near` is the text from the first token not
+/// understood).
+fn sql_ps_command(sql: &str) -> Option<Result<SqlPsCommand, String>> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, sql).tokenize().ok()?;
+    // Trailing `;`s and spaces end the statement.
+    while matches!(
+        tokens.last(),
+        Some(Token::SemiColon) | Some(Token::Whitespace(_))
+    ) {
+        tokens.pop();
+    }
+    let mut pos = 0;
+    // The next token that is not a space or a comment.
+    let next = |pos: &mut usize| -> Option<Token> {
+        while let Some(Token::Whitespace(_)) = tokens.get(*pos) {
+            *pos += 1;
+        }
+        let token = tokens.get(*pos).cloned();
+        *pos += 1;
+        token
+    };
+    let is_keyword = |token: &Option<Token>, keyword: &str| {
+        matches!(token, Some(Token::Word(w))
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
+    };
+    // The text from the token at `at` to the end.
+    let near = |at: usize| -> String {
+        let at = (at..tokens.len())
+            .find(|&i| !matches!(tokens[i], Token::Whitespace(_)))
+            .unwrap_or(tokens.len());
+        tokens[at..].iter().map(|t| t.to_string()).collect()
+    };
+    // A statement name: one plain or backquoted word.
+    let name = |token: Option<Token>| match token {
+        Some(Token::Word(w)) if matches!(w.quote_style, None | Some('`')) => {
+            Some(w.value.to_lowercase())
+        }
+        _ => None,
+    };
+
+    let first = next(&mut pos);
+    let execute = is_keyword(&first, "EXECUTE");
+    if !execute {
+        if !is_keyword(&first, "DEALLOCATE") && !is_keyword(&first, "DROP") {
+            return None;
+        }
+        if !is_keyword(&next(&mut pos), "PREPARE") {
+            return None;
+        }
+    }
+    let at = pos;
+    let Some(stmt) = name(next(&mut pos)) else {
+        return Some(Err(near(at)));
+    };
+    if !execute {
+        let at = pos;
+        return Some(match next(&mut pos) {
+            None => Ok(SqlPsCommand::Deallocate(stmt)),
+            Some(_) => Err(near(at)),
+        });
+    }
+    let mut vars = Vec::new();
+    let at = pos;
+    match next(&mut pos) {
+        None => {
+            return Some(Ok(SqlPsCommand::Execute { name: stmt, vars }));
+        }
+        token if is_keyword(&token, "USING") => {}
+        Some(_) => return Some(Err(near(at))),
+    }
+    loop {
+        // `@name`, or `@` right before a quoted name: `@`x``, `@'x'`.
+        let at = pos;
+        let var = match next(&mut pos) {
+            Some(Token::Word(w)) if w.quote_style.is_none() && w.value.starts_with('@') => {
+                let var = &w.value[1..];
+                (!var.is_empty() && !var.starts_with('@')).then(|| var.to_lowercase())
+            }
+            Some(Token::AtSign) => match tokens.get(pos) {
+                Some(Token::Word(w)) if w.quote_style.is_some() => {
+                    pos += 1;
+                    Some(w.value.to_lowercase())
+                }
+                Some(Token::SingleQuotedString(s)) | Some(Token::DoubleQuotedString(s)) => {
+                    pos += 1;
+                    Some(s.to_lowercase())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(var) = var else {
+            return Some(Err(near(at)));
+        };
+        vars.push(var);
+        let at = pos;
+        match next(&mut pos) {
+            None => return Some(Ok(SqlPsCommand::Execute { name: stmt, vars })),
+            Some(Token::Comma) => {}
+            Some(_) => return Some(Err(near(at))),
+        }
+    }
+}
+
+/// A `PREPARE` statement's name, `text` read as one plain or backquoted
+/// word, lower-cased (statement names ignore case, as in MySQL).
+fn prepare_name(text: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, text).tokenize().ok()?;
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)));
+    let first = significant.next()?;
+    if significant.next().is_some() {
+        return None;
+    }
+    match first {
+        Token::Word(w) if matches!(w.quote_style, None | Some('`')) => Some(w.value.to_lowercase()),
         _ => None,
     }
 }
