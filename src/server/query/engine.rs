@@ -9174,57 +9174,14 @@ impl QueryEngine {
         Ok(ProcControlFlow::Continue)
     }
 
-    /// Execute a SELECT inside a stored procedure and send the result set to the client.
+    /// Execute a SELECT inside a stored procedure and send the result set
+    /// to the client: the query's own columns, as for a client's SELECT.
     async fn execute_sp_select(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Extract column names first (works even when result is empty)
-        let col_names = Self::extract_select_column_names(sql, 100);
-
-        // Buffer all rows
-        let rows = self
-            .execute_select_buffered(sql)
+        let (columns, rows) = self
+            .execute_select_buffered_with_columns(sql)
             .await
             .map_err(|e| ProtocolError::Unsupported(format!("SP SELECT failed: {}", e)))?;
-
-        let columns: Vec<crate::planner::logical::OutputColumn> = col_names
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| crate::planner::logical::OutputColumn {
-                id: i,
-                name,
-                data_type: crate::catalog::DataType::Varchar(255),
-                nullable: true,
-            })
-            .collect();
         self.send_collected_result_set(&columns, rows).await
-    }
-
-    /// Extract column names from a SELECT statement (best-effort)
-    fn extract_select_column_names(sql: &str, count: usize) -> Vec<String> {
-        // Try parsing the SELECT to get column names
-        if let Ok(sqlparser::ast::Statement::Query(q)) =
-            crate::sql::parser::Parser::parse_one(sql).as_ref()
-        {
-            if let sqlparser::ast::SetExpr::Select(sel) = q.body.as_ref() {
-                let mut names = Vec::new();
-                for item in &sel.projection {
-                    let name = match item {
-                        sqlparser::ast::SelectItem::UnnamedExpr(e) => e.to_string(),
-                        sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } => {
-                            alias.value.clone()
-                        }
-                        _ => "?column?".to_string(),
-                    };
-                    names.push(name);
-                    if names.len() >= count {
-                        break;
-                    }
-                }
-                if !names.is_empty() {
-                    return names;
-                }
-            }
-        }
-        (0..count).map(|i| format!("col{}", i)).collect()
     }
 
     /// Handle `SELECT expr INTO var [FROM ...]` in a stored procedure context.
@@ -9281,6 +9238,20 @@ impl QueryEngine {
         &mut self,
         sql: &str,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
+        Ok(self.execute_select_buffered_with_columns(sql).await?.1)
+    }
+
+    /// `execute_select_buffered`, with the query's output columns.
+    async fn execute_select_buffered_with_columns(
+        &mut self,
+        sql: &str,
+    ) -> Result<
+        (
+            Vec<crate::planner::logical::OutputColumn>,
+            Vec<crate::executor::row::Row>,
+        ),
+        String,
+    > {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
         self.check_locked_tables(&stmt).map_err(|e| e.message)?;
 
@@ -9314,6 +9285,7 @@ impl QueryEngine {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        let columns = plan.output_columns();
         let result = self.run_select_buffered(plan, txn_context).await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
@@ -9323,7 +9295,7 @@ impl QueryEngine {
             (Err(_), _) => self.abandon_statement(start).await,
             (Ok(_), None) => {}
         }
-        result
+        Ok((columns, result?))
     }
 
     /// Run a planned query of `execute_select_buffered` in `txn_context`

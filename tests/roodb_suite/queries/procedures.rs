@@ -411,3 +411,64 @@ async fn test_create_function_forms() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A procedure's `SELECT` reaches a connector that uses only what the
+/// server offers (mysql_async), with the columns the query gives: `*` expanded, with their names (sp_trans.test, BUG#3448).
+#[tokio::test]
+async fn test_procedure_select_star_columns() {
+    let server = TestServer::start("proc_select_star").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE pss_a (a INT PRIMARY KEY, ach CHAR(4))",
+        "CREATE TABLE pss_b (b INT PRIMARY KEY, bch CHAR(4))",
+        "INSERT INTO pss_a VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO pss_b VALUES (1, 'x')",
+        "CREATE PROCEDURE pss_join() SELECT * FROM pss_a INNER JOIN pss_b ON pss_a.a = pss_b.b",
+        "CREATE PROCEDURE pss_more() BEGIN SELECT pss_a.*, 7 AS seven FROM pss_a ORDER BY a; END",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    fn table(rows: Vec<mysql_async::Row>) -> (Vec<String>, Vec<Vec<String>>) {
+        let names = rows
+            .first()
+            .map(|r| {
+                r.columns_ref()
+                    .iter()
+                    .map(|c| c.name_str().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                (0..row.len())
+                    .map(|i| match row.as_ref(i).unwrap() {
+                        mysql_async::Value::Int(n) => n.to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        (names, rows)
+    }
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let join = (s(&["a", "ach", "b", "bch"]), vec![s(&["1", "a", "1", "x"])]);
+    let more = (
+        s(&["a", "ach", "seven"]),
+        vec![s(&["1", "a", "7"]), s(&["2", "b", "7"])],
+    );
+    let text: Vec<mysql_async::Row> = conn.query("CALL pss_join()").await.unwrap();
+    assert_eq!(table(text), join);
+    let text: Vec<mysql_async::Row> = conn.query("CALL pss_more()").await.unwrap();
+    assert_eq!(table(text), more);
+    for sql in [
+        "DROP PROCEDURE pss_join",
+        "DROP PROCEDURE pss_more",
+        "DROP TABLE pss_a, pss_b",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    drop(conn);
+    server.shutdown().await;
+}

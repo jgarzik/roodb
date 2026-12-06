@@ -374,7 +374,7 @@ Statements supported inside a body:
 | `CASE ... WHEN ... THEN ... [ELSE ...] END CASE` | Both forms |
 | `WHILE cond DO ... END WHILE` | Stops with an error after 100,000 iterations |
 | `SELECT ... INTO var [, var ...]` | First row only |
-| `SELECT ...` / `SHOW ...` | The result set is sent to the client |
+| `SELECT ...` / `SHOW ...` | The result set is sent to the client, with the query's own columns (`*` expanded), before the `CALL`'s OK (the server offers `CLIENT_MULTI_RESULTS`; a client that does not take it gets none) |
 | `INSERT`, `UPDATE`, `DELETE` and other SQL | |
 | `CALL other_procedure(...)` | |
 | `DECLARE name CURSOR FOR select`, `OPEN`, `FETCH name INTO vars`, `CLOSE` | The cursor reads the whole result when opened |

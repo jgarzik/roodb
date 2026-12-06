@@ -241,12 +241,17 @@ finds. Known already, from an audit of SQL.md against a running server:
   exist`; a function's value is not converted to its return type.
 - A procedure whose body is one schema statement without `BEGIN ... END`
   (`CREATE PROCEDURE p() CREATE INDEX ...`) fails to parse.
+- `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
+  offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
+  gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
 - A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
-  `SELECT ... INTO`; anything else (`SET SESSION TRANSACTION`, DML) is
-  skipped.
+  `SELECT expr INTO var` of one expression, which reads no table (`SELECT
+  f2 INTO v FROM t WHERE ...` gives NULL); anything else (`SET SESSION
+  TRANSACTION`, DML) is skipped. Functions should run in the engine, as
+  procedure bodies do.
 - `LOCK TABLES` of a view or a table with triggers does not lock the
   tables of the stored functions they call (MySQL's prelocking).
 
