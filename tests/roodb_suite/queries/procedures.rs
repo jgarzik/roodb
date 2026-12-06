@@ -550,3 +550,48 @@ async fn test_procedure_cursor_not_found_handler_ends_the_loop() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Values with backslashes and quotes pass through a procedure exactly: a
+/// parameter's value is one literal (it cannot end early and run the rest
+/// as SQL), and the body's own literals keep their backslashes.
+#[tokio::test]
+async fn test_procedure_values_with_backslashes_and_quotes() {
+    let server = TestServer::start("proc_backslashes").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE pbs_db",
+        "USE pbs_db",
+        "CREATE TABLE pbs (id INT PRIMARY KEY, a VARCHAR(100), b VARCHAR(100))",
+        "CREATE TABLE pbs_keep (id INT)",
+        r"CREATE PROCEDURE pbs_p(i INT, s VARCHAR(100), t VARCHAR(100)) BEGIN
+         INSERT INTO pbs VALUES (i, s, t);
+         INSERT INTO pbs VALUES (i + 10, 'c:\\dir\\', 'it''s \'x\'');
+         END",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    conn.query_drop(r"CALL pbs_p(2, 'x\\', ', 2); DROP TABLE pbs_keep; -- ')")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, String, String)> = conn
+        .query("SELECT id, a, b FROM pbs ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                2,
+                "x\\".to_string(),
+                ", 2); DROP TABLE pbs_keep; -- ".to_string(),
+            ),
+            (12, "c:\\dir\\".to_string(), "it's 'x'".to_string()),
+        ]
+    );
+    let kept: Vec<i32> = conn.query("SELECT id FROM pbs_keep").await.unwrap();
+    assert!(kept.is_empty());
+    drop(conn);
+    server.shutdown().await;
+}

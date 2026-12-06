@@ -193,11 +193,7 @@ impl Datum {
             Datum::Int(i) => i.to_string(),
             Datum::UnsignedInt(u) => u.to_string(),
             Datum::Float(f) => f.to_string(),
-            Datum::String(s) => {
-                // Single-quote escape: replace ' with ''
-                let escaped = s.replace('\'', "''");
-                format!("'{}'", escaped)
-            }
+            Datum::String(s) => crate::executor::procedure::mysql_string_literal(s),
             Datum::Bytes(b) | Datum::Geometry(b) => {
                 let mut s = String::with_capacity(3 + b.len() * 2);
                 s.push_str("X'");
@@ -221,7 +217,10 @@ impl Datum {
             Datum::Decimal { value, scale } => format_decimal(*value, *scale),
             Datum::Json(v) => {
                 let j = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
-                format!("CAST('{}' AS JSON)", j.replace('\'', "''"))
+                format!(
+                    "CAST({} AS JSON)",
+                    crate::executor::procedure::mysql_string_literal(&j)
+                )
             }
         }
     }

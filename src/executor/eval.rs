@@ -6192,7 +6192,7 @@ fn try_eval_udf(
                 let var_name = rest[..eq_pos].trim().to_lowercase();
                 let expr_text = rest[eq_pos + 1..].trim();
                 // Substitute locals in expression
-                let subst = substitute_locals_in_sql(expr_text, &ctx);
+                let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
                 if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
                     ctx.locals.insert(var_name, val);
                 }
@@ -6203,7 +6203,7 @@ fn try_eval_udf(
         // RETURN expr
         if stmt_upper.starts_with("RETURN ") {
             let expr_text = stmt_text[7..].trim();
-            let subst = substitute_locals_in_sql(expr_text, &ctx);
+            let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
             if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
                 return Some(Ok(val));
             }
@@ -6220,7 +6220,7 @@ fn try_eval_udf(
                     &stmt_text[..into_match.start()],
                     &stmt_text[into_match.end()..]
                 );
-                let subst = substitute_locals_in_sql(&select_sql, &ctx);
+                let subst = crate::executor::procedure::substitute_locals(&select_sql, &ctx.locals);
                 // The select_sql is already a full SELECT, no need to wrap
                 if let Ok(sqlparser::ast::Statement::Query(q)) =
                     crate::sql::Parser::parse_one(&subst).as_ref()
@@ -6262,20 +6262,6 @@ fn eval_sql_expr_in_sp_context(
         }
     }
     None
-}
-
-/// Substitute local variable names in SQL text with their values
-fn substitute_locals_in_sql(
-    sql: &str,
-    ctx: &crate::executor::procedure::ProcedureContext,
-) -> String {
-    let mut result = sql.to_string();
-    let mut vars: Vec<(&String, &Datum)> = ctx.locals.iter().collect();
-    vars.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    for (name, val) in vars {
-        result = result.replace(name.as_str(), &val.to_sql_literal());
-    }
-    result
 }
 
 /// Convert an i128 decimal integer result to the best-fitting Datum type.
