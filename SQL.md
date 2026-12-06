@@ -907,8 +907,9 @@ of no rows, and `SELECT ... FOR UPDATE` of one fail with error 1792
 (SQLSTATE 25006); `FOR SHARE` reads are allowed. So do `CREATE TEMPORARY
 TABLE` and `DROP TEMPORARY TABLE`. Any other schema change (to a temporary
 table too: `DROP TABLE`, `ALTER TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`),
-views and `GRANT` / `REVOKE` commit the open transaction first and are then
-refused if the session is read-only. The
+views, `CREATE TABLE ... SELECT` and the account statements (`CREATE`,
+`DROP`, `ALTER USER`, `SET PASSWORD`, `GRANT`, `REVOKE`) commit the open
+transaction first and are then refused if the session is read-only. The
 OK and EOF packets of a read-only transaction carry the
 `SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
 `XA` is not supported.
@@ -1056,7 +1057,10 @@ sets are gone when it ends, and it cannot roll back to one set outside it
   transaction: it cannot be rolled back. Among the statements on
   temporary tables, `CREATE TEMPORARY TABLE`, `DROP TEMPORARY TABLE` and
   changes to rows do not commit the open transaction; `ALTER TABLE`,
-  `CREATE INDEX`, `DROP INDEX` and `TRUNCATE TABLE` do.
+  `CREATE INDEX`, `DROP INDEX` and `TRUNCATE TABLE` do. `CREATE TABLE ...
+  SELECT`, the account statements, `CHECK TABLE`, `ANALYZE TABLE` and
+  `FLUSH` commit the open transaction too, and then their own work, as
+  with autocommit (also in a procedure body).
 - **A conflict can still be found at `COMMIT`** when a transaction changes
   a row it did not lock at the time, which today means a row it inserted
   itself. The commit then fails with error 1213 and

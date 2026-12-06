@@ -99,6 +99,11 @@ pub struct QueryEngine {
     /// commits, with all their changes, when the statement that opened it
     /// ends.
     implicit_txn: Option<u64>,
+    /// Set while `begin_statement` starts a statement that commits
+    /// implicitly before and after (see `commits_around`): the open
+    /// transaction has been committed, and the statement runs in a
+    /// transaction of its own, as with autocommit, whatever `autocommit` is.
+    autocommit_statement: bool,
     /// The session's metadata locks: shared on the tables its statements
     /// use, exclusive on those its schema changes change.
     mdl: Arc<crate::txn::MdlSession>,
@@ -538,6 +543,34 @@ fn commits_implicitly(stmt: &sqlparser::ast::Statement) -> bool {
     }
 }
 
+/// How a statement that commits implicitly before and after, as MySQL's
+/// do, but is not a schema change run outside any transaction, runs: it
+/// commits the open transaction first and then runs as with autocommit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitsAround {
+    /// It writes (`CREATE TABLE ... SELECT`, the account statements): as a
+    /// schema change, refused in a read-only session (1792).
+    Writes,
+    /// It writes nothing (`CHECK TABLE`, `ANALYZE TABLE`).
+    Reads,
+}
+
+fn commits_around(plan: &PhysicalPlan) -> Option<CommitsAround> {
+    match plan {
+        PhysicalPlan::CreateTableAs { .. }
+        | PhysicalPlan::CreateUser { .. }
+        | PhysicalPlan::DropUser { .. }
+        | PhysicalPlan::AlterUser { .. }
+        | PhysicalPlan::SetPassword { .. }
+        | PhysicalPlan::Grant { .. }
+        | PhysicalPlan::Revoke { .. } => Some(CommitsAround::Writes),
+        PhysicalPlan::CheckTable { .. } | PhysicalPlan::AnalyzeTable { .. } => {
+            Some(CommitsAround::Reads)
+        }
+        _ => None,
+    }
+}
+
 /// MySQL's error 1422: a trigger (or what it calls) may not end or start a
 /// transaction, explicitly or by a statement that commits implicitly.
 /// A `SET [scope] TRANSACTION` statement's text: what a body's carrier of
@@ -669,6 +702,7 @@ impl QueryEngine {
             read_lock: None,
             rows_as_ok: false,
             implicit_txn: None,
+            autocommit_statement: false,
             mdl,
             close_after_reply: false,
             trigger_depth: 0,
@@ -1394,8 +1428,15 @@ impl QueryEngine {
             || starts_with_ci("LOCK TABLES")
             || starts_with_ci("UNLOCK TABLE")
             || starts_with_ci("UNLOCK TABLES")
-            || starts_with_ci("FLUSH ")
         {
+            return self.send_ok().await;
+        }
+        // FLUSH has nothing to do here (tables and privileges are never
+        // cached apart from storage), but commits implicitly, as in MySQL.
+        if starts_with_ci("FLUSH ") {
+            if !self.commit_implicitly().await? {
+                return Ok(());
+            }
             return self.send_ok().await;
         }
         if starts_with_ci("CREATE TRIGGER ") {
@@ -2185,6 +2226,17 @@ impl QueryEngine {
         // Reuse per-connection MVCC storage wrapper
         let mvcc = self.mvcc.clone();
 
+        // Some statements commit the open transaction, and then their own
+        // work, as with autocommit (see `commits_around`).
+        let commits = commits_around(plan);
+        let go_on = match commits {
+            Some(CommitsAround::Writes) => self.begin_schema_change(Vec::new()).await?,
+            Some(CommitsAround::Reads) => self.commit_implicitly().await?,
+            None => true,
+        };
+        if !go_on {
+            return Ok(());
+        }
         // A schema change runs outside any transaction; anything else in
         // the transaction `begin_statement` gives it.
         let start = self.statement_start();
@@ -2192,7 +2244,10 @@ impl QueryEngine {
             (None, None)
         } else {
             let read_lock = self.read_lock.clone();
-            let (context, implicit) = self.begin_statement(!returns_rows, read_lock)?;
+            self.autocommit_statement = commits.is_some();
+            let begun = self.begin_statement(!returns_rows, read_lock);
+            self.autocommit_statement = false;
+            let (context, implicit) = begun?;
             (Some(context), implicit)
         };
         let mut txn_context = txn_context;
@@ -4807,6 +4862,22 @@ impl QueryEngine {
         names
     }
 
+    /// Commit the open transaction, as MySQL does before a statement that
+    /// commits implicitly; a trigger may not (MySQL 1422). False if the
+    /// statement cannot go on; the client has been told why.
+    async fn commit_implicitly(&mut self) -> ProtocolResult<bool> {
+        if self.trigger_depth > 0 {
+            self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await?;
+            return Ok(false);
+        }
+        if let Err(message) = self.commit_open_transaction().await {
+            self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
+                .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Begin a schema change: commit the open transaction, as MySQL does
     /// before any statement that changes the schema, then lock `names`.
     /// The locks are the statement's own and go when it ends. False if the
@@ -4815,14 +4886,7 @@ impl QueryEngine {
         &mut self,
         names: Vec<(TableName, crate::txn::MdlMode)>,
     ) -> ProtocolResult<bool> {
-        // A schema change commits; a trigger may not (MySQL 1422).
-        if self.trigger_depth > 0 {
-            self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await?;
-            return Ok(false);
-        }
-        if let Err(message) = self.commit_open_transaction().await {
-            self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
-                .await?;
+        if !self.commit_implicitly().await? {
             return Ok(false);
         }
         // Checked once the transaction is over: against the session's
@@ -4878,7 +4942,10 @@ impl QueryEngine {
     /// With autocommit off, a statement that finds no transaction open
     /// starts one; it stays open until COMMIT or ROLLBACK.
     fn ensure_transaction(&mut self) -> ProtocolResult<()> {
-        if !self.session.autocommit && self.session.current_txn.is_none() {
+        if !self.session.autocommit
+            && !self.autocommit_statement
+            && self.session.current_txn.is_none()
+        {
             let traits = self.next_traits(None);
             let txn = self.begin_txn(traits)?;
             self.session.begin_transaction(txn.txn_id);
@@ -9325,6 +9392,15 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
                 break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock);
             } else {
+                if let Some(commits) = commits_around(&plan) {
+                    if self.trigger_depth > 0 {
+                        return Err(COMMIT_IN_TRIGGER.to_string());
+                    }
+                    self.commit_open_transaction().await?;
+                    if commits == CommitsAround::Writes && self.next_traits(None).read_only {
+                        return Err(read_only_transaction_error().message);
+                    }
+                }
                 if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
                     return Err(read_only_transaction_error().message);
                 }
@@ -9360,9 +9436,10 @@ impl QueryEngine {
             (None, None)
         } else {
             let plain_read = returns_rows(&plan) && read_lock.is_none() && !plan.reads_catalog();
-            let (mut context, implicit) = self
-                .begin_statement(!returns_rows(&plan), read_lock)
-                .map_err(|e| e.to_string())?;
+            self.autocommit_statement = commits_around(&plan).is_some();
+            let begun = self.begin_statement(!returns_rows(&plan), read_lock);
+            self.autocommit_statement = false;
+            let (mut context, implicit) = begun.map_err(|e| e.to_string())?;
             if plain_read {
                 self.consistent_read(&mut context, &plan_use)
                     .await

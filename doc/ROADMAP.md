@@ -76,8 +76,10 @@ Both are stored and never enforced.
 
 Only `root` can log in, and `root` bypasses every check.
 
-- `CREATE USER`, `ALTER USER`, `DROP USER`, `SET PASSWORD`, `SHOW GRANTS`,
-  roles; `mysql_native_password`; account statements commit implicitly.
+- `CREATE USER`, `ALTER USER`, `DROP USER`, `RENAME USER`, `SET PASSWORD`,
+  `SHOW GRANTS`, roles; `mysql_native_password`. Account statements commit
+  implicitly, before and after, as `GRANT` and `REVOKE` do (add new ones
+  to `commits_around`).
 - The privilege model: database-level grants that do not depend on the
   session's current database, the full set of MySQL privileges, `SUPER` in
   place of the name `root`.
@@ -198,6 +200,10 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
+- An integer display width (`INT(11)`) and `ZEROFILL` give no deprecation
+  warning 1681; `ZEROFILL` is dropped (no zero padding).
+- `UPDATE LOW_PRIORITY` is not parsed; a trigger that changes its own
+  table is not refused (1442).
 - A temporary table used twice in one query (`FROM tt a, tt b`, or in a
   subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
 - `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
@@ -212,6 +218,15 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A write prepared in a `READ ONLY` transaction is refused (1792) when it
   is executed; MySQL refuses the `PREPARE`.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
+- Not parsed (found by implicit_commit.test): `SHOW KEYS`, `SHOW TRIGGERS`,
+  `SHOW OPEN TABLES`, `SHOW ENGINE ...`, `SHOW CREATE DATABASE`,
+  `SHOW CREATE TRIGGER`, `SHOW PRIVILEGES`, `SHOW PROFILE`, `SHOW EVENTS`,
+  `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`, `RENAME USER`,
+  `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
+  Those that change something commit implicitly in MySQL, before and
+  after (`commits_around` in the engine).
+- `INSERT ... SET a = ((1) IN (SELECT ...))`: a comparison stored into an
+  integer column is a type error (1105); MySQL stores 0 or 1.
 
 **Stored routines**
 - Every error a procedure or trigger body raises is reported as 1105
@@ -221,15 +236,22 @@ finds. Known already, from an audit of SQL.md against a running server:
   string literals and inside other names (a local `n` turns table `tn` into
   `t3`).
 - `CONTINUE HANDLER` cannot set a local variable.
+- A function whose body is one statement without `BEGIN ... END`
+  (`CREATE FUNCTION f() RETURNS INT RETURN 69`) fails to parse; `DROP
+  FUNCTION` of a missing function says `PROCEDURE ... does not exist`.
+- A procedure argument that is a subquery expression
+  (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
 - A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
   `SELECT ... INTO`; anything else (`SET SESSION TRANSACTION`, DML) is
   skipped.
-  `LOCK TABLES` of a view or a table with triggers does not lock the
+- `LOCK TABLES` of a view or a table with triggers does not lock the
   tables of the stored functions they call (MySQL's prelocking).
 
 **Session and metadata**
-- `SHOW WARNINGS` is always empty; `SHOW VARIABLES` is empty.
+- Almost no statement raises a warning (MySQL's truncation and conversion
+  warnings: 1265, 1292, 1366, ...), so `SHOW WARNINGS` is mostly empty;
+  `SHOW VARIABLES` is empty.
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).

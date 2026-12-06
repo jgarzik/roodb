@@ -980,3 +980,77 @@ async fn a_triggers_savepoints_are_its_own() {
     assert!(ids(&mut c, "tsp").await.is_empty());
     assert!(ids(&mut c, "tsp2").await.is_empty());
 }
+
+/// Statements MySQL commits the open transaction before (implicit_commit.test,
+/// probed on 8.0.46), and two it does not: a row written before each is kept
+/// by the ROLLBACK after it, or not.
+#[tokio::test]
+async fn statements_that_commit_implicitly() {
+    let server = TestServer::start("implicit_commit").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE ic_trans (id INT)",
+        "CREATE TABLE ic_t1 (a INT)",
+        "INSERT INTO ic_t1 VALUES (1), (2)",
+        "SET autocommit = 0",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    for (sql, commits) in [
+        ("SELECT * FROM ic_t1", false),
+        (
+            "CREATE TEMPORARY TABLE ic_tmp AS SELECT * FROM ic_t1",
+            false,
+        ),
+        ("CREATE TABLE ic_t2 AS SELECT * FROM ic_t1", true),
+        ("ALTER TABLE ic_t2 ADD COLUMN b INT", true),
+        ("CHECK TABLE ic_t1", true),
+        ("ANALYZE TABLE ic_t1", true),
+        ("GRANT SELECT ON test.ic_t1 TO 'ic_user'@'%'", true),
+        ("REVOKE SELECT ON test.ic_t1 FROM 'ic_user'@'%'", true),
+        ("FLUSH PRIVILEGES", true),
+        ("FLUSH TABLES", true),
+    ] {
+        conn.query_drop("INSERT INTO ic_trans VALUES (1)")
+            .await
+            .unwrap();
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        conn.query_drop("ROLLBACK").await.unwrap();
+        let kept: Vec<i64> = conn.query("SELECT id FROM ic_trans").await.unwrap();
+        assert_eq!(kept.len(), usize::from(commits), "{sql}");
+        conn.query_drop("DELETE FROM ic_trans").await.unwrap();
+        conn.query_drop("COMMIT").await.unwrap();
+    }
+    // CREATE TABLE ... SELECT committed its rows too: the ROLLBACK after
+    // it kept them.
+    let copied: Vec<i64> = conn.query("SELECT a FROM ic_t2").await.unwrap();
+    assert_eq!(copied.len(), 2);
+    // So in a procedure body: what came before is committed, and the
+    // statement's own work, whatever comes after.
+    conn.query_drop(
+        "CREATE PROCEDURE ic_p() BEGIN INSERT INTO ic_trans VALUES (1); \
+         CREATE TABLE ic_t3 AS SELECT * FROM ic_t1; INSERT INTO ic_trans VALUES (2); END",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("CALL ic_p()").await.unwrap();
+    conn.query_drop("ROLLBACK").await.unwrap();
+    let kept: Vec<i64> = conn.query("SELECT id FROM ic_trans").await.unwrap();
+    assert_eq!(kept, [1]);
+    let copied: Vec<i64> = conn.query("SELECT a FROM ic_t3").await.unwrap();
+    assert_eq!(copied.len(), 2);
+    conn.query_drop("DELETE FROM ic_trans").await.unwrap();
+    conn.query_drop("COMMIT").await.unwrap();
+    for sql in [
+        "SET autocommit = 1",
+        "DROP TEMPORARY TABLE ic_tmp",
+        "DROP PROCEDURE ic_p",
+        "DROP TABLE ic_trans, ic_t1, ic_t2, ic_t3",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    drop(conn);
+    server.shutdown().await;
+}
