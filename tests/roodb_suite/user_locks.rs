@@ -95,6 +95,17 @@ async fn user_locks_in_one_connection() {
         .unwrap_err();
     assert_eq!(error_code(&e), 4163);
 
+    // A name given as bytes is taken as text, if it is text.
+    assert_eq!(int(&mut c, "SELECT GET_LOCK(0x627974, 0)").await, Some(1));
+    assert_eq!(int(&mut c, "SELECT IS_USED_LOCK('byt')").await, Some(id));
+    assert_eq!(int(&mut c, "SELECT RELEASE_LOCK('byt')").await, Some(1));
+    let e = c
+        .query_drop("SELECT GET_LOCK(0x627974FAFA, 0)")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 3057);
+    assert!(e.to_string().contains("'byt\\xFA\\xFA'"), "{e}");
+
     // A wrong number of arguments is refused before anything is taken.
     for sql in [
         "SELECT GET_LOCK('arity')",

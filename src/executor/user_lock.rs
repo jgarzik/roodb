@@ -36,6 +36,24 @@ fn lock_name(arg: Option<&Datum>) -> ExecutorResult<String> {
     };
     let name = match arg {
         None | Some(Datum::Null) => return Err(invalid("NULL")),
+        // Bytes (a hex literal, a binary string) name a lock if they are
+        // text; otherwise 3057, showing the bytes that are not as \xHH.
+        Some(Datum::Bytes(bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => {
+                let shown: String = bytes
+                    .iter()
+                    .map(|&b| {
+                        if b.is_ascii_graphic() || b == b' ' {
+                            char::from(b).to_string()
+                        } else {
+                            format!("\\x{b:02X}")
+                        }
+                    })
+                    .collect();
+                return Err(invalid(&shown));
+            }
+        },
         Some(datum) => datum.to_display_string(),
     };
     if name.is_empty() {
