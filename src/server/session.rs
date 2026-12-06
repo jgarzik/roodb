@@ -459,7 +459,7 @@ impl Session {
 
     /// Get the current warning count
     pub fn warning_count(&self) -> u16 {
-        self.warnings.len() as u16
+        u16::try_from(self.warnings.len()).unwrap_or(u16::MAX)
     }
 
     /// Get a reference to accumulated warnings

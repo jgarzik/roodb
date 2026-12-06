@@ -280,7 +280,11 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
         "LOCK TABLE l1 LOW_PRIORITY WRITE, l2 READ LOCAL, tt WRITE",
     )
     .await;
+    // The OK says so (what clients read to know there are warnings); the
+    // reply to SHOW WARNINGS counts none of its own.
+    assert_eq!(a.get_warnings(), 1);
     let warnings: Vec<(String, u16, String)> = a.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(a.get_warnings(), 0);
     assert_eq!(
         warnings,
         [(

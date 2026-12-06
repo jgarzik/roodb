@@ -806,6 +806,10 @@ impl QueryEngine {
         params: &[Datum],
     ) -> ProtocolResult<()> {
         self.start_statement();
+        let diagnostic = self
+            .prepared_stmts
+            .get(statement_id)
+            .is_some_and(|ps| is_diagnostic(&ps.sql));
         if let Some(ps) = self.prepared_stmts.get(statement_id) {
             let stage = stage_of(&ps.sql);
             self.registration
@@ -822,6 +826,7 @@ impl QueryEngine {
             }
             result => result,
         };
+        self.report_warnings(diagnostic);
         self.end_of_statement();
         result
     }
@@ -1211,8 +1216,21 @@ impl QueryEngine {
             }
             result => result,
         };
+        self.report_warnings(is_diagnostic(sql));
         self.end_of_statement();
         result
+    }
+
+    /// Put the statement's warning count in the reply that ends it. A
+    /// diagnostic statement (`SHOW WARNINGS`) shows the last statement's
+    /// warnings and counts none of its own, as in MySQL.
+    fn report_warnings(&mut self, diagnostic: bool) {
+        let count = if diagnostic {
+            0
+        } else {
+            self.session.warning_count()
+        };
+        self.out.set_warnings(count);
     }
 
     /// A statement a client sent has been carried out, or has failed: the

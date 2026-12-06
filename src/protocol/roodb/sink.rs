@@ -30,8 +30,8 @@ pub enum RowFormat {
 /// The packet that ends a result, held back until we know whether another
 /// result follows it (which sets SERVER_MORE_RESULTS_EXISTS).
 enum Terminator {
-    /// End of a result set's rows
-    EndOfRows(Status),
+    /// End of a result set's rows, with the statement's warning count
+    EndOfRows(Status, u16),
     /// OK for a statement without rows
     Ok(OkInfo, Status),
 }
@@ -139,12 +139,12 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
     fn emit_pending(&mut self, more: bool) {
         let more = more && self.multi_results;
         match self.pending.take() {
-            Some(Terminator::EndOfRows(status)) => {
+            Some(Terminator::EndOfRows(status, warnings)) => {
                 let bits = Self::status_bits(status, more);
                 let packet = if self.deprecate_eof {
-                    encode_eof_ok_packet(bits, 0)
+                    encode_eof_ok_packet(bits, warnings)
                 } else {
-                    encode_eof_packet(0, bits)
+                    encode_eof_packet(warnings, bits)
                 };
                 self.packet(&packet);
             }
@@ -199,12 +199,20 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
     }
 
     fn end_result_set(&mut self, status: Status) {
-        self.pending = Some(Terminator::EndOfRows(status));
+        self.pending = Some(Terminator::EndOfRows(status, 0));
     }
 
     fn ok(&mut self, info: OkInfo, status: Status) {
         self.emit_pending(true);
         self.pending = Some(Terminator::Ok(info, status));
+    }
+
+    fn set_warnings(&mut self, count: u16) {
+        match &mut self.pending {
+            Some(Terminator::EndOfRows(_, warnings)) => *warnings = count,
+            Some(Terminator::Ok(info, _)) => info.warnings = count,
+            None => {}
+        }
     }
 
     fn error(&mut self, error: &QueryError) {
