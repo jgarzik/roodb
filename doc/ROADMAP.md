@@ -11,6 +11,7 @@ multi-core machines.
 | Code | Phase |
 |------|-------|
 | TXN | Transaction semantics |
+| MTD | Multi-table DELETE and UPDATE |
 | COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
 | ACL | Accounts and authorization |
@@ -26,6 +27,25 @@ The plan, in order. Stages end with a review, a push and CI.
 
 **Stage 4: locking**
 - Close: MySQL test extracts, docs, benchmarks against the phase's start.
+
+## MTD — Multi-table DELETE and UPDATE
+
+`DELETE t1 FROM t1 JOIN t2 ON ...` and `UPDATE t1 JOIN t2 ...` work only
+as a rewrite: one target table, the join's equality pairs turned into
+`IN` subqueries, `WHERE` and `SET` seeing the target's columns alone. The
+comma and `USING` forms (`DELETE t1 FROM t1, t2`, `DELETE FROM t1 USING
+t1, t2`) fail with 1146.
+
+- A join-driven DML path: the statement's tables joined as a `SELECT`
+  would join them (any join, aliases, `WHERE` over every table), each
+  target's matching rows found once however many join rows name them, then
+  changed, with row locks, triggers, statement atomicity and table locks
+  as for one table.
+- `DELETE t1, t2 FROM ...`, `DELETE FROM t1, t2 USING ...` (several
+  targets); `UPDATE t1, t2 SET t1.a = t2.b, t2.c = ...` (several targets,
+  values from any joined table); MySQL's errors (1066 for a repeated name,
+  1093 for a target read in a subquery, 1706 / 1288 where they apply).
+- `ORDER BY` and `LIMIT` refused as MySQL refuses them for these forms.
 
 ## COL — Character sets and collations
 
@@ -153,6 +173,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
   `UNION` uses only its first `SELECT`.
 - A decimal inserted into an integer column is stored as 0.
+- A `DECIMAL(p,s)` value is shown without its trailing zeros (`100.55` in
+  `DECIMAL(6,3)`; MySQL shows `100.550`).
 - No range or length checks on any type, strict mode or not.
 - Any statement containing `@@` is answered as a system-variable query.
 - `CAST(X'6869' AS CHAR)` gives the text `0x6869`, not the string `hi`.
@@ -184,7 +206,9 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Every error a procedure or trigger body raises is reported as 1105
   (`Procedure execution error: ...`, `Invalid operation: ...`), not with
   its own code.
-- Local variables are substituted as text, inside string literals too.
+- Local variables are substituted as text, anywhere they occur: inside
+  string literals and inside other names (a local `n` turns table `tn` into
+  `t3`).
 - `CONTINUE HANDLER` cannot set a local variable.
 - `IF` in a function body returns NULL.
 - A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
@@ -196,6 +220,17 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).
+- An unaliased expression is labelled with its parsed form, not its text:
+  `GET_LOCK('t',0)` for `GET_LOCK('t', 0)`, `CAST(2 AS CHAR(1))`.
+- A duplicate key is named `db.table.key` in 1062's message; MySQL says
+  `table.key`.
+- An unknown column in `ORDER BY` is `Column 'x' not found`; MySQL says
+  `Unknown column 'x' in 'order clause'`.
+- `CREATE TABLE ... SELECT` gives `GET_LOCK` and the other user-lock
+  functions `BIGINT NOT NULL` columns (MySQL: `int`, `bigint unsigned`,
+  nullable).
+- `INSERT ... SELECT` evaluates every source row before a duplicate key
+  stops it (MySQL stops evaluating at the failing row).
 - `SET` of an unknown variable is accepted silently.
 
 **Protocol and interruption**

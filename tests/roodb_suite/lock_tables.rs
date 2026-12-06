@@ -137,6 +137,16 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
     ok(&mut a, "INSERT INTO l2 VALUES (2, 2)").await;
     ok(&mut a, "UPDATE l2 SET v = 3 WHERE id = 2").await;
     ok(&mut a, "DELETE FROM l2 WHERE id = 2").await;
+    // Multi-table DELETE: a target is one of the tables it reads, so the
+    // locks allow these. (They then fail: the comma and USING forms of a
+    // multi-table DELETE are not built yet - but not for want of a lock.)
+    for sql in [
+        "DELETE FROM l2 USING l1, l2 WHERE l1.id = l2.id + 100",
+        "DELETE l2 FROM l1, l2 WHERE l1.id = l2.id + 100",
+    ] {
+        let (code, _) = error(&mut a, sql).await;
+        assert!(code != 1099 && code != 1100, "{sql}: {code}");
+    }
     ok(&mut a, "WITH c AS (SELECT * FROM l1) SELECT * FROM c").await;
     ok(&mut a, "SELECT * FROM (SELECT * FROM l1) d").await;
     ok(&mut a, "SET @x = (SELECT v FROM l1 WHERE id = 1)").await;
@@ -151,6 +161,16 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
     ok(&mut a, "SAVEPOINT s").await;
 
     assert_eq!(error(&mut a, "SELECT * FROM l3").await, not_locked("l3"));
+    for sql in [
+        "DELETE FROM l1 USING l1, l2 WHERE l1.id = l2.id + 100",
+        "DELETE l1 FROM l1, l2 WHERE l1.id = l2.id + 100",
+    ] {
+        assert_eq!(error(&mut a, sql).await, read_locked("l1"), "{sql}");
+    }
+    assert_eq!(
+        error(&mut a, "DELETE FROM l2 USING l2, l1 AS x WHERE x.id = 0").await,
+        not_locked("x")
+    );
     assert_eq!(
         error(&mut a, "SELECT * FROM l1 AS x").await,
         not_locked("x")

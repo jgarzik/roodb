@@ -168,7 +168,28 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
             }
         }
         sp::Statement::Delete(delete) => {
-            if delete.tables.is_empty() {
+            if delete.using.is_some() {
+                // `DELETE FROM t1, ... USING <tables>`: the FROM list names
+                // the targets among the USING tables, which are what the
+                // statement uses. The FROM tables were visited first.
+                let from = match &delete.from {
+                    sp::FromTable::WithFromKeyword(tables)
+                    | sp::FromTable::WithoutKeyword(tables) => tables.as_slice(),
+                };
+                let targets: Vec<String> = from
+                    .iter()
+                    .filter_map(|t| match &t.relation {
+                        sp::TableFactor::Table { name, .. } => Some(last_part(name)),
+                        _ => None,
+                    })
+                    .collect();
+                uses.drain(..targets.len().min(uses.len()));
+                for key in &targets {
+                    if let Some(u) = uses.iter_mut().find(|u| !u.write && named(u, key)) {
+                        u.write = true;
+                    }
+                }
+            } else if delete.tables.is_empty() {
                 if let Some(first) = uses.first_mut() {
                     first.write = true;
                 }
