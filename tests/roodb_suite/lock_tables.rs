@@ -415,6 +415,19 @@ async fn table_locks_and_transactions() {
     let rows: Vec<i32> = b.query("SELECT id FROM l3").await.unwrap();
     assert_eq!(rows, [1, 6, 7, 9]);
 
+    // A read-only session may lock READ, not WRITE (1792).
+    ok(&mut a, "SET SESSION TRANSACTION READ ONLY").await;
+    assert_eq!(
+        error(&mut a, "LOCK TABLES l3 WRITE").await,
+        (
+            1792,
+            "Cannot execute statement in a READ ONLY transaction.".to_string()
+        )
+    );
+    ok(&mut a, "LOCK TABLES l3 READ").await;
+    ok(&mut a, "UNLOCK TABLES").await;
+    ok(&mut a, "SET SESSION TRANSACTION READ WRITE").await;
+
     // So does a reset of the session give them up.
     ok(&mut a, "SET autocommit = 1").await;
     ok(&mut a, "LOCK TABLES l3 WRITE").await;

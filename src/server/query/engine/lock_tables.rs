@@ -262,6 +262,11 @@ impl QueryEngine {
             return Err(QueryError::new(code, state, message));
         }
         self.release_table_locks();
+        // Checked once the transaction is over, against the session's
+        // setting: a read-only session may not lock WRITE (1792).
+        if specs.iter().any(|spec| spec.write) && self.next_traits(None).read_only {
+            return Err(read_only_transaction_error());
+        }
 
         let locks = self.table_locks_of(&specs)?;
         let required: Vec<RequiredPrivilege> = locks
