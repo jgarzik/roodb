@@ -7098,26 +7098,26 @@ impl QueryEngine {
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(temp_map.as_ref(), self.session.database.clone());
             let res = resolver.resolve(view_stmt);
-            if resolver.used_temp_table() {
-                Err(None)
+            if let Some(temp) = resolver.first_temp_table() {
+                Err(Err(temp))
             } else if let Err(e @ crate::sql::SqlError::TableNotFound(_)) = res {
-                Err(Some(e))
+                Err(Ok(e))
             } else {
                 Ok(())
             }
         };
         match view_check {
             Ok(()) => {}
-            Err(None) => {
+            Err(Err(temp)) => {
                 return self
                     .send_error(
                         1352,
                         states::GENERAL_ERROR,
-                        "View's SELECT refers to a temporary table",
+                        &format!("View's SELECT refers to a temporary table '{temp}'"),
                     )
                     .await;
             }
-            Err(Some(e)) => {
+            Err(Ok(e)) => {
                 return self.send_sql_error(&e).await;
             }
         }

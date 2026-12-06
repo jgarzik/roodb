@@ -1077,3 +1077,32 @@ async fn test_temporary_table_from_a_routine_or_prepared_statement() {
     drop(b);
     server.shutdown().await;
 }
+
+/// A view cannot read a temporary table: 1352, naming the table.
+#[tokio::test]
+async fn test_view_over_a_temporary_table_is_refused() {
+    let server = TestServer::start("temp_table_view").await;
+    let mut conn = server.connect().await;
+    conn.query_drop("CREATE TEMPORARY TABLE tt_viewed (a INT)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("CREATE VIEW tt_v AS SELECT * FROM tt_viewed")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(e) => assert_eq!(
+            (e.code, e.message.as_str()),
+            (
+                1352,
+                "View's SELECT refers to a temporary table 'tt_viewed'"
+            )
+        ),
+        other => panic!("unexpected error: {other}"),
+    }
+    conn.query_drop("DROP TEMPORARY TABLE tt_viewed")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

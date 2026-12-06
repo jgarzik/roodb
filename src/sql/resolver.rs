@@ -5,7 +5,7 @@
 //! - Column names to column definitions with type information
 //! - Validates that referenced tables and columns exist
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use sqlparser::ast as sp;
@@ -44,7 +44,7 @@ pub struct Resolver<'a> {
     /// permanent tables of the same name.
     temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
     /// Whether any table resolved during this statement came from `temp_tables`.
-    used_temp: Cell<bool>,
+    used_temp: RefCell<Option<String>>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -62,7 +62,7 @@ impl<'a> Resolver<'a> {
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
             for_session: false,
             temp_tables: None,
-            used_temp: Cell::new(false),
+            used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
         }
@@ -78,7 +78,7 @@ impl<'a> Resolver<'a> {
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
             for_session: false,
             temp_tables: None,
-            used_temp: Cell::new(false),
+            used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
         }
@@ -99,7 +99,12 @@ impl<'a> Resolver<'a> {
 
     /// Whether any table resolved so far was a session temporary table.
     pub fn used_temp_table(&self) -> bool {
-        self.used_temp.get()
+        self.used_temp.borrow().is_some()
+    }
+
+    /// The name of the first session temporary table resolved, if any.
+    pub fn first_temp_table(&self) -> Option<String> {
+        self.used_temp.borrow().clone()
     }
 
     /// The name a table is known by in the catalog: its database and its
@@ -171,7 +176,9 @@ impl<'a> Resolver<'a> {
     /// shadow permanent tables of the same name).
     fn table(&self, name: &TableName) -> Option<&'a crate::catalog::TableDef> {
         if let Some(def) = self.temp_tables.and_then(|t| t.get(name)) {
-            self.used_temp.set(true);
+            self.used_temp
+                .borrow_mut()
+                .get_or_insert_with(|| name.table.clone());
             return Some(def);
         }
         let def = self.catalog.get_table(name)?;
@@ -2782,7 +2789,7 @@ impl<'a> Resolver<'a> {
                         for_session: self.for_session,
                         database: Some(view_def.name.database.clone()),
                         temp_tables: None,
-                        used_temp: Cell::new(false),
+                        used_temp: RefCell::new(None),
                         used: Default::default(),
                     };
                     // The view is used, and through it whatever its query
