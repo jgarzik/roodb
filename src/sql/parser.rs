@@ -201,6 +201,9 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\bMOD\b").unwrap());
         static RE_INSERT_FN: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bINSERT\s*\(").unwrap());
+        // MySQL's `DROP [TEMPORARY] TABLES` is `DROP [TEMPORARY] TABLE`.
+        static RE_DROP_TABLES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(\s*DROP\s+(?:TEMPORARY\s+)?TABLE)S\b").unwrap());
         static RE_ZEROFILL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
         static RE_BLOB_SIZE: LazyLock<Regex> =
@@ -302,6 +305,12 @@ impl Parser {
         // MySQL `DEFAULT` keyword in VALUES context → special marker for resolver
         if contains_ascii_ci(&cur, "VALUES") && contains_ascii_ci(&cur, "DEFAULT") {
             if let Cow::Owned(s) = Self::replace_default_in_values(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        if contains_ascii_ci(&cur, "TABLES") {
+            if let Cow::Owned(s) = RE_DROP_TABLES.replace(&cur, "$1") {
                 cur = Cow::Owned(s);
             }
         }

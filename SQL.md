@@ -218,7 +218,7 @@ each target table. Errors: 1146 (missing source), 1050 (target exists), 1049
 ### DROP TABLE, TRUNCATE
 
 ```
-DROP TABLE [IF EXISTS] name [, name ...]
+DROP [TEMPORARY] {TABLE | TABLES} [IF EXISTS] name [, name ...]
 TRUNCATE [TABLE] name
 ```
 

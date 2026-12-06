@@ -338,3 +338,30 @@ async fn a_view_over_a_dropped_table_is_invalid() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `DROP TABLES` is `DROP TABLE`, as in MySQL, with `TEMPORARY` and
+/// `IF EXISTS` too.
+#[tokio::test]
+async fn drop_tables_is_drop_table() {
+    let server = TestServer::start("drop_tables").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE dts1 (a INT)",
+        "CREATE TABLE dts2 (a INT)",
+        "CREATE TEMPORARY TABLE dts3 (a INT)",
+        "DROP TABLES dts1, dts2",
+        "drop tables if exists dts1, dts2",
+        "DROP TEMPORARY TABLES dts3",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let left: Option<String> = conn
+        .query_first(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE 'dts%'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(left, None);
+    drop(conn);
+    server.shutdown().await;
+}
