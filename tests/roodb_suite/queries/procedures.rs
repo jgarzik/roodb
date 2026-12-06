@@ -359,3 +359,55 @@ async fn test_procedure_indexes_and_rebuilds_a_table_with_rows() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `CREATE FUNCTION` takes MySQL's return types (with a length, `UNSIGNED`,
+/// a character set), characteristics, and a body of one statement, as
+/// MySQL 8.0.46 does (sp_trans.test, BUG#13575; implicit_commit.test).
+#[tokio::test]
+async fn test_create_function_forms() {
+    let server = TestServer::start("proc_function_forms").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE sf_db",
+        "USE sf_db",
+        "CREATE FUNCTION sf_a(p1 integer) returns varchar(3) deterministic \
+         BEGIN DECLARE v1 VARCHAR(10) DEFAULT null; RETURN v1; END",
+        "CREATE FUNCTION sf_b() RETURNS INT RETURN 69",
+        "CREATE FUNCTION sf_c(x INT) RETURNS INT UNSIGNED NO SQL COMMENT 'c' RETURN x + 1",
+        "CREATE FUNCTION sf_d() RETURNS CHAR(4) CHARSET latin1 RETURN 'abcd'",
+        "CREATE FUNCTION sf_e(s VARCHAR(10), n DECIMAL(5,2)) RETURNS INT RETURN n + 1",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let got: (Option<String>, i64, i64, String) = conn
+        .query_first("SELECT sf_a(1), sf_b(), sf_c(1), sf_d()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, (None, 69, 2, "abcd".to_string()));
+    let e: Option<i64> = conn.query_first("SELECT sf_e('x', 2)").await.unwrap();
+    assert_eq!(e, Some(3));
+    let types: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT ROUTINE_NAME, DATA_TYPE, DTD_IDENTIFIER FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = 'sf_db' ORDER BY ROUTINE_NAME",
+        )
+        .await
+        .unwrap();
+    let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        types,
+        [
+            t("sf_a", "varchar", "varchar(3)"),
+            t("sf_b", "int", "int"),
+            t("sf_c", "int", "int unsigned"),
+            t("sf_d", "char", "char(4)"),
+            t("sf_e", "int", "int"),
+        ]
+    );
+    conn.query_drop("DROP DATABASE sf_db").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

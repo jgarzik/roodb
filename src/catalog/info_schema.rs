@@ -1071,10 +1071,18 @@ fn materialize_routines(catalog: &Catalog) -> Vec<Row> {
         .map(|p| {
             let is_fn = p.returns_type.is_some();
             let rtype = if is_fn { "FUNCTION" } else { "PROCEDURE" };
+            // DATA_TYPE is the type's name alone (`varchar` for
+            // `varchar(3)`), DTD_IDENTIFIER the whole type.
             let dtype = p
                 .returns_type
                 .as_deref()
-                .map(|t| s(t.to_ascii_lowercase()))
+                .map(|t| {
+                    let name: String = t
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    s(name.to_ascii_lowercase())
+                })
                 .unwrap_or_else(|| s(""));
             let dtd = p
                 .returns_type

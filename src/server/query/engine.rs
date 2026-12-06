@@ -8111,11 +8111,24 @@ impl QueryEngine {
     }
 
     async fn handle_create_function_text(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse: CREATE FUNCTION name(params) RETURNS type BEGIN ... END
-        let re = regex::Regex::new(
-            r"(?is)CREATE\s+FUNCTION\s+((?:`[^`]+`|\w+)(?:\s*\.\s*(?:`[^`]+`|\w+))?)\s*\(([^)]*)\)\s+RETURNS\s+(\w+)\s+(BEGIN\b.+\bEND)",
-        )
-        .unwrap();
+        // CREATE FUNCTION name(params) RETURNS type [characteristic ...]
+        // body: the type with its length, sign and character set, and a
+        // body that is BEGIN ... END or a single statement, as in MySQL.
+        static RE_CREATE_FUNCTION: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(concat!(
+                    r"(?is)CREATE\s+FUNCTION\s+((?:`[^`]+`|\w+)(?:\s*\.\s*(?:`[^`]+`|\w+))?)",
+                    r"\s*\(((?:[^()]|\([^()]*\))*)\)\s*RETURNS\s+",
+                    r"(\w+(?:\s*\([^()]*\))?(?:\s+(?:UNSIGNED|SIGNED|ZEROFILL)\b)*)",
+                    r"(?:\s+(?:CHARSET|CHARACTER\s+SET)\s+\w+)?(?:\s+COLLATE\s+\w+)?",
+                    r"(?:\s+(?:(?:NOT\s+DETERMINISTIC|DETERMINISTIC|CONTAINS\s+SQL|NO\s+SQL",
+                    r"|READS\s+SQL\s+DATA|MODIFIES\s+SQL\s+DATA|LANGUAGE\s+SQL",
+                    r"|SQL\s+SECURITY\s+(?:DEFINER|INVOKER))\b|COMMENT\s+'(?:[^'\\]|\\.|'')*'))*",
+                    r"\s+(\S.*?)\s*;?\s*$",
+                ))
+                .unwrap()
+            });
+        let re = &*RE_CREATE_FUNCTION;
 
         let caps = match re.captures(sql) {
             Some(c) => c,
@@ -8135,12 +8148,46 @@ impl QueryEngine {
             return Ok(());
         }
         let params_str = caps.get(2).unwrap().as_str();
-        let returns_type = caps.get(3).unwrap().as_str().to_string();
-        let body_sql = caps.get(4).unwrap().as_str().to_string();
+        // The type as MySQL shows it: one space between words, none before
+        // a parenthesis (`varchar(3)`, `int unsigned`).
+        let returns_type = caps
+            .get(3)
+            .unwrap()
+            .as_str()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" (", "(");
+        // A body of one statement runs as a block of that statement.
+        let body = caps.get(4).unwrap().as_str();
+        let is_block = body
+            .get(..5)
+            .is_some_and(|w| w.eq_ignore_ascii_case("BEGIN"))
+            && !body[5..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        let body_sql = if is_block {
+            body.to_string()
+        } else {
+            format!("BEGIN {body}; END")
+        };
 
-        // Parse parameters: "inputvar CHAR, ..."
-        let our_params: Vec<ProcedureParam> = params_str
-            .split(',')
+        // Parse parameters: "inputvar CHAR, n DECIMAL(5,2), ..." (commas
+        // inside a type's parentheses do not separate parameters).
+        let mut param_texts = Vec::new();
+        let (mut depth, mut start) = (0usize, 0usize);
+        for (i, c) in params_str.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    param_texts.push(&params_str[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        param_texts.push(&params_str[start..]);
+        let our_params: Vec<ProcedureParam> = param_texts
+            .into_iter()
             .filter(|s| !s.trim().is_empty())
             .map(|s| {
                 let parts: Vec<&str> = s.trim().splitn(2, char::is_whitespace).collect();

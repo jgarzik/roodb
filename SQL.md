@@ -397,7 +397,7 @@ Limitations to be aware of:
 ### Stored functions
 
 ```
-CREATE FUNCTION name (param type, ...) RETURNS type BEGIN statements END
+CREATE FUNCTION name (param type, ...) RETURNS type [characteristic ...] {BEGIN statements END | statement}
 DROP FUNCTION [IF EXISTS] name
 SHOW FUNCTION STATUS [LIKE 'pattern']
 SHOW CREATE FUNCTION name
@@ -408,10 +408,12 @@ any expression, and survive restarts. A function belongs to a database:
 `f()` is one of the current database, `db.f()` one of another. The accepted
 form is narrow:
 
-- parameter types and the return type must be a single word (`INT`,
-  `BIGINT`, `TEXT`; not `VARCHAR(20)`);
-- the body must be `BEGIN ... END`; characteristics such as `DETERMINISTIC`
-  are not accepted;
+- parameter and return types are MySQL's (`VARCHAR(20)`, `DECIMAL(5,2)`,
+  `INT UNSIGNED`, `CHAR(4) CHARSET latin1`), but a value is not converted
+  to the return type;
+- characteristics (`DETERMINISTIC`, `NO SQL`, `READS SQL DATA`,
+  `COMMENT '...'`, ...) are accepted and ignored;
+- the body is `BEGIN ... END` or a single statement (`RETURN expr`);
 - the body may contain `DECLARE var type`, `SET var = expr`,
   `SELECT expr INTO var` and `RETURN expr`. Control flow (`IF`, `WHILE`,
   `CASE`) is not executed. A function that reaches its end without a
