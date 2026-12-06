@@ -2279,9 +2279,9 @@ impl QueryEngine {
                     algorithm,
                     lock,
                 } if !self.temp.is_temp_table(table) => {
-                    return self
-                        .execute_online_create_index(table, spec, *algorithm, *lock)
-                        .await;
+                    self.online_create_index(table, spec, *algorithm, *lock)
+                        .await?;
+                    return self.send_ok().await;
                 }
                 PhysicalPlan::AlterTable {
                     table,
@@ -2296,7 +2296,7 @@ impl QueryEngine {
                         })
                     };
                     if needs_rebuild {
-                        self.execute_alter_table_rebuild(
+                        self.alter_table_rebuild(
                             table,
                             ops,
                             *algorithm,
@@ -2305,7 +2305,7 @@ impl QueryEngine {
                         )
                         .await?;
                         self.after_locked_schema_change(plan).await;
-                        return Ok(());
+                        return self.send_ok().await;
                     }
                     if !took_exclusive_for_alter {
                         // Predicted rebuild before locking, but schema changed:
@@ -2314,9 +2314,9 @@ impl QueryEngine {
                             .await?;
                     }
                     if crate::executor::ddl::alter_ops_add_index(ops) {
-                        return self
-                            .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
-                            .await;
+                        self.online_alter_add_indexes(table, ops, *algorithm, *lock)
+                            .await?;
+                        return self.send_ok().await;
                     }
                 }
                 _ => {}
@@ -2484,7 +2484,7 @@ impl QueryEngine {
     /// `mysql.schema_jobs` row under brief exclusive MDL, release the MDL so
     /// concurrent DML double-writes freely during backfill, and promote to
     /// `Public` (or roll back via `Forget::Index` on 1062 / cancel).
-    async fn execute_online_create_index(
+    async fn online_create_index(
         &mut self,
         table: &TableName,
         spec: &crate::catalog::IndexSpec,
@@ -2550,7 +2550,7 @@ impl QueryEngine {
                 .propose_changes(cs)
                 .await
                 .map_err(|e| ProtocolError::Raft(e.to_string()))?;
-            return self.send_ok().await;
+            return Ok(());
         }
 
         let job_id = self
@@ -2598,7 +2598,7 @@ impl QueryEngine {
 
     /// Run `ALTER TABLE` that adds one or more secondary indexes on a permanent
     /// table, using online `LOCK=NONE` backfill whenever the table has live rows.
-    async fn execute_online_alter_add_indexes(
+    async fn online_alter_add_indexes(
         &mut self,
         table: &TableName,
         ops: &[crate::planner::logical::AlterTableOp],
@@ -2813,7 +2813,52 @@ impl QueryEngine {
             let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
             self.finish_online_add_indexes(job, held_exclusive).await
         } else {
-            self.send_ok().await
+            Ok(())
+        }
+    }
+
+    /// For a procedure body's statement, holding exclusive locks on what it
+    /// changes: run `CREATE INDEX`, or an `ALTER TABLE` that rebuilds the
+    /// table or adds indexes, on a permanent table as the client path does
+    /// (building indexes online). True if `plan` was one of these and has
+    /// run; false if it is for the executor.
+    async fn run_online_schema_change(&mut self, plan: &PhysicalPlan) -> ProtocolResult<bool> {
+        match plan {
+            PhysicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } if !self.temp.is_temp_table(table) => {
+                self.online_create_index(table, spec, *algorithm, *lock)
+                    .await?;
+                Ok(true)
+            }
+            PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } if !self.temp.is_temp_table(table) => {
+                let needs_rebuild = {
+                    let catalog = self.catalog.read();
+                    catalog.get_table(table).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                    })
+                };
+                if needs_rebuild {
+                    self.alter_table_rebuild(table, ops, *algorithm, *lock, true)
+                        .await?;
+                    Ok(true)
+                } else if crate::executor::ddl::alter_ops_add_index(ops) {
+                    self.online_alter_add_indexes(table, ops, *algorithm, *lock)
+                        .await?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
         }
     }
 
@@ -2830,14 +2875,14 @@ impl QueryEngine {
             .run_add_indexes_job(job, Some(&self.interrupt), held_exclusive)
             .await
             .map_err(ddl_job_to_proto)?;
-        self.send_ok().await
+        Ok(())
     }
 
     /// Execute a table-rebuilding `ALTER TABLE` on a permanent table under
     /// `LOCK=SHARED` (or `LOCK=EXCLUSIVE` when requested / renaming): stages
     /// rows into a fresh `TableId` and swaps atomically via Raft `SwitchTable`
     /// + `Forget::Table(old_id)`.
-    async fn execute_alter_table_rebuild(
+    async fn alter_table_rebuild(
         &mut self,
         table: &TableName,
         ops: &[crate::planner::logical::AlterTableOp],
@@ -2984,7 +3029,7 @@ impl QueryEngine {
             .await
             .map_err(ddl_job_to_proto)?;
 
-        self.send_ok().await
+        Ok(())
     }
 
     async fn execute_show_table_status(&mut self, sql: &str) -> ProtocolResult<()> {
@@ -9431,6 +9476,19 @@ impl QueryEngine {
             }
         };
         let mvcc = self.mvcc.clone();
+
+        // Index builds and table rebuilds on a permanent table run online,
+        // as for a client's statement (the routine's locks are exclusive).
+        if self
+            .run_online_schema_change(&plan)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if self.session.locked_tables.is_some() {
+                self.after_locked_schema_change(&plan).await;
+            }
+            return Ok(0);
+        }
 
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)

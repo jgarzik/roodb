@@ -235,10 +235,13 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Local variables are substituted as text, anywhere they occur: inside
   string literals and inside other names (a local `n` turns table `tn` into
   `t3`).
-- `CONTINUE HANDLER` cannot set a local variable.
+- `CONTINUE HANDLER` cannot set a local variable, and one whose action is a
+  `BEGIN ... END` block does not parse (`Multiple statements not supported`).
 - A function whose body is one statement without `BEGIN ... END`
   (`CREATE FUNCTION f() RETURNS INT RETURN 69`) fails to parse; `DROP
   FUNCTION` of a missing function says `PROCEDURE ... does not exist`.
+- A procedure whose body is one schema statement without `BEGIN ... END`
+  (`CREATE PROCEDURE p() CREATE INDEX ...`) fails to parse.
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.

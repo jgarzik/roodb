@@ -314,3 +314,48 @@ async fn test_procedure_case_statement() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A procedure body can index, and rebuild, a table that has rows, as a
+/// client can (sp_trans.test, BUG#10656).
+#[tokio::test]
+async fn test_procedure_indexes_and_rebuilds_a_table_with_rows() {
+    let server = TestServer::start("proc_online_ddl").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE pod_t (id INT, txt CHAR(5))",
+        "INSERT INTO pod_t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "CREATE PROCEDURE pod_index() BEGIN CREATE INDEX pod_idx ON pod_t (id); END",
+        "CREATE PROCEDURE pod_add() BEGIN ALTER TABLE pod_t ADD INDEX pod_txt (txt); END",
+        "CREATE PROCEDURE pod_rebuild() BEGIN ALTER TABLE pod_t MODIFY txt VARCHAR(10); END",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    for call in ["CALL pod_index()", "CALL pod_add()", "CALL pod_rebuild()"] {
+        conn.query_drop(call)
+            .await
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+    let keys: Vec<String> = conn
+        .query_map("SHOW INDEX FROM pod_t", |row: mysql_async::Row| {
+            row.get::<String, _>("Key_name").unwrap()
+        })
+        .await
+        .unwrap();
+    assert!(keys.iter().any(|k| k == "pod_idx"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "pod_txt"), "{keys:?}");
+    let rows: Vec<(i64, String)> = conn
+        .query("SELECT id, txt FROM pod_t WHERE id >= 2 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [(2, "b".to_string()), (3, "c".to_string())]);
+    for sql in [
+        "DROP PROCEDURE pod_index",
+        "DROP PROCEDURE pod_add",
+        "DROP PROCEDURE pod_rebuild",
+        "DROP TABLE pod_t",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    drop(conn);
+    server.shutdown().await;
+}
