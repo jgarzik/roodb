@@ -1161,3 +1161,44 @@ async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
     let _ = child.wait();
     test_res.unwrap();
 }
+
+/// The word DEFAULT means a column's default only as a keyword: inside a
+/// string or a quoted name it is text, stored and matched as written.
+#[tokio::test]
+async fn default_inside_quotes_is_text() {
+    let server = TestServer::start("ins_default_text").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE t_dt (a CHAR(7), `default` VARCHAR(20) DEFAULT 'dv', n INT)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO t_dt (a, `default`, n) VALUES ('default', 'say \"DEFAULT\"', 1), \
+         (DEFAULT, DEFAULT, 2)",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(Option<String>, Option<String>, i32)> = conn
+        .query("SELECT a, `default`, n FROM t_dt ORDER BY n")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                Some("default".to_string()),
+                Some("say \"DEFAULT\"".to_string()),
+                1
+            ),
+            (None, Some("dv".to_string()), 2),
+        ]
+    );
+    let n: Option<i32> = conn
+        .query_first("SELECT n FROM t_dt WHERE a = 'default'")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1));
+
+    drop(conn);
+    server.shutdown().await;
+}

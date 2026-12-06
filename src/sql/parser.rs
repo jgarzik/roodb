@@ -201,10 +201,6 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\bMOD\b").unwrap());
         static RE_INSERT_FN: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bINSERT\s*\(").unwrap());
-        static RE_DEFAULT: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\bVALUES\b[^;]*").unwrap());
-        static RE_DEFAULT_KW: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\bDEFAULT\b").unwrap());
         static RE_ZEROFILL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
         static RE_BLOB_SIZE: LazyLock<Regex> =
@@ -305,11 +301,7 @@ impl Parser {
 
         // MySQL `DEFAULT` keyword in VALUES context → special marker for resolver
         if contains_ascii_ci(&cur, "VALUES") && contains_ascii_ci(&cur, "DEFAULT") {
-            if let Cow::Owned(s) = RE_DEFAULT.replace_all(&cur, |caps: &regex::Captures| {
-                RE_DEFAULT_KW
-                    .replace_all(&caps[0], "__ROODB_DEFAULT__")
-                    .into_owned()
-            }) {
+            if let Cow::Owned(s) = Self::replace_default_in_values(&cur) {
                 cur = Cow::Owned(s);
             }
         }
@@ -1004,6 +996,74 @@ impl Parser {
             out.push_str(&sql[last..start]);
             out.push_str(&repl);
             last = end;
+        }
+        out.push_str(&sql[last..]);
+        Cow::Owned(out)
+    }
+
+    /// Replace the keyword `DEFAULT` after `VALUES` (up to the end of the
+    /// statement) with the marker the resolver takes for a column's
+    /// default. Only the keyword: the word inside a string or a quoted name
+    /// is text and is left as it is.
+    fn replace_default_in_values(sql: &str) -> Cow<'_, str> {
+        let bytes = sql.as_bytes();
+        let word_at = |i: usize, word: &str| {
+            let end = i + word.len();
+            end <= bytes.len()
+                && sql[i..end].eq_ignore_ascii_case(word)
+                && (i == 0 || !is_word_byte(bytes[i - 1]))
+                && (end == bytes.len() || !is_word_byte(bytes[end]))
+        };
+        fn is_word_byte(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+        }
+        let mut edits = Vec::new();
+        let mut in_values = false;
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'`' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b';' => in_values = false,
+                _ if word_at(i, "VALUES") => {
+                    in_values = true;
+                    i += "VALUES".len();
+                    continue;
+                }
+                _ if in_values && word_at(i, "DEFAULT") => {
+                    edits.push(i);
+                    i += "DEFAULT".len();
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + edits.len() * 10);
+        let mut last = 0;
+        for start in edits {
+            out.push_str(&sql[last..start]);
+            out.push_str("__ROODB_DEFAULT__");
+            last = start + "DEFAULT".len();
         }
         out.push_str(&sql[last..]);
         Cow::Owned(out)
