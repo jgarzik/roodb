@@ -446,7 +446,10 @@ fn extract_user_var_name(expr: &sqlparser::ast::Expr) -> Option<String> {
 /// variable's value: an unqualified identifier in an expression, as MySQL
 /// resolves a routine's names (a local hides a column of the same name).
 /// Not a string's text, a longer name, a qualified name, a column list, a
-/// `SET` target or an alias. Text sqlparser cannot read is substituted by
+/// key part that names a column (`PRIMARY KEY (a)`; an expression key part
+/// such as `((a + 1))` is an expression), a `SET` target or an alias. An
+/// `ORDER BY` or `GROUP BY` item is an expression, as MySQL reads it. Text
+/// sqlparser cannot read is substituted by
 /// tokens: a bare word that is neither qualified, qualifying nor called.
 pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
     use sqlparser::ast::{Expr, VisitMut, VisitorMut};
@@ -477,7 +480,25 @@ pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
                     ControlFlow::Continue(())
                 }
             }
-            let _ = stmt.visit(&mut Replace(value_of));
+            // A key part that is a bare name names a column: set those
+            // aside while the rest is visited (an expression key part is
+            // visited, as MySQL reads a local there).
+            let mut replace = Replace(value_of);
+            let mut names: Vec<Vec<sqlparser::ast::IndexColumn>> = key_part_lists(&mut stmt)
+                .into_iter()
+                .map(std::mem::take)
+                .collect();
+            let _ = stmt.visit(&mut replace);
+            for list in &mut names {
+                for part in list.iter_mut() {
+                    if !matches!(part.column.expr, Expr::Identifier(_)) {
+                        let _ = part.visit(&mut replace);
+                    }
+                }
+            }
+            for (slot, list) in key_part_lists(&mut stmt).into_iter().zip(names) {
+                *slot = list;
+            }
             render_sql(&stmt)
         }
         Err(_) => {
@@ -530,6 +551,37 @@ pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
             out.push_str(&sql[copied..]);
             out
         }
+    }
+}
+
+/// The key part lists of a statement's keys (`PRIMARY KEY`, `UNIQUE`,
+/// `KEY`/`INDEX`, `FULLTEXT`/`SPATIAL` in CREATE TABLE and ALTER TABLE ...
+/// ADD, and CREATE INDEX), in the same order on every call.
+fn key_part_lists(
+    stmt: &mut sqlparser::ast::Statement,
+) -> Vec<&mut Vec<sqlparser::ast::IndexColumn>> {
+    use sqlparser::ast::{AlterTableOperation, Statement, TableConstraint};
+    fn of(constraint: &mut TableConstraint) -> Option<&mut Vec<sqlparser::ast::IndexColumn>> {
+        match constraint {
+            TableConstraint::Unique(c) => Some(&mut c.columns),
+            TableConstraint::PrimaryKey(c) => Some(&mut c.columns),
+            TableConstraint::Index(c) => Some(&mut c.columns),
+            TableConstraint::FulltextOrSpatial(c) => Some(&mut c.columns),
+            TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => None,
+        }
+    }
+    match stmt {
+        Statement::CreateTable(create) => create.constraints.iter_mut().filter_map(of).collect(),
+        Statement::AlterTable(alter) => alter
+            .operations
+            .iter_mut()
+            .filter_map(|op| match op {
+                AlterTableOperation::AddConstraint { constraint, .. } => of(constraint),
+                _ => None,
+            })
+            .collect(),
+        Statement::CreateIndex(create) => vec![&mut create.columns],
+        _ => Vec::new(),
     }
 }
 
@@ -712,5 +764,32 @@ mod substitution_tests {
         // A statement printed for reading again keeps its literals.
         let stmt = crate::sql::Parser::parse_one("SELECT 'a\\\\b', 'q''\\\\'").unwrap();
         assert_eq!(strings_in(&render_sql(&stmt)), ["a\\b", "q'\\"]);
+    }
+
+    /// A key part that names a column is a name, not a value; a key part
+    /// that is an expression is one (MySQL reads a local there).
+    #[test]
+    fn key_column_names_are_not_values() {
+        let locals = locals();
+        assert_eq!(
+            substitute_locals(
+                "CREATE TABLE t (v INT, s INT, PRIMARY KEY (v), UNIQUE KEY u (s, v), \
+                 KEY k (v), FULLTEXT KEY f (s), CHECK (v > 0))",
+                &locals
+            ),
+            "CREATE TABLE t (v INT, s INT, PRIMARY KEY (v), UNIQUE KEY u (s, v), \
+             KEY k (v), FULLTEXT KEY f (s), CHECK (60 > 0))"
+        );
+        assert_eq!(
+            substitute_locals("CREATE INDEX i ON t (v, (v + 1))", &locals),
+            "CREATE INDEX i ON t(v, (60 + 1))"
+        );
+        assert_eq!(
+            substitute_locals(
+                "ALTER TABLE t ADD KEY k (v DESC), ADD PRIMARY KEY (s)",
+                &locals
+            ),
+            "ALTER TABLE t ADD KEY k (v DESC), ADD PRIMARY KEY (s)"
+        );
     }
 }

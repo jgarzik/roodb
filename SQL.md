@@ -389,8 +389,9 @@ Limitations to be aware of:
 - A local variable or parameter named in a statement as a value (an
   unqualified name in an expression) is replaced by its value, as MySQL
   resolves it: it hides a column of the same name. String literals, longer
-  names, qualified names, column lists, `SET` targets and aliases keep the
-  name.
+  names, qualified names, column lists, a key's column names (`PRIMARY KEY
+  (a)`, `CREATE INDEX i ON t (a)`; an expression key part is an
+  expression), `SET` targets and aliases keep the name.
 - A handler's statement runs in the routine: it can set a local variable
   (the usual `done` flag of a cursor loop's `SQLSTATE '02000'` handler). A
   condition a handler handled leaves no warning.

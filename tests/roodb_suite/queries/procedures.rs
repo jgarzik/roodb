@@ -595,3 +595,61 @@ async fn test_procedure_values_with_backslashes_and_quotes() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A key's column names are names, not values: a local of the same name
+/// does not replace them, in CREATE TABLE, CREATE INDEX or ALTER TABLE, as
+/// in MySQL (which creates these keys on the columns).
+#[tokio::test]
+async fn test_procedure_local_named_as_key_column() {
+    let server = TestServer::start("proc_key_column").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE pkc_db",
+        "USE pkc_db",
+        "CREATE PROCEDURE pkc_p() BEGIN \
+         DECLARE a INT DEFAULT 5; \
+         DECLARE b INT DEFAULT 6; \
+         CREATE TABLE pkc (a INT, b INT, c INT, PRIMARY KEY (a), UNIQUE KEY ub (b, a)); \
+         CREATE INDEX pkc_c ON pkc (c, a); \
+         ALTER TABLE pkc ADD KEY pkc_k (a, b); \
+         INSERT INTO pkc VALUES (a, b, 1); \
+         END",
+        "CALL pkc_p()",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let row: (i64, i64, i64) = conn
+        .query_first("SELECT a, b, c FROM pkc")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, (5, 6, 1));
+    let keys: Vec<(String, i64, String)> = conn
+        .query(
+            "SELECT INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = 'pkc_db' AND TABLE_NAME = 'pkc'",
+        )
+        .await
+        .unwrap();
+    let mut keys: Vec<(&str, i64, &str)> = keys
+        .iter()
+        .map(|(i, s, c)| (i.as_str(), *s, c.as_str()))
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            ("PRIMARY", 1, "a"),
+            ("pkc_c", 1, "c"),
+            ("pkc_c", 2, "a"),
+            ("pkc_k", 1, "a"),
+            ("pkc_k", 2, "b"),
+            ("ub", 1, "b"),
+            ("ub", 2, "a"),
+        ]
+    );
+    drop(conn);
+    server.shutdown().await;
+}
