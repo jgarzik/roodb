@@ -374,6 +374,20 @@ async fn schema_changes_under_table_locks() {
     ok(&mut b, "CREATE TABLE l2 (i INT)").await;
     let rows: Vec<String> = b.query("SHOW TABLES").await.unwrap();
     assert_eq!(rows, ["l2", "l3", "l9"]);
+
+    // Dropping the last locked table ends table-locks mode, as in MySQL:
+    // what follows needs no lock (a READ lock's table stays until then).
+    ok(&mut a, "LOCK TABLES l2 WRITE, l9 READ").await;
+    ok(&mut a, "DROP TABLE l2").await;
+    assert_eq!(error(&mut a, "SELECT * FROM l3").await, not_locked("l3"));
+    assert_eq!(error(&mut a, "DROP TABLE l9").await, read_locked("l9"));
+    ok(&mut a, "UNLOCK TABLES").await;
+    ok(&mut a, "LOCK TABLES l9 WRITE").await;
+    ok(&mut a, "DROP TABLE l9").await;
+    ok(&mut a, "SELECT * FROM l3").await;
+    ok(&mut a, "CREATE TABLE l2 (i INT)").await;
+    // Nobody waits: no lock is left.
+    ok(&mut b, "INSERT INTO l2 VALUES (1)").await;
 }
 
 /// `LOCK TABLES` commits the open transaction; `START TRANSACTION` gives

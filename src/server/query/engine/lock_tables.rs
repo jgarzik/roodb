@@ -769,6 +769,12 @@ impl QueryEngine {
             return;
         };
         locked.locks.retain(|lock| !gone.contains(&lock.table));
+        // With its last table gone, table-locks mode ends, as in MySQL (the
+        // schema change has committed already).
+        if locked.locks.is_empty() {
+            self.release_table_locks();
+            return;
+        }
         if renamed.is_empty() {
             return;
         }
