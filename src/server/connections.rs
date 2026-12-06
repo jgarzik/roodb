@@ -346,6 +346,8 @@ impl Registration {
         let mut activity = self.activity.lock();
         activity.command = command;
         activity.state = state;
+        // Shown as MySQL shows it: without the delimiter it was sent with.
+        let info = info.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
         activity.info = Some(Arc::from(redact_secrets(info)));
         activity.since = Instant::now();
         if activity.db.as_deref() != db {

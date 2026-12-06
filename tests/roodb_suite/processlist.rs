@@ -283,3 +283,23 @@ async fn threads_connected_counts_open_connections() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// The statement a connection runs is shown without the `;` (and spaces)
+/// it was sent with, as in MySQL: what MySQL's test suite waits for.
+#[tokio::test]
+async fn processlist_info_drops_the_trailing_delimiter() {
+    let server = TestServer::start("processlist_delimiter").await;
+    let mut conn = server.connect().await;
+    let info: Option<String> = conn
+        .query_first(
+            "SELECT INFO FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID() ;  ",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        info.as_deref(),
+        Some("SELECT INFO FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID()")
+    );
+    drop(conn);
+    server.shutdown().await;
+}
