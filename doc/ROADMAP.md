@@ -241,6 +241,8 @@ finds. Known already, from an audit of SQL.md against a running server:
   Statement type: ShowVariable`), nor can any statement that raises a
   warning (`LOAD DATA`, `LOCK TABLES`, `START TRANSACTION WITH CONSISTENT
   SNAPSHOT`), so a prepared statement's own warning count is untested.
+- `SET @`c d` = 9` (a backquoted user variable whose name needs the
+  quotes) fails: `Unsupported: Value: Placeholder("@c d")`; MySQL assigns.
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
