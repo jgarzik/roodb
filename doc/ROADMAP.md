@@ -237,10 +237,12 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
   offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
   gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
-- `SHOW WARNINGS` / `SHOW ERRORS` cannot be prepared (`Unsupported:
-  Statement type: ShowVariable`), nor can any statement that raises a
-  warning (`LOAD DATA`, `LOCK TABLES`, `START TRANSACTION WITH CONSISTENT
-  SNAPSHOT`), so a prepared statement's own warning count is untested.
+- No statement that can be prepared raises a warning, so a prepared
+  statement's own warning count is untested.
+- An error is not put in the diagnostics area: after a failed statement
+  `SHOW WARNINGS` / `SHOW ERRORS` do not list it (after a refused
+  `COM_STMT_PREPARE` they list the statement before's warnings); MySQL
+  lists the error (`Error 1295 ...` after a refused prepare).
 - `SET @`c d` = 9` (a backquoted user variable whose name needs the
   quotes) fails: `Unsupported: Value: Placeholder("@c d")`; MySQL assigns.
 - A procedure argument that is a subquery expression

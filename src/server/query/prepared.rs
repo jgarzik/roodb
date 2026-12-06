@@ -64,20 +64,56 @@ pub struct PreparedStatementManager {
     next_id: u32,
 }
 
-/// MySQL's 1295 for a statement that cannot be prepared: `LOCK TABLES`
-/// and `UNLOCK TABLES`.
+/// MySQL's 1295 for a statement that cannot be prepared, as in MySQL
+/// 8.0.46: `LOCK TABLES`, `UNLOCK TABLES`, `BEGIN` and `START
+/// TRANSACTION` in all their forms, and the diagnostic statements (`SHOW
+/// WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS|ERRORS`).
 pub(crate) fn refuse_unpreparable(sql: &str) -> ProtocolResult<()> {
     use crate::sql::txn_stmt::{parse, TxnStmt};
-    match parse(sql) {
-        Some(Ok(TxnStmt::LockTables(_) | TxnStmt::UnlockTables)) => {
-            Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
-                super::error::codes::ER_UNSUPPORTED_PS,
-                "HY000",
-                "This command is not supported in the prepared statement protocol yet",
-            )))
-        }
-        _ => Ok(()),
+    let refused = is_diagnostic(sql)
+        || matches!(
+            parse(sql),
+            Some(Ok(TxnStmt::LockTables(_)
+                | TxnStmt::UnlockTables
+                | TxnStmt::Start { .. }))
+        );
+    if refused {
+        return Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
+            super::error::codes::ER_UNSUPPORTED_PS,
+            "HY000",
+            "This command is not supported in the prepared statement protocol yet",
+        )));
     }
+    Ok(())
+}
+
+/// Whether `sql` is a diagnostic statement - `SHOW WARNINGS`, `SHOW
+/// ERRORS`, `SHOW COUNT(*) WARNINGS|ERRORS`, with or without `LIMIT` -
+/// which reports the last statement's warnings rather than clearing them,
+/// as in MySQL.
+pub(crate) fn is_diagnostic(sql: &str) -> bool {
+    /// `text` after the keyword `word` and the spaces that follow it.
+    fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+        let head = text.get(..word.len())?;
+        let after = &text[word.len()..];
+        let ends = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        (head.eq_ignore_ascii_case(word) && ends).then(|| after.trim_start())
+    }
+    /// `text` after the punctuation `mark` and the spaces that follow it.
+    fn mark(text: &str, mark: char) -> Option<&str> {
+        text.strip_prefix(mark).map(str::trim_start)
+    }
+
+    let Some(rest) = keyword(sql.trim_start(), "SHOW") else {
+        return false;
+    };
+    // `COUNT(*)`, spaced as the client likes.
+    let rest = keyword(rest, "COUNT")
+        .and_then(|r| mark(r, '('))
+        .and_then(|r| mark(r, '*'))
+        .and_then(|r| mark(r, ')'))
+        .unwrap_or(rest);
+    keyword(rest, "WARNINGS").is_some() || keyword(rest, "ERRORS").is_some()
 }
 
 impl PreparedStatementManager {
@@ -250,5 +286,52 @@ mod tests {
         let dialect = MySqlDialect {};
         let stmts = SqlParser::parse_sql(&dialect, "SELECT 1").unwrap();
         assert_eq!(count_placeholders(&stmts[0]), 0);
+    }
+
+    #[test]
+    fn test_is_diagnostic() {
+        for sql in [
+            "SHOW WARNINGS",
+            "  show errors;",
+            "SHOW\tWARNINGS LIMIT 1",
+            "SHOW WARNINGS LIMIT 0, 5",
+            "SHOW COUNT(*) WARNINGS",
+            "show count ( * ) errors",
+        ] {
+            assert!(is_diagnostic(sql), "{sql}");
+        }
+        for sql in [
+            "SHOW WARNINGSX",
+            "SHOWWARNINGS",
+            "SHOW COUNT WARNINGS",
+            "SHOW COUNT(1) WARNINGS",
+            "SHOW TABLES",
+            "SELECT 'SHOW WARNINGS'",
+            "SHOW",
+            "",
+        ] {
+            assert!(!is_diagnostic(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_unpreparable() {
+        for sql in [
+            "SHOW WARNINGS",
+            "SHOW COUNT(*) ERRORS",
+            "BEGIN",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+            "LOCK TABLES t READ",
+            "UNLOCK TABLES",
+        ] {
+            assert!(refuse_unpreparable(sql).is_err(), "{sql}");
+            assert!(
+                PreparedStatementManager::new().prepare(sql).is_err(),
+                "{sql}"
+            );
+        }
+        for sql in ["COMMIT", "ROLLBACK", "SELECT 1", "SHOW TABLES"] {
+            assert!(refuse_unpreparable(sql).is_ok(), "{sql}");
+        }
     }
 }

@@ -907,7 +907,9 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 | `SET [scope] {transaction_isolation \| transaction_read_only \| completion_type} = value` | As MySQL's variables: see [SET](#set) |
 | `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit, or until a statement outside a transaction that uses a table has run (it is a transaction of its own); one refused before it used a table (1792, say), or that used none, leaves it, as in MySQL. A `SESSION` value set afterwards (by `SET SESSION TRANSACTION` or `SET SESSION transaction_isolation` / `transaction_read_only`) replaces it for that characteristic. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
 
-The same statements run as prepared statements and in procedure bodies.
+The same statements run in procedure bodies, and as prepared statements
+but for `BEGIN` and `START TRANSACTION`, which cannot be prepared (1295),
+as in MySQL.
 
 A `READ ONLY` transaction (`START TRANSACTION READ ONLY`, or
 `transaction_read_only` set for the session or the next transaction)
@@ -1147,7 +1149,7 @@ checked, nor are the statements of routine bodies.
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
-| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | The warnings of the last statement that was not one of these (they leave them in place, as in MySQL); populated by statements such as `LOAD DATA INFILE` and otherwise empty. The OK or end-of-rows packet of each statement carries its warning count, as MySQL clients expect; these three report 0 of their own |
+| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | The warnings of the last statement that was not one of these (they leave them in place, as in MySQL); populated by statements such as `LOAD DATA INFILE` and otherwise empty. The OK or end-of-rows packet of each statement carries its warning count, as MySQL clients expect; these three report 0 of their own. They cannot be prepared (1295), as in MySQL |
 | `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
 | `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` is empty; `STATUS` reports live lock counts |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. A user sees their own connections, `root` all. Also `information_schema.PROCESSLIST` |
@@ -1246,9 +1248,13 @@ fixed compatibility values; setting them changes nothing.
   statements, resets session settings
 
 `SELECT`, `INSERT`, `UPDATE` and `DELETE` can be prepared with parameters,
-as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET`, whose parameters go in as
+as can `COMMIT`, `ROLLBACK` and `SET`, whose parameters go in as
 literals (a `SET` whose parameters do not match its placeholders is error
-1295). Statements that the server handles outside
+1295). As in MySQL, some statements cannot be prepared at all, by either
+protocol (error 1295): `BEGIN` and `START TRANSACTION` in every form,
+`LOCK TABLES`, `UNLOCK TABLES`, and the diagnostic statements `SHOW
+WARNINGS`, `SHOW ERRORS` and `SHOW COUNT(*) WARNINGS|ERRORS` (with or
+without `LIMIT`). Other statements that the server handles outside
 its planner (`SHOW`, `USE`, `CALL`, and the like) should be
 sent as plain queries. The plan is cached per statement and rebuilt when
 the schema changes.
@@ -1365,7 +1371,7 @@ returns most often:
 | 1264, 1690 | 22003 | Numeric value out of range. 1690 is also reported for errors raised while a result is being returned, such as an unknown function |
 | 1292 | 22007 | Truncated incorrect value |
 | 1290 | HY000 | The node is a secondary of its cluster: it is read-only |
-| 1295 | HY000 | Statement cannot be prepared with parameters |
+| 1295 | HY000 | Statement cannot be prepared, or cannot be prepared with parameters |
 | 3101 | 40000 | The transaction was rolled back because its node stopped being the primary; start it again on the primary |
 | 3568 | HY000 | `FOR UPDATE OF` / `FOR SHARE OF` names a table the query does not have |
 | 3572 | HY000 | A row was locked and the statement said `NOWAIT` |

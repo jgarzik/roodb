@@ -219,14 +219,15 @@ async fn a_session_value_replaces_set_transaction() {
     assert_eq!(ids(&mut c, "tsn").await, [1, 3, 4]);
 }
 
-/// Transaction statements work as prepared statements and in procedure
+/// Transaction statements work as prepared statements (but `START
+/// TRANSACTION`, which cannot be prepared, as in MySQL) and in procedure
 /// bodies.
 #[tokio::test]
 async fn prepared_and_procedure_bodies() {
     let server = TestServer::start("txn_paths").await;
     let mut c = server.connect().await;
     fresh(&mut c, "tp").await;
-    c.exec_drop("START TRANSACTION", ()).await.unwrap();
+    c.query_drop("START TRANSACTION").await.unwrap();
     c.exec_drop("INSERT INTO tp VALUES (1)", ()).await.unwrap();
     c.exec_drop("COMMIT AND CHAIN", ()).await.unwrap();
     c.exec_drop("INSERT INTO tp VALUES (2)", ()).await.unwrap();

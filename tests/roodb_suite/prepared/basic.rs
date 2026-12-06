@@ -582,6 +582,71 @@ async fn test_prepared_execute_clears_earlier_warnings() {
     server.shutdown().await;
 }
 
+/// As in MySQL 8.0.46, the diagnostic statements (`SHOW WARNINGS`, `SHOW
+/// ERRORS`, their `COUNT(*)` and `LIMIT` forms) and the statements that
+/// start a transaction (`BEGIN`, `START TRANSACTION` in every form) cannot
+/// be prepared: 1295 (HY000) from `COM_STMT_PREPARE` and from SQL-level
+/// `PREPARE`. `COMMIT` and `ROLLBACK` can.
+#[tokio::test]
+async fn test_diagnostic_and_start_transaction_cannot_be_prepared() {
+    let server = TestServer::start("prep_diagnostics").await;
+    let mut conn = server.connect().await;
+    let unsupported = (
+        1295,
+        "HY000".to_string(),
+        "This command is not supported in the prepared statement protocol yet".to_string(),
+    );
+    for sql in [
+        "SHOW WARNINGS",
+        "SHOW ERRORS",
+        "SHOW COUNT(*) WARNINGS",
+        "SHOW COUNT(*) ERRORS",
+        "show count ( * ) warnings",
+        "show warnings limit 1",
+        "SHOW WARNINGS LIMIT 0, 5",
+        "SHOW ERRORS LIMIT 2",
+        "BEGIN",
+        "BEGIN WORK",
+        "START TRANSACTION",
+        "START TRANSACTION READ ONLY",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ] {
+        match conn.prep(sql).await {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state, e.message), unsupported, "{sql}")
+            }
+            other => panic!("{sql} prepared: {other:?}"),
+        }
+        let text = format!("PREPARE s FROM '{sql}'");
+        match conn.query_drop(&text).await {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state, e.message), unsupported, "{text}")
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    let execute = conn.query_drop("EXECUTE s").await;
+    assert!(
+        matches!(&execute, Err(mysql_async::Error::Server(e)) if e.code == 1243),
+        "nothing was prepared: {execute:?}"
+    );
+
+    for sql in ["COMMIT", "ROLLBACK"] {
+        conn.exec_drop(sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        conn.query_drop(format!("PREPARE s FROM '{sql}'"))
+            .await
+            .unwrap_or_else(|e| panic!("PREPARE {sql}: {e}"));
+        conn.query_drop("EXECUTE s")
+            .await
+            .unwrap_or_else(|e| panic!("EXECUTE {sql}: {e}"));
+    }
+    conn.query_drop("DEALLOCATE PREPARE s").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
 /// `EXECUTE name [USING @var, ...]` is read token by token, as MySQL
 /// reads it: a name ending in "using" is a name, a backquoted name is
 /// one word, statement names ignore case, a USING list that is not

@@ -31,7 +31,7 @@ use crate::txn::{IsolationLevel, MvccStorage, TransactionManager};
 
 use super::error::{codes, states, ProtocolError, ProtocolResult};
 use super::metrics;
-use super::prepared::{CachedPlan, PreparedStatementManager};
+use super::prepared::{is_diagnostic, CachedPlan, PreparedStatementManager};
 
 /// Flush buffered result rows to the client once this many bytes are pending.
 const ROW_FLUSH_BYTES: usize = 64 * 1024;
@@ -482,28 +482,6 @@ fn read_only_transaction_error() -> QueryError {
     )
 }
 
-/// Whether `sql` is a diagnostic statement - `SHOW WARNINGS`, `SHOW
-/// ERRORS`, `SHOW COUNT(*) WARNINGS|ERRORS` - which reports the last
-/// statement's warnings rather than clearing them, as in MySQL.
-fn is_diagnostic(sql: &str) -> bool {
-    let words: Vec<String> = sql
-        .split_whitespace()
-        .take(3)
-        .map(|w| w.trim_end_matches(';').to_ascii_uppercase())
-        .collect();
-    match words.as_slice() {
-        [show, what, ..] if show == "SHOW" => {
-            what == "WARNINGS"
-                || what == "ERRORS"
-                || (what.starts_with("COUNT(")
-                    && words
-                        .get(2)
-                        .is_some_and(|w| w == "WARNINGS" || w == "ERRORS"))
-        }
-        _ => false,
-    }
-}
-
 /// Whether `sql` starts or ends a transaction (`BEGIN`, `START
 /// TRANSACTION`, `COMMIT`, `ROLLBACK`; not savepoints, which a trigger may
 /// use).
@@ -876,15 +854,9 @@ impl QueryEngine {
         params: &[Datum],
     ) -> ProtocolResult<()> {
         self.start_statement();
-        let diagnostic = self
-            .prepared_stmts
-            .get(statement_id)
-            .is_some_and(|ps| is_diagnostic(&ps.sql));
-        // Each statement starts with no warnings, except the diagnostic
-        // ones that show the last statement's, as from text.
-        if !diagnostic {
-            self.session.clear_warnings();
-        }
+        // Each statement starts with no warnings. The diagnostic ones that
+        // show the last statement's cannot be prepared, as in MySQL.
+        self.session.clear_warnings();
         if let Some(ps) = self.prepared_stmts.get(statement_id) {
             let stage = stage_of(&ps.sql);
             self.registration
@@ -901,7 +873,7 @@ impl QueryEngine {
             }
             result => result,
         };
-        self.report_warnings(diagnostic);
+        self.report_warnings(false);
         self.end_of_statement();
         result
     }
@@ -1020,8 +992,7 @@ impl QueryEngine {
     ) -> ProtocolResult<()> {
         // Handle transaction/SET commands that bypass the resolve/plan pipeline
         match parsed_stmt {
-            sqlparser::ast::Statement::StartTransaction { .. }
-            | sqlparser::ast::Statement::Commit { .. }
+            sqlparser::ast::Statement::Commit { .. }
             | sqlparser::ast::Statement::Rollback { .. }
             | sqlparser::ast::Statement::Savepoint { .. }
             | sqlparser::ast::Statement::ReleaseSavepoint { .. } => {
