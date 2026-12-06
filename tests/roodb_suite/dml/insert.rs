@@ -1202,3 +1202,30 @@ async fn default_inside_quotes_is_text() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `:=` assigns in a `SET` list of a trigger or procedure body, as `=`.
+#[tokio::test]
+async fn colon_equals_in_routine_and_trigger_bodies() {
+    let server = TestServer::start("colon_equals").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE ce_t (a INT)",
+        "CREATE TRIGGER ce_bi BEFORE INSERT ON ce_t FOR EACH ROW SET @ce_trig := NEW.a",
+        "CREATE PROCEDURE ce_p() SET @ce_proc := 7, @ce_two := 8",
+        "INSERT INTO ce_t VALUES (5)",
+        "CALL ce_p()",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let got: (i64, i64, i64) = conn
+        .query_first("SELECT @ce_trig, @ce_proc, @ce_two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, (5, 7, 8));
+    for sql in ["DROP PROCEDURE ce_p", "DROP TABLE ce_t"] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    drop(conn);
+    server.shutdown().await;
+}

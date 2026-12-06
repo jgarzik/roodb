@@ -309,6 +309,11 @@ impl Parser {
             }
         }
 
+        if cur.contains(":=") {
+            if let Cow::Owned(s) = Self::replace_set_colon_equals(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
         if contains_ascii_ci(&cur, "TABLES") {
             if let Cow::Owned(s) = RE_DROP_TABLES.replace(&cur, "$1") {
                 cur = Cow::Owned(s);
@@ -1007,6 +1012,131 @@ impl Parser {
             last = end;
         }
         out.push_str(&sql[last..]);
+        Cow::Owned(out)
+    }
+
+    /// Replace `:=` with `=` where it assigns in a `SET` list: right after
+    /// `SET name` or `, name` of the list (outside parentheses), as MySQL
+    /// reads `SET @a := 1` and `UPDATE t SET a := 1`. Elsewhere `:=` is the
+    /// assignment operator and stays; quoted text is left alone.
+    fn replace_set_colon_equals(sql: &str) -> Cow<'_, str> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tok {
+            Set,
+            Comma,
+            Word,
+            Other,
+        }
+        fn is_word_byte(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'@' | b'.') || b >= 0x80
+        }
+        let bytes = sql.as_bytes();
+        let mut edits = Vec::new();
+        let (mut last, mut before) = (Tok::Other, Tok::Other);
+        let mut set_depth: Option<usize> = None;
+        let mut depth = 0usize;
+        let mut i = 0;
+        let push = |tok: Tok, last: &mut Tok, before: &mut Tok| {
+            *before = *last;
+            *last = tok;
+        };
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'\'' | b'"' | b'`' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && b != b'`' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b {
+                            if bytes.get(i + 1) == Some(&b) {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    // A quoted name is a name.
+                    let tok = if b == b'`' { Tok::Word } else { Tok::Other };
+                    push(tok, &mut last, &mut before);
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                _ if b.is_ascii_whitespace() => i += 1,
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b';' => {
+                    set_depth = None;
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b',' => {
+                    i += 1;
+                    push(Tok::Comma, &mut last, &mut before);
+                }
+                b':' if bytes.get(i + 1) == Some(&b'=') => {
+                    if set_depth == Some(depth)
+                        && last == Tok::Word
+                        && matches!(before, Tok::Set | Tok::Comma)
+                    {
+                        edits.push(i);
+                    }
+                    i += 2;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                _ if is_word_byte(b) => {
+                    let start = i;
+                    while i < bytes.len() && is_word_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let tok = if bytes[start..i].eq_ignore_ascii_case(b"SET") {
+                        set_depth = Some(depth);
+                        Tok::Set
+                    } else {
+                        Tok::Word
+                    };
+                    push(tok, &mut last, &mut before);
+                }
+                _ => {
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        // Each edit is at an ASCII ':' : a char boundary.
+        let mut out = String::with_capacity(sql.len());
+        let mut at = 0;
+        for start in edits {
+            out.push_str(&sql[at..start]);
+            out.push('=');
+            at = start + 2;
+        }
+        out.push_str(&sql[at..]);
         Cow::Owned(out)
     }
 
@@ -1783,6 +1913,37 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colon_equals_in_a_set_list_is_equals() {
+        let r = |sql| Parser::replace_set_colon_equals(sql).into_owned();
+        assert_eq!(r("SET @a := 1"), "SET @a = 1");
+        assert_eq!(
+            r("set @a:=1, x := (1), @c = 3"),
+            "set @a=1, x = (1), @c = 3"
+        );
+        assert_eq!(
+            r("CREATE TRIGGER t BEFORE INSERT ON t1 FOR EACH ROW SET @a := NEW.x"),
+            "CREATE TRIGGER t BEFORE INSERT ON t1 FOR EACH ROW SET @a = NEW.x"
+        );
+        assert_eq!(
+            r("UPDATE t SET a := 1, b := 2"),
+            "UPDATE t SET a = 1, b = 2"
+        );
+        // The assignment operator elsewhere stays.
+        assert_eq!(r("SET @a = @b := 2"), "SET @a = @b := 2");
+        assert_eq!(r("SELECT @a := 1, @b := 2"), "SELECT @a := 1, @b := 2");
+        assert_eq!(r("SET @a = f(1, @b := 2)"), "SET @a = f(1, @b := 2)");
+        assert_eq!(
+            r("SET @s = ':=', @t := 'x := y'"),
+            "SET @s = ':=', @t = 'x := y'"
+        );
+        assert_eq!(
+            r("SET @a := 1; SELECT 1, @b := 2"),
+            "SET @a = 1; SELECT 1, @b := 2"
+        );
+        assert_eq!(r("SET @é := 1"), "SET @é = 1");
+    }
 
     #[test]
     fn default_in_values_is_the_keyword_only() {
