@@ -172,6 +172,17 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
     ok(&mut a, "SAVEPOINT s").await;
 
     assert_eq!(error(&mut a, "SELECT * FROM l3").await, not_locked("l3"));
+    // FLUSH TABLES needs every locked table WRITE; named ones, theirs.
+    ok(&mut a, "FLUSH TABLE l2").await;
+    for (sql, expected) in [
+        ("FLUSH TABLES", read_locked("l1")),
+        ("FLUSH TABLE l1", read_locked("l1")),
+        ("FLUSH TABLES l2, l1", read_locked("l1")),
+        ("FLUSH TABLE l3", not_locked("l3")),
+        ("FLUSH TABLE tt", not_locked("tt")),
+    ] {
+        assert_eq!(error(&mut a, sql).await, expected, "{sql}");
+    }
     // FOR UPDATE in a subquery writes that subquery's tables only.
     assert_eq!(
         error(

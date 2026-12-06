@@ -661,7 +661,9 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
   goes; the name stays locked to others until `UNLOCK TABLES`). Dropping
   the last locked table ends table locks, as `UNLOCK TABLES` would (the
   tables a locked view reads count; the view itself does not). Under
-  `READ` these are 1099. Creating a table is 1100. Creating or dropping
+  `READ` these are 1099. `FLUSH TABLES` needs every locked table `WRITE`,
+  `FLUSH TABLE t` needs `t` locked `WRITE` (1099, or 1100 if not locked;
+  a temporary table too). Creating a table is 1100. Creating or dropping
   views, routines or databases is 1192. Account statements are 1100 for
   `user`.
 - **How locks end.** `UNLOCK TABLES` gives them up and commits the open

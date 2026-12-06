@@ -612,6 +612,35 @@ impl QueryEngine {
             } => return Err(not_locked("user")),
             _ => {}
         }
+        // FLUSH TABLES needs a WRITE lock on every table it flushes: the
+        // tables named (temporary ones too, which are not exempt here), or
+        // every table locked by name.
+        if let S::Flush {
+            object_type: sp::FlushType::Tables,
+            read_lock: false,
+            tables,
+            ..
+        } = stmt
+        {
+            if tables.is_empty() {
+                if let Some(lock) = locked.locks.iter().find(|l| !l.implicit && !l.write) {
+                    return Err(read_locked(&lock.table.table));
+                }
+                return Ok(());
+            }
+            for name in tables {
+                let Some(table) = self.canonical_in(name, None) else {
+                    return Err(not_locked(&last_part(name)));
+                };
+                let mine = locked.locks.iter().filter(|l| l.table == table);
+                match mine.map(|l| l.write).max() {
+                    None => return Err(not_locked(&table.table)),
+                    Some(false) => return Err(read_locked(&table.table)),
+                    Some(true) => {}
+                }
+            }
+            return Ok(());
+        }
         let uses = match stmt {
             S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Set(_) => uses_of(stmt),
             S::CreateTable(create) => match &create.query {

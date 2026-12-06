@@ -204,6 +204,10 @@ impl Parser {
         // MySQL's `DROP [TEMPORARY] TABLES` is `DROP [TEMPORARY] TABLE`.
         static RE_DROP_TABLES: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)^(\s*DROP\s+(?:TEMPORARY\s+)?TABLE)S\b").unwrap());
+        // MySQL's `FLUSH TABLE` is `FLUSH TABLES`.
+        static RE_FLUSH_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(\s*FLUSH\s+(?:LOCAL\s+|NO_WRITE_TO_BINLOG\s+)?TABLE)\b").unwrap()
+        });
         static RE_ZEROFILL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
         static RE_BLOB_SIZE: LazyLock<Regex> =
@@ -309,6 +313,11 @@ impl Parser {
             }
         }
 
+        if contains_ascii_ci(&cur, "FLUSH") {
+            if let Cow::Owned(s) = RE_FLUSH_TABLE.replace(&cur, "${1}S") {
+                cur = Cow::Owned(s);
+            }
+        }
         if cur.contains(":=") {
             if let Cow::Owned(s) = Self::replace_set_colon_equals(&cur) {
                 cur = Cow::Owned(s);
