@@ -40,12 +40,11 @@ use crate::executor::row::Row;
 use crate::executor::rowcodec::TableLayout;
 use crate::executor::{Datum, ExecutorError};
 use crate::raft::{
-    extract_row_version, is_mvcc_tombstone, ChangeSet, KeyExpectation, RaftNode, RowChange,
-    EXPECT_FAILED, MVCC_HEADER_SIZE, NOT_PRIMARY, TABLE_CHANGED,
+    ChangeSet, KeyExpectation, RaftNode, RowChange, EXPECT_FAILED, NOT_PRIMARY, TABLE_CHANGED,
 };
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::storage::StorageEngine;
-use crate::txn::{IsolationLevel, MdlMode, MdlSession, TransactionManager};
+use crate::txn::{MdlMode, MdlSession, TransactionManager};
 
 /// Default number of clustered rows processed per backfill chunk.
 pub const DEFAULT_DDL_BACKFILL_BATCH_SIZE: usize = 256;
@@ -173,7 +172,7 @@ pub fn encode_job_row(job: &SchemaJob) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("encode schema job row: {e}"))
 }
 
-/// Decode a `SchemaJob` from a `mysql.schema_jobs` row payload (without MVCC header).
+/// Decode a `SchemaJob` from a `mysql.schema_jobs` row.
 pub fn decode_job_row(payload: &[u8]) -> Option<SchemaJob> {
     let row = schema_jobs_layout().decode(payload).ok()?;
     match row.values().get(1)? {
@@ -192,10 +191,7 @@ pub async fn list_active_jobs(storage: &dyn StorageEngine) -> Result<Vec<SchemaJ
         .map_err(|e| format!("scan mysql.schema_jobs: {e}"))?;
     let mut jobs = Vec::new();
     for (_k, raw) in entries {
-        if raw.len() <= MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-            continue;
-        }
-        if let Some(job) = decode_job_row(&raw[MVCC_HEADER_SIZE..]) {
+        if let Some(job) = decode_job_row(&raw) {
             if matches!(
                 job.state,
                 SchemaJobState::Running | SchemaJobState::Canceling
@@ -351,16 +347,6 @@ impl DdlJobRunner {
         }
     }
 
-    async fn alloc_txn_id(&self) -> Result<u64, DdlJobError> {
-        let txn = self
-            .txn_manager
-            .begin(IsolationLevel::RepeatableRead, false)
-            .map_err(|e| DdlJobError::Internal(e.to_string()))?;
-        let id = txn.txn_id;
-        let _ = self.txn_manager.commit(id).await;
-        Ok(id)
-    }
-
     async fn propose(&self, cs: ChangeSet) -> Result<(), String> {
         self.raft_node
             .propose_changes(cs)
@@ -450,8 +436,11 @@ impl DdlJobRunner {
                 .await
                 .map_err(|e| DdlJobError::Internal(e.to_string()))?;
 
-            let mut batch: Vec<(Vec<u8>, u64, Row)> = Vec::with_capacity(self.batch_size);
-            while batch.len() < self.batch_size {
+            // The scan gives the keys; each row is then read with its
+            // version (the sequence it was written at) in one read, so the
+            // version the commit expects is that of the row indexed.
+            let mut keys: Vec<Vec<u8>> = Vec::with_capacity(self.batch_size);
+            while keys.len() < self.batch_size {
                 let chunk = scan
                     .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
                     .await
@@ -459,29 +448,43 @@ impl DdlJobRunner {
                 if chunk.is_empty() {
                     break;
                 }
-                for (rk, raw) in chunk {
-                    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-                        continue;
-                    }
-                    let version = extract_row_version(&raw).unwrap_or(0);
-                    let row = layout
-                        .decode(&raw[MVCC_HEADER_SIZE..])
-                        .map_err(|e| DdlJobError::Internal(e.to_string()))?;
-                    batch.push((rk, version, row));
-                    if batch.len() >= self.batch_size {
+                for (rk, _) in chunk {
+                    keys.push(rk);
+                    if keys.len() >= self.batch_size {
                         break;
                     }
                 }
             }
             drop(scan);
+            let last_key = keys.last().cloned();
+            let versioned = self
+                .storage
+                .multi_get_versioned(&keys)
+                .await
+                .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+            let mut batch: Vec<(Vec<u8>, u64, Row)> = Vec::with_capacity(keys.len());
+            for (rk, found) in keys.into_iter().zip(versioned) {
+                // Deleted since the scan: nothing to index.
+                let Some((raw, version)) = found else {
+                    continue;
+                };
+                let row = layout
+                    .decode(&raw)
+                    .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                batch.push((rk, version, row));
+            }
 
-            if batch.is_empty() {
+            let Some(last_rk) = last_key else {
                 break; // Backfill scan complete; enter Phase 3 (commit).
+            };
+            if batch.is_empty() {
+                // Every row of the stretch was deleted since the scan.
+                job.cursor = Some(last_rk);
+                continue;
             }
 
             let mut expects = Vec::with_capacity(batch.len());
             let mut changes = Vec::with_capacity(batch.len() * target_indexes.indexes.len() + 1);
-            let mut last_rk = Vec::new();
             for (rk, version, row) in batch {
                 expects.push(KeyExpectation::LiveVersion {
                     key: rk.clone(),
@@ -491,7 +494,6 @@ impl DdlJobRunner {
                     let idx_key = encode_index_key(table_id, idx, &row, &rk);
                     changes.push(RowChange::insert(idx_key, Vec::new()));
                 }
-                last_rk = rk;
             }
 
             let mut next_job = job.clone();
@@ -499,8 +501,7 @@ impl DdlJobRunner {
             let job_payload = encode_job_row(&next_job).map_err(DdlJobError::Internal)?;
             changes.push(RowChange::update(job_storage_key(job.id), job_payload));
 
-            let txn_id = self.alloc_txn_id().await?;
-            let cs = ChangeSet::new_with_changes(txn_id, changes)
+            let cs = ChangeSet::new_with_changes(changes)
                 .for_tables(vec![(table_id, table_def.version)])
                 .with_expect(expects)
                 .with_idempotent_index_puts(true);
@@ -574,12 +575,14 @@ impl DdlJobRunner {
             let Some(name) = current_name else {
                 return Ok(None);
             };
-            let m = self.txn_manager.metadata_locks().session();
+            // A job of no connection: it takes no user-level locks.
+            let m = self.txn_manager.metadata_locks().session(0);
             m.lock_all(owner, &[(name.clone(), MdlMode::Exclusive)], wait)
                 .await
                 .map_err(|e| match e {
                     crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
                     crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                    crate::txn::MdlError::Interrupted => DdlJobError::Interrupted,
                 })?;
             let still_same = {
                 let catalog = self.catalog.read();
@@ -658,8 +661,7 @@ impl DdlJobRunner {
                 replace_table(&record),
                 RowChange::delete(job_storage_key(job.id)),
             ];
-            let txn_id = self.alloc_txn_id().await?;
-            self.propose(ChangeSet::new_with_changes(txn_id, changes))
+            self.propose(ChangeSet::new_with_changes(changes))
                 .await
                 .map_err(|msg| {
                     if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
@@ -705,7 +707,7 @@ impl DdlJobRunner {
         };
 
         let res = async {
-            let mut cs = ChangeSet::new(self.alloc_txn_id().await?);
+            let mut cs = ChangeSet::new();
             if let Some(mut table_def) = self.catalog.read().table_by_id(table_id).cloned() {
                 let mut removed = Vec::new();
                 table_def.indexes.retain(|idx| {
@@ -741,8 +743,7 @@ impl DdlJobRunner {
         let SchemaJobKind::RebuildTable { new_table_id, .. } = job.kind else {
             return Ok(());
         };
-        let txn_id = self.alloc_txn_id().await?;
-        let mut cs = ChangeSet::new(txn_id);
+        let mut cs = ChangeSet::new();
         cs.forget_staged_table(new_table_id);
         cs.push(RowChange::delete(job_storage_key(job.id)));
         self.propose(cs).await.map_err(DdlJobError::Internal)
@@ -927,11 +928,8 @@ impl DdlJobRunner {
                     break;
                 }
                 for (rk, raw) in chunk {
-                    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-                        continue;
-                    }
                     let row = old_layout
-                        .decode(&raw[MVCC_HEADER_SIZE..])
+                        .decode(&raw)
                         .map_err(|e| DdlJobError::Internal(e.to_string()))?;
                     batch.push((rk, row));
                     if batch.len() >= self.batch_size {
@@ -1026,8 +1024,7 @@ impl DdlJobRunner {
                 last_old_rk = old_rk;
             }
 
-            let txn_id = self.alloc_txn_id().await?;
-            let cs = ChangeSet::new_with_changes(txn_id, changes);
+            let cs = ChangeSet::new_with_changes(changes);
             match self.propose(cs).await {
                 Ok(()) => {
                     cursor = Some(last_old_rk);
@@ -1066,6 +1063,7 @@ impl DdlJobRunner {
                 .map_err(|e| match e {
                     crate::txn::MdlError::Deadlock => DdlJobError::Deadlock,
                     crate::txn::MdlError::Timeout => DdlJobError::LockTimeout,
+                    crate::txn::MdlError::Interrupted => DdlJobError::Interrupted,
                 })?;
         }
 
@@ -1082,8 +1080,7 @@ impl DdlJobRunner {
         };
 
         let mut record = TableRecord { def: new_def };
-        let txn_id = self.alloc_txn_id().await?;
-        let mut cs = ChangeSet::new(txn_id);
+        let mut cs = ChangeSet::new();
         if *old_name == record.def.name {
             let mut change = switch_table(old_table_id, &record);
             if let Some(next) = effective_auto_inc {
@@ -1118,9 +1115,7 @@ impl DdlJobRunner {
     }
 
     async fn delete_job_row(&self, job_id: u64) -> Result<(), DdlJobError> {
-        let txn_id = self.alloc_txn_id().await?;
-        let cs =
-            ChangeSet::new_with_changes(txn_id, vec![RowChange::delete(job_storage_key(job_id))]);
+        let cs = ChangeSet::new_with_changes(vec![RowChange::delete(job_storage_key(job_id))]);
         self.propose(cs).await.map_err(DdlJobError::Internal)
     }
 }
@@ -1173,10 +1168,7 @@ async fn verify_unique_index_no_duplicates(
         if chunk.is_empty() {
             break;
         }
-        for (k, raw) in chunk {
-            if is_mvcc_tombstone(&raw) {
-                continue;
-            }
+        for (k, _) in chunk {
             let Some((prefix_len, has_null)) = split_index_prefix(table_def, idx_def, &k) else {
                 continue;
             };
@@ -1213,14 +1205,11 @@ async fn format_conflict_row(
     let Ok(Some(raw)) = storage.get(row_key).await else {
         return String::new();
     };
-    if raw.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&raw) {
-        return String::new();
-    }
     let Ok(shape) = table_def.row_shape() else {
         return String::new();
     };
     let layout = TableLayout::new(table_def.id, shape);
-    match layout.decode(&raw[MVCC_HEADER_SIZE..]) {
+    match layout.decode(&raw) {
         Ok(row) => format_duplicate_values(maintained, &row),
         Err(_) => String::new(),
     }

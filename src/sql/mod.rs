@@ -11,6 +11,7 @@ pub mod load_data;
 pub mod parser;
 pub mod privileges;
 pub mod resolver;
+pub mod txn_stmt;
 pub mod typecheck;
 
 pub use error::{SqlError, SqlResult};

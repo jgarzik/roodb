@@ -22,7 +22,8 @@ use super::encoding::{
 };
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::prefix_end;
 use super::index_scan::SecondaryIndexScanner;
 use super::row::Row;
@@ -235,7 +236,7 @@ impl Executor for RangeScan {
         // Compute start bound, in the key column's type
         let mut empty = false;
         let start_key = if let Some(ref expr) = self.start_expr {
-            let datum = evaluate(expr, &bound_ctx)?;
+            let datum = eval!(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_start, key_type, true) {
                 Bound::At { value, inclusive } => {
                     let key = encode_bound(&value);
@@ -262,7 +263,7 @@ impl Executor for RangeScan {
 
         // Compute end bound (storage scan end is always exclusive)
         let end_key = if let Some(ref expr) = self.end_expr {
-            let datum = evaluate(expr, &bound_ctx)?;
+            let datum = eval!(expr, &bound_ctx)?;
             match for_bound(datum, self.inclusive_end, key_type, false) {
                 Bound::At { value, inclusive } => {
                     let key = encode_bound(&value);
@@ -397,7 +398,7 @@ impl Executor for RangeScan {
                             &self.user_variables,
                             strict,
                         );
-                        if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                             continue;
                         }
                         decoder.materialize_match(&self.layout.shape, raw, &self.scratch, &[])?
@@ -411,7 +412,7 @@ impl Executor for RangeScan {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
@@ -426,7 +427,7 @@ impl Executor for RangeScan {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }

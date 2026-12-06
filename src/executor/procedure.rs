@@ -96,11 +96,12 @@ pub fn eval_sp_expr(
             let name = ident.value.to_lowercase();
             // User variables (@var): strip leading @ for lookup (session
             // store keys are stored without the prefix)
-            if let Some(var_name) = name.strip_prefix('@') {
+            if let Some(var_name) = ident.value.strip_prefix('@') {
                 if !var_name.starts_with('@') {
                     // Single @: user variable
+                    let key = crate::sql::parser::user_variable_key(var_name);
                     let vars = user_vars.read();
-                    return Ok(vars.get(var_name).cloned().unwrap_or(Datum::Null));
+                    return Ok(vars.get(&key).cloned().unwrap_or(Datum::Null));
                 }
             }
             // Check locals first, then user variables by bare name
@@ -436,8 +437,361 @@ fn extract_user_var_name(expr: &sqlparser::ast::Expr) -> Option<String> {
     // an identifier in SET context
     if let sqlparser::ast::Expr::Identifier(ident) = expr {
         if let Some(stripped) = ident.value.strip_prefix('@') {
-            return Some(stripped.to_lowercase());
+            return Some(crate::sql::parser::user_variable_key(stripped));
         }
     }
     None
+}
+
+/// `sql` with each local variable it names as a value replaced by the
+/// variable's value: an unqualified identifier in an expression, as MySQL
+/// resolves a routine's names (a local hides a column of the same name).
+/// Not a string's text, a longer name, a qualified name, a column list, a
+/// key part that names a column (`PRIMARY KEY (a)`; an expression key part
+/// such as `((a + 1))` is an expression), a `SET` target or an alias. An
+/// `ORDER BY` or `GROUP BY` item is an expression, as MySQL reads it. Text
+/// sqlparser cannot read is substituted by
+/// tokens: a bare word that is neither qualified, qualifying nor called.
+pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
+    use sqlparser::ast::{Expr, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    if locals.is_empty() {
+        return sql.to_string();
+    }
+    let value_of = |ident: &sqlparser::ast::Ident| -> Option<&Datum> {
+        if matches!(ident.quote_style, Some('\'') | Some('"')) {
+            return None;
+        }
+        locals.get(&ident.value.to_lowercase())
+    };
+    match crate::sql::Parser::parse_one(sql) {
+        Ok(mut stmt) => {
+            struct Replace<'a, F: Fn(&sqlparser::ast::Ident) -> Option<&'a Datum>>(F);
+            impl<'a, F: Fn(&sqlparser::ast::Ident) -> Option<&'a Datum>> VisitorMut for Replace<'a, F> {
+                type Break = ();
+                fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+                    if let Expr::Identifier(ident) = expr {
+                        if let Some(value) = (self.0)(ident) {
+                            if let Some(parsed) = literal_expr(value) {
+                                *expr = parsed;
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+            // A key part that is a bare name names a column: set those
+            // aside while the rest is visited (an expression key part is
+            // visited, as MySQL reads a local there).
+            let mut replace = Replace(value_of);
+            let mut names: Vec<Vec<sqlparser::ast::IndexColumn>> = key_part_lists(&mut stmt)
+                .into_iter()
+                .map(std::mem::take)
+                .collect();
+            let _ = stmt.visit(&mut replace);
+            for list in &mut names {
+                for part in list.iter_mut() {
+                    if !matches!(part.column.expr, Expr::Identifier(_)) {
+                        let _ = part.visit(&mut replace);
+                    }
+                }
+            }
+            for (slot, list) in key_part_lists(&mut stmt).into_iter().zip(names) {
+                *slot = list;
+            }
+            render_sql(&stmt)
+        }
+        Err(_) => {
+            use sqlparser::tokenizer::{Token, Tokenizer};
+            let dialect = sqlparser::dialect::MySqlDialect {};
+            let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+                return sql.to_string();
+            };
+            // Byte offset of a 1-based (line, column-in-characters) location.
+            let offset = byte_offsets(sql);
+            let significant = |i: usize| !matches!(tokens[i].token, Token::Whitespace(_));
+            let mut out = String::with_capacity(sql.len());
+            let mut copied = 0;
+            for (i, token) in tokens.iter().enumerate() {
+                let Token::Word(word) = &token.token else {
+                    continue;
+                };
+                let prev = (0..i)
+                    .rev()
+                    .find(|&j| significant(j))
+                    .map(|j| &tokens[j].token);
+                let next = (i + 1..tokens.len())
+                    .find(|&j| significant(j))
+                    .map(|j| &tokens[j].token);
+                // Not a name after `.` or `@` (a user variable's: `@`x``).
+                if matches!(prev, Some(Token::Period | Token::AtSign))
+                    || matches!(next, Some(Token::Period | Token::LParen))
+                {
+                    continue;
+                }
+                let Some(value) = value_of(&sqlparser::ast::Ident {
+                    value: word.value.clone(),
+                    quote_style: word.quote_style,
+                    span: sqlparser::tokenizer::Span::empty(),
+                }) else {
+                    continue;
+                };
+                let (Some(start), Some(end)) = (
+                    offset(token.span.start.line, token.span.start.column),
+                    offset(token.span.end.line, token.span.end.column),
+                ) else {
+                    return sql.to_string();
+                };
+                if start < copied || end < start {
+                    return sql.to_string();
+                }
+                out.push_str(&sql[copied..start]);
+                out.push_str(&value.to_sql_literal());
+                copied = end;
+            }
+            out.push_str(&sql[copied..]);
+            out
+        }
+    }
+}
+
+/// The key part lists of a statement's keys (`PRIMARY KEY`, `UNIQUE`,
+/// `KEY`/`INDEX`, `FULLTEXT`/`SPATIAL` in CREATE TABLE and ALTER TABLE ...
+/// ADD, and CREATE INDEX), in the same order on every call.
+fn key_part_lists(
+    stmt: &mut sqlparser::ast::Statement,
+) -> Vec<&mut Vec<sqlparser::ast::IndexColumn>> {
+    use sqlparser::ast::{AlterTableOperation, Statement, TableConstraint};
+    fn of(constraint: &mut TableConstraint) -> Option<&mut Vec<sqlparser::ast::IndexColumn>> {
+        match constraint {
+            TableConstraint::Unique(c) => Some(&mut c.columns),
+            TableConstraint::PrimaryKey(c) => Some(&mut c.columns),
+            TableConstraint::Index(c) => Some(&mut c.columns),
+            TableConstraint::FulltextOrSpatial(c) => Some(&mut c.columns),
+            TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => None,
+        }
+    }
+    match stmt {
+        Statement::CreateTable(create) => create.constraints.iter_mut().filter_map(of).collect(),
+        Statement::AlterTable(alter) => alter
+            .operations
+            .iter_mut()
+            .filter_map(|op| match op {
+                AlterTableOperation::AddConstraint { constraint, .. } => of(constraint),
+                _ => None,
+            })
+            .collect(),
+        Statement::CreateIndex(create) => vec![&mut create.columns],
+        _ => Vec::new(),
+    }
+}
+
+/// For `sql`, the byte offset of a tokenizer location (1-based line, and
+/// column in characters).
+pub fn byte_offsets(sql: &str) -> impl Fn(u64, u64) -> Option<usize> + '_ {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    move |line: u64, column: u64| -> Option<usize> {
+        let start = *line_starts.get((line as usize).checked_sub(1)?)?;
+        let rest = &sql[start..];
+        let skip = (column as usize).checked_sub(1)?;
+        Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
+    }
+}
+
+/// `sql` (a statement prepared with `PREPARE ... FROM`) with its `?`
+/// placeholders, in order, replaced by the literals of `values` (`None`:
+/// `NULL`). A `?` inside a string or a comment is not a placeholder; text
+/// sqlparser cannot tokenize is returned as it is, to fail as it would.
+pub fn bind_placeholders(sql: &str, values: &[Option<Datum>]) -> String {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+        return sql.to_string();
+    };
+    let offset = byte_offsets(sql);
+    let mut values = values.iter();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in &tokens {
+        if !matches!(&token.token, Token::Placeholder(p) if p == "?") {
+            continue;
+        }
+        let Some(value) = values.next() else {
+            break;
+        };
+        let (Some(start), Some(end)) = (
+            offset(token.span.start.line, token.span.start.column),
+            offset(token.span.end.line, token.span.end.column),
+        ) else {
+            return sql.to_string();
+        };
+        if start < copied || end < start {
+            return sql.to_string();
+        }
+        out.push_str(&sql[copied..start]);
+        out.push_str(
+            &value
+                .as_ref()
+                .map_or_else(|| "NULL".to_string(), Datum::to_sql_literal),
+        );
+        copied = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
+/// The expression a value's SQL literal reads as: all of the literal, or
+/// none.
+fn literal_expr(value: &Datum) -> Option<sqlparser::ast::Expr> {
+    use sqlparser::tokenizer::Token;
+    let literal = value.to_sql_literal();
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let mut parser = sqlparser::parser::Parser::new(&dialect)
+        .try_with_sql(&literal)
+        .ok()?;
+    let expr = parser.parse_expr().ok()?;
+    (parser.peek_token().token == Token::EOF).then_some(expr)
+}
+
+/// A statement's text, to be read again by RooDB's (MySQL's) parser: as
+/// sqlparser prints it, but each string literal written as MySQL reads it,
+/// backslashes escaped and quotes doubled. sqlparser's own printing guesses
+/// whether a value is already escaped (a quote after a backslash, or two
+/// quotes, are printed as they are), so a value such as `\'` would end its
+/// literal early and the rest of it would be read as SQL.
+pub fn render_sql<T>(node: &T) -> String
+where
+    T: Clone + std::fmt::Display + sqlparser::ast::VisitMut,
+{
+    use sqlparser::ast::{Value, VisitorMut};
+    use std::ops::ControlFlow;
+    struct Exact;
+    impl VisitorMut for Exact {
+        type Break = ();
+        fn post_visit_value(&mut self, value: &mut Value) -> ControlFlow<()> {
+            let text = match value {
+                Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
+                    mysql_string_literal(s)
+                }
+                Value::NationalStringLiteral(s) => format!("N{}", mysql_string_literal(s)),
+                _ => return ControlFlow::Continue(()),
+            };
+            // Printed as it is.
+            *value = Value::Placeholder(text);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut node = node.clone();
+    let _ = node.visit(&mut Exact);
+    node.to_string()
+}
+
+/// `s` as a MySQL string literal: quoted, backslashes escaped, quotes
+/// doubled.
+pub fn mysql_string_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod substitution_tests {
+    use super::*;
+
+    fn locals() -> HashMap<String, Datum> {
+        HashMap::from([
+            ("v".to_string(), Datum::Int(60)),
+            ("s".to_string(), Datum::String("it's".to_string())),
+            ("b".to_string(), Datum::String("\\".to_string())),
+            (
+                "evil".to_string(),
+                Datum::String("x\\', 1); DROP TABLE t; -- ".to_string()),
+            ),
+        ])
+    }
+
+    /// Reads `sql` back as MySQL would and gives the string literals in it.
+    fn strings_in(sql: &str) -> Vec<String> {
+        use sqlparser::ast::{Value, Visit, Visitor};
+        use std::ops::ControlFlow;
+        struct Strings(Vec<String>);
+        impl Visitor for Strings {
+            type Break = ();
+            fn post_visit_value(&mut self, value: &Value) -> ControlFlow<()> {
+                if let Value::SingleQuotedString(s) = value {
+                    self.0.push(s.clone());
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let stmt = crate::sql::Parser::parse_one(sql).unwrap();
+        let mut strings = Strings(Vec::new());
+        let _ = stmt.visit(&mut strings);
+        strings.0
+    }
+
+    #[test]
+    fn locals_replace_only_values() {
+        let locals = locals();
+        // Parsed: only expression identifiers change.
+        assert_eq!(
+            substitute_locals(
+                "INSERT INTO t (id, v) VALUES ('level3 v', v + `V`), (t.v, s)",
+                &locals
+            ),
+            "INSERT INTO t (id, v) VALUES ('level3 v', 60 + 60), (t.v, 'it''s')"
+        );
+        // Not parsed: bare words, the rest of the text kept byte for byte.
+        assert_eq!(
+            substitute_locals("FROB v, 'v\\\\', t.v, v(1),\n  vv, v", &locals),
+            "FROB 60, 'v\\\\', t.v, v(1),\n  vv, 60"
+        );
+    }
+
+    /// A value is one literal, whatever its text: backslashes and quotes
+    /// in it cannot end it early, and the statement's own literals keep
+    /// their backslashes.
+    #[test]
+    fn values_with_backslashes_stay_one_literal() {
+        let locals = locals();
+        let sql = substitute_locals("INSERT INTO t VALUES (b, evil, 'a\\\\b', 'c\\'d')", &locals);
+        assert_eq!(
+            strings_in(&sql),
+            ["\\", "x\\', 1); DROP TABLE t; -- ", "a\\b", "c'd"]
+        );
+        // The token path splices the same safe literal.
+        let sql = substitute_locals("FROB b, evil", &locals);
+        assert_eq!(sql, "FROB '\\\\', 'x\\\\'', 1); DROP TABLE t; -- '");
+        // A statement printed for reading again keeps its literals.
+        let stmt = crate::sql::Parser::parse_one("SELECT 'a\\\\b', 'q''\\\\'").unwrap();
+        assert_eq!(strings_in(&render_sql(&stmt)), ["a\\b", "q'\\"]);
+    }
+
+    /// A key part that names a column is a name, not a value; a key part
+    /// that is an expression is one (MySQL reads a local there).
+    #[test]
+    fn key_column_names_are_not_values() {
+        let locals = locals();
+        assert_eq!(
+            substitute_locals(
+                "CREATE TABLE t (v INT, s INT, PRIMARY KEY (v), UNIQUE KEY u (s, v), \
+                 KEY k (v), FULLTEXT KEY f (s), CHECK (v > 0))",
+                &locals
+            ),
+            "CREATE TABLE t (v INT, s INT, PRIMARY KEY (v), UNIQUE KEY u (s, v), \
+             KEY k (v), FULLTEXT KEY f (s), CHECK (60 > 0))"
+        );
+        assert_eq!(
+            substitute_locals("CREATE INDEX i ON t (v, (v + 1))", &locals),
+            "CREATE INDEX i ON t(v, (60 + 1))"
+        );
+        assert_eq!(
+            substitute_locals(
+                "ALTER TABLE t ADD KEY k (v DESC), ADD PRIMARY KEY (s)",
+                &locals
+            ),
+            "ALTER TABLE t ADD KEY k (v DESC), ADD PRIMARY KEY (s)"
+        );
+    }
 }

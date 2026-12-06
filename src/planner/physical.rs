@@ -764,6 +764,32 @@ impl PhysicalPlan {
     }
 
     /// Check if this is a DDL statement
+    /// Whether the plan reads table definitions and statistics rather than
+    /// rows (`SHOW CREATE TABLE`, `SHOW INDEX`, `CHECK TABLE`, `ANALYZE
+    /// TABLE`, `EXPLAIN`, `SHOW GRANTS`): it shows the catalog as it is
+    /// now, whatever snapshot its transaction reads, as MySQL does.
+    pub fn reads_catalog(&self) -> bool {
+        matches!(
+            self,
+            PhysicalPlan::ShowIndex { .. }
+                | PhysicalPlan::ShowCreateTable { .. }
+                | PhysicalPlan::AnalyzeTable { .. }
+                | PhysicalPlan::CheckTable { .. }
+                | PhysicalPlan::ShowGrants { .. }
+                | PhysicalPlan::Explain { .. }
+        )
+    }
+
+    /// Whether the plan reads a table's definition and nothing of its
+    /// rows (`SHOW CREATE TABLE`, `SHOW INDEX`): it needs only a metadata
+    /// lock that `LOCK TABLES ... WRITE` lets through, as MySQL's `SH`.
+    pub fn reads_definition_only(&self) -> bool {
+        matches!(
+            self,
+            PhysicalPlan::ShowIndex { .. } | PhysicalPlan::ShowCreateTable { .. }
+        )
+    }
+
     pub fn is_ddl(&self) -> bool {
         matches!(
             self,

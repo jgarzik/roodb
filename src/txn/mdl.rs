@@ -21,6 +21,18 @@
 //! Like row locks (`lock.rs`), these exist only in the memory of the node
 //! that granted them.
 //!
+//! # User-level locks
+//!
+//! `GET_LOCK` takes its lock here too, as MySQL does, exclusive, on a name
+//! in a namespace of its own (the database [`USER_LOCK_DATABASE`], which no
+//! database can be called): its waits are seen by the same deadlock search
+//! and shown as `User lock`. The owner is the session itself
+//! ([`MdlSession::get_user_lock`]), not a transaction: the lock outlives
+//! `COMMIT` and `ROLLBACK` and goes when it is released, with
+//! `RELEASE_ALL_LOCKS`, or when the session ends. A session may take a
+//! name again; it counts how often, and holds it until it has released it
+//! as often.
+//!
 //! # The fast side
 //!
 //! Nearly every lock ever taken is a shared one on a table nobody is
@@ -74,6 +86,19 @@ use super::lock::LockManager;
 /// it. Names are compared exactly as given: the caller settles letter case
 /// before locking.
 pub use crate::catalog::TableName;
+
+/// The database of the names user-level locks (`GET_LOCK`) are taken on:
+/// no database can have this name (a name cannot contain U+0000), so they
+/// are a namespace of their own.
+pub const USER_LOCK_DATABASE: &str = "\0user-level lock";
+
+/// The name a user-level lock called `name` is taken on.
+fn user_lock_name(name: &str) -> TableName {
+    TableName {
+        database: USER_LOCK_DATABASE.to_string(),
+        table: name.to_string(),
+    }
+}
 
 /// How long a request waits for a metadata lock unless its session says
 /// otherwise: MySQL's default for `lock_wait_timeout`, a year.
@@ -175,6 +200,11 @@ struct SessionState {
 pub struct MdlSession {
     locks: Arc<MetadataLocks>,
     state: Arc<SessionState>,
+    /// The connection the session belongs to.
+    connection_id: u32,
+    /// The user-level locks the session holds, each with how many times it
+    /// took it. Touched by the session alone.
+    user_locks: Mutex<HashMap<String, u32>>,
 }
 
 impl std::fmt::Debug for MdlSession {
@@ -206,6 +236,20 @@ impl MdlSession {
         self.lock_fast(owner, name, MdlMode::Shared, timeout).await
     }
 
+    /// Lock `target` for `owner` for its definition alone (`SHOW CREATE
+    /// TABLE`, `SHOW INDEX`): only an exclusive lock is in its way, and so
+    /// `LOCK TABLES ... WRITE` does not hold it up. As `lock_shared`
+    /// otherwise.
+    pub async fn lock_metadata(
+        &self,
+        owner: u64,
+        name: &TableName,
+        timeout: Duration,
+    ) -> Result<(), MdlError> {
+        self.lock_fast(owner, name, MdlMode::Metadata, timeout)
+            .await
+    }
+
     /// Lock `name` in `SharedWrite` mode for `owner` (DML writers and locking
     /// reads). Compatible with `Shared` and `SharedWrite`; waits for
     /// `SharedNoWrite` (`LOCK=SHARED` rebuilds) and `Exclusive` DDL.
@@ -226,7 +270,7 @@ impl MdlSession {
         mode: MdlMode,
         timeout: Duration,
     ) -> Result<(), MdlError> {
-        debug_assert!(matches!(mode, MdlMode::Shared | MdlMode::SharedWrite));
+        debug_assert!(!mode.closes_gate());
         let beside: Vec<u64>;
         {
             let mut held = self.state.held.lock();
@@ -300,11 +344,12 @@ impl MdlSession {
         self.release_where(|held| held == owner);
     }
 
-    /// Release everything this session holds for every owner but `keep`:
-    /// at the end of a statement, whatever was locked for the statement
-    /// alone goes, and what the open transaction holds stays.
-    pub fn release_all_but(&self, keep: Option<u64>) {
-        self.release_where(|held| Some(held) != keep);
+    /// Release everything this session holds for every owner but those in
+    /// `keep`: at the end of a statement, whatever was locked for the
+    /// statement alone goes, and what the open transaction and the table
+    /// locks hold stays.
+    pub fn release_all_but(&self, keep: &[u64]) {
+        self.release_where(|held| !keep.contains(&held));
     }
 
     /// Release what the owners that `goes` picks hold.
@@ -339,7 +384,78 @@ impl MdlSession {
     /// Whether this session holds nothing, for any owner.
     pub fn is_idle(&self) -> bool {
         let held = self.state.held.lock();
-        held.fast.is_empty() && held.in_table.is_empty()
+        held.fast.is_empty() && held.in_table.is_empty() && self.user_locks.lock().is_empty()
+    }
+
+    /// The owner of this session's user-level locks.
+    fn user_owner(&self) -> u64 {
+        super::lock::owner::user_locks(self.connection_id)
+    }
+
+    /// `GET_LOCK(name, timeout)`: take the user-level lock `name` (already
+    /// checked and in the case it is compared in), waiting up to `timeout`
+    /// for whoever holds it. True if taken (again, if the session held it
+    /// already), false if the time ran out. Fails if waiting would close a
+    /// cycle of waits, or if the connection's work is interrupted.
+    pub async fn get_user_lock(&self, name: &str, timeout: Duration) -> Result<bool, MdlError> {
+        if let Some(count) = self.user_locks.lock().get_mut(name) {
+            *count += 1;
+            return Ok(true);
+        }
+        let result = self
+            .locks
+            .lock(
+                self.user_owner(),
+                &user_lock_name(name),
+                MdlMode::Exclusive,
+                timeout,
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                self.user_locks.lock().insert(name.to_string(), 1);
+                Ok(true)
+            }
+            Err(MdlError::Timeout) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `RELEASE_LOCK(name)`: release the user-level lock `name` once.
+    /// `Some(true)` if this session held it, `Some(false)` if another does,
+    /// `None` if nobody does.
+    pub fn release_user_lock(&self, name: &str) -> Option<bool> {
+        let mut user_locks = self.user_locks.lock();
+        match user_locks.get_mut(name) {
+            Some(count) => {
+                *count -= 1;
+                if *count == 0 {
+                    user_locks.remove(name);
+                    self.locks
+                        .release_one(self.user_owner(), &user_lock_name(name));
+                }
+                Some(true)
+            }
+            None => self.locks.user_lock_holder(name).map(|_| false),
+        }
+    }
+
+    /// `RELEASE_ALL_LOCKS()`: release every user-level lock the session
+    /// holds; the number of times they were taken.
+    pub fn release_user_locks(&self) -> u64 {
+        let released: u64 = std::mem::take(&mut *self.user_locks.lock())
+            .into_values()
+            .map(u64::from)
+            .sum();
+        if released > 0 {
+            self.locks.release_all(self.user_owner());
+        }
+        released
+    }
+
+    /// The node's metadata locks.
+    pub fn metadata_locks(&self) -> &Arc<MetadataLocks> {
+        &self.locks
     }
 }
 
@@ -355,55 +471,94 @@ impl Drop for MdlSession {
         for owner in held.in_table {
             self.locks.release_all(owner);
         }
+        self.release_user_locks();
     }
 }
 
-/// How a name is locked.
+/// How a name is locked: MySQL's metadata lock types, those RooDB uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdlMode {
-    /// Read-only access (`SELECT`, `SHOW`, `EXPLAIN`). Compatible with
-    /// `Shared`, `SharedWrite`, and `SharedNoWrite`.
+    /// The definition alone, not the rows (`SHOW CREATE TABLE`, `SHOW
+    /// INDEX`; MySQL's `SH`). Compatible with everything but `Exclusive`.
+    Metadata,
+    /// Reading the rows (`SELECT`; MySQL's `SR`). Compatible with all but
+    /// `SharedNoReadWrite` and `Exclusive`.
     Shared,
-    /// DML write access (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `LOAD DATA`,
-    /// locking reads). Compatible with `Shared` and `SharedWrite`; blocked by
-    /// `SharedNoWrite` (`LOCK=SHARED` rebuild) and `Exclusive`.
+    /// Changing the rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `LOAD
+    /// DATA`, locking reads; MySQL's `SW`). Compatible with `Metadata`,
+    /// `Shared` and `SharedWrite`.
     SharedWrite,
-    /// Table rebuild (`ALTER TABLE ... LOCK=SHARED`). Compatible with `Shared`
-    /// readers while blocking DML writers (`SharedWrite`) and other DDL.
+    /// `LOCK TABLES ... READ` (MySQL's `SRO`): others may read, and lock
+    /// it so too, but not write. Compatible with `Metadata`, `Shared`,
+    /// `SharedReadOnly` and `SharedNoWrite`.
+    SharedReadOnly,
+    /// Table rebuild (`ALTER TABLE ... LOCK=SHARED`; MySQL's `SNW`).
+    /// Compatible with `Metadata`, `Shared` and `SharedReadOnly`.
     SharedNoWrite,
+    /// `LOCK TABLES ... WRITE` (MySQL's `SNRW`): no one else reads or
+    /// writes. Compatible with `Metadata` alone.
+    SharedNoReadWrite,
     /// The table is being changed exclusively, created, or removed.
     Exclusive,
 }
 
 impl MdlMode {
+    /// From the weakest to the strongest, as far as they are ordered:
+    /// the first of these that covers two modes is what holding both
+    /// comes to.
+    const BY_STRENGTH: [MdlMode; 7] = [
+        MdlMode::Metadata,
+        MdlMode::Shared,
+        MdlMode::SharedWrite,
+        MdlMode::SharedReadOnly,
+        MdlMode::SharedNoWrite,
+        MdlMode::SharedNoReadWrite,
+        MdlMode::Exclusive,
+    ];
+
     fn compatible(self, other: MdlMode) -> bool {
         use MdlMode::*;
-        matches!(
-            (self, other),
-            (Shared, Shared | SharedWrite | SharedNoWrite)
-                | (SharedWrite, Shared | SharedWrite)
-                | (SharedNoWrite, Shared)
-        )
+        let allows = |mode: MdlMode, other: MdlMode| match mode {
+            Metadata => other != Exclusive,
+            Shared => !matches!(other, SharedNoReadWrite | Exclusive),
+            SharedWrite => matches!(other, Metadata | Shared | SharedWrite),
+            SharedReadOnly => matches!(other, Metadata | Shared | SharedReadOnly | SharedNoWrite),
+            SharedNoWrite => matches!(other, Metadata | Shared | SharedReadOnly),
+            SharedNoReadWrite => other == Metadata,
+            Exclusive => false,
+        };
+        allows(self, other) && allows(other, self)
     }
 
+    /// Whether holding `self` gives at least what `wanted` would: it
+    /// allows others no more than `wanted` does.
     fn covers(self, wanted: MdlMode) -> bool {
         use MdlMode::*;
         match self {
             Exclusive => true,
-            SharedWrite => matches!(wanted, Shared | SharedWrite),
-            SharedNoWrite => matches!(wanted, Shared | SharedNoWrite),
-            Shared => wanted == Shared,
+            SharedNoReadWrite => wanted != Exclusive,
+            SharedNoWrite => matches!(wanted, Metadata | Shared | SharedReadOnly | SharedNoWrite),
+            SharedReadOnly => matches!(wanted, Metadata | Shared | SharedReadOnly),
+            SharedWrite => matches!(wanted, Metadata | Shared | SharedWrite),
+            Shared => matches!(wanted, Metadata | Shared),
+            Metadata => wanted == Metadata,
         }
     }
 
     fn combine(self, other: MdlMode) -> MdlMode {
-        if self.covers(other) {
-            self
-        } else if other.covers(self) {
-            other
-        } else {
-            MdlMode::Exclusive
-        }
+        Self::BY_STRENGTH
+            .into_iter()
+            .find(|mode| mode.covers(self) && mode.covers(other))
+            .unwrap_or(MdlMode::Exclusive)
+    }
+
+    /// Whether a request in this mode keeps the name's fast side shut: it
+    /// conflicts with what is taken there (`Shared`, `SharedWrite`).
+    fn closes_gate(self) -> bool {
+        !matches!(
+            self,
+            MdlMode::Metadata | MdlMode::Shared | MdlMode::SharedWrite
+        )
     }
 }
 
@@ -416,6 +571,9 @@ pub enum MdlError {
     Deadlock,
     /// The lock was not granted within the time allowed.
     Timeout,
+    /// The connection's work was interrupted (`KILL`, a client cancel or
+    /// disconnect) while it waited.
+    Interrupted,
 }
 
 struct Waiter {
@@ -448,9 +606,10 @@ impl Table {
     /// this request. Empty means it can be granted now. `before` limits the
     /// earlier requests considered to those ahead of that waiter.
     fn blockers(&self, owner: u64, mode: MdlMode, before: Option<u64>) -> Vec<u64> {
+        use super::lock::owner::same_connection;
         let mut blockers = Vec::new();
         for &(holder, held) in &self.holders {
-            if holder != owner && !mode.compatible(held) {
+            if holder != owner && !same_connection(holder, owner) && !mode.compatible(held) {
                 blockers.push(holder);
             }
         }
@@ -461,7 +620,10 @@ impl Table {
                 if Some(waiter.id) == before {
                     break;
                 }
-                if waiter.owner != owner && !mode.compatible(waiter.mode) {
+                if waiter.owner != owner
+                    && !same_connection(waiter.owner, owner)
+                    && !mode.compatible(waiter.mode)
+                {
                     blockers.push(waiter.owner);
                 }
             }
@@ -658,8 +820,8 @@ impl MetadataLocks {
             .store(wait.as_secs(), Ordering::Relaxed);
     }
 
-    /// The locks of a new session.
-    pub fn session(self: &Arc<Self>) -> Arc<MdlSession> {
+    /// The locks of a new session, of connection `connection_id`.
+    pub fn session(self: &Arc<Self>, connection_id: u32) -> Arc<MdlSession> {
         let state = Arc::new(SessionState::default());
         {
             let mut sessions = self.sessions.lock();
@@ -673,6 +835,8 @@ impl MetadataLocks {
         Arc::new(MdlSession {
             locks: self.clone(),
             state,
+            connection_id,
+            user_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -876,6 +1040,58 @@ impl MetadataLocks {
         }
     }
 
+    /// Release what `owner` holds on `name` alone, letting in those the
+    /// release makes room for.
+    fn release_one(&self, owner: u64, name: &TableName) {
+        let mut state = self.state.lock();
+        let held = state
+            .held
+            .get_mut(&owner)
+            .is_some_and(|names| names.remove(name));
+        if !held {
+            return;
+        }
+        if state.held.get(&owner).is_some_and(HashSet::is_empty) {
+            state.held.remove(&owner);
+        }
+        if let Some(table) = state.tables.get_mut(name) {
+            table.holders.retain(|(holder, _)| *holder != owner);
+        }
+        let mut changes = Changes::default();
+        state.settle(name, &mut changes);
+        self.apply(changes);
+        self.drop_idle_gates(&state);
+    }
+
+    /// `IS_USED_LOCK(name)`: the connection that holds the user-level lock
+    /// `name`, if one does.
+    pub fn user_lock_holder(&self, name: &str) -> Option<u32> {
+        let state = self.state.lock();
+        state
+            .tables
+            .get(&user_lock_name(name))
+            .and_then(|table| table.holders.first())
+            .map(|(owner, _)| *owner as u32)
+    }
+
+    /// The connections holding user-level or table locks: what a node
+    /// that stops leading must disconnect, as their locks no longer keep
+    /// anything from the node that leads now.
+    pub fn connections_holding_session_locks(&self) -> Vec<u32> {
+        let state = self.state.lock();
+        let mut connections: Vec<u32> = state
+            .held
+            .iter()
+            .filter(|(owner, names)| {
+                !names.is_empty() && super::lock::owner::outlives_transactions(**owner)
+            })
+            .filter_map(|(owner, _)| super::lock::owner::connection(*owner))
+            .collect();
+        connections.sort_unstable();
+        connections.dedup();
+        connections
+    }
+
     /// Number of locks held, and of requests waiting.
     pub fn counts(&self) -> (usize, usize) {
         let state = self.state.lock();
@@ -897,9 +1113,10 @@ impl MetadataLocks {
         // What granting the request changes for the owner. That cannot
         // alter while it waits: a transaction does one thing at a time.
         let taken;
+        let (victim_tx, victim) = oneshot::channel();
         let (id, granted) = {
             let mut state = self.state.lock();
-            if matches!(mode, MdlMode::SharedNoWrite | MdlMode::Exclusive) {
+            if mode.closes_gate() {
                 self.close_gate(&mut state, name);
             }
             let (held, blockers) = match state.tables.get(name) {
@@ -923,8 +1140,20 @@ impl MetadataLocks {
                 return Ok(taken);
             }
             // The wait is recorded with the row locks before the request
-            // joins the queue, and refused there if it would close a cycle.
-            if !self.row_locks.begin_outside_wait(owner, &blockers) {
+            // joins the queue. If it would close a cycle, the victim is
+            // chosen there: this request is refused, or another wait ends.
+            let weight = if name.database == USER_LOCK_DATABASE {
+                super::lock::weight::USER_LOCK
+            } else if mode.closes_gate() {
+                // MySQL weighs every lock from `SU` up as a schema change's.
+                super::lock::weight::DDL
+            } else {
+                super::lock::weight::DML
+            };
+            if !self
+                .row_locks
+                .begin_outside_wait(owner, &blockers, weight, victim_tx)
+            {
                 // Nothing was taken or queued: if the name's gate was
                 // closed for this request alone, it opens again.
                 state.forget_if_idle(name);
@@ -953,28 +1182,42 @@ impl MetadataLocks {
             id,
             done: false,
         };
-        match tokio::time::timeout(timeout, granted).await {
-            Ok(Ok(())) => {
-                guard.done = true;
-                Ok(taken)
-            }
-            // The request was withdrawn by `release_all`: the transaction
-            // ended while it waited.
-            Ok(Err(_)) => {
-                guard.done = true;
-                Err(MdlError::Timeout)
-            }
-            Err(_) => {
-                guard.done = true;
-                // Granted at the very moment the time ran out: the lock is
-                // held, and that is what the caller is told.
-                let mut state = self.state.lock();
-                if self.abandon(&mut state, name, id) {
-                    Err(MdlError::Timeout)
-                } else {
-                    Ok(taken)
+        // The wait ends when the lock is granted, when the time runs out,
+        // or when the connection's work is interrupted.
+        let waiting = crate::executor::cancel::waiting(if name.database == USER_LOCK_DATABASE {
+            crate::executor::cancel::Wait::UserLock
+        } else {
+            crate::executor::cancel::Wait::TableMetadataLock
+        });
+        let gave_up = tokio::select! {
+            biased;
+            granted = tokio::time::timeout(timeout, granted) => match granted {
+                Ok(Ok(())) => {
+                    guard.done = true;
+                    return Ok(taken);
                 }
-            }
+                // The request was withdrawn by `release_all`: the
+                // transaction ended while it waited.
+                Ok(Err(_)) => {
+                    guard.done = true;
+                    return Err(MdlError::Timeout);
+                }
+                Err(_) => MdlError::Timeout,
+            },
+            () = crate::executor::cancel::interrupted() => MdlError::Interrupted,
+            // Chosen as the victim of a deadlock another request would have
+            // closed. (A wait the row locks no longer record cannot be.)
+            Ok(()) = victim => MdlError::Deadlock,
+        };
+        drop(waiting);
+        guard.done = true;
+        // Granted at the very moment the wait gave up: the lock is held,
+        // and that is what the caller is told.
+        let mut state = self.state.lock();
+        if self.abandon(&mut state, name, id) {
+            Err(gave_up)
+        } else {
+            Ok(taken)
         }
     }
 
@@ -1085,6 +1328,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_interrupt_ends_the_wait_and_lets_the_next_in() {
+        use crate::executor::cancel::{self, reason, Interrupt};
+        let (_, m) = locks();
+        m.lock(1, &name("t"), Shared, LONG).await.unwrap();
+        let interrupt = Interrupt::new();
+        let ddl = {
+            let m = m.clone();
+            tokio::spawn(cancel::scope(interrupt.clone(), async move {
+                m.lock(2, &name("t"), Exclusive, LONG).await
+            }))
+        };
+        until_waiting(&m, 1).await;
+        // Held back by the waiting schema change.
+        let reader = spawn_lock(&m, 3, "t", Shared);
+        until_waiting(&m, 2).await;
+        interrupt.raise(reason::KILL_QUERY);
+        assert_eq!(ddl.await.unwrap(), Err(MdlError::Interrupted));
+        // With the schema change gone, the reader is let in.
+        reader.await.unwrap().unwrap();
+        assert_eq!(m.counts(), (2, 0));
+    }
+
+    #[tokio::test]
     async fn a_waiting_exclusive_request_holds_back_new_shared_ones() {
         let (_, m) = locks();
         m.lock(1, &name("t"), Shared, LONG).await.unwrap();
@@ -1170,6 +1436,56 @@ mod tests {
         m.release_all(2);
         first.await.unwrap().unwrap();
         assert_eq!(m.counts(), (1, 0));
+    }
+
+    /// A schema change that would close a cycle with a session waiting for
+    /// a user-level lock: the user lock's wait (weight 50) loses to the
+    /// schema change's (100), which waits on, as in MySQL. The cycle is
+    /// only seen session by session: the schema change waits for B's
+    /// transaction, B's user lock for A's user-lock owner.
+    #[tokio::test]
+    async fn the_lighter_wait_loses_a_deadlock() {
+        let (rows, m) = locks();
+        let (a, b) = (m.session(1), m.session(2));
+        assert_eq!(a.get_user_lock("u", LONG).await, Ok(true));
+        rows.bind_session(10, 2);
+        m.lock(10, &name("t"), Shared, LONG).await.unwrap();
+        let b_waits = {
+            let b = b.clone();
+            tokio::spawn(async move { b.get_user_lock("u", LONG).await })
+        };
+        until_waiting(&m, 1).await;
+        let ddl = spawn_lock(&m, super::super::lock::owner::statement(1), "t", Exclusive);
+        assert_eq!(b_waits.await.unwrap(), Err(MdlError::Deadlock));
+        // B keeps its transaction's lock until it ends.
+        until_waiting(&m, 1).await;
+        m.release_all(10);
+        ddl.await.unwrap().unwrap();
+    }
+
+    /// A row lock's wait (weight 25) loses to a schema change's, whichever
+    /// closes the cycle.
+    #[tokio::test]
+    async fn a_row_lock_wait_loses_to_a_schema_change() {
+        let (rows, m) = locks();
+        rows.bind_session(10, 2);
+        rows.bind_session(20, 1);
+        m.lock(10, &name("t"), Shared, LONG).await.unwrap();
+        rows.lock_record(20, b"k", LockMode::Exclusive, LONG)
+            .await
+            .unwrap();
+        let row_wait = {
+            let rows = rows.clone();
+            tokio::spawn(async move { rows.lock_record(10, b"k", LockMode::Exclusive, LONG).await })
+        };
+        while rows.counts().2 < 1 {
+            tokio::task::yield_now().await;
+        }
+        let ddl = spawn_lock(&m, super::super::lock::owner::statement(1), "t", Exclusive);
+        assert_eq!(row_wait.await.unwrap(), Err(LockError::Deadlock));
+        m.release_all(10);
+        rows.release_all(10);
+        ddl.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1378,7 +1694,9 @@ mod tests {
         rows.lock_record(1, b"k", LockMode::Exclusive, LONG)
             .await
             .unwrap();
-        m.lock(2, &name("t"), Shared, LONG).await.unwrap();
+        m.lock(2, &name("t"), MdlMode::SharedNoWrite, LONG)
+            .await
+            .unwrap();
 
         let row = {
             let rows = rows.clone();
@@ -1387,8 +1705,10 @@ mod tests {
         while rows.counts().2 < 1 {
             tokio::task::yield_now().await;
         }
+        // A write's wait weighs what the row lock's does: on the tie, the
+        // request that closes the cycle is refused.
         assert_eq!(
-            m.lock(1, &name("t"), Exclusive, LONG).await,
+            m.lock(1, &name("t"), MdlMode::SharedWrite, LONG).await,
             Err(MdlError::Deadlock)
         );
         assert_eq!(m.counts(), (1, 0));
@@ -1463,7 +1783,7 @@ mod tests {
     #[tokio::test]
     async fn shared_locks_on_the_fast_side_are_found_by_an_exclusive_request() {
         let (_, m) = locks();
-        let (a, b) = (m.session(), m.session());
+        let (a, b) = (m.session(1), m.session(2));
         let t = target(&m, "t");
         a.lock_shared(1, &t.name, LONG).await.unwrap();
         b.lock_shared(2, &t.name, LONG).await.unwrap();
@@ -1492,7 +1812,7 @@ mod tests {
     #[tokio::test]
     async fn the_gate_closes_for_a_schema_change_and_opens_after_it() {
         let (_, m) = locks();
-        let a = m.session();
+        let a = m.session(3);
         let t = target(&m, "t");
         m.lock(9, &name("t"), Exclusive, LONG).await.unwrap();
 
@@ -1522,7 +1842,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_exclusive_request_does_not_leave_the_gate_closed() {
         let (_, m) = locks();
-        let a = m.session();
+        let a = m.session(4);
         let t = target(&m, "t");
         a.lock_shared(1, &t.name, LONG).await.unwrap();
         assert_eq!(
@@ -1543,7 +1863,7 @@ mod tests {
     #[tokio::test]
     async fn a_fast_holder_upgrades() {
         let (_, m) = locks();
-        let (a, b) = (m.session(), m.session());
+        let (a, b) = (m.session(5), m.session(6));
         let t = target(&m, "t");
         a.lock_shared(1, &t.name, LONG).await.unwrap();
         b.lock_shared(2, &t.name, LONG).await.unwrap();
@@ -1567,7 +1887,7 @@ mod tests {
     #[tokio::test]
     async fn a_cycle_through_a_fast_holder_is_found() {
         let (rows, m) = locks();
-        let a = m.session();
+        let a = m.session(7);
         let t = target(&m, "t");
         // Owner 1: the table, on the fast side. Owner 2: the row.
         a.lock_shared(1, &t.name, LONG).await.unwrap();
@@ -1596,7 +1916,7 @@ mod tests {
         let (_, m) = locks();
         let t = target(&m, "t");
         let u = target(&m, "u");
-        let a = m.session();
+        let a = m.session(8);
         a.lock_shared(1, &t.name, LONG).await.unwrap();
         a.lock_all(1, &[(name("u"), Exclusive)], LONG)
             .await
@@ -1617,7 +1937,7 @@ mod tests {
     #[tokio::test]
     async fn gates_do_not_pile_up() {
         let (_, m) = locks();
-        let a = m.session();
+        let a = m.session(9);
         for n in 0..50 {
             let table = format!("t{n}");
             // Created and dropped: an exclusive lock on a new name.
@@ -1651,7 +1971,7 @@ mod tests {
         for reader in 0..6u64 {
             let (m, inside) = (m.clone(), inside.clone());
             tasks.push(tokio::spawn(async move {
-                let session = m.session();
+                let session = m.session(10);
                 for round in 0..300u64 {
                     let owner = 1000 + reader * 1000 + round;
                     let t = m.target(&name("t"));
@@ -1669,7 +1989,7 @@ mod tests {
         for writer in 0..2u64 {
             let (m, inside) = (m.clone(), inside.clone());
             tasks.push(tokio::spawn(async move {
-                let session = m.session();
+                let session = m.session(11);
                 for round in 0..60u64 {
                     let owner = 100_000 + writer * 1000 + round;
                     session
@@ -1708,7 +2028,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 for round in 0..2000u64 {
                     let owner = 1000 + reader * 10_000 + round;
-                    let session = m.session();
+                    let session = m.session(12);
                     let t = m.target(&name("t"));
                     // Whether fast or through the table: dropped holding it.
                     session.lock_shared(owner, &t.name, SHORT).await.ok();
@@ -1742,7 +2062,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_is_given_again_what_it_holds_for_another_owner() {
         let (_, m) = locks();
-        let (a, b) = (m.session(), m.session());
+        let (a, b) = (m.session(13), m.session(14));
         let t = target(&m, "t");
         a.lock_shared(1, &t.name, LONG).await.unwrap();
         let writer = spawn_lock(&m, 9, "t", Exclusive);
@@ -1772,7 +2092,7 @@ mod tests {
     #[tokio::test]
     async fn shared_no_write_allows_readers_blocks_writers_and_upgrades_to_exclusive() {
         let (_, m) = locks();
-        let (reader_sess, writer_sess, ddl_sess) = (m.session(), m.session(), m.session());
+        let (reader_sess, writer_sess, ddl_sess) = (m.session(15), m.session(16), m.session(17));
         let t = target(&m, "t");
 
         // An existing SharedWrite writer must finish before SharedNoWrite is granted.
@@ -1822,6 +2142,143 @@ mod tests {
         ddl_sess.release(10);
         queued_writer.await.unwrap().unwrap();
         writer_sess.release(3);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[test]
+    fn modes_are_compatible_as_in_mysql() {
+        use MdlMode::*;
+        // Rows: MySQL's matrix (SH, SR, SW, SRO, SNW, SNRW, X); '+' where
+        // both may be held at once.
+        let modes = MdlMode::BY_STRENGTH;
+        let matrix = [
+            "++++++-", // Metadata
+            "+++++--", // Shared
+            "+++----", // SharedWrite
+            "++-++--", // SharedReadOnly
+            "++-+---", // SharedNoWrite
+            "+------", // SharedNoReadWrite
+            "-------", // Exclusive
+        ];
+        for (i, a) in modes.iter().enumerate() {
+            for (j, b) in modes.iter().enumerate() {
+                let expect = matrix[i].as_bytes()[j] == b'+';
+                assert_eq!(a.compatible(*b), expect, "{a:?} with {b:?}");
+            }
+        }
+        // Holding a writer's lock and a read-only one is holding both
+        // back from everyone: SNRW.
+        assert_eq!(SharedWrite.combine(SharedReadOnly), SharedNoReadWrite);
+        assert_eq!(Shared.combine(Metadata), Shared);
+        assert_eq!(SharedReadOnly.combine(SharedNoWrite), SharedNoWrite);
+        assert_eq!(SharedNoReadWrite.combine(Exclusive), Exclusive);
+    }
+
+    #[tokio::test]
+    async fn lock_tables_read_lets_readers_in_and_holds_writers_back() {
+        let (_, m) = locks();
+        let (holder, reader, writer) = (m.session(21), m.session(22), m.session(23));
+        let t = name("t");
+        // A writer already in: the read-only lock waits for it.
+        writer.lock_shared_write(1, &t, LONG).await.unwrap();
+        let read_only = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move {
+                holder
+                    .lock_all(10, &[(t, MdlMode::SharedReadOnly)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 1).await;
+        writer.release(1);
+        read_only.await.unwrap().unwrap();
+        // Readers, and another LOCK TABLES ... READ, come in beside it.
+        reader.lock_shared(2, &t, LONG).await.unwrap();
+        reader
+            .lock_all(3, &[(t.clone(), MdlMode::SharedReadOnly)], LONG)
+            .await
+            .unwrap();
+        // A writer waits.
+        assert_eq!(
+            writer.lock_shared_write(4, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        holder.release(10);
+        reader.release(2);
+        reader.release(3);
+        writer.lock_shared_write(4, &t, LONG).await.unwrap();
+        writer.release(4);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn lock_tables_write_lets_only_the_definition_be_read() {
+        let (_, m) = locks();
+        let (holder, other) = (m.session(31), m.session(32));
+        let t = name("t");
+        // A reader already in: the lock waits for it.
+        other.lock_shared(1, &t, LONG).await.unwrap();
+        let write = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move {
+                holder
+                    .lock_all(10, &[(t, MdlMode::SharedNoReadWrite)], LONG)
+                    .await
+            })
+        };
+        until_waiting(&m, 1).await;
+        other.release(1);
+        write.await.unwrap().unwrap();
+        // The definition can be read; the rows cannot, nor written.
+        other.lock_metadata(2, &t, LONG).await.unwrap();
+        assert_eq!(
+            other.lock_shared(3, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        assert_eq!(
+            other.lock_shared_write(4, &t, SHORT).await,
+            Err(MdlError::Timeout)
+        );
+        // The holder's own statements are given what it holds.
+        holder.lock_shared_write(11, &t, LONG).await.unwrap();
+        holder.release(11);
+        // A schema change waits even for the definition's reader.
+        let ddl = {
+            let (holder, t) = (holder.clone(), t.clone());
+            tokio::spawn(async move { holder.lock_all(10, &[(t, Exclusive)], LONG).await })
+        };
+        until_waiting(&m, 1).await;
+        other.release(2);
+        ddl.await.unwrap().unwrap();
+        holder.release(10);
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_sessions_own_owners_do_not_wait_for_each_other() {
+        use crate::txn::owner;
+        let (_, m) = locks();
+        let (one, two) = (m.session(41), m.session(42));
+        let t = name("t");
+        one.lock_all(
+            owner::table_locks(41),
+            &[(t.clone(), MdlMode::SharedNoReadWrite)],
+            LONG,
+        )
+        .await
+        .unwrap();
+        // The same connection's schema change gets in beside its table lock.
+        one.lock_all(owner::statement(41), &[(t.clone(), Exclusive)], SHORT)
+            .await
+            .unwrap();
+        one.release(owner::statement(41));
+        // Another connection's does not.
+        assert_eq!(
+            two.lock_all(owner::statement(42), &[(t.clone(), Exclusive)], SHORT)
+                .await,
+            Err(MdlError::Timeout)
+        );
+        one.release(owner::table_locks(41));
         assert_eq!(m.counts(), (0, 0));
     }
 }

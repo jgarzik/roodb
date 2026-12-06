@@ -49,6 +49,19 @@ pub enum StorageError {
     /// Storage is closed
     #[error("Storage is closed")]
     Closed,
+
+    /// A write at a sequence below what has already been written.
+    #[error("write at sequence {seq} is behind the visible sequence {visible}")]
+    SequenceBehind { seq: u64, visible: u64 },
+
+    /// A snapshot read keys that were forgotten, or replaced wholesale,
+    /// after its sequence: what it would see there is gone.
+    #[error("snapshot at sequence {seq} reads a range changed wholesale at sequence {fence}")]
+    SnapshotInvalidated { seq: u64, fence: u64 },
+
+    /// An entry of a replacement written later than the replacement itself.
+    #[error("entry at sequence {seq} is past the replacement's sequence {replacement}")]
+    SequenceAhead { seq: u64, replacement: u64 },
 }
 
 /// Result type for storage operations

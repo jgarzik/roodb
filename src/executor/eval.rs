@@ -1,17 +1,13 @@
 //! Expression evaluation
 //!
-//! Evaluates ResolvedExpr against a Row to produce a Datum.
+//! What evaluating an expression is made of: operators, functions,
+//! casts. Expressions are compiled and evaluated in `exec_expr`.
 
-use std::cell::RefCell;
-
-use std::sync::Arc;
-
-use crate::planner::logical::{BinaryOp, BooleanTestType, Literal, ResolvedExpr, UnaryOp};
+use crate::planner::logical::{BinaryOp, Literal, ResolvedExpr, UnaryOp};
 use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
-use super::row::Row;
 
 /// Convert a Datum::Bytes (hex literal) to Datum::UnsignedInt for numeric comparison
 fn bytes_to_int(datum: &Datum) -> Datum {
@@ -27,34 +23,21 @@ fn bytes_to_int(datum: &Datum) -> Datum {
     }
 }
 
-// Thread-local engine context for correlated subquery execution.
-thread_local! {
-    static SUBQUERY_ENGINE: RefCell<Option<SubqueryContext>> = const { RefCell::new(None) };
-}
-
-/// Context needed to execute correlated subqueries inline
-#[derive(Clone)]
-pub struct SubqueryContext {
-    pub mvcc: Arc<crate::txn::MvccStorage>,
-    pub catalog: Arc<parking_lot::RwLock<crate::catalog::Catalog>>,
-    pub temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
-    pub user_variables: UserVariables,
-    pub params: Arc<[Datum]>,
-}
-
-/// Set the subquery execution context (called by ExecutorEngine before query execution)
-pub fn set_subquery_context(ctx: SubqueryContext) {
-    SUBQUERY_ENGINE.with(|c| *c.borrow_mut() = Some(ctx));
-}
-
-/// Clear the subquery execution context (called after query execution)
-pub fn clear_subquery_context() {
-    SUBQUERY_ENGINE.with(|c| *c.borrow_mut() = None);
-}
-
-// MySQL-compatible RAND() state: (seed1, seed2)
-thread_local! {
-    static RAND_STATE: RefCell<(u64, u64)> = const { RefCell::new((0, 0)) };
+/// How long `SLEEP(args)` waits: `None` for longer than can be represented,
+/// as good as forever. NULL or negative is refused, as in strict mode.
+pub(crate) fn sleep_duration(args: &[Datum]) -> ExecutorResult<Option<std::time::Duration>> {
+    let bad = || ExecutorError::InvalidOperation("Incorrect arguments to sleep".into());
+    if args.len() != 1 {
+        return Err(bad());
+    }
+    let seconds = match &args[0] {
+        Datum::String(s) => s.trim().parse::<f64>().map_err(|_| bad())?,
+        other => other.as_float().ok_or_else(bad)?,
+    };
+    if seconds.is_nan() || seconds < 0.0 {
+        return Err(bad());
+    }
+    Ok(std::time::Duration::try_from_secs_f64(seconds).ok())
 }
 
 /// MySQL's my_rnd() algorithm — advance state and return [0, 1) double
@@ -73,6 +56,20 @@ fn mysql_rand_seed(seed: u64) -> (u64, u64) {
     let s1 = tmp.wrapping_mul(0x10001).wrapping_add(55555555);
     let s2 = tmp.wrapping_mul(0x10000001); // No +55555555 on seed2
     ((s1 as u64) % MAX_VALUE, (s2 as u64) % MAX_VALUE)
+}
+
+/// The state of the session's RAND() generator (two 30-bit seeds, packed),
+/// kept with its variables.
+const RAND_STATE_VAR: &str = "__sys_rand_state";
+
+/// The session's RAND() state; a session that has none yet starts from a
+/// random seed, as a MySQL connection does.
+fn session_rand_state(vars: Option<&UserVariables>) -> (u64, u64) {
+    let stored = vars.and_then(|v| match v.read().get(RAND_STATE_VAR) {
+        Some(Datum::UnsignedInt(packed)) => Some((packed >> 32, packed & 0xFFFF_FFFF)),
+        _ => None,
+    });
+    stored.unwrap_or_else(|| mysql_rand_seed(rand::random()))
 }
 
 /// Internal variable name for NO_UNSIGNED_SUBTRACTION flag (stored in UserVariables)
@@ -204,274 +201,6 @@ fn in_strict_dml_context(vars: Option<&UserVariables>) -> bool {
             matches!(r.get(STRICT_DML_CONTEXT_VAR), Some(Datum::Bool(true)))
         }
         None => false,
-    }
-}
-
-/// Evaluate an expression against a row, with access to user variables
-pub fn evaluate(expr: &ResolvedExpr, row: &Row, vars: &UserVariables) -> ExecutorResult<Datum> {
-    match expr {
-        ResolvedExpr::Column(col) => {
-            let datum = row.get(col.index)?;
-            Ok(datum.clone())
-        }
-
-        ResolvedExpr::Literal(lit) => Ok(Datum::from_literal(lit)),
-
-        ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::Assign,
-            right,
-            ..
-        } => {
-            // @var := expr — evaluate right side, store in vars, return value
-            let rval = evaluate(right, row, vars)?;
-            if let ResolvedExpr::UserVariable { name } = left.as_ref() {
-                vars.write().insert(name.clone(), rval.clone());
-            }
-            Ok(rval)
-        }
-
-        ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } => {
-            let lval = evaluate(left, row, vars)?;
-            match lval.as_bool() {
-                Some(false) => Ok(Datum::Bool(false)),
-                Some(true) => {
-                    let rval = evaluate(right, row, vars)?;
-                    eval_and(&lval, &rval)
-                }
-                None => {
-                    let rval = evaluate(right, row, vars)?;
-                    eval_and(&lval, &rval)
-                }
-            }
-        }
-
-        ResolvedExpr::BinaryOp {
-            left,
-            op: BinaryOp::Or,
-            right,
-            ..
-        } => {
-            let lval = evaluate(left, row, vars)?;
-            match lval.as_bool() {
-                Some(true) => Ok(Datum::Bool(true)),
-                Some(false) | None => {
-                    let rval = evaluate(right, row, vars)?;
-                    eval_or(&lval, &rval)
-                }
-            }
-        }
-
-        ResolvedExpr::BinaryOp {
-            left, op, right, ..
-        } => {
-            let lval = evaluate(left, row, vars)?;
-            let rval = evaluate(right, row, vars)?;
-            eval_binary_op_ex(op, &lval, &rval, Some(vars))
-        }
-
-        ResolvedExpr::UnaryOp { op, expr, .. } => {
-            let val = evaluate(expr, row, vars)?;
-            let result = eval_unary_op(op, &val);
-            // For unary Neg overflow in non-column contexts, promote to Decimal
-            // instead of erroring. MySQL promotes literals to DECIMAL when
-            // negation overflows BIGINT, but errors for column values.
-            if result.is_err() && matches!(op, UnaryOp::Neg) {
-                let is_column = matches!(expr.as_ref(), ResolvedExpr::Column(_));
-                if !is_column {
-                    match &val {
-                        Datum::UnsignedInt(u) => {
-                            return Ok(Datum::Decimal {
-                                value: -(*u as i128),
-                                scale: 0,
-                            });
-                        }
-                        Datum::Int(i) => {
-                            // -(i64::MIN) overflows BIGINT; promote to Decimal
-                            return Ok(Datum::Decimal {
-                                value: -(*i as i128),
-                                scale: 0,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            result
-        }
-
-        ResolvedExpr::Function { name, args, .. } => {
-            // IF() requires short-circuit evaluation — only compute the taken branch
-            if name.eq_ignore_ascii_case("IF") {
-                return eval_if_function(args, row, vars);
-            }
-            let arg_vals: Vec<Datum> = args
-                .iter()
-                .map(|a| evaluate(a, row, vars))
-                .collect::<Result<_, _>>()?;
-            eval_function(name, &arg_vals, Some(vars))
-        }
-
-        ResolvedExpr::IsNull { expr, negated } => {
-            let val = evaluate(expr, row, vars)?;
-            let is_null = val.is_null();
-            Ok(Datum::Bool(if *negated { !is_null } else { is_null }))
-        }
-
-        ResolvedExpr::InList {
-            expr,
-            list,
-            negated,
-        } => {
-            let val = evaluate(expr, row, vars)?;
-            if val.is_null() {
-                return Ok(Datum::Null);
-            }
-            let mut found = false;
-            let mut has_null = false;
-            for item in list {
-                let item_val = evaluate(item, row, vars)?;
-                if item_val.is_null() {
-                    has_null = true;
-                    continue;
-                }
-                if val.sql_eq(&item_val) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found && has_null {
-                Ok(Datum::Null)
-            } else {
-                Ok(Datum::Bool(if *negated { !found } else { found }))
-            }
-        }
-
-        ResolvedExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => {
-            let val = evaluate(expr, row, vars)?;
-            let low_val = evaluate(low, row, vars)?;
-            let high_val = evaluate(high, row, vars)?;
-
-            if val.is_null() || low_val.is_null() || high_val.is_null() {
-                return Ok(Datum::Null);
-            }
-
-            let in_range = val.sql_cmp(&low_val).is_ge() && val.sql_cmp(&high_val).is_le();
-            Ok(Datum::Bool(if *negated { !in_range } else { in_range }))
-        }
-
-        ResolvedExpr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            if let Some(op) = operand {
-                // Simple CASE: CASE op WHEN val1 THEN res1 ...
-                let op_val = evaluate(op, row, vars)?;
-                for (cond, result) in conditions.iter().zip(results.iter()) {
-                    let cond_val = evaluate(cond, row, vars)?;
-                    if !op_val.is_null() && !cond_val.is_null() && op_val == cond_val {
-                        return evaluate(result, row, vars);
-                    }
-                }
-            } else {
-                // Searched CASE: CASE WHEN cond1 THEN res1 ...
-                for (cond, result) in conditions.iter().zip(results.iter()) {
-                    let cond_val = evaluate(cond, row, vars)?;
-                    if cond_val.as_bool() == Some(true) {
-                        return evaluate(result, row, vars);
-                    }
-                }
-            }
-            // No match — return ELSE or NULL
-            match else_result {
-                Some(e) => evaluate(e, row, vars),
-                None => Ok(Datum::Null),
-            }
-        }
-
-        ResolvedExpr::Cast {
-            expr, target_type, ..
-        } => {
-            let val = evaluate(expr, row, vars)?;
-            eval_cast(&val, target_type)
-        }
-
-        ResolvedExpr::UserVariable { name } => {
-            let val = vars.read().get(name).cloned().unwrap_or(Datum::Null);
-            Ok(val)
-        }
-
-        ResolvedExpr::BooleanTest { expr, test } => {
-            let val = evaluate(expr, row, vars)?;
-            let result = match test {
-                BooleanTestType::IsTrue => val.as_bool() == Some(true),
-                BooleanTestType::IsNotTrue => val.as_bool() != Some(true),
-                BooleanTestType::IsFalse => val.as_bool() == Some(false),
-                BooleanTestType::IsNotFalse => val.as_bool() != Some(false),
-                BooleanTestType::IsUnknown => val.is_null(),
-                BooleanTestType::IsNotUnknown => !val.is_null(),
-            };
-            Ok(Datum::Bool(result))
-        }
-
-        // Subqueries should have been materialized before evaluation
-        ResolvedExpr::ScalarSubquery { query, .. } => {
-            // Correlated subquery: substitute outer-ref columns, execute inline
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, row);
-            run_correlated_subquery_scalar(bound)
-        }
-        ResolvedExpr::InSubquery {
-            expr,
-            query,
-            negated,
-        } => {
-            let left = evaluate(expr, row, vars)?;
-            if left.is_null() {
-                return Ok(Datum::Null);
-            }
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, row);
-            let values = run_correlated_subquery_values(bound)?;
-            let mut found = false;
-            let mut has_null = false;
-            for v in &values {
-                if v.is_null() {
-                    has_null = true;
-                } else if left.sql_eq(v) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found && has_null {
-                Ok(Datum::Null)
-            } else {
-                Ok(Datum::Bool(if *negated { !found } else { found }))
-            }
-        }
-        ResolvedExpr::ExistsSubquery { query, negated } => {
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, row);
-            let exists = run_correlated_subquery_exists(bound)?;
-            let result = if *negated { !exists } else { exists };
-            Ok(Datum::Bool(result))
-        }
-        ResolvedExpr::WindowFunction { .. } => Err(ExecutorError::Internal(
-            "WindowFunction must be pre-computed by Window executor".to_string(),
-        )),
     }
 }
 
@@ -2997,24 +2726,20 @@ pub(crate) fn eval_function_upper(
         "PI" => Ok(Datum::Float(std::f64::consts::PI)),
 
         "RAND" => {
-            // MySQL-compatible RAND([seed])
-            // RAND(NULL) seeds with 0 (same as MySQL behavior)
-            let seed_arg = if !args.is_empty() {
-                Some(args[0].as_int().unwrap_or(0) as u64)
-            } else {
-                None
+            // MySQL-compatible RAND([seed]); RAND(NULL) seeds with 0. The
+            // generator is the session's, as in MySQL.
+            let (mut s1, mut s2) = match args.first() {
+                Some(seed) => mysql_rand_seed(seed.as_int().unwrap_or(0) as u64),
+                None => session_rand_state(vars),
             };
-            RAND_STATE.with(|state| {
-                let mut st = state.borrow_mut();
-                if let Some(seed) = seed_arg {
-                    let (s1, s2) = mysql_rand_seed(seed);
-                    st.0 = s1;
-                    st.1 = s2;
-                }
-                let (ref mut s1, ref mut s2) = *st;
-                let result = mysql_rand_next(s1, s2);
-                Ok(Datum::Float(result))
-            })
+            let result = mysql_rand_next(&mut s1, &mut s2);
+            if let Some(vars) = vars {
+                vars.write().insert(
+                    RAND_STATE_VAR.to_string(),
+                    Datum::UnsignedInt((s1 << 32) | s2),
+                );
+            }
+            Ok(Datum::Float(result))
         }
 
         "RADIANS" => {
@@ -3342,21 +3067,9 @@ pub(crate) fn eval_function_upper(
 
         "SLEEP" => {
             // SLEEP(seconds): 0 after the wait, 1 if the request was
-            // cancelled first. NULL or negative is refused, as in strict
-            // mode.
-            let bad = || ExecutorError::InvalidOperation("Incorrect arguments to sleep".into());
-            if args.len() != 1 {
-                return Err(bad());
-            }
-            let seconds = match &args[0] {
-                Datum::String(s) => s.trim().parse::<f64>().map_err(|_| bad())?,
-                other => other.as_float().ok_or_else(bad)?,
-            };
-            if seconds.is_nan() || seconds < 0.0 {
-                return Err(bad());
-            }
-            // Too long to represent is as good as forever
-            let duration = std::time::Duration::try_from_secs_f64(seconds).ok();
+            // cancelled first. Operators await it (`exec_expr::eval`); this
+            // is for the evaluator of stored routines, which cannot.
+            let duration = sleep_duration(args)?;
             Ok(Datum::Int(i64::from(super::cancel::wait(duration))))
         }
 
@@ -3701,37 +3414,13 @@ pub(crate) fn eval_function_upper(
             }
         }
 
-        "GET_LOCK" => {
-            if args.len() < 2 || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let conn_id = get_connection_id(vars);
-            let mgr = crate::server::locks::global_lock_manager();
-            Ok(Datum::Int(mgr.get_lock(&lock_name, conn_id)))
-        }
-
-        "RELEASE_LOCK" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let conn_id = get_connection_id(vars);
-            let mgr = crate::server::locks::global_lock_manager();
-            match mgr.release_lock(&lock_name, conn_id) {
-                Some(v) => Ok(Datum::Int(v)),
-                None => Ok(Datum::Null),
-            }
-        }
-
-        "IS_FREE_LOCK" => {
-            if args.is_empty() || args[0].is_null() {
-                return Ok(Datum::Null);
-            }
-            let lock_name = args[0].to_display_string();
-            let mgr = crate::server::locks::global_lock_manager();
-            Ok(Datum::Int(mgr.is_free_lock(&lock_name)))
-        }
+        // GET_LOCK waits: operators await it (`exec_expr::eval`); this is
+        // for the evaluator of stored routines, which cannot.
+        "GET_LOCK" => super::user_lock::get_lock_blocking(args),
+        "RELEASE_LOCK" => super::user_lock::release_lock(args),
+        "RELEASE_ALL_LOCKS" => super::user_lock::release_all_locks(),
+        "IS_FREE_LOCK" => super::user_lock::is_free_lock(args),
+        "IS_USED_LOCK" => super::user_lock::is_used_lock(args),
 
         "INET_NTOA" => {
             if args.is_empty() || args[0].is_null() {
@@ -6503,7 +6192,7 @@ fn try_eval_udf(
                 let var_name = rest[..eq_pos].trim().to_lowercase();
                 let expr_text = rest[eq_pos + 1..].trim();
                 // Substitute locals in expression
-                let subst = substitute_locals_in_sql(expr_text, &ctx);
+                let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
                 if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
                     ctx.locals.insert(var_name, val);
                 }
@@ -6514,7 +6203,7 @@ fn try_eval_udf(
         // RETURN expr
         if stmt_upper.starts_with("RETURN ") {
             let expr_text = stmt_text[7..].trim();
-            let subst = substitute_locals_in_sql(expr_text, &ctx);
+            let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
             if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
                 return Some(Ok(val));
             }
@@ -6531,7 +6220,7 @@ fn try_eval_udf(
                     &stmt_text[..into_match.start()],
                     &stmt_text[into_match.end()..]
                 );
-                let subst = substitute_locals_in_sql(&select_sql, &ctx);
+                let subst = crate::executor::procedure::substitute_locals(&select_sql, &ctx.locals);
                 // The select_sql is already a full SELECT, no need to wrap
                 if let Ok(sqlparser::ast::Statement::Query(q)) =
                     crate::sql::Parser::parse_one(&subst).as_ref()
@@ -6573,20 +6262,6 @@ fn eval_sql_expr_in_sp_context(
         }
     }
     None
-}
-
-/// Substitute local variable names in SQL text with their values
-fn substitute_locals_in_sql(
-    sql: &str,
-    ctx: &crate::executor::procedure::ProcedureContext,
-) -> String {
-    let mut result = sql.to_string();
-    let mut vars: Vec<(&String, &Datum)> = ctx.locals.iter().collect();
-    vars.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    for (name, val) in vars {
-        result = result.replace(name.as_str(), &val.to_sql_literal());
-    }
-    result
 }
 
 /// Convert an i128 decimal integer result to the best-fitting Datum type.
@@ -6980,110 +6655,6 @@ fn datum_to_literal(datum: &Datum) -> Literal {
     }
 }
 
-/// Run a correlated subquery synchronously from within an async context.
-/// Captures the thread-local SubqueryContext and passes it to a new thread
-/// with its own tokio runtime (avoids nested block_on panic).
-pub(crate) fn run_correlated_subquery_values(
-    select: crate::planner::logical::ResolvedSelect,
-) -> ExecutorResult<Vec<Datum>> {
-    // Capture context from thread-local BEFORE spawning
-    let ctx = SUBQUERY_ENGINE.with(|c| c.borrow().clone());
-    let handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| ExecutorError::Internal(format!("Failed to create runtime: {}", e)))?;
-        // Restore context in the new thread
-        if let Some(ref ctx) = ctx {
-            SUBQUERY_ENGINE.with(|c| *c.borrow_mut() = Some(ctx.clone()));
-        }
-        rt.block_on(execute_inline_subquery_values(&select))
-    });
-    handle
-        .join()
-        .map_err(|_| ExecutorError::Internal("Correlated subquery thread panicked".to_string()))?
-}
-
-pub(crate) fn run_correlated_subquery_scalar(
-    select: crate::planner::logical::ResolvedSelect,
-) -> ExecutorResult<Datum> {
-    let values = run_correlated_subquery_values(select)?;
-    Ok(values.into_iter().next().unwrap_or(Datum::Null))
-}
-
-pub(crate) fn run_correlated_subquery_exists(
-    select: crate::planner::logical::ResolvedSelect,
-) -> ExecutorResult<bool> {
-    let values = run_correlated_subquery_values(select)?;
-    Ok(!values.is_empty())
-}
-
-/// Execute a correlated subquery inline using the full planner+executor pipeline.
-/// After outer-ref substitution, the subquery is a regular non-correlated query.
-async fn execute_inline_subquery_values(
-    select: &crate::planner::logical::ResolvedSelect,
-) -> ExecutorResult<Vec<Datum>> {
-    use crate::planner::logical::builder::LogicalPlanBuilder;
-    use crate::planner::logical::ResolvedStatement;
-
-    let ctx = SUBQUERY_ENGINE.with(|c| c.borrow().clone());
-    let ctx = match ctx {
-        Some(c) => c,
-        None => return Ok(Vec::new()),
-    };
-
-    // Build the full pipeline: resolve → logical → optimize → physical → executor
-    let stmt = ResolvedStatement::Select(select.clone());
-    let logical = LogicalPlanBuilder::build(stmt)
-        .map_err(|e| ExecutorError::Internal(format!("Subquery plan error: {}", e)))?;
-    let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
-    let physical = {
-        let temp_map = ctx.temp.as_ref().and_then(|t| t.table_defs_snapshot());
-        let catalog_guard = ctx.catalog.read();
-        crate::planner::physical::PhysicalPlanner::plan_with_temp(
-            optimized,
-            &catalog_guard,
-            temp_map.as_ref(),
-        )
-        .map_err(|e| ExecutorError::Internal(format!("Subquery physical plan error: {}", e)))?
-    };
-
-    // Create a read-everything transaction context
-    let read_view = crate::txn::ReadView::new(0, std::collections::HashSet::new(), u64::MAX);
-    let txn_ctx = super::context::TransactionContext::new(0, read_view);
-
-    let mut engine = super::engine::ExecutorEngine::with_raft_and_txn(
-        ctx.mvcc.clone(),
-        ctx.catalog.clone(),
-        Some(txn_ctx),
-        ctx.user_variables.clone(),
-    );
-    if let Some(ref temp) = ctx.temp {
-        engine = engine.with_temp_storage(Arc::clone(temp));
-    }
-    let compiled = super::exec_expr::CompiledPlan::compile(physical);
-    let mut executor = engine.build_compiled(&compiled, ctx.params.clone())?;
-    executor.open().await?;
-
-    let mut values = Vec::new();
-    let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
-    loop {
-        batch.clear();
-        executor.next_batch(&mut batch).await?;
-        if batch.is_empty() {
-            break;
-        }
-        for row in batch.drain(..) {
-            if let Ok(val) = row.get(0) {
-                values.push(val.clone());
-            }
-        }
-    }
-    executor.close().await?;
-    Ok(values)
-}
-
-/// Execute a correlated EXISTS subquery inline (returns bool)
 fn validate_json_schema(schema: &serde_json::Value, doc: &serde_json::Value) -> bool {
     if let Some(type_str) = schema.get("type").and_then(|t| t.as_str()) {
         let type_matches = match type_str {
@@ -7230,27 +6801,6 @@ fn crc32_compute(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Evaluate IF(cond, then_expr, else_expr) with short-circuit evaluation.
-/// NULL condition takes the else branch (MySQL semantics).
-fn eval_if_function(
-    args: &[ResolvedExpr],
-    row: &Row,
-    vars: &UserVariables,
-) -> ExecutorResult<Datum> {
-    if args.len() != 3 {
-        return Err(ExecutorError::InvalidOperation(
-            "IF requires 3 arguments".to_string(),
-        ));
-    }
-    let cond = evaluate(&args[0], row, vars)?;
-    let is_true = cond.as_bool().unwrap_or_default();
-    if is_true {
-        evaluate(&args[1], row, vars)
-    } else {
-        evaluate(&args[2], row, vars)
-    }
-}
-
 fn add_seconds_preserving_micros(parts: &DateTimeParts, delta_secs: i64) -> DateTimeParts {
     let mut r = total_seconds_to_datetime(parts.to_unix_seconds() + delta_secs);
     r.microsecond = parts.microsecond;
@@ -7385,6 +6935,8 @@ fn total_seconds_to_datetime(total_secs: i64) -> DateTimeParts {
 mod tests {
     use super::*;
     use crate::catalog::DataType;
+    use crate::executor::row::Row;
+    use crate::planner::logical::BooleanTestType;
     use crate::planner::logical::{Literal, ResolvedColumn};
     use parking_lot::RwLock;
     use std::collections::HashMap;
@@ -7394,9 +6946,19 @@ mod tests {
         Arc::new(RwLock::new(HashMap::new()))
     }
 
-    /// Test helper: evaluate with empty user variables
+    /// Test helper: compile and evaluate with empty user variables
     fn eval(expr: &ResolvedExpr, row: &Row) -> ExecutorResult<Datum> {
-        evaluate(expr, row, &empty_vars())
+        evaluate_with(expr, row, &empty_vars())
+    }
+
+    fn evaluate_with(
+        expr: &ResolvedExpr,
+        row: &Row,
+        vars: &UserVariables,
+    ) -> ExecutorResult<Datum> {
+        let compiled = crate::executor::exec_expr::ExecExpr::compile(expr);
+        let ctx = crate::executor::exec_expr::EvalCtx::new(row, &[], vars);
+        crate::executor::exec_expr::evaluate(&compiled, &ctx)
     }
 
     fn make_row() -> Row {

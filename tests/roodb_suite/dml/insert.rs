@@ -1106,6 +1106,14 @@ async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
             ok_info.contains("Records: 3") && ok_info.contains("Skipped: 1"),
             "unexpected OK info: {ok_info}"
         );
+        // SHOW WARNINGS lists them, and leaves them for SHOW COUNT(*).
+        let shown: Vec<(String, u16, String)> = conn.query("SHOW WARNINGS").await?;
+        let codes: Vec<u16> = shown.iter().map(|(_, code, _)| *code).collect();
+        for code in [1062, 1261, 1262] {
+            assert!(codes.contains(&code), "{shown:?}");
+        }
+        let counted: Option<u64> = conn.query_first("SHOW COUNT(*) WARNINGS").await?;
+        assert_eq!(counted, Some(shown.len() as u64));
 
         // 5. Multi-chunk load (> 512 rows) + transactional ROLLBACK
         let big_path = allowed.join("big.csv");
@@ -1152,4 +1160,72 @@ async fn test_load_data_infile_csv_replace_ignore_chunks_and_security() {
     let _ = child.kill();
     let _ = child.wait();
     test_res.unwrap();
+}
+
+/// The word DEFAULT means a column's default only as a keyword: inside a
+/// string or a quoted name it is text, stored and matched as written.
+#[tokio::test]
+async fn default_inside_quotes_is_text() {
+    let server = TestServer::start("ins_default_text").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE t_dt (a CHAR(7), `default` VARCHAR(20) DEFAULT 'dv', n INT)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO t_dt (a, `default`, n) VALUES ('default', 'say \"DEFAULT\"', 1), \
+         (DEFAULT, DEFAULT, 2)",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(Option<String>, Option<String>, i32)> = conn
+        .query("SELECT a, `default`, n FROM t_dt ORDER BY n")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                Some("default".to_string()),
+                Some("say \"DEFAULT\"".to_string()),
+                1
+            ),
+            (None, Some("dv".to_string()), 2),
+        ]
+    );
+    let n: Option<i32> = conn
+        .query_first("SELECT n FROM t_dt WHERE a = 'default'")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1));
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// `:=` assigns in a `SET` list of a trigger or procedure body, as `=`.
+#[tokio::test]
+async fn colon_equals_in_routine_and_trigger_bodies() {
+    let server = TestServer::start("colon_equals").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE ce_t (a INT)",
+        "CREATE TRIGGER ce_bi BEFORE INSERT ON ce_t FOR EACH ROW SET @ce_trig := NEW.a",
+        "CREATE PROCEDURE ce_p() SET @ce_proc := 7, @ce_two := 8",
+        "INSERT INTO ce_t VALUES (5)",
+        "CALL ce_p()",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let got: (i64, i64, i64) = conn
+        .query_first("SELECT @ce_trig, @ce_proc, @ce_two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, (5, 7, 8));
+    for sql in ["DROP PROCEDURE ce_p", "DROP TABLE ce_t"] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    drop(conn);
+    server.shutdown().await;
 }

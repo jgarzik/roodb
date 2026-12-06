@@ -44,7 +44,7 @@ fn test_catalog() -> Arc<RwLock<Catalog>> {
 
 /// Helper to create a ChangeSet with a single insert
 fn insert_change(key: &[u8], value: &[u8]) -> ChangeSet {
-    let mut cs = ChangeSet::new(1);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::insert(key.to_vec(), value.to_vec()));
     cs
 }
@@ -171,7 +171,7 @@ async fn test_single_node_multiple_writes() {
     }
 
     // Propose a delete
-    let mut delete_cs = ChangeSet::new(2);
+    let mut delete_cs = ChangeSet::new();
     delete_cs.push(RowChange::delete(b"key5".to_vec()));
     node.propose_changes(delete_cs).await.unwrap();
 
@@ -322,12 +322,44 @@ async fn single_node(name: &str) -> (RaftNode, Arc<dyn StorageEngine>) {
 
 /// The row data stored under a key, if a live row is there.
 async fn stored_row(storage: &Arc<dyn StorageEngine>, key: &[u8]) -> Option<Vec<u8>> {
-    let raw = storage.get(key).await.unwrap()?;
-    // 17-byte MVCC header: transaction id, roll pointer, deleted flag.
-    if raw[16] == 1 {
-        return None;
-    }
-    Some(raw[17..].to_vec())
+    storage.get(key).await.unwrap()
+}
+
+/// Each applied entry is stored at its log index: the engine's visible
+/// sequence is the last applied index, and a snapshot taken between two
+/// entries reads the first's rows and not the second's.
+#[tokio::test]
+async fn entries_are_stored_at_their_log_index() {
+    use openraft::async_runtime::WatchReceiver;
+    let (node, storage) = single_node("log_index_seq").await;
+    let applied = || {
+        node.raft()
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|log_id| log_id.index)
+            .unwrap()
+    };
+
+    node.propose_changes(insert_change(b"first", b"1"))
+        .await
+        .unwrap();
+    let first = applied();
+    assert_eq!(storage.visible_seq(), first);
+    let snapshot = storage.snapshot();
+    assert_eq!(snapshot.seq(), first);
+
+    node.propose_changes(insert_change(b"second", b"2"))
+        .await
+        .unwrap();
+    let second = applied();
+    assert!(second > first);
+    assert_eq!(storage.visible_seq(), second);
+    assert!(snapshot.get(b"first").await.unwrap().is_some());
+    assert_eq!(snapshot.get(b"second").await.unwrap(), None);
+    assert!(storage.get(b"second").await.unwrap().is_some());
+
+    node.shutdown().await.unwrap();
 }
 
 /// A changeset that fails any check writes nothing: not the rows before the
@@ -341,7 +373,7 @@ async fn a_rejected_changeset_writes_nothing() {
         .unwrap();
 
     // Two new rows, then a duplicate of the existing one.
-    let mut cs = ChangeSet::new(2);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::insert(b"new-a".to_vec(), b"a".to_vec()));
     cs.push(RowChange::insert(b"new-b".to_vec(), b"b".to_vec()));
     cs.push(RowChange::insert(b"existing".to_vec(), b"v2".to_vec()));
@@ -356,7 +388,7 @@ async fn a_rejected_changeset_writes_nothing() {
     );
 
     // A version conflict on a later change undoes the earlier ones too.
-    let mut cs = ChangeSet::new(3);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::insert(b"new-c".to_vec(), b"c".to_vec()));
     cs.push(RowChange::update_with_version(
         b"existing".to_vec(),
@@ -387,13 +419,13 @@ async fn a_changeset_sees_its_own_earlier_changes() {
         .await
         .unwrap();
 
-    let mut cs = ChangeSet::new(2);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::delete(b"row".to_vec()));
     cs.push(RowChange::insert(b"row".to_vec(), b"new".to_vec()));
     node.propose_changes(cs).await.unwrap();
     assert_eq!(stored_row(&storage, b"row").await, Some(b"new".to_vec()));
 
-    let mut cs = ChangeSet::new(3);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::insert(b"twice".to_vec(), b"1".to_vec()));
     cs.push(RowChange::insert(b"twice".to_vec(), b"2".to_vec()));
     let err = node.propose_changes(cs).await.unwrap_err().to_string();
@@ -402,7 +434,6 @@ async fn a_changeset_sees_its_own_earlier_changes() {
 
     // INSERT IGNORE skips the duplicate and keeps the rest.
     let mut cs = ChangeSet::new_with_changes_ignore(
-        4,
         vec![
             RowChange::insert(b"row".to_vec(), b"ignored".to_vec()),
             RowChange::insert(b"fresh".to_vec(), b"kept".to_vec()),
@@ -560,7 +591,7 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
         }
         TableRecord { def }
     };
-    let propose = |change| node.propose_changes(ChangeSet::new_with_changes(0, vec![change]));
+    let propose = |change| node.propose_changes(ChangeSet::new_with_changes(vec![change]));
     let id_now = || catalog.read().get_table(&"racing".into()).map(|def| def.id);
 
     // The table as it is: ID 7001.
@@ -634,7 +665,7 @@ async fn a_change_meant_for_another_table_of_the_name_is_refused() {
             vec![1],
         );
         node.propose_changes(
-            ChangeSet::new_with_changes(0, vec![change]).for_tables(vec![(TableId(7001), version)]),
+            ChangeSet::new_with_changes(vec![change]).for_tables(vec![(TableId(7001), version)]),
         )
     };
     rows_for(1, version).await.unwrap();
@@ -774,13 +805,13 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     };
     propose_on_leader(
         &nodes,
-        ChangeSet::new_with_changes(1, vec![store::create_table(&rec)]),
+        ChangeSet::new_with_changes(vec![store::create_table(&rec)]),
         30_000,
     )
     .await
     .unwrap();
 
-    let mut insert_cs = ChangeSet::new(2);
+    let mut insert_cs = ChangeSet::new();
     for i in 1..=20u64 {
         insert_cs.push(RowChange::insert(encode_row_key(tid, i), vec![i as u8; 16]));
     }
@@ -816,7 +847,7 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     }
 
     // Forgetting a live table must be rejected and leave rows intact.
-    let mut bad = ChangeSet::new(3);
+    let mut bad = ChangeSet::new();
     bad.forget_table(tid);
     let bad_err = propose_on_leader(&nodes, bad, 30_000).await.unwrap_err();
     assert!(
@@ -830,7 +861,7 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
 
     // Drop the table and forget its range in one log entry.
     let mut drop_cs =
-        ChangeSet::new_with_changes(4, vec![store::drop_table(&"forget_me".into(), tid)]);
+        ChangeSet::new_with_changes(vec![store::drop_table(&"forget_me".into(), tid)]);
     drop_cs.forget_table(tid);
     propose_on_leader(&nodes, drop_cs, 30_000).await.unwrap();
 
@@ -857,13 +888,13 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
     let mut after: Option<Vec<u8>> = None;
     loop {
         let (chunk, done) = view.next_chunk(after.as_deref(), 4096).await.unwrap();
-        for (k, _) in &chunk {
+        for (k, _, _) in &chunk {
             assert!(
                 !(k.as_slice() >= r_start.as_slice() && k.as_slice() < r_end.as_slice()),
                 "snapshot_view must not emit keys from a forgotten table"
             );
         }
-        after = chunk.last().map(|(k, _)| k.clone());
+        after = chunk.last().map(|(k, _, _)| k.clone());
         if done {
             break;
         }
@@ -923,23 +954,22 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
                 .with_id(tid2)
                 .column(ColumnDef::new("a", DataType::Int)),
         };
-        node.propose_changes(ChangeSet::new_with_changes(
-            1,
-            vec![store::create_table(&rec2)],
-        ))
+        node.propose_changes(ChangeSet::new_with_changes(vec![store::create_table(
+            &rec2,
+        )]))
         .await
         .unwrap();
-        node.propose_changes(ChangeSet::new_with_changes(
-            2,
-            vec![RowChange::insert(encode_row_key(tid2, 1), vec![42; 16])],
-        ))
+        node.propose_changes(ChangeSet::new_with_changes(vec![RowChange::insert(
+            encode_row_key(tid2, 1),
+            vec![42; 16],
+        )]))
         .await
         .unwrap();
         // Flush rows to SSTable, then forget WITHOUT flushing storage before drop.
         s.flush().await.unwrap();
 
         let mut drop2 =
-            ChangeSet::new_with_changes(3, vec![store::drop_table(&"replay_forget".into(), tid2)]);
+            ChangeSet::new_with_changes(vec![store::drop_table(&"replay_forget".into(), tid2)]);
         drop2.forget_table(tid2);
         node.propose_changes(drop2).await.unwrap();
         assert!(s
@@ -1031,24 +1061,18 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     let uq_idx = &indexes.indexes[0];
 
     let rec = TableRecord { def };
-    node.propose_changes(ChangeSet::new_with_changes(
-        1,
-        vec![store::create_table(&rec)],
-    ))
-    .await
-    .unwrap();
+    node.propose_changes(ChangeSet::new_with_changes(vec![store::create_table(&rec)]))
+        .await
+        .unwrap();
 
     // Insert row (1, 100) + its unique index entry.
     let rk1 = encode_pk_key(tid, &[Datum::Int(1)]);
     let row1 = Row::new(vec![Datum::Int(1), Datum::Int(100)]);
     let ik1 = encode_index_key(tid, uq_idx, &row1, &rk1);
-    node.propose_changes(ChangeSet::new_with_changes(
-        2,
-        vec![
-            RowChange::insert(rk1.clone(), b"row1".to_vec()),
-            RowChange::insert(ik1.clone(), Vec::new()),
-        ],
-    ))
+    node.propose_changes(ChangeSet::new_with_changes(vec![
+        RowChange::insert(rk1.clone(), b"row1".to_vec()),
+        RowChange::insert(ik1.clone(), Vec::new()),
+    ]))
     .await
     .unwrap();
 
@@ -1057,13 +1081,10 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     let row2 = Row::new(vec![Datum::Int(2), Datum::Int(100)]);
     let ik2 = encode_index_key(tid, uq_idx, &row2, &rk2);
     let err = node
-        .propose_changes(ChangeSet::new_with_changes(
-            3,
-            vec![
-                RowChange::insert(rk2.clone(), b"row2".to_vec()),
-                RowChange::insert(ik2.clone(), Vec::new()),
-            ],
-        ))
+        .propose_changes(ChangeSet::new_with_changes(vec![
+            RowChange::insert(rk2.clone(), b"row2".to_vec()),
+            RowChange::insert(ik2.clone(), Vec::new()),
+        ]))
         .await
         .unwrap_err()
         .to_string();
@@ -1080,15 +1101,12 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     let rk4 = encode_pk_key(tid, &[Datum::Int(4)]);
     let row4 = Row::new(vec![Datum::Int(4), Datum::Null]);
     let ik4 = encode_index_key(tid, uq_idx, &row4, &rk4);
-    node.propose_changes(ChangeSet::new_with_changes(
-        4,
-        vec![
-            RowChange::insert(rk3, b"row3".to_vec()),
-            RowChange::insert(ik3, Vec::new()),
-            RowChange::insert(rk4, b"row4".to_vec()),
-            RowChange::insert(ik4, Vec::new()),
-        ],
-    ))
+    node.propose_changes(ChangeSet::new_with_changes(vec![
+        RowChange::insert(rk3, b"row3".to_vec()),
+        RowChange::insert(ik3, Vec::new()),
+        RowChange::insert(rk4, b"row4".to_vec()),
+        RowChange::insert(ik4, Vec::new()),
+    ]))
     .await
     .unwrap();
 
@@ -1100,15 +1118,12 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     let row6 = Row::new(vec![Datum::Int(6), Datum::Int(200)]);
     let ik6 = encode_index_key(tid, uq_idx, &row6, &rk6);
     let err = node
-        .propose_changes(ChangeSet::new_with_changes(
-            5,
-            vec![
-                RowChange::insert(rk5.clone(), b"row5".to_vec()),
-                RowChange::insert(ik5, Vec::new()),
-                RowChange::insert(rk6.clone(), b"row6".to_vec()),
-                RowChange::insert(ik6, Vec::new()),
-            ],
-        ))
+        .propose_changes(ChangeSet::new_with_changes(vec![
+            RowChange::insert(rk5.clone(), b"row5".to_vec()),
+            RowChange::insert(ik5, Vec::new()),
+            RowChange::insert(rk6.clone(), b"row6".to_vec()),
+            RowChange::insert(ik6, Vec::new()),
+        ]))
         .await
         .unwrap_err()
         .to_string();
@@ -1121,15 +1136,12 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
 
     // Deleting row 1's unique entry and inserting row 2 with value 100 in the
     // same changeset succeeds.
-    node.propose_changes(ChangeSet::new_with_changes(
-        6,
-        vec![
-            RowChange::delete(rk1.clone()),
-            RowChange::delete(ik1),
-            RowChange::insert(rk2.clone(), b"row2".to_vec()),
-            RowChange::insert(ik2, Vec::new()),
-        ],
-    ))
+    node.propose_changes(ChangeSet::new_with_changes(vec![
+        RowChange::delete(rk1.clone()),
+        RowChange::delete(ik1),
+        RowChange::insert(rk2.clone(), b"row2".to_vec()),
+        RowChange::insert(ik2, Vec::new()),
+    ]))
     .await
     .unwrap();
     assert_eq!(stored_row(&storage, &rk1).await, None);
@@ -1140,13 +1152,10 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     //    (leaving zero orphan index entries in storage).
     let row2_dup = Row::new(vec![Datum::Int(2), Datum::Int(777)]);
     let ik2_orphan = encode_index_key(tid, uq_idx, &row2_dup, &rk2);
-    let mut cs_pk_ign = ChangeSet::new_with_changes(
-        7,
-        vec![
-            RowChange::insert(rk2.clone(), b"row2_new".to_vec()),
-            RowChange::insert(ik2_orphan.clone(), Vec::new()),
-        ],
-    );
+    let mut cs_pk_ign = ChangeSet::new_with_changes(vec![
+        RowChange::insert(rk2.clone(), b"row2_new".to_vec()),
+        RowChange::insert(ik2_orphan.clone(), Vec::new()),
+    ]);
     cs_pk_ign.ignore_duplicates = true;
     node.propose_changes(cs_pk_ign).await.unwrap();
     assert_eq!(stored_row(&storage, &rk2).await, Some(b"row2".to_vec()));
@@ -1165,15 +1174,12 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
     let rk8 = encode_pk_key(tid, &[Datum::Int(8)]);
     let row8 = Row::new(vec![Datum::Int(8), Datum::Int(800)]);
     let ik8 = encode_index_key(tid, uq_idx, &row8, &rk8);
-    let mut cs_uq_ign = ChangeSet::new_with_changes(
-        8,
-        vec![
-            RowChange::insert(rk7.clone(), b"row7".to_vec()),
-            RowChange::insert(ik7.clone(), Vec::new()),
-            RowChange::insert(rk8.clone(), b"row8".to_vec()),
-            RowChange::insert(ik8.clone(), Vec::new()),
-        ],
-    );
+    let mut cs_uq_ign = ChangeSet::new_with_changes(vec![
+        RowChange::insert(rk7.clone(), b"row7".to_vec()),
+        RowChange::insert(ik7.clone(), Vec::new()),
+        RowChange::insert(rk8.clone(), b"row8".to_vec()),
+        RowChange::insert(ik8.clone(), Vec::new()),
+    ]);
     cs_uq_ign.ignore_duplicates = true;
     node.propose_changes(cs_uq_ign).await.unwrap();
     assert_eq!(

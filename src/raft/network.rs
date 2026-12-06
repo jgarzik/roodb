@@ -512,7 +512,7 @@ impl RaftNetworkConnection {
                 .next_chunk(after.as_deref(), SNAPSHOT_CHUNK_BYTES)
                 .await
                 .map_err(|e| fail(&e))?;
-            if let Some((last, _)) = entries.last() {
+            if let Some((last, _, _)) = entries.last() {
                 after = Some(last.clone());
             }
             if !entries.is_empty() {
@@ -619,10 +619,18 @@ impl RaftRpcHandler {
         let Ok(_receiving) = self.receiving_snapshot.try_lock() else {
             return Err("another snapshot is being received".to_string());
         };
+        // The contents are written at the snapshot's log index, as the
+        // entries up to it were. (Raft installs only a snapshot past what
+        // this node has committed, so past every sequence it has written.)
+        let seq = header
+            .meta
+            .last_log_id
+            .as_ref()
+            .map_or(self.storage.visible_seq() + 1, |log_id| log_id.index);
         let mut ingest = self
             .storage
             .clone()
-            .ingest()
+            .ingest(seq)
             .await
             .map_err(|e| e.to_string())?;
         loop {
@@ -644,7 +652,7 @@ impl RaftRpcHandler {
             if body.is_empty() {
                 break;
             }
-            let entries: Vec<(Vec<u8>, Vec<u8>)> =
+            let entries: Vec<crate::storage::traits::SeqKeyValue> =
                 bincode::deserialize(&body).map_err(|e| e.to_string())?;
             ingest.add(entries).await.map_err(|e| e.to_string())?;
         }

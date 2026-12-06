@@ -13,7 +13,7 @@ use roodb::io::{IoBackend, IoEngine};
 use roodb::storage::lsm::engine::{CrashPoint, LsmConfig};
 use roodb::storage::lsm::LsmEngine;
 use roodb::storage::traits::WriteOp;
-use roodb::storage::{StorageEngine, StorageError};
+use roodb::storage::{StorageEngine, StorageError, StorageRead};
 
 fn io() -> IoEngine {
     IoEngine::new(IoBackend::from_env().unwrap()).unwrap()
@@ -830,7 +830,7 @@ async fn a_view_holds_a_moment_still() {
         if let Some(last) = chunk.last() {
             after = Some(last.0.clone());
         }
-        seen.extend(chunk);
+        seen.extend(chunk.into_iter().map(|(key, _, value)| (key, value)));
         if done {
             break;
         }
@@ -864,9 +864,13 @@ async fn a_replacement_is_all_or_nothing() {
 
         // Abandoned half way.
         {
-            let mut ingest = engine.clone().ingest().await.unwrap();
+            let mut ingest = engine
+                .clone()
+                .ingest(engine.visible_seq() + 1)
+                .await
+                .unwrap();
             ingest
-                .add((1000..1200).map(|n| (key(n), b"new".to_vec())).collect())
+                .add((1000..1200).map(|n| (key(n), 1, b"new".to_vec())).collect())
                 .await
                 .unwrap();
         }
@@ -879,12 +883,16 @@ async fn a_replacement_is_all_or_nothing() {
         assert_eq!(engine.get(&key(1000)).await.unwrap(), None);
 
         // Committed.
-        let mut ingest = engine.clone().ingest().await.unwrap();
+        let mut ingest = engine
+            .clone()
+            .ingest(engine.visible_seq() + 1)
+            .await
+            .unwrap();
         for start in (1000..2000).step_by(100) {
             ingest
                 .add(
                     (start..start + 100)
-                        .map(|n| (key(n), b"new".to_vec()))
+                        .map(|n| (key(n), 1, b"new".to_vec()))
                         .collect(),
                 )
                 .await
@@ -946,7 +954,7 @@ async fn a_view_over_tables_in_key_order_matches_a_scan() {
             if let Some(last) = chunk.last() {
                 after = Some(last.0.clone());
             }
-            seen.extend(chunk);
+            seen.extend(chunk.into_iter().map(|(key, _, value)| (key, value)));
             if done {
                 break;
             }
@@ -1132,18 +1140,11 @@ async fn wait_for(what: &str, reached: impl Fn() -> bool) {
 
 /// Everything a view holds, read in small pieces.
 async fn read_view(view: &dyn roodb::storage::traits::SnapshotView) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut seen = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let (chunk, done) = view.next_chunk(after.as_deref(), 8 * 1024).await.unwrap();
-        if let Some(last) = chunk.last() {
-            after = Some(last.0.clone());
-        }
-        seen.extend(chunk);
-        if done {
-            return seen;
-        }
-    }
+    read_view_versioned(view)
+        .await
+        .into_iter()
+        .map(|(key, _, value)| (key, value))
+        .collect()
 }
 
 /// Forget `[start, end)`, in a batch of its own.
@@ -1756,12 +1757,16 @@ async fn a_view_and_a_forgotten_range() {
 async fn a_replacement_clears_the_forgotten_ranges() {
     /// A snapshot from a node that had not yet forgotten the range.
     async fn replace(engine: &Arc<LsmEngine>) {
-        let mut ingest = engine.clone().ingest().await.unwrap();
+        let mut ingest = engine
+            .clone()
+            .ingest(engine.visible_seq() + 1)
+            .await
+            .unwrap();
         for table in ['a', 'b', 'c'] {
             ingest
                 .add(
                     (0..300)
-                        .map(|n| (tkey(table, n), b"replaced".to_vec()))
+                        .map(|n| (tkey(table, n), 1, b"replaced".to_vec()))
                         .collect(),
                 )
                 .await
@@ -2364,4 +2369,400 @@ async fn a_range_forgotten_between_memtables_goes_to_disk_in_order() {
     let engine = LsmEngine::open(io(), cfg).await.unwrap();
     assert!(engine.scan(None, None).await.unwrap() == expected);
     engine.close().await.unwrap();
+}
+
+/// Read a whole streaming scan, `budget` bytes per chunk.
+async fn drain(mut scan: Box<dyn roodb::storage::StorageScan>, budget: usize) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    loop {
+        let chunk = scan.next_chunk(budget).await.unwrap();
+        if chunk.is_empty() {
+            return keys;
+        }
+        keys.extend(chunk.into_iter().map(|(key, _)| key));
+    }
+}
+
+/// Writes at sequences, read back through a snapshot taken after each:
+/// from memory, from tables, and from both, by every kind of read. The
+/// snapshots keep their versions through flush and compaction.
+#[tokio::test]
+async fn snapshots_see_the_writes_up_to_their_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |dir: &std::path::Path| LsmConfig {
+        l0_compaction_trigger: 2,
+        ..config(dir)
+    };
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    let key = |i: u32| format!("k{i:04}").into_bytes();
+    let put = |i: u32, v: &str| WriteOp::Put(key(i), v.as_bytes().to_vec());
+
+    // 10: keys 0..200 = "a". 20: even keys = "b", flushed. 30: keys
+    // divisible by 3 deleted, key 500 = "c" (in memory).
+    let mut snapshots = vec![engine.snapshot()];
+    engine
+        .write_batch_at(10, (0..200).map(|i| put(i, "a")).collect())
+        .await
+        .unwrap();
+    snapshots.push(engine.snapshot());
+    engine
+        .write_batch_at(20, (0..200).step_by(2).map(|i| put(i, "b")).collect())
+        .await
+        .unwrap();
+    snapshots.push(engine.snapshot());
+    engine.flush().await.unwrap();
+    let mut batch: Vec<WriteOp> = (0..200)
+        .step_by(3)
+        .map(|i| WriteOp::Delete(key(i)))
+        .collect();
+    batch.push(put(500, "c"));
+    engine.write_batch_at(30, batch).await.unwrap();
+    assert_eq!(engine.visible_seq(), 30);
+    snapshots.push(engine.snapshot());
+    // Everything in tables (two of them, which the engine compacts
+    // together as soon as it likes).
+    engine.flush().await.unwrap();
+
+    // What each sequence should show.
+    let expected = |at: u64| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        for i in (0..200).chain([500]) {
+            let value = match (i, at) {
+                (_, 0..=9) => None,
+                (500, 10..=29) => None,
+                (500, _) => Some("c"),
+                (i, 30..) if i % 3 == 0 => None,
+                (i, 20..) if i % 2 == 0 => Some("b"),
+                _ => Some("a"),
+            };
+            if let Some(value) = value {
+                rows.push((key(i), value.as_bytes().to_vec()));
+            }
+        }
+        rows
+    };
+    for read in &snapshots {
+        let at = read.seq();
+        let rows = expected(at);
+        let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(read.scan(None, None).await.unwrap(), rows, "scan at {at}");
+        // Small chunks end inside the table's blocks and the memtable.
+        assert_eq!(
+            drain(read.open_scan(None, None).await.unwrap(), 64).await,
+            keys,
+            "streaming at {at}"
+        );
+        let mut backward = drain(read.open_reverse_scan(None, None).await.unwrap(), 64).await;
+        backward.reverse();
+        assert_eq!(backward, keys, "reverse at {at}");
+        for i in [0u32, 1, 2, 3, 6, 7, 199, 500, 900] {
+            let want = rows
+                .iter()
+                .find(|(k, _)| *k == key(i))
+                .map(|(_, v)| v.clone());
+            assert_eq!(read.get(&key(i)).await.unwrap(), want, "get {i} at {at}");
+        }
+        let asked: Vec<Vec<u8>> = (0..12).map(key).collect();
+        let got = read.multi_get(&asked).await.unwrap();
+        for (i, got) in got.into_iter().enumerate() {
+            let want = rows
+                .iter()
+                .find(|(k, _)| *k == key(i as u32))
+                .map(|(_, v)| v.clone());
+            assert_eq!(got, want, "multi_get {i} at {at}");
+        }
+        // Neighbours are keys with a live version at the sequence.
+        let after = |k: &[u8]| keys.iter().find(|x| x.as_slice() > k).cloned();
+        let before = |k: &[u8]| keys.iter().rev().find(|x| x.as_slice() < k).cloned();
+        for i in [0u32, 2, 3, 5, 198, 199, 300] {
+            assert_eq!(
+                read.next_key(&key(i), b"z").await.unwrap(),
+                after(&key(i)),
+                "next after {i} at {at}"
+            );
+            assert_eq!(
+                read.prev_key(&key(i), b"").await.unwrap(),
+                before(&key(i)),
+                "prev before {i} at {at}"
+            );
+        }
+    }
+    // Reads of the engine itself see everything.
+    assert_eq!(engine.scan(None, None).await.unwrap(), expected(30));
+
+    // A write may not go back in sequence; a plain write lands at the
+    // visible sequence.
+    assert!(matches!(
+        engine.write_batch_at(29, vec![put(1, "x")]).await,
+        Err(StorageError::SequenceBehind {
+            seq: 29,
+            visible: 30
+        })
+    ));
+    engine.put(&key(1), b"plain").await.unwrap();
+    assert_eq!(engine.visible_seq(), 30);
+    assert_eq!(
+        engine.snapshot().get(&key(1)).await.unwrap(),
+        Some(b"plain".to_vec())
+    );
+    assert_eq!(
+        snapshots[2].get(&key(1)).await.unwrap(),
+        Some(b"a".to_vec())
+    );
+    drop(snapshots);
+
+    // After a restart, writing resumes from the highest sequence flushed.
+    engine.write_batch_at(40, vec![put(2, "d")]).await.unwrap();
+    engine.flush().await.unwrap();
+    engine.close().await.unwrap();
+    drop(engine);
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    assert_eq!(engine.visible_seq(), 40);
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.seq(), 40);
+    assert_eq!(snapshot.get(&key(2)).await.unwrap(), Some(b"d".to_vec()));
+}
+
+/// A snapshot older than a forgotten range, or than a wholesale
+/// replacement, may not read there: it would find the keys gone instead of
+/// as they were. Reads elsewhere, and newer snapshots, go on.
+#[tokio::test]
+async fn snapshots_are_fenced_off_what_was_forgotten_after_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(LsmEngine::open(io(), config(dir.path())).await.unwrap());
+    let key = |table: char, n: u32| format!("{table}{n:04}").into_bytes();
+    let rows = |table: char| -> Vec<WriteOp> {
+        (0..300)
+            .map(|n| WriteOp::Put(key(table, n), vec![b'v'; 50]))
+            .collect()
+    };
+    let invalidated = |e: StorageError| {
+        assert!(
+            matches!(e, StorageError::SnapshotInvalidated { seq: 1, fence: 2 }),
+            "{e:?}"
+        )
+    };
+    engine.write_batch_at(1, rows('a')).await.unwrap();
+    engine.write_batch_at(1, rows('b')).await.unwrap();
+    engine.flush().await.unwrap();
+    let old = engine.snapshot();
+    // A scan of b opened before the forget, one chunk read.
+    let mut scan = old
+        .open_scan(Some(b"b".to_vec()), Some(b"c".to_vec()))
+        .await
+        .unwrap();
+    assert!(!scan.next_chunk(1024).await.unwrap().is_empty());
+
+    engine
+        .write_batch_at(2, vec![WriteOp::forget(b"b", b"c")])
+        .await
+        .unwrap();
+    invalidated(old.get(&key('b', 5)).await.unwrap_err());
+    invalidated(old.scan(None, None).await.unwrap_err());
+    invalidated(
+        old.multi_get(&[key('a', 1), key('b', 1)])
+            .await
+            .unwrap_err(),
+    );
+    invalidated(old.next_key(&key('a', 299), b"z").await.unwrap_err());
+    invalidated(old.prev_key(b"z", b"").await.unwrap_err());
+    invalidated(scan.next_chunk(1024).await.unwrap_err());
+    // Elsewhere the old snapshot reads as before.
+    assert_eq!(old.get(&key('a', 5)).await.unwrap(), Some(vec![b'v'; 50]));
+    assert_eq!(old.scan(Some(b"a"), Some(b"b")).await.unwrap().len(), 300);
+    assert_eq!(
+        old.next_key(&key('a', 1), b"b").await.unwrap(),
+        Some(key('a', 2))
+    );
+    // A new snapshot sees b empty, and is not fenced.
+    let new = engine.snapshot();
+    assert_eq!(new.get(&key('b', 5)).await.unwrap(), None);
+    assert_eq!(new.scan(None, None).await.unwrap().len(), 300);
+    drop(new);
+
+    // Replacing everything fences off everything.
+    let mut ingest = engine
+        .clone()
+        .ingest(engine.visible_seq() + 1)
+        .await
+        .unwrap();
+    ingest
+        .add(vec![(key('z', 1), 1, b"new".to_vec())])
+        .await
+        .unwrap();
+    ingest.commit().await.unwrap();
+    assert!(matches!(
+        old.get(&key('a', 5)).await.unwrap_err(),
+        StorageError::SnapshotInvalidated { seq: 1, .. }
+    ));
+    let new = engine.snapshot();
+    assert_eq!(new.seq(), 3, "the replacement's sequence");
+    assert_eq!(new.get(&key('z', 1)).await.unwrap(), Some(b"new".to_vec()));
+    assert_eq!(new.get(&key('a', 5)).await.unwrap(), None);
+}
+
+/// A versioned read gives each live value with the sequence it was
+/// written at - from memory, from tables, and as of a snapshot - and
+/// nothing for a deleted key.
+#[tokio::test]
+async fn versioned_reads_give_the_sequence_of_each_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::open(io(), config(dir.path())).await.unwrap();
+    let put = |k: &[u8], v: &[u8]| WriteOp::Put(k.to_vec(), v.to_vec());
+    engine
+        .write_batch_at(
+            5,
+            vec![put(b"a", b"a5"), put(b"b", b"b5"), put(b"c", b"c5")],
+        )
+        .await
+        .unwrap();
+    engine.flush().await.unwrap();
+    let at5 = engine.snapshot();
+    engine
+        .write_batch_at(8, vec![put(b"a", b"a8"), WriteOp::Delete(b"b".to_vec())])
+        .await
+        .unwrap();
+
+    let keys: Vec<Vec<u8>> = [&b"a"[..], b"b", b"c", b"d"].map(<[u8]>::to_vec).to_vec();
+    let now = vec![
+        Some((b"a8".to_vec(), 8)),
+        None,
+        Some((b"c5".to_vec(), 5)),
+        None,
+    ];
+    let then = vec![
+        Some((b"a5".to_vec(), 5)),
+        Some((b"b5".to_vec(), 5)),
+        Some((b"c5".to_vec(), 5)),
+        None,
+    ];
+    for (key, want) in keys.iter().zip(&now) {
+        assert_eq!(&engine.get_versioned(key).await.unwrap(), want);
+    }
+    assert_eq!(engine.multi_get_versioned(&keys).await.unwrap(), now);
+    for (key, want) in keys.iter().zip(&then) {
+        assert_eq!(&at5.get_versioned(key).await.unwrap(), want);
+    }
+    assert_eq!(at5.multi_get_versioned(&keys).await.unwrap(), then);
+    // The same from tables alone.
+    engine.flush().await.unwrap();
+    assert_eq!(engine.multi_get_versioned(&keys).await.unwrap(), now);
+    assert_eq!(at5.multi_get_versioned(&keys).await.unwrap(), then);
+}
+
+/// Everything a view holds, with each value's sequence.
+async fn read_view_versioned(
+    view: &dyn roodb::storage::traits::SnapshotView,
+) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (chunk, done) = view.next_chunk(after.as_deref(), 8 * 1024).await.unwrap();
+        if let Some(last) = chunk.last() {
+            after = Some(last.0.clone());
+        }
+        seen.extend(chunk);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// A snapshot streamed from one engine into another keeps each row's
+/// sequence - its version, which writes are checked against - so the two
+/// agree on every row's version, as Raft needs of a node that installs a
+/// snapshot instead of replaying the log.
+#[tokio::test]
+async fn an_installed_snapshot_keeps_each_rows_sequence() {
+    let from_dir = tempfile::tempdir().unwrap();
+    let to_dir = tempfile::tempdir().unwrap();
+    let from = LsmEngine::open(io(), config(from_dir.path()))
+        .await
+        .unwrap();
+    let put = |k: &[u8], v: &[u8]| WriteOp::Put(k.to_vec(), v.to_vec());
+    from.write_batch_at(5, vec![put(b"a", b"a5"), put(b"b", b"b5")])
+        .await
+        .unwrap();
+    from.write_batch_at(7, vec![put(b"b", b"b7"), put(b"c", b"c7")])
+        .await
+        .unwrap();
+    from.write_batch_at(10, vec![WriteOp::Delete(b"c".to_vec())])
+        .await
+        .unwrap();
+    from.flush().await.unwrap();
+    let view = from.snapshot_view().await.unwrap();
+    let rows = read_view_versioned(view.as_ref()).await;
+    assert_eq!(
+        rows,
+        vec![
+            (b"a".to_vec(), 5, b"a5".to_vec()),
+            (b"b".to_vec(), 7, b"b7".to_vec()),
+        ]
+    );
+
+    let to = Arc::new(LsmEngine::open(io(), config(to_dir.path())).await.unwrap());
+    to.put(b"old", b"gone").await.unwrap();
+    let mut ingest = to.clone().ingest(10).await.unwrap();
+    ingest.add(rows).await.unwrap();
+    ingest.commit().await.unwrap();
+    assert_eq!(to.visible_seq(), 10);
+    for key in [&b"a"[..], b"b", b"c", b"old"] {
+        assert_eq!(
+            to.get_versioned(key).await.unwrap(),
+            from.get_versioned(key).await.unwrap(),
+            "{key:?}"
+        );
+    }
+
+    // A row newer than the snapshot it comes in is refused.
+    let mut ingest = to.clone().ingest(20).await.unwrap();
+    assert!(ingest
+        .add(vec![(b"x".to_vec(), 21, b"x".to_vec())])
+        .await
+        .is_err());
+}
+
+/// A replacement whose manifest cannot be saved changes nothing: the old
+/// contents stay, rows still in memory included, the visible sequence
+/// stays where it was, and the same replacement can be tried again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_install_leaves_everything_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(LsmEngine::open(io(), config(dir.path())).await.unwrap());
+    engine.put(b"flushed", b"old").await.unwrap();
+    engine.flush().await.unwrap();
+    engine.put(b"in-memory", b"old").await.unwrap();
+    let visible = engine.visible_seq();
+    let seq = visible + 5;
+
+    let mut ingest = engine.clone().ingest(seq).await.unwrap();
+    ingest
+        .add(vec![(b"new".to_vec(), seq, b"new".to_vec())])
+        .await
+        .unwrap();
+    // The table is written; the manifest cannot be.
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(dir.path(), read_only).unwrap();
+    let failed = ingest.commit().await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(engine.visible_seq(), visible);
+    assert_eq!(engine.get(b"flushed").await.unwrap(), Some(b"old".to_vec()));
+    assert_eq!(
+        engine.get(b"in-memory").await.unwrap(),
+        Some(b"old".to_vec())
+    );
+    assert_eq!(engine.get(b"new").await.unwrap(), None);
+
+    let mut ingest = engine.clone().ingest(seq).await.unwrap();
+    ingest
+        .add(vec![(b"new".to_vec(), seq, b"new".to_vec())])
+        .await
+        .unwrap();
+    ingest.commit().await.unwrap();
+    assert_eq!(engine.visible_seq(), seq);
+    assert_eq!(engine.get(b"flushed").await.unwrap(), None);
+    assert_eq!(engine.get(b"new").await.unwrap(), Some(b"new".to_vec()));
 }

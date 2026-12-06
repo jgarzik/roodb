@@ -1,7 +1,7 @@
 # Test: Error recovery — connection survives SQL errors
 # Invalid table reference should error but not kill connection
 SELECT * FROM nonexistent_table_xyz;
-ERROR 42S02: Table 'nonexistent_table_xyz' not found
+ERROR 42S02: Table 'test.nonexistent_table_xyz' not found
 # Connection still alive — run valid query
 SELECT 1;
 1

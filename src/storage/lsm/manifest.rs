@@ -18,7 +18,7 @@ pub const MANIFEST_FILE: &str = "MANIFEST";
 /// Version of the on-disk layout this build reads and writes: the manifest
 /// itself and the table format it points at. A directory written by a
 /// different version is refused rather than misread.
-pub const MANIFEST_VERSION: u32 = 3;
+pub const MANIFEST_VERSION: u32 = 4;
 
 /// SSTable file info
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +39,21 @@ pub struct SstableInfo {
     /// table holds in it are forgotten.
     #[serde(default)]
     pub filtered_seq: u64,
+    /// What the table holds, counted as it was written.
+    #[serde(default)]
+    pub contents: TableContents,
+}
+
+/// What a table holds: what compaction goes by when it looks for tables
+/// that are mostly deletions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableContents {
+    /// Versions of keys, tombstones included.
+    pub entries: u64,
+    /// Versions that are tombstones.
+    pub tombstones: u64,
+    /// The highest sequence of any version.
+    pub max_seq: u64,
 }
 
 /// A key range `[start, end)` the engine was told to forget, by a batch
@@ -517,6 +532,7 @@ mod tests {
                 max_key: b"z".to_vec(),
                 size: 4096,
                 filtered_seq: 0,
+                contents: Default::default(),
             },
         );
 
@@ -552,6 +568,7 @@ mod tests {
                         max_key: vec![b'a' + i + 1],
                         size: 1024 * (level as u64 + 1),
                         filtered_seq: 0,
+                        contents: Default::default(),
                     },
                 );
             }
@@ -578,6 +595,7 @@ mod tests {
             max_key: max.as_bytes().to_vec(),
             size: 1,
             filtered_seq,
+            contents: Default::default(),
         }
     }
 

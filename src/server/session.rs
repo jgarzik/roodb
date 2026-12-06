@@ -19,9 +19,11 @@ fn default_sql_modes() -> HashSet<String> {
 
 use parking_lot::RwLock;
 
+use crate::executor::context::SharedWriteSet;
 use crate::executor::Datum;
 use crate::raft::RowChange;
 use crate::storage::row_id::allocate_row_id_batch;
+use crate::txn::write_set::Mark;
 use crate::txn::{IsolationLevel, TimeoutConfig};
 
 /// Thread-safe per-session user variable storage (@var)
@@ -88,6 +90,67 @@ pub struct Warning {
     pub message: String,
 }
 
+/// A savepoint of the open transaction: where in its write set it was
+/// set.
+#[derive(Debug, Clone)]
+pub struct Savepoint {
+    pub name: String,
+    pub at: crate::txn::write_set::Mark,
+    /// The trigger depth it was set at: a trigger's savepoints are its
+    /// own, as a stored function's are in MySQL.
+    pub level: u32,
+}
+
+impl Savepoint {
+    /// Whether this is the savepoint `name` names: in MySQL whatever the
+    /// case, in T-SQL (`exact`) only as written.
+    pub fn is(&self, name: &str, exact: bool) -> bool {
+        if exact {
+            self.name == name
+        } else {
+            self.name.to_lowercase() == name.to_lowercase()
+        }
+    }
+}
+
+/// A table the session holds by `LOCK TABLES`, or one such a lock brought
+/// with it: a view's tables, the tables a written table's triggers use.
+#[derive(Debug, Clone)]
+pub struct TableLock {
+    pub table: crate::catalog::TableName,
+    /// What statements must call it to use this lock: its alias, or its
+    /// own name.
+    pub alias: String,
+    /// `WRITE`, else `READ`.
+    pub write: bool,
+    /// Brought by another lock rather than named.
+    pub implicit: bool,
+    /// For a view: the tables and views it reads. Each use of the view
+    /// uses an implicit lock of each of them too.
+    pub covers: Vec<crate::catalog::TableName>,
+    /// A temporary table of the session: locked by nobody else anyway.
+    pub temporary: bool,
+}
+
+/// The session's `LOCK TABLES` (see [`Session::locked_tables`]).
+#[derive(Debug, Clone, Default)]
+pub struct LockedTables {
+    pub locks: Vec<TableLock>,
+    /// On a secondary, which takes no locks against the primary's
+    /// writes: the snapshot plain reads go through until `UNLOCK TABLES`.
+    pub view: Option<TxnView>,
+}
+
+/// A transaction's snapshot (see [`Session::txn_view`]).
+#[derive(Debug, Clone)]
+pub struct TxnView {
+    /// The snapshot.
+    pub view: crate::txn::ReadView,
+    /// The catalog's version, read before the snapshot was taken: while
+    /// the catalog is still at it, no table has changed since.
+    pub catalog_version: u64,
+}
+
 /// Per-connection session state
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -101,10 +164,38 @@ pub struct Session {
     // Transaction state
     /// Active transaction ID (None = autocommit mode, no explicit transaction)
     pub current_txn: Option<u64>,
+    /// The snapshot the open transaction's plain reads go through, once
+    /// it has one: under REPEATABLE READ the first plain read of a table
+    /// takes it, or `START TRANSACTION WITH CONSISTENT SNAPSHOT` does. Dropped when the
+    /// transaction ends.
+    pub txn_view: Option<TxnView>,
+    /// The open transaction's savepoints, oldest first. Dropped when the
+    /// transaction ends.
+    pub savepoints: Vec<Savepoint>,
+    /// What `LOCK TABLES` holds, while it does ("locked tables mode"):
+    /// statements may then use those tables alone, and as locked. Until
+    /// `UNLOCK TABLES`, another `LOCK TABLES`, `START TRANSACTION`, a
+    /// reset or the end of the connection.
+    pub locked_tables: Option<LockedTables>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Transaction isolation level for this session
+    /// (`@@SESSION.transaction_isolation`)
     pub isolation_level: IsolationLevel,
+    /// Whether this session's transactions are read-only
+    /// (`@@SESSION.transaction_read_only`)
+    pub transaction_read_only: bool,
+    /// The characteristics `SET TRANSACTION` (no scope) gave the next
+    /// transaction. As in MySQL they hold until a transaction ends by
+    /// COMMIT, ROLLBACK or an implicit commit; autocommit statements use
+    /// them and leave them.
+    pub next_transaction: crate::sql::txn_stmt::Characteristics,
+    /// The characteristics of the transaction begun last: the open one, or
+    /// the autocommit statement's.
+    pub active: crate::txn::TxnTraits,
+    /// What a COMMIT or ROLLBACK that names neither CHAIN nor RELEASE does
+    /// after (`@@SESSION.completion_type`).
+    pub completion_type: crate::txn::CompletionType,
     /// How long a statement waits for a row lock another transaction holds
     /// (`innodb_lock_wait_timeout`).
     pub lock_wait_timeout: std::time::Duration,
@@ -116,8 +207,10 @@ pub struct Session {
     pub is_read_only: bool,
     /// Per-session timeout configuration
     pub timeout_config: TimeoutConfig,
-    /// Accumulated changes for explicit transaction (proposed on COMMIT)
-    pending_changes: Vec<RowChange>,
+    /// The uncommitted changes: of the open transaction (proposed on
+    /// COMMIT), or under autocommit of the statement running (proposed when
+    /// it ends). Shared with the executors of its statements.
+    writes: SharedWriteSet,
 
     // ID batching for reduced atomic contention
     /// Pre-allocated batch of row IDs for this session
@@ -147,15 +240,22 @@ impl Session {
             user: String::new(),
             // Transaction defaults
             current_txn: None,
+            txn_view: None,
+            savepoints: Vec::new(),
+            locked_tables: None,
             autocommit: true,
             isolation_level: IsolationLevel::default(),
+            transaction_read_only: false,
+            next_transaction: Default::default(),
+            active: Default::default(),
+            completion_type: Default::default(),
             lock_wait_timeout: std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS),
             metadata_lock_wait: std::time::Duration::from_secs(
                 crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS,
             ),
             is_read_only: false,
             timeout_config: TimeoutConfig::default(),
-            pending_changes: Vec::new(),
+            writes: SharedWriteSet::default(),
             // ID batching
             row_id_batch: IdBatch::empty(),
             // Warnings
@@ -204,6 +304,15 @@ impl Session {
         }
     }
 
+    /// Take the `GLOBAL` values of the transaction variables, as a session
+    /// does at login and reset.
+    pub fn apply_defaults(&mut self, defaults: crate::txn::SessionDefaults) {
+        self.isolation_level = defaults.traits.isolation;
+        self.transaction_read_only = defaults.traits.read_only;
+        self.autocommit = defaults.autocommit;
+        self.completion_type = defaults.completion;
+    }
+
     /// Return the session to its state at login: variables, SQL modes,
     /// autocommit, isolation level, warnings and SQL-level prepared
     /// statements. The user, the selected database and any open
@@ -211,6 +320,9 @@ impl Session {
     pub fn reset(&mut self) {
         self.autocommit = true;
         self.isolation_level = IsolationLevel::default();
+        self.transaction_read_only = false;
+        self.next_transaction = Default::default();
+        self.completion_type = Default::default();
         self.lock_wait_timeout = std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS);
         self.metadata_lock_wait =
             std::time::Duration::from_secs(crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS);
@@ -260,6 +372,8 @@ impl Session {
     /// End the current transaction
     pub fn end_transaction(&mut self) {
         self.current_txn = None;
+        self.txn_view = None;
+        self.savepoints.clear();
     }
 
     /// Set autocommit mode
@@ -272,34 +386,41 @@ impl Session {
         self.isolation_level = level;
     }
 
-    /// Add changes to the pending transaction (for explicit transactions)
-    pub fn add_pending_changes(&mut self, changes: Vec<RowChange>) {
-        self.pending_changes.extend(changes);
+    /// The write set, for a statement's executors to share.
+    pub fn writes(&self) -> &SharedWriteSet {
+        &self.writes
     }
 
-    /// Keep only the pending changes that `keep` accepts.
-    pub fn retain_pending_changes(&mut self, keep: impl FnMut(&RowChange) -> bool) {
-        self.pending_changes.retain(keep);
+    /// The position after the last change: where a statement beginning
+    /// now begins.
+    pub fn write_mark(&self) -> Mark {
+        self.writes.lock().mark()
     }
 
-    /// Take all pending changes (called on COMMIT)
+    /// Undo the changes made since `mark` (by a statement that failed).
+    pub fn undo_writes_since(&self, mark: Mark) {
+        self.writes.lock().truncate(mark);
+    }
+
+    /// Forget every change to a key in `[start, end)` (of a temporary
+    /// table dropped while they were uncommitted).
+    pub fn forget_writes_in(&self, start: &[u8], end: &[u8]) {
+        self.writes.lock().forget_range(start, end);
+    }
+
+    /// Take every change, in the order made (to commit them).
     pub fn take_pending_changes(&mut self) -> Vec<RowChange> {
-        std::mem::take(&mut self.pending_changes)
+        self.writes.lock().drain()
     }
 
-    /// Check if there are pending changes
+    /// Whether there are uncommitted changes.
     pub fn has_pending_changes(&self) -> bool {
-        !self.pending_changes.is_empty()
+        !self.writes.lock().is_empty()
     }
 
-    /// Get a reference to pending changes (for read-your-writes)
-    pub fn get_pending_changes(&self) -> &[RowChange] {
-        &self.pending_changes
-    }
-
-    /// Clear pending changes without returning them (called on ROLLBACK)
+    /// Forget every uncommitted change (ROLLBACK).
     pub fn clear_pending_changes(&mut self) {
-        self.pending_changes.clear();
+        self.writes.lock().clear();
     }
 
     /// Get the next row ID from this session's batch
@@ -338,7 +459,7 @@ impl Session {
 
     /// Get the current warning count
     pub fn warning_count(&self) -> u16 {
-        self.warnings.len() as u16
+        u16::try_from(self.warnings.len()).unwrap_or(u16::MAX)
     }
 
     /// Get a reference to accumulated warnings

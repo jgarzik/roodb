@@ -8,6 +8,15 @@ use crate::roodb_suite::harness::TestServer;
 const TM_BEGIN_XACT: u16 = 5;
 const TM_COMMIT_XACT: u16 = 7;
 const TM_ROLLBACK_XACT: u16 = 8;
+const TM_SAVE_XACT: u16 = 9;
+
+/// A transaction manager request's name: its length in UTF-16 units, then
+/// the text.
+fn tm_name(name: &str) -> Vec<u8> {
+    let mut bytes = vec![u8::try_from(name.encode_utf16().count()).unwrap()];
+    bytes.extend_from_slice(&ucs2(name));
+    bytes
+}
 
 #[tokio::test]
 async fn test_raw_login_and_batch() {
@@ -152,6 +161,23 @@ async fn test_idle_attention_is_acknowledged() {
     server.shutdown().await;
 }
 
+/// A transaction manager BEGIN at each isolation level begins a
+/// transaction at it, SERIALIZABLE (4) and SNAPSHOT (5) included, and the
+/// level becomes the session's.
+#[tokio::test]
+async fn test_transaction_manager_isolation_levels() {
+    let server = TestServer::start("tds_raw_tm_level").await;
+    let mut client = RawTds::login_root(&server).await;
+    for level in [0u8, 1, 2, 3, 4, 5] {
+        let tokens = client.transaction_request(TM_BEGIN_XACT, &[level, 0]).await;
+        assert!(errors(&tokens).is_empty(), "level {level}: {tokens:?}");
+        assert_eq!(env_changes(&tokens), vec![ENV_BEGIN_TRAN]);
+        let tokens = client.transaction_request(TM_COMMIT_XACT, &[0, 0]).await;
+        assert_eq!(env_changes(&tokens), vec![ENV_COMMIT_TRAN], "{tokens:?}");
+    }
+    server.shutdown().await;
+}
+
 /// Transaction manager requests, as drivers send for BeginTransaction /
 /// Commit / Rollback.
 #[tokio::test]
@@ -201,22 +227,45 @@ async fn test_transaction_manager_requests() {
         "{tokens:?}"
     );
 
-    // A named rollback is a rollback to a savepoint, which is not
-    // supported: it must fail and leave the transaction open, not roll
-    // everything back.
+    // A savepoint, then a named rollback back to it: the transaction stays
+    // open.
     client.batch("INSERT INTO tds_raw_tm_t VALUES (3)").await;
-    let mut named = vec![3];
-    named.extend_from_slice(&ucs2("sp1"));
+    let tokens = client
+        .transaction_request(TM_SAVE_XACT, &tm_name("sp1"))
+        .await;
+    assert!(errors(&tokens).is_empty(), "{tokens:?}");
+    client.batch("INSERT INTO tds_raw_tm_t VALUES (4)").await;
+    let mut named = tm_name("sp1");
     named.push(0);
     let tokens = client.transaction_request(TM_ROLLBACK_XACT, &named).await;
-    assert_eq!(errors(&tokens).len(), 1, "{tokens:?}");
+    assert!(errors(&tokens).is_empty(), "{tokens:?}");
+    assert!(env_changes(&tokens).is_empty(), "{tokens:?}");
+    // A name that is neither: 6401, and still open.
+    let mut unknown = tm_name("nope");
+    unknown.push(0);
+    let tokens = client.transaction_request(TM_ROLLBACK_XACT, &unknown).await;
+    assert_eq!(errors(&tokens), vec![6401], "{tokens:?}");
     assert!(env_changes(&tokens).is_empty(), "{tokens:?}");
 
     let tokens = client.transaction_request(TM_COMMIT_XACT, &[0, 0]).await;
     assert_eq!(env_changes(&tokens), vec![ENV_COMMIT_TRAN], "{tokens:?}");
 
-    // Rows 2 and 3 were committed; row 1 was rolled back.
-    for (id, expect_duplicate) in [(1, false), (2, true), (3, true)] {
+    // A transaction begun with a name: a rollback naming it ends it.
+    let mut begin = vec![0];
+    begin.extend_from_slice(&tm_name("t1"));
+    client.transaction_request(TM_BEGIN_XACT, &begin).await;
+    client.batch("INSERT INTO tds_raw_tm_t VALUES (5)").await;
+    let mut own = tm_name("t1");
+    own.push(0);
+    let tokens = client.transaction_request(TM_ROLLBACK_XACT, &own).await;
+    assert!(errors(&tokens).is_empty(), "{tokens:?}");
+    assert_eq!(env_changes(&tokens), vec![ENV_ROLLBACK_TRAN], "{tokens:?}");
+    // With no transaction open, a named rollback has nothing to do.
+    let tokens = client.transaction_request(TM_ROLLBACK_XACT, &unknown).await;
+    assert!(errors(&tokens).is_empty(), "{tokens:?}");
+
+    // Rows 2 and 3 were committed; rows 1, 4 and 5 were rolled back.
+    for (id, expect_duplicate) in [(1, false), (2, true), (3, true), (4, false), (5, false)] {
         let tokens = client
             .batch(&format!("INSERT INTO tds_raw_tm_t VALUES ({id})"))
             .await;

@@ -14,6 +14,14 @@
 //! dropped only when nothing below the output could still hold an older value
 //! of that key; dropping it earlier would bring the deleted value back.
 //!
+//! A table that is mostly tombstones is compacted for that reason alone too,
+//! once no snapshot reads anything in it (all of it is at or below the
+//! horizon): pushed down a level, or rewritten where it is on the last
+//! level, so that its tombstones reach the place where they can go. Each
+//! such job drops tombstones or moves them deeper, so it ends. Deletions
+//! that pile up would otherwise slow down every read that has to step over
+//! them: unique checks, gap searches, scans.
+//!
 //! Compaction is also what removes the keys of forgotten ranges (see
 //! `Manifest::forget`) from tables that hold other keys as well: every merge
 //! leaves out what its inputs hold of them from before they were forgotten,
@@ -27,6 +35,7 @@ use crate::storage::error::StorageResult;
 use crate::storage::lsm::manifest::{forgetting_range, ForgottenRange, Manifest, SstableInfo};
 use crate::storage::lsm::merge_iter::MergeIterator;
 use crate::storage::lsm::sstable::{SstableReader, SstableWriter};
+use crate::storage::lsm::Versioned;
 
 /// Level 0 is compacted once it holds this many files.
 pub const L0_COMPACTION_TRIGGER: usize = 4;
@@ -37,8 +46,13 @@ pub const LEVEL_SIZE_RATIO: u64 = 10;
 /// Size at which level 1 is compacted.
 pub const L1_BASE_SIZE: u64 = 10 * 1024 * 1024;
 
-/// The deepest level. Its files are never compacted further.
+/// The deepest level. Its files are never compacted into another level,
+/// only rewritten in place to drop tombstones.
 pub const LAST_LEVEL: u32 = 6;
+
+/// A table with at least this many tombstones, making up at least half of
+/// what it holds, is compacted to be rid of them.
+pub const TOMBSTONE_TRIGGER: u64 = 1024;
 
 /// When compaction runs.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +62,8 @@ pub struct CompactionLimits {
     /// Size of level 1 that triggers a compaction into level 2. Each deeper
     /// level is allowed `LEVEL_SIZE_RATIO` times more.
     pub level_base_bytes: u64,
+    /// Tombstones that, at half or more of a table, have it compacted.
+    pub tombstone_trigger: u64,
 }
 
 impl Default for CompactionLimits {
@@ -55,6 +71,7 @@ impl Default for CompactionLimits {
         Self {
             l0_trigger: L0_COMPACTION_TRIGGER,
             level_base_bytes: L1_BASE_SIZE,
+            tombstone_trigger: TOMBSTONE_TRIGGER,
         }
     }
 }
@@ -77,11 +94,36 @@ impl CompactionLimits {
     }
 
     /// Whether the compaction task has anything to do: a level is over its
-    /// limit, or forgotten ranges are listed (their tables are to be removed
-    /// or rewritten, and the ranges retired once that is done).
-    pub fn work_due(&self, manifest: &Manifest) -> bool {
+    /// limit, forgotten ranges are listed (their tables are to be removed
+    /// or rewritten, and the ranges retired once that is done), or a table
+    /// is mostly tombstones that no snapshot at or above `horizon` reads.
+    pub fn work_due(&self, manifest: &Manifest, horizon: u64) -> bool {
         !manifest.forgotten().is_empty()
             || (0..LAST_LEVEL).any(|level| self.needs_compaction(manifest, level))
+            || self.mostly_deleted(manifest, horizon).is_some()
+    }
+
+    /// Whether `file` is mostly tombstones that a compaction can do
+    /// something about: enough of them, at least half of the table, and
+    /// all of the table at or below `horizon`, so that no snapshot keeps
+    /// any of them.
+    fn is_mostly_deleted(&self, file: &SstableInfo, horizon: u64) -> bool {
+        let c = &file.contents;
+        c.tombstones >= self.tombstone_trigger.max(1)
+            && c.tombstones.saturating_mul(2) >= c.entries
+            && c.max_seq <= horizon
+    }
+
+    /// The first table (shallowest level first) that is mostly tombstones,
+    /// with its level.
+    fn mostly_deleted(&self, manifest: &Manifest, horizon: u64) -> Option<(u32, SstableInfo)> {
+        manifest.levels().iter().find_map(|level| {
+            let file = level
+                .files
+                .iter()
+                .find(|f| self.is_mostly_deleted(f, horizon))?;
+            Some((level.level, file.clone()))
+        })
     }
 }
 
@@ -113,6 +155,8 @@ pub struct CompactionJob {
     /// The number of the newest forgotten range at that moment: what the
     /// output records as [`SstableInfo::filtered_seq`].
     pub filtered_seq: u64,
+    /// Picked because a table is mostly tombstones.
+    pub for_tombstones: bool,
 }
 
 impl CompactionJob {
@@ -132,9 +176,12 @@ impl CompactionJob {
 /// chosen instead, so that those keys do not stay on disk until the table
 /// happens to be compacted for its size. (Tables that hold nothing else are
 /// not compacted but simply removed; the engine does that before it asks.)
+/// Failing that, a table that is mostly tombstones no snapshot at or above
+/// `horizon` reads.
 pub fn pick_compaction(
     manifest: &mut Manifest,
     limits: &CompactionLimits,
+    horizon: u64,
 ) -> Option<CompactionJob> {
     if let Some(source_level) =
         (0..LAST_LEVEL).find(|&level| limits.needs_compaction(manifest, level))
@@ -152,10 +199,34 @@ pub fn pick_compaction(
         return build_job(manifest, source_level, source_level + 1, source_files);
     }
 
-    let (level, table) = manifest.levels().iter().find_map(|level| {
+    let forgotten = manifest.levels().iter().find_map(|level| {
         let table = level.files.iter().find(|f| manifest.holds_forgotten(f))?;
         Some((level.level, table.clone()))
-    })?;
+    });
+    if let Some((level, table)) = forgotten {
+        return rewrite_or_push_down(manifest, level, level, table);
+    }
+
+    // A table that is mostly deletions goes down a level, where its
+    // tombstones meet the older values they hide, until nothing deeper
+    // overlaps it and they are dropped; on the last level it is rewritten
+    // in place, which drops them all.
+    let (level, table) = limits.mostly_deleted(manifest, horizon)?;
+    let target = (level + 1).min(LAST_LEVEL);
+    let mut job = rewrite_or_push_down(manifest, level, target, table)?;
+    job.for_tombstones = true;
+    Some(job)
+}
+
+/// A job for `table` of `level`: all of level 0 into level 1 if it is a
+/// level-0 table, else the table into `target` (its own level: rewritten
+/// in place).
+fn rewrite_or_push_down(
+    manifest: &mut Manifest,
+    level: u32,
+    target: u32,
+    table: SstableInfo,
+) -> Option<CompactionJob> {
     if level == 0 {
         // A level-0 table cannot be taken out on its own: the others may
         // hold older values of its keys, and what leaves level 0 counts as
@@ -164,8 +235,9 @@ pub fn pick_compaction(
         build_job(manifest, 0, 1, source_files)
     } else {
         // Deeper tables do not overlap their level's other tables, and what
-        // comes out covers no more than what went in: rewrite it where it is.
-        build_job(manifest, level, level, vec![table])
+        // comes out covers no more than what went in: rewrite it where it
+        // is, or merge it with what it overlaps in the level below.
+        build_job(manifest, level, target, vec![table])
     }
 }
 
@@ -236,6 +308,7 @@ fn build_job(
         drop_tombstones: !deeper_overlap,
         forgotten: manifest.forgotten().to_vec(),
         filtered_seq: manifest.forgotten_seq(),
+        for_tombstones: false,
     })
 }
 
@@ -253,8 +326,10 @@ pub(crate) struct TableSource {
 /// The next stretch of the merge of `tables` (newest data first): entries
 /// with keys greater than `after` (from the start if `None`), in key order,
 /// about `max_bytes` of them, deleted keys included as `None`. Where several
-/// tables hold a key, the first of them decides. The flag says whether
-/// these were the last.
+/// tables hold a key with one sequence, the first of them decides; which
+/// versions of a key are given is for `gc` to say. Also returned: the last
+/// key the chunk covers (where to go on from, though `gc` may have left
+/// it out), and whether nothing lies beyond.
 ///
 /// What one of the `forgotten` ranges forgets of a table is left out, as if
 /// the table did not hold it.
@@ -263,24 +338,68 @@ pub(crate) async fn merged_chunk(
     after: Option<&[u8]>,
     max_bytes: usize,
     forgotten: &[ForgottenRange],
-) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+    gc: VersionGc,
+) -> StorageResult<(Vec<Versioned>, Option<Vec<u8>>, bool)> {
     let mut after = after.map(<[u8]>::to_vec);
     loop {
-        let stretch = merged_stretch(tables, after.as_deref(), max_bytes, forgotten).await?;
+        let stretch = merged_stretch(tables, after.as_deref(), max_bytes, forgotten, gc).await?;
         if !stretch.entries.is_empty() || stretch.done {
-            return Ok((stretch.entries, stretch.done));
+            return Ok((stretch.entries, stretch.reached, stretch.done));
         }
-        // Everything in this stretch was forgotten: go on from its end.
+        // Everything in this stretch was forgotten or collected: go on from
+        // its end.
         match stretch.reached {
             Some(reached) => after = Some(reached),
-            None => return Ok((stretch.entries, true)),
+            None => return Ok((stretch.entries, None, true)),
         }
+    }
+}
+
+/// Which versions flush and compaction keep: every version above the
+/// horizon (some read may need it), and of the rest only each key's newest,
+/// the version a read at the horizon sees. That one goes too if it is a
+/// tombstone and `drop_tombstones` says nothing deeper can hold the key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VersionGc {
+    pub horizon: u64,
+    pub drop_tombstones: bool,
+}
+
+impl VersionGc {
+    /// Keep the newest version of each key, and every tombstone: what a
+    /// view of the latest contents needs.
+    pub const NEWEST: Self = Self {
+        horizon: u64::MAX,
+        drop_tombstones: false,
+    };
+
+    /// Apply to entries in order of key and newest first, every version of
+    /// a key present.
+    pub fn collect(&self, entries: Vec<Versioned>) -> Vec<Versioned> {
+        let mut out = Vec::with_capacity(entries.len());
+        // The key whose version at or below the horizon has been dealt with.
+        let mut settled: Option<Vec<u8>> = None;
+        for (key, seq, value) in entries {
+            if seq > self.horizon {
+                out.push((key, seq, value));
+                continue;
+            }
+            if settled.as_ref() == Some(&key) {
+                continue;
+            }
+            settled = Some(key.clone());
+            if value.is_none() && self.drop_tombstones {
+                continue;
+            }
+            out.push((key, seq, value));
+        }
+        out
     }
 }
 
 /// One step of [`merged_chunk`].
 struct Stretch {
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    entries: Vec<Versioned>,
     /// The last key the stretch covers: that of the last entry, or of a
     /// forgotten one after it. `None` if the tables hold nothing further.
     reached: Option<Vec<u8>>,
@@ -296,6 +415,7 @@ async fn merged_stretch(
     after: Option<&[u8]>,
     max_bytes: usize,
     forgotten: &[ForgottenRange],
+    gc: VersionGc,
 ) -> StorageResult<Stretch> {
     let nothing_left = Stretch {
         entries: Vec::new(),
@@ -350,14 +470,14 @@ async fn merged_stretch(
         for (priority, source) in &chosen {
             let (mut entries, ended) = source.table.scan_after(after, max_bytes).await?;
             if !ended {
-                if let Some((last, _)) = entries.last() {
+                if let Some((last, _, _)) = entries.last() {
                     if bound.as_ref().is_none_or(|bound| last < bound) {
                         bound = Some(last.clone());
                     }
                 }
             }
             if !forgotten.is_empty() {
-                entries.retain(|(key, _)| {
+                entries.retain(|(key, _, _)| {
                     let gone = forgetting_range(forgotten, key, source.filtered_seq).is_some();
                     if gone {
                         left_out.push(key.clone());
@@ -367,17 +487,20 @@ async fn merged_stretch(
             }
             merger.add(entries, *priority);
         }
-        let mut merged = merger.merge();
+        // Table chunks end between keys, so every version of a covered key
+        // is here.
+        let mut merged = merger.merge_versions();
         let covered = |key: &Vec<u8>| {
             bound.as_ref().is_none_or(|bound| key <= bound)
                 && next_start
                     .as_ref()
                     .is_none_or(|next_start| key < next_start)
         };
-        merged.retain(|(key, _)| covered(key));
-        let reached = merged
-            .last()
-            .map(|(key, _)| key)
+        merged.retain(|(key, _, _)| covered(key));
+        let reached_merged = merged.last().map(|(key, _, _)| key.clone());
+        let merged = gc.collect(merged);
+        let reached = reached_merged
+            .as_ref()
             .into_iter()
             .chain(left_out.iter().filter(|key| covered(key)))
             .max()
@@ -408,7 +531,12 @@ async fn merged_stretch(
 pub async fn execute_compaction(
     engine: &IoEngine,
     job: &CompactionJob,
+    horizon: u64,
 ) -> StorageResult<Option<SstableInfo>> {
+    let gc = VersionGc {
+        horizon,
+        drop_tombstones: job.drop_tombstones,
+    };
     let mut inputs = Vec::with_capacity(job.input_paths.len());
     let files = job.source_files.iter().chain(&job.target_files);
     for (path, file) in job.input_paths.iter().zip(files) {
@@ -424,20 +552,18 @@ pub async fn execute_compaction(
     let mut max_key: Vec<u8> = Vec::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let (entries, done) = merged_chunk(
+        let (entries, reached, done) = merged_chunk(
             &inputs,
             after.as_deref(),
             COMPACTION_CHUNK_BYTES,
             &job.forgotten,
+            gc,
         )
         .await?;
-        if let Some((last, _)) = entries.last() {
-            after = Some(last.clone());
+        if reached.is_some() {
+            after = reached;
         }
-        for (key, value) in entries {
-            if job.drop_tombstones && value.is_none() {
-                continue;
-            }
+        for (key, seq, value) in entries {
             if writer.is_none() {
                 writer = Some(
                     SstableWriter::create(engine, &job.output_path, Urgency::Background).await?,
@@ -448,7 +574,7 @@ pub async fn execute_compaction(
             writer
                 .as_mut()
                 .expect("created above")
-                .add(key, value)
+                .add(key, seq, value)
                 .await?;
         }
         if done {
@@ -458,6 +584,7 @@ pub async fn execute_compaction(
     let (Some(writer), Some(min_key)) = (writer, min_key) else {
         return Ok(None);
     };
+    let contents = writer.contents();
     writer.finish().await?;
 
     let size = std::fs::metadata(&job.output_path)?.len();
@@ -467,6 +594,7 @@ pub async fn execute_compaction(
         max_key,
         size,
         filtered_seq: job.filtered_seq,
+        contents,
     }))
 }
 
@@ -518,6 +646,7 @@ mod tests {
             max_key: max.as_bytes().to_vec(),
             size,
             filtered_seq: 0,
+            contents: Default::default(),
         }
     }
 
@@ -534,9 +663,9 @@ mod tests {
         for i in 0..L0_COMPACTION_TRIGGER - 1 {
             m.add_sstable(0, info(&format!("{i}.sst"), "a", "z", 100));
         }
-        assert!(pick_compaction(&mut m, &limits).is_none());
+        assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
         m.add_sstable(0, info("last.sst", "a", "z", 100));
-        assert!(pick_compaction(&mut m, &limits).is_some());
+        assert!(pick_compaction(&mut m, &limits, u64::MAX).is_some());
     }
 
     #[test]
@@ -552,7 +681,7 @@ mod tests {
         m.add_sstable(1, info("l1-in.sst", "k", "q", 100));
         m.add_sstable(1, info("l1-out.sst", "zz", "zzz", 100));
 
-        let job = pick_compaction(&mut m, &limits).unwrap();
+        let job = pick_compaction(&mut m, &limits, u64::MAX).unwrap();
         assert_eq!(job.source_level, 0);
         assert_eq!(job.target_level, 1);
         let names: Vec<&str> = job.input_names().collect();
@@ -575,19 +704,31 @@ mod tests {
         // Nothing deeper: tombstones can go.
         let (_dir, mut m) = manifest();
         m.add_sstable(0, info("a.sst", "c", "f", 100));
-        assert!(pick_compaction(&mut m, &limits).unwrap().drop_tombstones);
+        assert!(
+            pick_compaction(&mut m, &limits, u64::MAX)
+                .unwrap()
+                .drop_tombstones
+        );
 
         // Deeper file overlapping the range: keep them.
         let (_dir, mut m) = manifest();
         m.add_sstable(0, info("a.sst", "c", "f", 100));
         m.add_sstable(3, info("deep.sst", "e", "k", 100));
-        assert!(!pick_compaction(&mut m, &limits).unwrap().drop_tombstones);
+        assert!(
+            !pick_compaction(&mut m, &limits, u64::MAX)
+                .unwrap()
+                .drop_tombstones
+        );
 
         // Deeper file elsewhere in the key space: nothing to hide.
         let (_dir, mut m) = manifest();
         m.add_sstable(0, info("a.sst", "c", "f", 100));
         m.add_sstable(3, info("deep.sst", "x", "z", 100));
-        assert!(pick_compaction(&mut m, &limits).unwrap().drop_tombstones);
+        assert!(
+            pick_compaction(&mut m, &limits, u64::MAX)
+                .unwrap()
+                .drop_tombstones
+        );
 
         // The output range includes the target files pulled in, which may
         // reach further than the source files did.
@@ -595,7 +736,11 @@ mod tests {
         m.add_sstable(0, info("a.sst", "c", "f", 100));
         m.add_sstable(1, info("wide.sst", "e", "p", 100));
         m.add_sstable(2, info("deep.sst", "m", "n", 100));
-        assert!(!pick_compaction(&mut m, &limits).unwrap().drop_tombstones);
+        assert!(
+            !pick_compaction(&mut m, &limits, u64::MAX)
+                .unwrap()
+                .drop_tombstones
+        );
     }
 
     #[test]
@@ -604,13 +749,14 @@ mod tests {
         let limits = CompactionLimits {
             l0_trigger: 100,
             level_base_bytes: 1000,
+            ..Default::default()
         };
         m.add_sstable(1, info("small.sst", "a", "c", 300));
         m.add_sstable(1, info("large.sst", "d", "h", 900));
         m.add_sstable(2, info("under.sst", "e", "f", 500));
         m.add_sstable(2, info("aside.sst", "x", "z", 500));
 
-        let job = pick_compaction(&mut m, &limits).unwrap();
+        let job = pick_compaction(&mut m, &limits, u64::MAX).unwrap();
         assert_eq!((job.source_level, job.target_level), (1, 2));
         let names: Vec<&str> = job.input_names().collect();
         assert_eq!(names, ["large.sst", "under.sst"]);
@@ -633,12 +779,12 @@ mod tests {
             m.add_sstable(level, info("aside.sst", "a", "c", 100));
             m.add_sstable(level, info("part.sst", "k", "n", 100));
             m.add_sstable(level, info("other.sst", "q", "z", 100));
-            assert!(pick_compaction(&mut m, &limits).is_none());
-            assert!(!limits.work_due(&m));
+            assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
+            assert!(!limits.work_due(&m, u64::MAX));
 
             m.forget(b"m", b"p");
-            assert!(limits.work_due(&m));
-            let job = pick_compaction(&mut m, &limits).unwrap();
+            assert!(limits.work_due(&m, u64::MAX));
+            let job = pick_compaction(&mut m, &limits, u64::MAX).unwrap();
             assert_eq!((job.source_level, job.target_level), (level, level));
             assert_eq!(job.input_names().collect::<Vec<_>>(), ["part.sst"]);
             assert_eq!(job.forgotten, m.forgotten());
@@ -651,7 +797,7 @@ mod tests {
             out.filtered_seq = job.filtered_seq;
             apply_compaction(&mut m, &job, Some(out));
             assert_eq!(m.level_count(level), 3);
-            assert!(pick_compaction(&mut m, &limits).is_none());
+            assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
         }
 
         // Tombstones in a rewritten table go on hiding what lies deeper.
@@ -659,7 +805,11 @@ mod tests {
         m.add_sstable(2, info("part.sst", "k", "n", 100));
         m.add_sstable(4, info("deep.sst", "j", "l", 100));
         m.forget(b"m", b"p");
-        assert!(!pick_compaction(&mut m, &limits).unwrap().drop_tombstones);
+        assert!(
+            !pick_compaction(&mut m, &limits, u64::MAX)
+                .unwrap()
+                .drop_tombstones
+        );
 
         // In level 0 the whole level goes down, newest first.
         let (_dir, mut m) = manifest();
@@ -667,10 +817,103 @@ mod tests {
         m.add_sstable(0, info("new.sst", "a", "c", 100));
         m.add_sstable(1, info("l1.sst", "b", "d", 100));
         m.forget(b"m", b"p");
-        let job = pick_compaction(&mut m, &limits).unwrap();
+        let job = pick_compaction(&mut m, &limits, u64::MAX).unwrap();
         assert_eq!((job.source_level, job.target_level), (0, 1));
         let names: Vec<&str> = job.input_names().collect();
         assert_eq!(names, ["new.sst", "old.sst", "l1.sst"]);
+    }
+
+    fn with_contents(
+        mut file: SstableInfo,
+        entries: u64,
+        tombstones: u64,
+        max_seq: u64,
+    ) -> SstableInfo {
+        file.contents = crate::storage::lsm::manifest::TableContents {
+            entries,
+            tombstones,
+            max_seq,
+        };
+        file
+    }
+
+    /// A table that is mostly tombstones, all at or below the horizon, is
+    /// pushed down a level (all of level 0 with it from there), or
+    /// rewritten in place on the last level; not before the horizon has
+    /// passed it, and not when tombstones are few or a minority.
+    #[test]
+    fn mostly_deleted_tables_are_compacted_once_past_the_horizon() {
+        let limits = CompactionLimits {
+            l0_trigger: 100,
+            level_base_bytes: u64::MAX / 1000,
+            tombstone_trigger: 10,
+        };
+        let pick = |m: &mut Manifest, horizon| {
+            pick_compaction(m, &limits, horizon).map(|job| {
+                assert!(job.for_tombstones);
+                (
+                    job.source_level,
+                    job.target_level,
+                    job.source_files
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect::<Vec<_>>(),
+                    job.drop_tombstones,
+                )
+            })
+        };
+
+        // Level 1, with something below in level 2.
+        let (_dir, mut m) = manifest();
+        m.add_sstable(
+            1,
+            with_contents(info("dense.sst", "a", "f", 100), 20, 10, 7),
+        );
+        m.add_sstable(2, info("below.sst", "c", "d", 100));
+        m.add_sstable(3, info("deeper.sst", "a", "b", 100));
+        assert!(!limits.work_due(&m, 6));
+        assert_eq!(pick(&mut m, 6), None);
+        assert!(limits.work_due(&m, 7));
+        assert_eq!(
+            pick(&mut m, 7),
+            Some((1, 2, vec!["dense.sst".to_string()], false))
+        );
+
+        // Too few, or not half.
+        for (entries, tombstones) in [(9, 9), (21, 10)] {
+            let (_dir, mut m) = manifest();
+            m.add_sstable(
+                1,
+                with_contents(info("t.sst", "a", "f", 100), entries, tombstones, 1),
+            );
+            assert!(!limits.work_due(&m, u64::MAX));
+            assert_eq!(pick(&mut m, u64::MAX), None);
+        }
+
+        // Level 0: the whole level goes down.
+        let (_dir, mut m) = manifest();
+        m.add_sstable(0, info("old.sst", "a", "z", 100));
+        m.add_sstable(0, with_contents(info("new.sst", "a", "f", 100), 10, 10, 3));
+        assert_eq!(
+            pick(&mut m, 3),
+            Some((
+                0,
+                1,
+                vec!["new.sst".to_string(), "old.sst".to_string()],
+                true
+            ))
+        );
+
+        // The last level: rewritten where it is, tombstones dropped.
+        let (_dir, mut m) = manifest();
+        m.add_sstable(
+            LAST_LEVEL,
+            with_contents(info("bottom.sst", "a", "z", 100), 10, 10, 3),
+        );
+        assert_eq!(
+            pick(&mut m, 3),
+            Some((LAST_LEVEL, LAST_LEVEL, vec!["bottom.sst".to_string()], true))
+        );
     }
 
     #[test]
@@ -679,8 +922,9 @@ mod tests {
         let limits = CompactionLimits {
             l0_trigger: 100,
             level_base_bytes: 1,
+            ..Default::default()
         };
         m.add_sstable(LAST_LEVEL, info("bottom.sst", "a", "z", u64::MAX / 2));
-        assert!(pick_compaction(&mut m, &limits).is_none());
+        assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
     }
 }

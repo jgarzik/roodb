@@ -50,6 +50,9 @@ pub struct ShimContext<'a> {
     pub in_transaction: bool,
     /// How many BEGIN TRANs are open (`@@TRANCOUNT`).
     pub transaction_depth: u32,
+    /// The name the outermost BEGIN TRAN gave the open transaction, if it
+    /// gave one.
+    pub transaction_name: Option<&'a str>,
     pub database: &'a str,
     pub user: &'a str,
     /// Product version, "major.minor.build"
@@ -364,9 +367,29 @@ pub fn translate(statement: &str, ctx: &ShimContext<'_>) -> Action {
         (["COMMIT", t, ..], _) if is_tran(t) => Action::Run("COMMIT".to_string()),
         (["ROLLBACK"] | ["ROLLBACK", "WORK"], _) => Action::Run("ROLLBACK".to_string()),
         (["ROLLBACK", t], _) if is_tran(t) => Action::Run("ROLLBACK".to_string()),
-        // A named rollback is a rollback to a savepoint
-        (["ROLLBACK", t, _name], _) if is_tran(t) => Action::Refuse("Savepoints are not supported"),
-        (["SAVE", t, ..], _) if is_tran(t) => Action::Refuse("Savepoints are not supported"),
+        // A named rollback is a rollback to a savepoint, unless it names
+        // the transaction itself.
+        // With no transaction open there is nothing to go back to: as
+        // an unnamed rollback.
+        (["ROLLBACK", t, ..], _) if is_tran(t) && !ctx.in_transaction => {
+            Action::Run("ROLLBACK".to_string())
+        }
+        (["ROLLBACK", t, ..], _) if is_tran(t) => match transaction_name(text) {
+            TranName::Named(name) if ctx.transaction_name.is_some_and(|own| own == name) => {
+                Action::Run("ROLLBACK".to_string())
+            }
+            TranName::Named(name) => {
+                Action::Run(format!("ROLLBACK TO SAVEPOINT {}", quote_name(&name)))
+            }
+            TranName::Variable => Action::Refuse(NAMES_IN_VARIABLES),
+            // Left for the parser to call a syntax error.
+            TranName::Unreadable => Action::Run(text.to_string()),
+        },
+        (["SAVE", t, ..], _) if is_tran(t) => match transaction_name(text) {
+            TranName::Named(name) => Action::Run(format!("SAVEPOINT {}", quote_name(&name))),
+            TranName::Variable => Action::Refuse(NAMES_IN_VARIABLES),
+            TranName::Unreadable => Action::Run(text.to_string()),
+        },
 
         // Implicit transactions are the inverse of autocommit
         (["SET", "IMPLICIT_TRANSACTIONS", "ON"], _) => {
@@ -393,6 +416,68 @@ pub fn translate(statement: &str, ctx: &ShimContext<'_>) -> Action {
 
         _ => Action::Run(rewrite_probes(text, ctx)),
     }
+}
+
+const NAMES_IN_VARIABLES: &str = "Savepoint names in variables are not supported";
+
+/// The name in `BEGIN | SAVE | ROLLBACK TRAN[SACTION] name`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TranName {
+    /// A plain identifier, `[bracketed]` or `"quoted"`, unquoted.
+    Named(String),
+    /// A variable (`@name`), which is not supported.
+    Variable,
+    /// None, or not one name.
+    Unreadable,
+}
+
+/// The transaction or savepoint name of `BEGIN | SAVE | ROLLBACK
+/// TRAN[SACTION] name`.
+pub fn transaction_name(statement: &str) -> TranName {
+    let mut rest = statement.trim().trim_end_matches(';').trim_end();
+    for _ in 0..2 {
+        rest = rest.trim_start();
+        let Some(end) = rest.find(char::is_whitespace) else {
+            return TranName::Unreadable;
+        };
+        rest = &rest[end..];
+    }
+    let name = rest.trim();
+    if let Some(inner) = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        return TranName::Named(inner.replace("]]", "]"));
+    }
+    if let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        return TranName::Named(inner.replace("\"\"", "\""));
+    }
+    if name.starts_with('@') {
+        return TranName::Variable;
+    }
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return TranName::Unreadable;
+    }
+    TranName::Named(name.to_string())
+}
+
+/// The name `BEGIN TRAN[SACTION] name` gives its transaction, if
+/// `statement` is one that gives one.
+pub fn begin_transaction_name(statement: &str) -> Option<String> {
+    let mut words = statement.split_whitespace();
+    let begin = words.next()?;
+    let tran = words.next()?.trim_end_matches(';');
+    if !begin.eq_ignore_ascii_case("BEGIN")
+        || !(tran.eq_ignore_ascii_case("TRAN") || tran.eq_ignore_ascii_case("TRANSACTION"))
+    {
+        return None;
+    }
+    match transaction_name(statement) {
+        TranName::Named(name) => Some(name),
+        TranName::Variable | TranName::Unreadable => None,
+    }
+}
+
+/// `name` as a MySQL identifier.
+pub fn quote_name(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
 }
 
 /// `USE [name]`, T-SQL's bracket quoting as `SqlConnection.ChangeDatabase`
@@ -433,6 +518,7 @@ mod tests {
             connection_id: 42,
             in_transaction,
             transaction_depth: u32::from(in_transaction),
+            transaction_name: None,
             database: "test",
             user: "root",
             product_version: "16.0.1000",
@@ -494,15 +580,47 @@ mod tests {
         for sql in ["ROLLBACK", "ROLLBACK TRAN", "rollback transaction"] {
             assert_eq!(translate(sql, &ctx(true)), run("ROLLBACK"), "{sql}");
         }
-        // Savepoints would silently become full rollbacks: refused instead
-        assert!(matches!(
+        // Savepoints
+        assert_eq!(
             translate("ROLLBACK TRAN sp1", &ctx(true)),
-            Action::Refuse(_)
-        ));
+            run("ROLLBACK TO SAVEPOINT `sp1`")
+        );
+        assert_eq!(
+            translate("SAVE TRANSACTION sp1;", &ctx(true)),
+            run("SAVEPOINT `sp1`")
+        );
+        assert_eq!(
+            translate("save tran [my]] `sp`]", &ctx(true)),
+            run("SAVEPOINT `my] ``sp```")
+        );
         assert!(matches!(
-            translate("SAVE TRANSACTION sp1", &ctx(true)),
+            translate("SAVE TRAN @sp", &ctx(true)),
             Action::Refuse(_)
         ));
+        // No name: for the parser to refuse.
+        assert_eq!(translate("SAVE TRAN", &ctx(true)), run("SAVE TRAN"));
+        // No transaction: nothing to roll back to.
+        assert_eq!(translate("ROLLBACK TRAN sp1", &ctx(false)), run("ROLLBACK"));
+        // Rolling back to the transaction's own name rolls it all back
+        let named = ShimContext {
+            transaction_name: Some("t1"),
+            ..ctx(true)
+        };
+        assert_eq!(translate("ROLLBACK TRAN t1", &named), run("ROLLBACK"));
+        assert_eq!(
+            translate("ROLLBACK TRAN t2", &named),
+            run("ROLLBACK TO SAVEPOINT `t2`")
+        );
+        assert_eq!(
+            begin_transaction_name("BEGIN TRAN t1"),
+            Some("t1".to_string())
+        );
+        assert_eq!(
+            begin_transaction_name("begin transaction [t 2];"),
+            Some("t 2".to_string())
+        );
+        assert_eq!(begin_transaction_name("BEGIN TRAN"), None);
+        assert_eq!(begin_transaction_name("INSERT INTO t VALUES (1)"), None);
         // Plain BEGIN / START TRANSACTION are RooDB SQL and pass through
         assert_eq!(translate("BEGIN", &ctx(false)), run("BEGIN"));
         assert_eq!(
@@ -657,6 +775,7 @@ mod tests {
             connection_id: 1,
             in_transaction: false,
             transaction_depth: 0,
+            transaction_name: None,
             database: "we'ird\\db",
             user: "o'brien",
             product_version: "16.0.1000",

@@ -32,8 +32,7 @@ pub async fn handle_connection(
     // timeout; an unauthenticated client cannot hold a connection open.
     let login = async {
         let (tls_stream, scramble) = starttls_handshake(stream, acceptor, connection_id).await?;
-        let mut conn =
-            RooDbConnection::new(tls_stream, connection_id, peer_addr.ip(), scramble, &ctx);
+        let mut conn = RooDbConnection::new(tls_stream, connection_id, peer_addr, scramble, &ctx);
         // The handshake response comes over TLS
         conn.complete_handshake().await?;
         Ok::<_, ProtocolError>(conn)
@@ -58,9 +57,6 @@ pub async fn handle_connection(
             error!(%peer_addr, connection_id, error = %e, "Connection error");
         }
     }
-
-    // Release any advisory locks held by this connection
-    crate::server::locks::global_lock_manager().release_all_for_connection(connection_id);
 
     info!(%peer_addr, connection_id, "Client disconnected");
 }

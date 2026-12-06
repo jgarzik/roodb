@@ -320,6 +320,20 @@ TIERS = {
         "sp_fib",                             # recursive procedure with cursors (Fibonacci)
         "sp_nested",                          # nested CALL, multi-var DECLARE, single-stmt bodies
     ],
+    44: [
+        "consistent_snapshot",                # START TRANSACTION WITH CONSISTENT SNAPSHOT, AND CHAIN
+        "trans_read_only",                    # transaction_read_only, SET TRANSACTION and implicit commit
+        "lock_tables_lost_commit",            # disconnect under LOCK TABLES commits
+        "commit",                             # isolation level across chains, completion_type, read-only
+        "user_lock",                          # GET_LOCK, RELEASE_LOCK, IS_USED_LOCK, waits, deadlocks
+        "innodb_consistent",                  # INSERT/REPLACE ... SELECT read the source without locks
+        "temp_table_savepoint",               # savepoints and rollback over temporary tables
+        "lock",                               # LOCK TABLES: modes, aliases, 1099/1100, DDL under locks
+        "implicit_commit",                    # which statements commit the open transaction
+        "sp_trans",                           # transactions, DDL and cursors in procedures
+        "lock_multi",                         # LOCK TABLES READ/WRITE/READ LOCAL against other sessions
+        "deadlock_detect",                    # innodb_deadlock_detect OFF (timeouts) and ON (1213)
+    ],
 }
 
 

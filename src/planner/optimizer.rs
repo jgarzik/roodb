@@ -642,6 +642,7 @@ fn is_volatile_function(name: &str) -> bool {
             | "RELEASE_LOCK"
             | "IS_FREE_LOCK"
             | "IS_USED_LOCK"
+            | "RELEASE_ALL_LOCKS"
             | "LAST_INSERT_ID"
             | "ROW_COUNT"
             | "CONNECTION_ID"

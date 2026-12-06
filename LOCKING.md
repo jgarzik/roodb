@@ -57,6 +57,13 @@ No locks held during connection spawn.
 | `SessionStorage::has_temp` | AtomicBool | Lets sessions without temporary tables skip the lock |
 | `SessionStorage::schema_version` | AtomicU64 | Invalidates prepared-statement cached plans on session temp DDL |
 | session user variables | parking_lot::RwLock | `@variables`, and the session's copy of the stored functions |
+| session write set | parking_lot::Mutex (`SharedWriteSet`) | A session's uncommitted changes. Its statements' executors lock it briefly; a READ UNCOMMITTED reader of another session locks it to look a key or range up |
+| `Connections::open` | parking_lot::Mutex | Open connections, with their interrupts, activity and write sets |
+
+A write set lock is a leaf, never held across an `await`, and never two at
+once: a READ UNCOMMITTED read looks through its own, then each other
+session's, one at a time. `Connections::open` is released before any write
+set is locked (the list of write sets is copied out).
 
 `SessionStorage::temp` is never held across an `await`: reads of shared
 storage happen before or after it is taken.
@@ -84,12 +91,8 @@ Always acquired alone (never nested with other locks).
 |-----------|------|---------|
 | `next_txn_id` | AtomicU64 | Transaction ID generation |
 | `active_transactions` | parking_lot::RwLock | Active txn tracking |
-| `committed_txns` | parking_lot::RwLock | Visibility checks |
 | `timeout_config` | parking_lot::RwLock | Timeout settings |
 | `is_leader` | AtomicBool | Raft leader status |
-| `undo_log.records` | parking_lot::RwLock | Undo records |
-| `undo_log.roll_ptr_index` | parking_lot::RwLock | Roll pointer lookup |
-| `next_roll_ptr` | AtomicU64 | Roll pointer generation |
 | `LockManager::state` | parking_lot::Mutex | Row lock table, and the wait-for graph of both lock tables |
 | `MetadataLocks::state` | parking_lot::Mutex | Metadata lock table |
 | `MetadataLocks::gates` | parking_lot::RwLock | Each name's gate (fast side); read to find one, written to add or drop one |
@@ -105,7 +108,13 @@ locks below).
 | Component | Type | Purpose |
 |-----------|------|---------|
 | `memtable` | parking_lot::RwLock | The active memtable. Writers insert under the read lock; rotation takes the write lock |
-| memtable contents | lock-free skip list + AtomicUsize size | In-memory KV store |
+| memtable contents | parking_lot::RwLock over a BTreeMap of each key's versions, + AtomicUsize size | In-memory KV store |
+| `write_order` | parking_lot::Mutex | A write takes its sequence, is applied to the memtable and published as the visible sequence under it, so writes are published in sequence order |
+| `visible`, `horizon_checked_at` | AtomicU64 | The visible sequence; when the horizon was last worked out for memtable pruning |
+| `fences` | parking_lot::RwLock + AtomicBool `has_fences` | Ranges forgotten or replaced, with the sequence they were at; read after each snapshot read (only when `has_fences`), written to add one or prune those below the horizon |
+| `SnapshotRegistry` stripes | parking_lot::Mutex each (32) | Sequences open snapshots read at, counted; a leaf, one stripe at a time |
+| `SnapshotRegistry` `gc_floor`, `settled` | AtomicU64 (`fetch_max`) | The floor no snapshot may register below; the newest horizon handed out |
+| `tombstone_compactions` | AtomicU64 | Counter for `SHOW STATUS` |
 | `imm_memtables` | parking_lot::RwLock | Frozen memtables waiting to be written out, oldest first |
 | `manifest` | parking_lot::RwLock | Which tables exist at which level (in memory) |
 | `manifest_io` | tokio::sync::Mutex | Held while the manifest is changed and written, so changes reach disk in order |
@@ -120,7 +129,12 @@ locks below).
 
 Lock order where more than one is held: `flush_lock` or `compaction_lock` →
 `manifest_io` → `manifest` (briefly). `memtable` is taken before
-`imm_memtables`.
+`imm_memtables`. A write holds `write_order` → `fences` (write, only for a
+batch that forgets a range) → `memtable` (read) → the memtable's own lock.
+Replacing everything (`replace_all`) swaps the memtables under `manifest`
+(write) → `memtable` / `imm_memtables` (write), and raises the visible
+sequence afterwards under `write_order` alone. The registry stripes and
+`fences` are otherwise taken alone.
 
 **Critical pattern:** A write batch is atomic with respect to rotation.
 
@@ -199,7 +213,6 @@ needs no lock. Neither backend holds a lock while a request is in the kernel.
 | `preparing_spare` | AtomicBool | Only one task prepares the spare segment |
 | `cached_last_applied` | parking_lot::RwLock | Last applied log ID |
 | `cached_membership` | parking_lot::RwLock | Cluster membership |
-| `applied_txn_floor`, `stored_txn_bound` | AtomicU64 | Highest applied transaction ID and the bound stored for restart |
 | `catalog` | parking_lot::RwLock | Schema updates in apply() |
 | `nodes` | parking_lot::RwLock | Peer addresses |
 
@@ -234,7 +247,8 @@ let mut catalog = self.catalog.write();
 other's behalf: shared and exclusive record locks on row keys, gap locks on
 open key intervals, and insert intentions that wait for gap locks. Requests
 on a record are granted in arrival order; a request that would close a cycle
-of waiting transactions is refused (deadlock), and a wait can time out.
+of waiting sessions ends the lightest wait on it (deadlock; see below), and
+a wait can time out.
 Everything a transaction holds is released together when it ends.
 
 The whole table is guarded by one `parking_lot::Mutex`, held only to inspect
@@ -252,7 +266,10 @@ transaction's locks when it commits or rolls back, whichever path ends it.
 `TransactionContext` and then read the row as it stands (`get_current`),
 not through the statement's snapshot. A deadlock is reported as error 1213
 and the transaction rolled back; a timed-out wait (`innodb_lock_wait_timeout`)
-as error 1205, failing the statement only.
+as error 1205, failing the statement only. A wait (row or metadata lock)
+also ends when the connection's work is interrupted (`KILL`, a client
+cancel or disconnect, raced through `cancel::interrupted`): the request
+leaves the queue and the statement fails with 1317.
 
 Under REPEATABLE READ a statement also locks the gaps it read: a table scan
 takes one gap lock over the table's whole key range before it reads; a
@@ -274,7 +291,10 @@ may want that key, and comes first.
 (`TableScan`, `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`) through
 `TransactionContext::open_row_stream` / `open_multi_range_stream` /
 `locked_read` / `locked_multi_get`: gap first, then each row, each read as it
-stands after it is locked.
+stands after it is locked. In a SERIALIZABLE transaction a plain read is
+one of these, `FOR SHARE` (`QueryEngine::serializable_lock`, applied in
+`begin_statement` to any statement that only reads), except on a
+secondary, which takes no locks.
 `MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
 `locked_multi_get_dml`) sorts and deduplicates storage keys before taking
 row locks in ascending key order, preventing cyclic lock-order deadlocks
@@ -311,6 +331,11 @@ so each index's gap range is isolated to its own key space.
   primary-key DML acquires `(clustered row → secondary index)`, opposite-order
   concurrent access can form a cycle in `LockManager`'s wait-for graph and is
   resolved immediately as deadlock error 1213.
+- `innodb_deadlock_detect` OFF (`LockManager::set_detect_deadlocks`, global)
+  skips `resolve_deadlock` for row lock requests: a cycle then ends when a
+  wait in it reaches `innodb_lock_wait_timeout` (1205). Metadata lock
+  requests still look for cycles through row waits, as MySQL's metadata
+  lock subsystem does regardless of the InnoDB setting.
 
 ### Metadata locks (`src/txn/mdl.rs`)
 
@@ -354,9 +379,21 @@ table layout it started with.
   table: a name nothing is stored under yet can be locked (`CREATE TABLE`,
   the new name of a `RENAME`). The same table name in two databases is two
   locks. Names are compared exactly as given.
-- **Modes.** `Shared`, for a statement that uses the table, held until its
-  transaction ends; `Exclusive`, for a schema change. Shared is compatible
-  with shared; exclusive with nothing held by another owner. The owner is a
+- **Modes** (`MdlMode`), MySQL's metadata lock types: `Metadata` (`SH`)
+  for a statement that reads a table's definition alone (`SHOW CREATE
+  TABLE`, `SHOW INDEX`: `PhysicalPlan::reads_definition_only`); `Shared`
+  (`SR`) for one that reads its rows; `SharedWrite` (`SW`) for one that
+  writes them or reads them `FOR UPDATE` (a read `FOR SHARE`
+  takes `Shared`, as in MySQL); `SharedReadOnly` (`SRO`) for `LOCK
+  TABLES ... READ`; `SharedNoWrite` (`SNW`) for a `LOCK=SHARED` rebuild;
+  `SharedNoReadWrite` (`SNRW`) for `LOCK TABLES ... WRITE`; `Exclusive`
+  (`X`) for a schema change. Which may be held together is MySQL's matrix
+  (`MdlMode::compatible`): `Metadata` with all but `Exclusive`; `Shared`
+  with all but `SNRW` and `X`; `SharedWrite` with `SH`, `SR`, `SW`; `SRO`
+  with `SH`, `SR`, `SRO`, `SNW`; `SNW` with `SH`, `SR`, `SRO`; `SNRW` with
+  `SH` alone; `Exclusive` with nothing held by another owner. An owner
+  holding two modes holds the weakest that covers both
+  (`MdlMode::combine`: `SW` and `SRO` come to `SNRW`). The owner is a
   transaction ID, the same one that owns row locks.
 - **Re-entrant.** An owner that holds a name in a mode that covers the
   request is not made to wait. An owner that holds it shared and asks for
@@ -379,8 +416,11 @@ table layout it started with.
   goes up by one and the lock is noted in the session's own list, under the
   session's own mutex; no shared mutex is taken. A session remembers the
   gates of the names it has locked (a bounded number), so locking a table
-  again needs no lookup and touches nothing shared but the gate's word. The first request for an exclusive lock on a name closes its
-  gate, asks every session what it holds on that gate, and enters those
+  again needs no lookup and touches nothing shared but the gate's word.
+  The fast side takes `Metadata`, `Shared` and `SharedWrite`. The first
+  request on a name for anything stronger (`MdlMode::closes_gate`: `SRO`,
+  `SNW`, `SNRW`, `X`, each in conflict with something taken there; called
+  exclusive here for short) closes its gate, asks every session what it holds on that gate, and enters those
   locks in the lock table under their owners, where they stay until they
   are released. From then on shared requests for the name queue in the
   table like any other, behind the exclusive one. So whenever a request
@@ -394,6 +434,21 @@ table layout it started with.
   implicit transaction. A session that holds a name for one of its owners
   is given it shared for another at once (`lock_shared_beside`), without
   queueing behind a schema change that is itself waiting for the session.
+  Owners that carry the connection's identity (a statement's, the user
+  locks', the table locks': `owner::same_connection`) never wait for each
+  other, as one MySQL session's tickets do not: a schema change made under
+  `LOCK TABLES ... WRITE` is not held back by the table lock itself.
+- **Table locks** (`LOCK TABLES`, `server/query/engine/lock_tables.rs`)
+  are held by the session's table-lock owner (`owner::table_locks`: bit 60
+  with the connection ID): `SharedReadOnly` for `READ`, `SharedNoReadWrite`
+  for `WRITE`, taken in one `lock_all`. The end of a statement keeps them
+  (`release_all_but` with the transaction and table-lock owners); `UNLOCK
+  TABLES`, `START TRANSACTION`, another `LOCK TABLES`, a reset and the
+  session's drop release them. The session's list of what it locked
+  (`Session::locked_tables`) is what statements are checked against; the
+  metadata locks are what other sessions meet. A node that stops leading
+  disconnects sessions holding table or user locks
+  (`MetadataLocks::connections_holding_session_locks`).
 - **Ending.** `release_all(owner)` releases everything the owner holds and
   abandons a request it is waiting for. A wait can time out
   (`MdlError::Timeout`), and a request whose future is dropped while it
@@ -407,10 +462,27 @@ the wait is recorded there (`LockManager::begin_outside_wait`: owner, and
 the owners it waits for), and whenever the metadata lock table changes, the
 waits of the requests still queued on the names that changed are brought up
 to date in one step (`LockManager::update_outside_waits`). The search for a
-cycle (`closes_cycle`) follows row waits and these recorded waits alike, and
-runs under the row lock mutex whichever kind of lock is being asked for. The
-request that would close the cycle is the one refused: `MdlError::Deadlock`
-if it is a metadata request, `LockError::Deadlock` if it is a row request.
+cycle (`find_cycle`) follows row waits and these recorded waits alike, and
+runs under the row lock mutex whichever kind of lock is being asked for.
+
+Its nodes are sessions, not owners: a session's transaction (tied to it by
+`bind_session` when it begins, `TransactionManager::begin_for`), its
+statement owner and its user-lock owner (`lock::owner`) are one node, since
+while any of them waits the session does nothing for the others. A cycle
+can run through a session's user lock and its transaction's table lock.
+
+The victim (`resolve_deadlock`) is chosen by MySQL's weights for metadata
+lock waits (`lock::weight`): a row wait or a shared/shared-write table wait
+25, a user lock 50, a schema change or table lock (`SharedReadOnly`,
+`SharedNoWrite`, `SharedNoReadWrite`, `Exclusive`: MySQL's `SU` and up) 100; the
+lightest wait on the cycle loses, the requester on a tie. If the requester
+loses, it is refused as before (`MdlError::Deadlock`, `LockError::Deadlock`).
+Otherwise the victim's wait is ended there and then, under the row lock
+mutex alone: a row waiter is taken out of the queue and told
+`Err(Deadlock)` on its channel; a metadata waiter is told on the channel it
+gave `begin_outside_wait`, and takes its request out of the metadata queue
+itself. The search then runs again (another cycle may remain), and the
+requester waits.
 
 **Mutex order.** The metadata lock table is guarded by one
 `parking_lot::Mutex`, the row lock table by another. The order is metadata
@@ -421,6 +493,23 @@ the row lock manager has heard. The row lock manager never calls into
 `MetadataLocks`, so the reverse order does not occur. Neither mutex is held
 while a requester waits (it parks on a oneshot channel), and no other lock
 is taken under either.
+
+**User-level locks** (`GET_LOCK`, `executor/user_lock.rs`) are exclusive
+locks in this table on names of their own namespace (`USER_LOCK_DATABASE`,
+a database name no database can have), owned by the session
+(`MdlSession::get_user_lock`; owner bit 61 with the connection ID, so
+`IS_USED_LOCK` reads the holder from the table) rather than a transaction:
+statement and transaction releases never touch them. The session counts
+how often it took each name (`user_locks`, its own mutex, never held while
+it comes to the table) and releases the name in the table
+(`release_one`) when the count reaches zero; `RELEASE_ALL_LOCKS`,
+`COM_RESET_CONNECTION` and the session's drop release them all. Their
+waits go through `acquire` like any other, so the row lock manager sees
+them in its deadlock search, and they show as `User lock`. Expressions
+reach the session through the connection's `Interrupt` (a weak reference,
+`cancel::user_locks`); the stored-routine evaluator, which cannot await,
+waits through `cancel::block_on` (the connection thread's worker is handed
+over for the wait).
 
 Closing a gate happens under the metadata lock mutex and takes, in turn,
 `gates` (to find the gate), `sessions`, and each session's `held`. A session

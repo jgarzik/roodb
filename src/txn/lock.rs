@@ -31,6 +31,21 @@
 //! A transaction can also wait outside this table, for a metadata lock
 //! (`mdl.rs`). Those waits are recorded here as well, so that the search for
 //! a deadlock follows every wait there is, whichever table it is in.
+//!
+//! # Deadlocks
+//!
+//! The search goes from session to session, not from owner to owner: a
+//! session has several owners (its transaction, its statement outside one,
+//! its user-level locks; see [`owner`]), and while one of them waits the
+//! session can do nothing for any of them. A transaction is tied to its
+//! session by [`LockManager::bind_session`].
+//!
+//! When a request would close a cycle, the victim is chosen as MySQL
+//! chooses among metadata lock waits: by the weight of what each waits for
+//! ([`weight`]: a row or a table's data, a user-level lock, a schema
+//! change), the lightest losing; on a tie the requester. A victim other
+//! than the requester has its wait ended with a deadlock error, and the
+//! requester waits on.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -40,6 +55,73 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::gap_tree::GapLockIndex;
+
+/// The IDs lock owners have besides transactions: each belongs to one
+/// connection, whose ID is in the low 32 bits. Transaction IDs are far
+/// below both bits.
+pub mod owner {
+    /// The bit of a statement's owner outside any transaction (a plain
+    /// autocommit read, a schema change).
+    const STATEMENT: u64 = 1 << 62;
+    /// The bit of the owner of a session's user-level locks (`GET_LOCK`).
+    const USER_LOCKS: u64 = 1 << 61;
+    /// The bit of the owner of a session's table locks (`LOCK TABLES`).
+    const TABLE_LOCKS: u64 = 1 << 60;
+
+    /// The owner of `connection`'s statements outside a transaction.
+    pub fn statement(connection: u32) -> u64 {
+        STATEMENT | u64::from(connection)
+    }
+
+    /// The owner of `connection`'s user-level locks.
+    pub fn user_locks(connection: u32) -> u64 {
+        USER_LOCKS | u64::from(connection)
+    }
+
+    /// The owner of `connection`'s table locks.
+    pub fn table_locks(connection: u32) -> u64 {
+        TABLE_LOCKS | u64::from(connection)
+    }
+
+    /// The connection a statement, user-lock or table-lock owner belongs
+    /// to.
+    pub fn connection(owner: u64) -> Option<u32> {
+        (owner & (STATEMENT | USER_LOCKS | TABLE_LOCKS) != 0).then_some(owner as u32)
+    }
+
+    /// Whether `owner` holds locks that outlive transactions: a session's
+    /// user-level or table locks.
+    pub fn outlives_transactions(owner: u64) -> bool {
+        owner & (USER_LOCKS | TABLE_LOCKS) != 0
+    }
+
+    /// Whether `a` and `b` are owners of one connection's that its
+    /// identity is part of: a statement's, the user locks', the table
+    /// locks'. One session's locks of these do not stand in each other's
+    /// way, as a MySQL session's tickets do not.
+    pub fn same_connection(a: u64, b: u64) -> bool {
+        connection(a).is_some() && connection(a) == connection(b)
+    }
+}
+
+/// How much a wait weighs when a deadlock's victim is chosen: MySQL's
+/// weights for metadata lock waits (`MDL_ticket::get_deadlock_weight`).
+/// The lightest wait in the cycle loses.
+pub mod weight {
+    /// A wait for a row, or for a table's data (a read or a write).
+    pub const DML: u8 = 25;
+    /// A wait for a user-level lock (`GET_LOCK`).
+    pub const USER_LOCK: u8 = 50;
+    /// A schema change's wait.
+    pub const DDL: u8 = 100;
+}
+
+/// The key a session is known by in the deadlock search; transactions not
+/// bound to a session are their own. Bits 63 and 62 together: no owner has
+/// both (DDL jobs' owners have bit 63 alone, statements' bit 62 alone).
+fn session_key(connection: u32) -> u64 {
+    (0b11 << 62) | u64::from(connection)
+}
 
 /// How a record is locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +148,9 @@ pub enum LockError {
     Deadlock,
     /// The lock was not granted within the time allowed.
     Timeout,
+    /// The connection's work was interrupted (`KILL`, a client cancel or
+    /// disconnect) while it waited.
+    Interrupted,
 }
 
 #[derive(Debug)]
@@ -79,7 +164,38 @@ struct Waiter {
     txn: u64,
     key: Vec<u8>,
     wanted: Wanted,
-    granted: oneshot::Sender<()>,
+    /// Told `Ok` when the lock is granted, or the error that ends the wait
+    /// (a deadlock it was chosen the victim of).
+    granted: oneshot::Sender<Result<(), LockError>>,
+}
+
+/// A wait outside this table (for a metadata lock).
+struct OutsideWait {
+    /// Whom the owner waits for.
+    blockers: Vec<u64>,
+    /// What the wait weighs ([`weight`]).
+    weight: u8,
+    /// Told if the wait is chosen as a deadlock's victim.
+    victim: Option<oneshot::Sender<()>>,
+}
+
+/// A wait in the deadlock search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitRef {
+    /// A request in this table, by its ID.
+    Here(u64),
+    /// A wait outside it, by its owner.
+    Outside(u64),
+}
+
+/// What resolving the deadlocks a request would close came to.
+enum Resolution {
+    /// No cycle: the request may wait.
+    Clear,
+    /// The requester is the victim.
+    Refused,
+    /// Another wait was ended; the request is to be looked at again.
+    Ended,
 }
 
 #[derive(Default)]
@@ -94,9 +210,11 @@ struct State {
     waiters: Vec<Waiter>,
     /// Keys each transaction holds record locks on, for release.
     held: HashMap<u64, HashSet<Vec<u8>>>,
-    /// Waits outside this table: the transactions each waiting transaction
-    /// is waiting for. Kept up to date by the metadata locks.
-    outside: HashMap<u64, Vec<u64>>,
+    /// Waits outside this table, by the owner waiting. Kept up to date by
+    /// the metadata locks.
+    outside: HashMap<u64, OutsideWait>,
+    /// The session each bound transaction belongs to ([`session_key`]).
+    sessions: HashMap<u64, u64>,
     next_waiter: u64,
 }
 
@@ -153,27 +271,104 @@ impl State {
         self.held.entry(txn).or_default().insert(key.to_vec());
     }
 
-    /// Whether `from`, by waiting for `blockers`, would close a cycle: some
-    /// chain of waiting transactions leads from a blocker back to `from`.
-    fn closes_cycle(&self, from: u64, blockers: &[u64]) -> bool {
+    /// The session `owner` belongs to, for the deadlock search.
+    fn session(&self, owner: u64) -> u64 {
+        match owner::connection(owner) {
+            Some(connection) => session_key(connection),
+            None => self.sessions.get(&owner).copied().unwrap_or(owner),
+        }
+    }
+
+    /// What `session` waits for, if anything: the wait, its weight, and
+    /// whom it waits for. A session waits for one thing at a time.
+    fn wait_of(&self, session: u64) -> Option<(WaitRef, u8, Vec<u64>)> {
+        if let Some(waiter) = self.waiters.iter().find(|w| self.session(w.txn) == session) {
+            let blockers = self.blockers(waiter.txn, &waiter.key, &waiter.wanted, Some(waiter.id));
+            return Some((WaitRef::Here(waiter.id), weight::DML, blockers));
+        }
+        self.outside
+            .iter()
+            .find(|(owner, _)| self.session(**owner) == session)
+            .map(|(owner, wait)| (WaitRef::Outside(*owner), wait.weight, wait.blockers.clone()))
+    }
+
+    /// The cycle `from`, by waiting for `blockers`, would close, if any:
+    /// the waits on it, from the requester's blockers on.
+    fn find_cycle(&self, from: u64, blockers: &[u64]) -> Option<Vec<(WaitRef, u8)>> {
+        struct Frame {
+            wait: Option<(WaitRef, u8)>,
+            next: Vec<u64>,
+            at: usize,
+        }
+        let home = self.session(from);
         let mut seen = HashSet::new();
-        let mut stack: Vec<u64> = blockers.to_vec();
-        while let Some(txn) = stack.pop() {
-            if txn == from {
-                return true;
+        let mut frames = vec![Frame {
+            wait: None,
+            next: blockers.to_vec(),
+            at: 0,
+        }];
+        while let Some(top) = frames.last_mut() {
+            let Some(&owner) = top.next.get(top.at) else {
+                frames.pop();
+                continue;
+            };
+            top.at += 1;
+            let session = self.session(owner);
+            if session == home {
+                return Some(frames.iter().filter_map(|f| f.wait).collect());
             }
-            if !seen.insert(txn) {
+            if !seen.insert(session) {
                 continue;
             }
-            // A transaction waits for at most one thing at a time.
-            if let Some(waiter) = self.waiters.iter().find(|w| w.txn == txn) {
-                stack.extend(self.blockers(txn, &waiter.key, &waiter.wanted, Some(waiter.id)));
-            }
-            if let Some(blockers) = self.outside.get(&txn) {
-                stack.extend(blockers);
+            if let Some((wait, weight, next)) = self.wait_of(session) {
+                frames.push(Frame {
+                    wait: Some((wait, weight)),
+                    next,
+                    at: 0,
+                });
             }
         }
-        false
+        None
+    }
+
+    /// Before `from` waits, with weight `weight`, for `blockers`: if that
+    /// would close a cycle of waits, choose the victim (the lightest wait
+    /// on it; the requester on a tie, as MySQL chooses) and, if it is
+    /// another, end its wait.
+    fn resolve_deadlock(&mut self, from: u64, weight: u8, blockers: &[u64]) -> Resolution {
+        let Some(cycle) = self.find_cycle(from, blockers) else {
+            return Resolution::Clear;
+        };
+        let lightest = cycle.iter().map(|(_, w)| *w).min().unwrap_or(u8::MAX);
+        if lightest >= weight {
+            return Resolution::Refused;
+        }
+        let victim = cycle
+            .iter()
+            .find(|(_, w)| *w == lightest)
+            .map(|(wait, _)| *wait);
+        match victim {
+            Some(WaitRef::Here(id)) => {
+                if let Some(index) = self.waiters.iter().position(|w| w.id == id) {
+                    let waiter = self.waiters.remove(index);
+                    let _ = waiter.granted.send(Err(LockError::Deadlock));
+                    // Requests behind it may have waited for it alone.
+                    self.wake();
+                }
+                Resolution::Ended
+            }
+            Some(WaitRef::Outside(owner)) => {
+                match self.outside.remove(&owner).and_then(|wait| wait.victim) {
+                    Some(victim) => {
+                        let _ = victim.send(());
+                        Resolution::Ended
+                    }
+                    // A wait that cannot be ended: the requester gives way.
+                    None => Resolution::Refused,
+                }
+            }
+            None => Resolution::Refused,
+        }
     }
 
     /// Grant every waiting request that nothing stands in the way of any
@@ -196,7 +391,7 @@ impl State {
             // The requester may have given up (timed out, disconnected)
             // between being granted the lock and hearing of it. It then
             // releases what it holds as any transaction does when it ends.
-            let _ = waiter.granted.send(());
+            let _ = waiter.granted.send(Ok(()));
         }
     }
 
@@ -215,6 +410,10 @@ pub struct LockManager {
     /// How long a new session waits for a lock, in seconds
     /// (`innodb_lock_wait_timeout`, global).
     default_wait_secs: std::sync::atomic::AtomicU64,
+    /// Whether a request that would wait looks for a deadlock first
+    /// (`innodb_deadlock_detect`, global). Off, a cycle ends only when a
+    /// wait in it times out.
+    detect_deadlocks: std::sync::atomic::AtomicBool,
 }
 
 /// MySQL's default for `innodb_lock_wait_timeout`.
@@ -225,6 +424,7 @@ impl Default for LockManager {
         Self {
             state: Mutex::new(State::default()),
             default_wait_secs: std::sync::atomic::AtomicU64::new(DEFAULT_LOCK_WAIT_SECS),
+            detect_deadlocks: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -272,6 +472,18 @@ impl LockManager {
     pub fn set_default_wait(&self, wait: Duration) {
         self.default_wait_secs
             .store(wait.as_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether waits look for deadlocks (`innodb_deadlock_detect`).
+    pub fn detects_deadlocks(&self) -> bool {
+        self.detect_deadlocks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set `innodb_deadlock_detect`: for requests that wait from now on.
+    pub fn set_detect_deadlocks(&self, on: bool) {
+        self.detect_deadlocks
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Lock one row for `txn`, waiting up to `timeout` for transactions
@@ -403,15 +615,24 @@ impl LockManager {
                     return Ok(false);
                 }
             }
-            let blockers = state.blockers(txn, key, &wanted, None);
-            if blockers.is_empty() {
-                if let Wanted::Record(mode) = wanted {
-                    state.grant_record(txn, key, mode);
+            loop {
+                let blockers = state.blockers(txn, key, &wanted, None);
+                if blockers.is_empty() {
+                    if let Wanted::Record(mode) = wanted {
+                        state.grant_record(txn, key, mode);
+                    }
+                    return Ok(new);
                 }
-                return Ok(new);
-            }
-            if state.closes_cycle(txn, &blockers) {
-                return Err(LockError::Deadlock);
+                if !self.detects_deadlocks() {
+                    break;
+                }
+                match state.resolve_deadlock(txn, weight::DML, &blockers) {
+                    Resolution::Clear => break,
+                    Resolution::Refused => return Err(LockError::Deadlock),
+                    // The victim's wait ended: what stands in the way may
+                    // have changed.
+                    Resolution::Ended => continue,
+                }
             }
             let id = state.next_waiter;
             state.next_waiter += 1;
@@ -431,26 +652,38 @@ impl LockManager {
             id,
             done: false,
         };
-        match tokio::time::timeout(timeout, granted).await {
-            Ok(Ok(())) => {
-                guard.done = true;
-                Ok(new)
-            }
-            // The sender is dropped only with the manager's state.
-            Ok(Err(_)) => Err(LockError::Timeout),
-            Err(_) => {
-                // Granted at the very moment the time ran out: the lock is
-                // held, and that is what the caller is told.
-                let mut state = self.state.lock();
-                if state.waiters.iter().any(|w| w.id == id) {
-                    state.remove_waiter(id);
+        // The wait ends when the lock is granted, when the time runs out,
+        // or when the connection's work is interrupted.
+        let gave_up = tokio::select! {
+            biased;
+            granted = tokio::time::timeout(timeout, granted) => match granted {
+                Ok(Ok(Ok(()))) => {
                     guard.done = true;
-                    Err(LockError::Timeout)
-                } else {
-                    guard.done = true;
-                    Ok(new)
+                    return Ok(new);
                 }
-            }
+                // Chosen as a deadlock's victim: already out of the queue.
+                Ok(Ok(Err(error))) => {
+                    guard.done = true;
+                    return Err(error);
+                }
+                // The sender is dropped only with the manager's state.
+                Ok(Err(_)) => {
+                    guard.done = true;
+                    return Err(LockError::Timeout);
+                }
+                Err(_) => LockError::Timeout,
+            },
+            () = crate::executor::cancel::interrupted() => LockError::Interrupted,
+        };
+        // Granted at the very moment the wait gave up: the lock is held,
+        // and that is what the caller is told.
+        let mut state = self.state.lock();
+        guard.done = true;
+        if state.waiters.iter().any(|w| w.id == id) {
+            state.remove_waiter(id);
+            Err(gave_up)
+        } else {
+            Ok(new)
         }
     }
 
@@ -459,6 +692,7 @@ impl LockManager {
     /// ends.
     pub fn release_all(&self, txn: u64) {
         let mut state = self.state.lock();
+        state.sessions.remove(&txn);
         let had_gaps = state.gaps.release_txn(txn);
         let keys = state.held.remove(&txn).unwrap_or_default();
         for key in &keys {
@@ -476,16 +710,44 @@ impl LockManager {
         }
     }
 
+    /// Tie transaction `txn` to connection `connection`'s session, for the
+    /// deadlock search, until it releases everything.
+    pub fn bind_session(&self, txn: u64, connection: u32) {
+        self.state
+            .lock()
+            .sessions
+            .insert(txn, session_key(connection));
+    }
+
     /// Record that `txn` is about to wait, outside this table, for
-    /// `blockers`. Refused (`false`, and nothing recorded) if that wait
-    /// would close a cycle of waiting transactions, through this table, the
-    /// waits recorded from outside, or both.
-    pub(crate) fn begin_outside_wait(&self, txn: u64, blockers: &[u64]) -> bool {
+    /// `blockers`, a wait of weight `weight`. If that would close a cycle
+    /// of waits (through this table, the waits recorded from outside, or
+    /// both), the victim is chosen: if it is the requester, the wait is
+    /// refused (`false`, and nothing recorded); another victim's wait is
+    /// ended. `victim` is told if this wait is later chosen.
+    pub(crate) fn begin_outside_wait(
+        &self,
+        txn: u64,
+        blockers: &[u64],
+        weight: u8,
+        victim: oneshot::Sender<()>,
+    ) -> bool {
         let mut state = self.state.lock();
-        if state.closes_cycle(txn, blockers) {
-            return false;
+        loop {
+            match state.resolve_deadlock(txn, weight, blockers) {
+                Resolution::Clear => break,
+                Resolution::Refused => return false,
+                Resolution::Ended => continue,
+            }
         }
-        state.outside.insert(txn, blockers.to_vec());
+        state.outside.insert(
+            txn,
+            OutsideWait {
+                blockers: blockers.to_vec(),
+                weight,
+                victim: Some(victim),
+            },
+        );
         true
     }
 
@@ -500,7 +762,13 @@ impl LockManager {
         for txn in ended {
             state.outside.remove(txn);
         }
-        state.outside.extend(waits);
+        // Every wait began with `begin_outside_wait`; one no longer
+        // recorded was ended as a deadlock's victim.
+        for (txn, blockers) in waits {
+            if let Some(wait) = state.outside.get_mut(&txn) {
+                wait.blockers = blockers;
+            }
+        }
     }
 
     /// Number of record locks held, gap locks held, and requests waiting.
@@ -554,6 +822,38 @@ mod tests {
         assert_eq!(m.counts().2, 1, "granted while a reader still holds it");
         m.release_all(2);
         waiter.await.unwrap().unwrap();
+        assert_eq!(m.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_and_lets_the_next_in() {
+        use crate::executor::cancel::{self, reason, Interrupt};
+        let m = LockManager::new();
+        m.lock_record(1, b"k", LockMode::Exclusive, LONG)
+            .await
+            .unwrap();
+        let interrupt = Interrupt::new();
+        let interrupted = {
+            let m = m.clone();
+            tokio::spawn(cancel::scope(interrupt.clone(), async move {
+                m.lock_record(2, b"k", LockMode::Exclusive, LONG).await
+            }))
+        };
+        until_waiting(&m, 1).await;
+        let next = {
+            let m = m.clone();
+            tokio::spawn(async move { m.lock_record(3, b"k", LockMode::Shared, LONG).await })
+        };
+        until_waiting(&m, 2).await;
+        interrupt.raise(reason::KILL_QUERY);
+        assert_eq!(interrupted.await.unwrap(), Err(LockError::Interrupted));
+        assert_eq!(
+            m.counts(),
+            (1, 0, 1),
+            "the interrupted request left the queue"
+        );
+        m.release_all(1);
+        next.await.unwrap().unwrap();
         assert_eq!(m.counts(), (1, 0, 0));
     }
 

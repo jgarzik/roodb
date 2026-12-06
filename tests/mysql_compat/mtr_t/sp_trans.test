@@ -1,0 +1,130 @@
+#
+# Transactions and stored procedures, from MySQL's sp_trans.test.
+# [RooDB-skip] BUG#10015 and BUG#13825: stored functions and triggers that
+#   change rows or use savepoints (function bodies run no DML yet: MTS);
+#   BUG#7787: SHOW ENGINE, CREATE USER (MTS, ACL); BUG#14840 below.
+#
+
+--disable_warnings
+drop table if exists t1, t2, t3;
+--enable_warnings
+
+delimiter |;
+
+#
+# BUG#8850: Truncate table in a stored procedure locks the tables
+#
+--disable_warnings
+drop procedure if exists bug8850|
+--enable_warnings
+create table t1 (a int) engine=innodb|
+create procedure bug8850()
+begin
+  truncate table t1; insert t1 values (1); rollback;
+end|
+
+set autocommit=0|
+insert t1 values (2)|
+call bug8850()|
+commit|
+select * from t1|
+
+call bug8850()|
+set autocommit=1|
+select * from t1|
+drop table t1|
+drop procedure bug8850|
+
+
+# [RooDB-skip] BUG#14840: CONTINUE handlers FOR SQLEXCEPTION, one with a
+#   BEGIN ... END block (MTS)
+#
+# BUG#10656: Stored Procedure - Create index and Truncate table command error
+#
+--disable_warnings
+drop procedure if exists bug10656_create_index|
+# [RooDB-skip] bug10656_myjoin: multi-table UPDATE (roadmap MTD)
+drop procedure if exists bug10656_truncate_table|
+--enable_warnings
+
+# [RooDB-changed] int(11) -> int: no display-width warning 1681 (MTS)
+CREATE TABLE t3 (
+  `ID` int default NULL,
+  `txt` char(5) default NULL
+) ENGINE=InnoDB DEFAULT CHARSET=latin1|
+
+INSERT INTO t3 (`ID`,`txt`) VALUES
+ (1,'a'), (2,'b'), (3,'c'), (4,'d')|
+
+CREATE TABLE t4 (
+  `ID` int default NULL,
+  `txt` char(5) default NULL
+) ENGINE=InnoDB DEFAULT CHARSET=latin1|
+
+INSERT INTO t4 (`ID`,`txt`) VALUES
+ (1,'a'), (2,'b'), (3,'c'), (4,'d')|
+
+create procedure bug10656_create_index()
+begin
+  create index bug10656_my_index on t3 (ID);
+end|
+call bug10656_create_index()|
+
+
+create procedure bug10656_truncate_table()
+begin
+  truncate table t3;
+end|
+call bug10656_truncate_table()|
+
+
+drop procedure bug10656_create_index|
+drop procedure bug10656_truncate_table|
+drop table t3, t4|
+
+#
+# BUG#3448
+#
+--disable_warnings
+create table t3 (
+  a int primary key,
+  ach char(1)
+) engine = innodb|
+
+create table t4 (
+  b int  primary key,
+  bch char(1)
+) engine = innodb|
+--enable_warnings
+
+# [RooDB-changed] values that fit char(1): no truncation to the length (MTS)
+insert ignore into t3 values (1 , 'a' ) , ('2' , 'a')|
+insert ignore into t4 values (1 , 'b' )|
+
+--disable_warnings
+drop procedure if exists bug3448|
+--enable_warnings
+create procedure bug3448()
+  select * from t3 inner join t4 on t3.a = t4.b|
+
+select * from t3 inner join t4 on t3.a = t4.b|
+call bug3448()|
+call bug3448()|
+
+drop procedure bug3448|
+drop table t3, t4|
+
+#
+# BUG#14210: "Simple query with > operator on large table gives server
+# crash"
+# Check that cursors work in case when HEAP tables are converted to
+# MyISAM
+#
+--disable_warnings
+drop procedure if exists bug14210|
+--enable_warnings
+# [RooDB-skip] BUG#14210: a statement containing @@ is answered as a
+#   system-variable query, so the procedure is never created (MTS)
+
+# [RooDB-skip] Bug#13575: a function's SELECT ... INTO reads no table (MTS)
+delimiter ;|

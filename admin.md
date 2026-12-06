@@ -234,7 +234,8 @@ product version 16.0 to clients on either transport.
 - Parameterised statements: `sp_executesql`, `sp_prepare`, `sp_execute`,
   `sp_prepexec`, `sp_unprepare`. Parameter values are bound as typed
   values.
-- Transactions through SQL or through the driver's transaction API.
+- Transactions through SQL or through the driver's transaction API,
+  savepoints included (`SqlTransaction.Save(name)`, `Rollback(name)`).
 - Query cancellation (attention signal) and connection-pool reset.
 
 ### SQL dialect
@@ -245,7 +246,8 @@ drivers issue by themselves are understood in addition:
 
 - `BEGIN TRAN`, `COMMIT TRAN`, `ROLLBACK TRAN`, nested as in T-SQL (only
   the outermost `COMMIT` commits), `IF @@TRANCOUNT > 0 ...`,
-  `SET IMPLICIT_TRANSACTIONS ON|OFF`
+  `SET IMPLICIT_TRANSACTIONS ON|OFF`; `SAVE TRAN name` and `ROLLBACK TRAN
+  name` (see [SQL.md](SQL.md#tds-driver-shims))
 - connect-time session options such as `SET ANSI_NULLS ON`,
   `SET QUOTED_IDENTIFIER ON`, `SET NOCOUNT ON`, which are accepted without
   effect (double quotes still delimit strings, as in MySQL)
@@ -257,13 +259,13 @@ drivers issue by themselves are understood in addition:
 
 ### Limitations
 
-- No savepoints: a named `ROLLBACK TRAN name` or `SAVE TRAN` is refused.
+- Savepoint names held in variables (`SAVE TRAN @name`) are refused.
 - No MARS (multiple active result sets), bulk load, or table-valued,
   XML and `sql_variant` parameters.
 - No SQL Server catalog views (`sys.*`), so tools that browse the catalog,
   such as the SSMS object explorer, will not work.
-- Cancellation takes effect between result rows, and ends a `SLEEP` at
-  once; a statement that works for a long time before returning its first
+- Cancellation takes effect between result rows, and ends a `SLEEP` or a
+  wait for a lock at once; a statement that works for a long time before returning its first
   row otherwise finishes that work first.
 - Tested with the `tiberius` client on both transports, and in CI with
   Microsoft ODBC Driver 18 for SQL Server through `sqlcmd` (connect,
@@ -364,7 +366,8 @@ no `--join`, and the option is ignored if given.
   The others are **secondaries**: they apply what the primary commits and
   answer reads from their own state, which can be slightly behind. A
   secondary refuses anything that writes or locks with error 1290, the
-  error of a read-only MySQL server. This is the single-primary model of
+  error of a read-only MySQL server. (A `SERIALIZABLE` transaction there
+  takes no locks: it reads one snapshot, as `REPEATABLE READ` does.) This is the single-primary model of
   MySQL Group Replication; point writers at the primary.
 - When the primary fails or is cut off, the remaining nodes elect a new one
   (150-300 ms election timeout, 50 ms heartbeat), provided a majority of the
@@ -770,9 +773,11 @@ Query system tables for metadata (read-only, managed by SQL commands):
 | `mysql.roles` | Role definitions |
 | `mysql.role_grants` | Role-to-user assignments |
 
-**Lock monitoring:** `SHOW STATUS LIKE 'Innodb_row_lock_current_waits'` reports how many statements are waiting for a row lock right now; `Roodb_row_locks` and `Roodb_gap_locks` report how many locks are held. `innodb_lock_wait_timeout` (seconds, default 50) bounds a wait; set it per session, or with `SET GLOBAL` for sessions that connect afterwards. A schema change (`ALTER TABLE`, `DROP TABLE`, ...) waits for every transaction that has used its table, and holds back statements that come to the table after it: a transaction left open keeps a schema change, and then everyone behind it, waiting. `Roodb_metadata_lock_waits` reports how many statements wait for such a lock, `Roodb_metadata_locks` how many are held around a schema change (the ordinary lock of a statement on a table nobody is changing is not counted). `lock_wait_timeout` (seconds, default a year) bounds that wait, set the same two ways. A session that holds others up can be ended with `KILL id`, which rolls back its transaction and releases its locks (`id` from that session's `CONNECTION_ID()`, or `@@SPID` over TDS; `SHOW PROCESSLIST` does not list sessions yet).
+**Lock monitoring:** `SHOW STATUS LIKE 'Innodb_row_lock_current_waits'` reports how many statements are waiting for a row lock right now; `Roodb_row_locks` and `Roodb_gap_locks` report how many locks are held. `innodb_lock_wait_timeout` (seconds, default 50) bounds a wait; set it per session, or with `SET GLOBAL` for sessions that connect afterwards. A schema change (`ALTER TABLE`, `DROP TABLE`, ...) waits for every transaction that has used its table, and holds back statements that come to the table after it: a transaction left open keeps a schema change, and then everyone behind it, waiting. `Roodb_metadata_lock_waits` reports how many statements wait for such a lock, `Roodb_metadata_locks` how many are held around a schema change (the ordinary lock of a statement on a table nobody is changing is not counted). `lock_wait_timeout` (seconds, default a year) bounds that wait, set the same two ways.
 
-**Note:** `SHOW STATUS` reports nothing else yet, and `SHOW PROCESSLIST` is empty.
+**History monitoring:** a statement reads the database as it was when it began, and a `REPEATABLE READ` transaction (the default level) as it was at its first read, so storage keeps the old versions of rows for as long as the oldest running statement or open transaction may read them. `Roodb_snapshots` reports how many snapshots are open, `Roodb_history_length` how many commits' worth of history the oldest of them holds back (0 when none is open); a long-running statement, or a transaction left open after it has read (an idle `BEGIN` session, or one with autocommit off), makes it grow, and the history is reclaimed by flushes and compactions once it ends. Deleted rows leave tombstones until compaction can drop them; `Roodb_tombstones` counts those in tables, and `Roodb_tombstone_compactions` the compactions run because a table was mostly tombstones. A session that holds others up can be ended with `KILL id`, which rolls back its transaction and releases its locks (`id` from `SHOW PROCESSLIST`, which lists every connection with what it runs and waits for, e.g. `Waiting for table metadata lock`; or from that session's `CONNECTION_ID()` or `@@SPID` over TDS).
+
+**Note:** `SHOW STATUS` reports nothing else yet.
 
 ## Backup and Recovery
 

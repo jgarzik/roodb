@@ -14,7 +14,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -121,13 +122,13 @@ impl NestedLoopJoin {
     }
 
     /// Check if the join condition matches for the combined row
-    fn matches(&self, combined: &Row) -> ExecutorResult<bool> {
+    async fn matches(&mut self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
                 let strict = StrictFlags::from_vars(&self.user_variables);
                 let ctx =
                     EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
-                let result = evaluate(cond, &ctx)?;
+                let result = eval!(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true), // No condition = cross join
@@ -202,7 +203,7 @@ impl Executor for NestedLoopJoin {
 
                     let combined = Row::concat_ref(&left_row, right_row);
 
-                    if self.matches(&combined)? {
+                    if self.matches(&combined).await? {
                         self.left_matched = true;
                         if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                             self.right_matched[self.right_position - 1] = true;

@@ -2,47 +2,28 @@
 //!
 //! # Isolation Levels
 //!
-//! RooDB implements **InnoDB-style snapshot isolation** using MVCC (Multi-Version
-//! Concurrency Control). The default isolation level is `REPEATABLE READ`.
+//! The default isolation level is `REPEATABLE READ`.
 //!
-//! ## Current Implementation
-//!
-//! | Level | Implemented | Behavior |
-//! |-------|-------------|----------|
-//! | `READ UNCOMMITTED` | Partial | Falls back to READ COMMITTED behavior |
-//! | `READ COMMITTED` | Yes | Each statement sees committed data as of statement start |
-//! | `REPEATABLE READ` | Yes | Transaction sees consistent snapshot from first read |
-//! | `SERIALIZABLE` | No | Falls back to REPEATABLE READ (no range locks yet) |
-//!
-//! ## Anomaly Prevention
-//!
-//! | Anomaly | Prevented at REPEATABLE READ? |
-//! |---------|-------------------------------|
-//! | Dirty reads | Yes |
-//! | Non-repeatable reads | Yes |
-//! | Phantom reads | Mostly (via OCC, not gap locks) |
-//! | Lost updates | Yes (via OCC version checking) |
+//! | Level | Behavior today |
+//! |-------|----------------|
+//! | `READ UNCOMMITTED` | Plain reads see the latest committed rows with other sessions' uncommitted changes over them; no gap locks |
+//! | `READ COMMITTED` | Each statement reads a snapshot taken when it starts; no gap locks |
+//! | `REPEATABLE READ` | A transaction's plain reads go through one snapshot, taken at its first read; gap locks |
+//! | `SERIALIZABLE` | In a transaction, plain reads are locking reads `FOR SHARE` (on a secondary, one snapshot instead); gap locks |
 //!
 //! ## How It Works
 //!
-//! 1. **MVCC**: Each row stores a transaction ID (`txn_id`) indicating which transaction
-//!    last modified it. Old versions are preserved via undo log for visibility.
+//! 1. **Versions**: storage keeps each row's versions, each at the sequence it
+//!    was written at (the Raft log index), and reclaims those no snapshot
+//!    reads. No row carries a transaction ID.
 //!
-//! 2. **Read View**: At transaction start (for REPEATABLE READ), a read view captures
-//!    the set of active transactions. Rows modified by active or future transactions
-//!    are invisible; only committed data from before the snapshot is visible.
+//! 2. **Read view**: a statement reads a storage snapshot ([`ReadView`]), so it
+//!    sees what was committed when it began and nothing after.
 //!
-//! 3. **OCC (Optimistic Concurrency Control)**: UPDATE/DELETE operations record the
-//!    row version they read. At commit time (Raft apply), if the row version changed,
-//!    the operation fails with a write conflict error.
-//!
-//! ## Limitations
-//!
-//! - **No true SERIALIZABLE**: Gap locks and predicate locks are not implemented.
-//!   SERIALIZABLE falls back to REPEATABLE READ.
-//! - **No READ UNCOMMITTED**: Dirty reads aren't supported; falls back to READ COMMITTED.
-//! - **Conflict errors are late**: Write conflicts are detected at Raft apply time,
-//!   not at execution time. The client receives an error after commit attempt.
+//! 3. **Locks**: `UPDATE`, `DELETE`, `INSERT` and locking reads lock the rows
+//!    (and, under REPEATABLE READ, the gaps) they touch and read the rows as
+//!    they stand now. Changes stay in the session until commit; at Raft apply
+//!    a row's version (its sequence) is checked as a backstop.
 
 use std::time::Instant;
 
@@ -127,6 +108,57 @@ pub struct Transaction {
 
     /// Whether this is a read-only transaction (replica connections)
     pub is_read_only: bool,
+}
+
+/// A transaction's characteristics (`SET TRANSACTION`, `START TRANSACTION
+/// READ ONLY`): its isolation level and whether it may change data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxnTraits {
+    pub isolation: IsolationLevel,
+    pub read_only: bool,
+}
+
+/// What a `COMMIT` or `ROLLBACK` that says neither `CHAIN` nor `RELEASE`
+/// does after ending the transaction (`completion_type`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompletionType {
+    /// Nothing more.
+    #[default]
+    NoChain,
+    /// Begin a new transaction with the same characteristics.
+    Chain,
+    /// Close the connection.
+    Release,
+}
+
+impl CompletionType {
+    /// The value as MySQL names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoChain => "NO_CHAIN",
+            Self::Chain => "CHAIN",
+            Self::Release => "RELEASE",
+        }
+    }
+}
+
+/// What a session starts with: the `GLOBAL` values of the transaction
+/// variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionDefaults {
+    pub traits: TxnTraits,
+    pub autocommit: bool,
+    pub completion: CompletionType,
+}
+
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            traits: TxnTraits::default(),
+            autocommit: true,
+            completion: CompletionType::NoChain,
+        }
+    }
 }
 
 impl Transaction {

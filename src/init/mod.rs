@@ -132,7 +132,7 @@ pub async fn initialize_database(
         Datum::Null,                                        // granted_at
     ]);
 
-    // Each row under its key, with the header every stored row has.
+    // Each row under its key.
     use crate::catalog::store::initial_row;
     for (table, row) in [
         (SYSTEM_USERS, &user_row),

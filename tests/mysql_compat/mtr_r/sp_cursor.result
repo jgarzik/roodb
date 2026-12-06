@@ -25,6 +25,8 @@ SET @cursor_total = total;
 END|
 CALL p1();
 SELECT @cursor_total;
+@cursor_total
+6
 DROP PROCEDURE p1;
 #
 # Cursor with parameterized WHERE — local var in cursor query
@@ -52,6 +54,8 @@ SET @cursor_vals = result;
 END|
 CALL p1(2);
 SELECT @cursor_vals;
+@cursor_vals
+beta,gamma
 DROP PROCEDURE p1;
 #
 # Cursor collecting into a table
@@ -75,6 +79,10 @@ CLOSE cur;
 END|
 CALL p1();
 SELECT * FROM t2 ORDER BY val;
+val
+alpha_copy
+beta_copy
+gamma_copy
 DROP PROCEDURE p1;
 DROP TABLE t1, t2;
 #
@@ -95,6 +103,8 @@ CLOSE cur;
 END|
 CALL p1();
 SELECT @single_val;
+@single_val
+only
 DROP PROCEDURE p1;
 DROP TABLE t1;
 #
@@ -120,5 +130,7 @@ SET @empty_count = cnt;
 END|
 CALL p1();
 SELECT @empty_count;
+@empty_count
+0
 DROP PROCEDURE p1;
 DROP TABLE t1;

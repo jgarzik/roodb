@@ -1,7 +1,8 @@
 # Test: SHOW commands
 SHOW DATABASES;
 Database
-default
+information_schema
+mysql
 test
 SHOW TABLES;
 Tables_in_test

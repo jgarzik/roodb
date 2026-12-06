@@ -5,7 +5,7 @@
 //! - Column names to column definitions with type information
 //! - Validates that referenced tables and columns exist
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use sqlparser::ast as sp;
@@ -44,7 +44,7 @@ pub struct Resolver<'a> {
     /// permanent tables of the same name.
     temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
     /// Whether any table resolved during this statement came from `temp_tables`.
-    used_temp: Cell<bool>,
+    used_temp: RefCell<Option<String>>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -62,7 +62,7 @@ impl<'a> Resolver<'a> {
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
             for_session: false,
             temp_tables: None,
-            used_temp: Cell::new(false),
+            used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
         }
@@ -78,7 +78,7 @@ impl<'a> Resolver<'a> {
             ctes: std::cell::RefCell::new(std::collections::HashMap::new()),
             for_session: false,
             temp_tables: None,
-            used_temp: Cell::new(false),
+            used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
         }
@@ -99,7 +99,12 @@ impl<'a> Resolver<'a> {
 
     /// Whether any table resolved so far was a session temporary table.
     pub fn used_temp_table(&self) -> bool {
-        self.used_temp.get()
+        self.used_temp.borrow().is_some()
+    }
+
+    /// The name of the first session temporary table resolved, if any.
+    pub fn first_temp_table(&self) -> Option<String> {
+        self.used_temp.borrow().clone()
     }
 
     /// The name a table is known by in the catalog: its database and its
@@ -171,7 +176,9 @@ impl<'a> Resolver<'a> {
     /// shadow permanent tables of the same name).
     fn table(&self, name: &TableName) -> Option<&'a crate::catalog::TableDef> {
         if let Some(def) = self.temp_tables.and_then(|t| t.get(name)) {
-            self.used_temp.set(true);
+            self.used_temp
+                .borrow_mut()
+                .get_or_insert_with(|| name.table.clone());
             return Some(def);
         }
         let def = self.catalog.get_table(name)?;
@@ -2782,7 +2789,7 @@ impl<'a> Resolver<'a> {
                         for_session: self.for_session,
                         database: Some(view_def.name.database.clone()),
                         temp_tables: None,
-                        used_temp: Cell::new(false),
+                        used_temp: RefCell::new(None),
                         used: Default::default(),
                     };
                     // The view is used, and through it whatever its query
@@ -2794,9 +2801,30 @@ impl<'a> Resolver<'a> {
                         SqlError::Parse(format!("Invalid view '{}': {}", table_name, e))
                     })?;
                     if let sp::Statement::Query(query) = view_stmt {
-                        let mut inner_select = within.resolve_select_body(query.body.as_ref())?;
+                        // A table or column the view's query names that is
+                        // gone makes the view invalid (MySQL 1356), named
+                        // as the outermost view the statement used.
+                        let invalid = |e: SqlError| match e {
+                            SqlError::TableNotFound(_)
+                            | SqlError::ColumnNotFound(_)
+                            | SqlError::Mysql { code: 1356, .. } => SqlError::mysql(
+                                1356,
+                                "HY000",
+                                format!(
+                                    "View '{table_name}' references invalid table(s) or \
+                                     column(s) or function(s) or definer/invoker of view lack \
+                                     rights to use them"
+                                ),
+                            ),
+                            other => other,
+                        };
+                        let mut inner_select = within
+                            .resolve_select_body(query.body.as_ref())
+                            .map_err(invalid)?;
                         // Apply ORDER BY and LIMIT/OFFSET from the view's query
-                        within.resolve_query_order_limit(&mut inner_select, &query)?;
+                        within
+                            .resolve_query_order_limit(&mut inner_select, &query)
+                            .map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
                         let columns: Vec<(String, DataType, bool)> = inner_select
                             .columns
@@ -3057,7 +3085,7 @@ impl<'a> Resolver<'a> {
                 if ident.value.starts_with('@') && !ident.value.starts_with("@@") =>
             {
                 Ok(ResolvedExpr::UserVariable {
-                    name: ident.value[1..].to_lowercase(),
+                    name: crate::sql::parser::user_variable_key(&ident.value[1..]),
                 })
             }
             sp::Expr::Identifier(ident) => self.resolve_column(None, &ident.value, scope),
@@ -3265,6 +3293,7 @@ impl<'a> Resolver<'a> {
                     sp::FunctionArguments::None => Vec::new(),
                     _ => return Err(SqlError::Unsupported("Function arguments".to_string())),
                 };
+                check_native_arity(&name, args.len())?;
                 let result_type = infer_function_result_type(&name, &args)?;
                 // Extract SEPARATOR clause for GROUP_CONCAT
                 let separator = if let sp::FunctionArguments::List(list) = &func.args {
@@ -5708,6 +5737,31 @@ fn infer_unary_result_type(op: UnaryOp, expr: &ResolvedExpr) -> SqlResult<DataTy
     }
 }
 
+/// The number of arguments a native function takes, as MySQL's grammar
+/// fixes it: (least, most). Functions not listed are not checked yet.
+fn native_arity(upper: &str) -> Option<(usize, usize)> {
+    Some(match upper {
+        "GET_LOCK" => (2, 2),
+        "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "SLEEP" => (1, 1),
+        "RELEASE_ALL_LOCKS" => (0, 0),
+        _ => return None,
+    })
+}
+
+/// MySQL's 1582 for a native function given the wrong number of arguments,
+/// found before the statement runs (so nothing it would do is done).
+fn check_native_arity(name: &str, given: usize) -> SqlResult<()> {
+    let upper = name.to_uppercase();
+    match native_arity(&upper) {
+        Some((least, most)) if given < least || given > most => Err(SqlError::mysql(
+            1582,
+            "42000",
+            format!("Incorrect parameter count in the call to native function '{upper}'"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Infer result type of function
 fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<DataType> {
     match name.to_uppercase().as_str() {
@@ -5857,7 +5911,9 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "ORD" | "ASCII" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "BIT_LENGTH" | "FIELD"
         | "LOCATE" | "INSTR" | "FIND_IN_SET" | "POSITION" => Ok(DataType::BigInt),
         "ELT" | "MAKE_SET" | "EXPORT_SET" | "SUBSTRING_INDEX" => Ok(DataType::Text),
-        "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" => Ok(DataType::BigInt),
+        "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "RELEASE_ALL_LOCKS" => {
+            Ok(DataType::BigInt)
+        }
         "INET_NTOA" | "INET6_NTOA" => Ok(DataType::Text),
         "INET_ATON" | "INET6_ATON" => Ok(DataType::BigInt),
         "GREATEST" | "LEAST" => {

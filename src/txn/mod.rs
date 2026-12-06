@@ -1,7 +1,8 @@
 //! Transaction management module
 //!
 //! Provides ACID-compliant transaction support with:
-//! - MVCC (Multi-Version Concurrency Control) using InnoDB-style undo logs
+//! - MVCC: statements read storage snapshots (storage keeps each row's
+//!   versions, by the sequence they were written at)
 //! - Isolation levels: READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ
 //! - PostgreSQL-style timeout handling for resource safety
 //! - Leader/replica awareness for distributed operation
@@ -12,22 +13,22 @@ mod lock;
 mod manager;
 mod mdl;
 mod mvcc_storage;
-mod purge;
 mod read_view;
 mod transaction;
-mod undo_log;
+pub mod write_set;
 
 pub use auto_inc::AutoIncrement;
-pub use lock::{LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
+pub use lock::{owner, LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
 pub use manager::TransactionManager;
 pub use mdl::{
     MdlError, MdlMode, MdlSession, MdlTarget, MetadataLocks, DEFAULT_METADATA_LOCK_WAIT_SECS,
 };
 pub use mvcc_storage::{MvccScan, MvccStorage, MvccVersionedScan};
-pub use purge::PurgeTask;
 pub use read_view::ReadView;
-pub use transaction::{IsolationLevel, Transaction, TransactionState};
-pub use undo_log::{UndoLog, UndoRecord, UndoType};
+pub use transaction::{
+    CompletionType, IsolationLevel, SessionDefaults, Transaction, TransactionState, TxnTraits,
+};
+pub use write_set::WriteSet;
 
 use std::time::Duration;
 use thiserror::Error;
@@ -58,10 +59,6 @@ pub enum TransactionError {
     /// Transaction timed out
     #[error("Transaction {0} timed out after {1:?} idle")]
     IdleTimeout(u64, Duration),
-
-    /// Unsupported isolation level
-    #[error("Isolation level {0} is not supported")]
-    UnsupportedIsolationLevel(String),
 
     /// Storage error during transaction operation
     #[error("Storage error: {0}")]

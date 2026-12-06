@@ -20,10 +20,10 @@ use crate::catalog::{IndexDef, TableDef, TableName};
 use crate::executor::encoding::{table_range, TableId};
 use crate::executor::error::ExecutorResult;
 use crate::executor::rowcodec::TableLayout;
-use crate::raft::{encode_mvcc_row, is_mvcc_tombstone, ChangeOp, RowChange};
+use crate::raft::{ChangeOp, RowChange};
 use crate::storage::error::StorageResult;
 use crate::storage::traits::{merge_key_ranges, KeyRange, KeyValue, StorageScan, WriteOp};
-use crate::storage::StorageEngine;
+use crate::storage::{StorageEngine, StorageRead};
 
 /// Most memory one session's temporary tables may hold. They live in the
 /// server's memory, so without a limit one session could exhaust it.
@@ -78,10 +78,10 @@ impl TempState {
 /// definitions and rows in memory, the rest in the shared catalog and engine.
 pub struct SessionStorage {
     shared: Arc<dyn StorageEngine>,
-    temp: RwLock<TempState>,
+    temp: Arc<RwLock<TempState>>,
     /// Whether this session has any temporary table. Most never do, and then
     /// every operation goes straight to the shared engine.
-    has_temp: AtomicBool,
+    has_temp: Arc<AtomicBool>,
     /// Monotonic version bumped whenever this session creates, alters, or drops
     /// a temporary table (invalidates prepared-statement cached plans).
     schema_version: AtomicU64,
@@ -91,8 +91,8 @@ impl SessionStorage {
     pub fn new(shared: Arc<dyn StorageEngine>) -> Self {
         Self {
             shared,
-            temp: RwLock::new(TempState::default()),
-            has_temp: AtomicBool::new(false),
+            temp: Arc::new(RwLock::new(TempState::default())),
+            has_temp: Arc::new(AtomicBool::new(false)),
             schema_version: AtomicU64::new(0),
         }
     }
@@ -255,7 +255,6 @@ impl SessionStorage {
         use crate::executor::index_maint::{
             encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
         };
-        use crate::raft::MVCC_HEADER_SIZE;
         use std::collections::HashSet;
 
         if index_ids.is_empty() {
@@ -282,11 +281,7 @@ impl SessionStorage {
         let mut new_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut added_bytes: usize = 0;
 
-        for (rk, mvcc_val) in temp.rows.range(row_start..row_end) {
-            if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
-                continue;
-            }
-            let payload = &mvcc_val[MVCC_HEADER_SIZE..];
+        for (rk, payload) in temp.rows.range(row_start..row_end) {
             let row = layout.decode(payload)?;
             for (pos, idx) in target_indexes.iter().enumerate() {
                 if idx.unique {
@@ -304,7 +299,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(def.id, idx, &row, rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 added_bytes += idx_key.len() + idx_val.len();
                 new_entries.push((idx_key, idx_val));
             }
@@ -354,7 +349,6 @@ impl SessionStorage {
             encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
         };
         use crate::executor::row::Row;
-        use crate::raft::MVCC_HEADER_SIZE;
         use std::collections::HashSet;
 
         enum ColumnSource {
@@ -414,11 +408,8 @@ impl SessionStorage {
 
         let live_rows: Vec<Row> = {
             let mut out = Vec::new();
-            for (_, mvcc_val) in temp.rows.range(old_row_start..old_row_end) {
-                if mvcc_val.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(mvcc_val) {
-                    continue;
-                }
-                out.push(old_layout.decode(&mvcc_val[MVCC_HEADER_SIZE..])?);
+            for (_, payload) in temp.rows.range(old_row_start..old_row_end) {
+                out.push(old_layout.decode(payload)?);
             }
             out
         };
@@ -523,7 +514,7 @@ impl SessionStorage {
             };
 
             let payload = new_layout.encode(&new_row)?;
-            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            let mvcc_row = payload;
             new_bytes += new_rk.len() + mvcc_row.len();
             new_entries.push((new_rk.clone(), mvcc_row));
 
@@ -543,7 +534,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(new_def.id, idx, &new_row, &new_rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 new_bytes += idx_key.len() + idx_val.len();
                 new_entries.push((idx_key, idx_val));
             }
@@ -747,7 +738,7 @@ impl SessionStorage {
             };
 
             let payload = layout.encode(&new_row)?;
-            let mvcc_row = encode_mvcc_row(0, false, &payload);
+            let mvcc_row = payload;
             added_bytes += rk.len() + mvcc_row.len();
             entries.push((rk.clone(), mvcc_row));
 
@@ -767,7 +758,7 @@ impl SessionStorage {
                     }
                 }
                 let idx_key = encode_index_key(def.id, idx, &new_row, &rk);
-                let idx_val = encode_mvcc_row(0, false, &[]);
+                let idx_val = Vec::new();
                 added_bytes += idx_key.len() + idx_val.len();
                 entries.push((idx_key, idx_val));
             }
@@ -891,7 +882,7 @@ impl SessionStorage {
                 (ChangeOp::Delete, _) => 0,
                 // INSERT IGNORE leaves a row that is already there as it is.
                 (ChangeOp::Insert, _) if ignore_duplicates && old > 0 => old,
-                (_, Some(value)) => key.len() + value.len() + crate::raft::MVCC_HEADER_SIZE,
+                (_, Some(value)) => key.len() + value.len(),
                 (_, None) => old,
             };
             after = after - old + new;
@@ -913,10 +904,7 @@ impl SessionStorage {
                 ChangeOp::Insert => {
                     let exists = match live.get(change.key.as_slice()) {
                         Some(live) => *live,
-                        None => temp
-                            .rows
-                            .get(&change.key)
-                            .is_some_and(|row| !is_mvcc_tombstone(row)),
+                        None => temp.rows.contains_key(&change.key),
                     };
                     if exists {
                         return Err(format!(
@@ -955,9 +943,8 @@ impl SessionStorage {
                                                         Included(prefix),
                                                         Excluded(end.as_slice()),
                                                     ))
-                                                    .any(|(k, v)| {
+                                                    .any(|(k, _)| {
                                                         live.get(k.as_slice()) != Some(&false)
-                                                            && !is_mvcc_tombstone(v)
                                                     });
                                             if dup_live || dup_stored {
                                                 return Err(format!(
@@ -986,7 +973,7 @@ impl SessionStorage {
 
     /// Apply committed changes to this session's temporary tables. Rows are
     /// stored as the shared engine stores them, so reads treat them alike.
-    pub fn apply(&self, txn_id: u64, changes: Vec<RowChange>, ignore_duplicates: bool) {
+    pub fn apply(&self, changes: Vec<RowChange>, ignore_duplicates: bool) {
         if changes.is_empty() {
             return;
         }
@@ -1014,20 +1001,14 @@ impl SessionStorage {
                                     [crate::executor::index_maint::INDEX_KEY_PREFIX_LEN..]
                                     .to_vec();
                                 skipped = None;
-                                let exists = temp
-                                    .rows
-                                    .get(&change.key)
-                                    .is_some_and(|row| !is_mvcc_tombstone(row));
+                                let exists = temp.rows.contains_key(&change.key);
                                 if exists {
                                     active = None;
                                     skipped = Some((tid, suffix));
                                     continue;
                                 }
                                 let prev = temp.rows.get(&change.key).cloned();
-                                temp.insert(
-                                    change.key.clone(),
-                                    encode_mvcc_row(txn_id, false, &value),
-                                );
+                                temp.insert(change.key.clone(), value);
                                 active = Some(TempRowUndo {
                                     table_id: tid,
                                     suffix,
@@ -1060,10 +1041,7 @@ impl SessionStorage {
                                     }) {
                                         continue;
                                     }
-                                    let mut dup = temp
-                                        .rows
-                                        .get(&change.key)
-                                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                                    let mut dup = temp.rows.contains_key(&change.key);
                                     if !dup && is_pub_unique && !has_null {
                                         let prefix = &change.key[..prefix_len];
                                         let end = crate::executor::index_maint::prefix_end(prefix);
@@ -1074,7 +1052,8 @@ impl SessionStorage {
                                                 Included(prefix),
                                                 Excluded(end.as_slice()),
                                             ))
-                                            .any(|(_, v)| !is_mvcc_tombstone(v));
+                                            .next()
+                                            .is_some();
                                     }
                                     if dup {
                                         if let Some(cp) = active.take() {
@@ -1093,10 +1072,7 @@ impl SessionStorage {
                                         continue;
                                     }
                                     let prev = temp.rows.get(&change.key).cloned();
-                                    temp.insert(
-                                        change.key.clone(),
-                                        encode_mvcc_row(txn_id, false, &value),
-                                    );
+                                    temp.insert(change.key.clone(), value);
                                     if let Some(cp) = active.as_mut() {
                                         if cp.table_id == tid && cp.suffix.as_slice() == idx_suffix
                                         {
@@ -1108,19 +1084,16 @@ impl SessionStorage {
                             }
                         }
                     }
-                    let exists = temp
-                        .rows
-                        .get(&change.key)
-                        .is_some_and(|row| !is_mvcc_tombstone(row));
+                    let exists = temp.rows.contains_key(&change.key);
                     if exists && ignore_duplicates {
                         continue;
                     }
-                    temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
+                    temp.insert(change.key, value);
                 }
                 (ChangeOp::Update | ChangeOp::SwitchTable { .. }, Some(value)) => {
                     active = None;
                     skipped = None;
-                    temp.insert(change.key, encode_mvcc_row(txn_id, false, &value));
+                    temp.insert(change.key, value);
                 }
                 (ChangeOp::Insert | ChangeOp::Update | ChangeOp::SwitchTable { .. }, None) => {}
                 // No other session reads these rows, so no one needs to be
@@ -1135,8 +1108,21 @@ impl SessionStorage {
     }
 }
 
-#[async_trait]
-impl StorageEngine for SessionStorage {
+/// A session's temporary rows over a reader of the shared engine: what the
+/// session reads, now ([`SessionStorage`]) or as of a sequence
+/// ([`SessionReadAt`]). Temporary rows have one version, the current one,
+/// whatever the sequence.
+struct Overlay<'a> {
+    temp: &'a RwLock<TempState>,
+    has_temp: &'a AtomicBool,
+    shared: &'a dyn StorageRead,
+}
+
+impl Overlay<'_> {
+    fn owns(&self, key: &[u8]) -> bool {
+        self.has_temp.load(Ordering::Acquire) && self.temp.read().owns(key)
+    }
+
     async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         if self.owns(key) {
             return Ok(self.temp.read().rows.get(key).cloned());
@@ -1144,74 +1130,42 @@ impl StorageEngine for SessionStorage {
         self.shared.get(key).await
     }
 
-    async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        // Temporary rows are never durable.
+    /// A temporary row has one version, sequence 0.
+    async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
         if self.owns(key) {
-            return Ok(None);
+            return Ok(self.temp.read().rows.get(key).map(|row| (row.clone(), 0)));
         }
-        self.shared.get_durable(key).await
+        self.shared.get_versioned(key).await
     }
 
-    async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-        if self.owns(key) {
-            self.temp.write().insert(key.to_vec(), value.to_vec());
-            return Ok(());
-        }
-        self.shared.put(key, value).await
-    }
-
-    async fn delete(&self, key: &[u8]) -> StorageResult<()> {
-        if self.owns(key) {
-            self.temp.write().remove(key);
-            return Ok(());
-        }
-        self.shared.delete(key).await
-    }
-
-    /// A forgotten range, like a scan, belongs to whichever side its start
-    /// key lives on: ranges are those of one table at a time. This session's
-    /// rows in the range go in either case. The shared engine is told only
-    /// when the range is not one of this session's temporary tables: a
-    /// temporary table's keys are under an ID this process alone gave out,
-    /// so the shared engine holds nothing there, and nothing about a
-    /// temporary table is ever stored - a forgotten range is, in the
-    /// manifest.
-    async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
+    async fn multi_get_versioned(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
         if !self.has_temp.load(Ordering::Relaxed) {
-            return self.shared.write_batch(batch).await;
+            return self.shared.multi_get_versioned(keys).await;
         }
-        let mut shared = Vec::new();
+        let mut results: Vec<Option<(Vec<u8>, u64)>> = vec![None; keys.len()];
+        let mut shared_indices: Vec<usize> = Vec::new();
+        let mut shared_keys: Vec<Vec<u8>> = Vec::new();
         {
-            let mut temp = self.temp.write();
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) if temp.owns(&key) => temp.insert(key, value),
-                    WriteOp::Delete(key) if temp.owns(&key) => temp.remove(&key),
-                    WriteOp::ForgetRange { start, end } => {
-                        if start >= end {
-                            continue;
-                        }
-                        use std::ops::Bound::{Excluded, Included};
-                        let keys: Vec<Vec<u8>> = temp
-                            .rows
-                            .range::<[u8], _>((Included(&start[..]), Excluded(&end[..])))
-                            .map(|(key, _)| key.clone())
-                            .collect();
-                        for key in keys {
-                            temp.remove(&key);
-                        }
-                        if !temp.owns(&start) {
-                            shared.push(WriteOp::ForgetRange { start, end });
-                        }
-                    }
-                    write => shared.push(write),
+            let temp = self.temp.read();
+            for (idx, key) in keys.iter().enumerate() {
+                if temp.owns(key) {
+                    results[idx] = temp.rows.get(key).map(|row| (row.clone(), 0));
+                } else {
+                    shared_indices.push(idx);
+                    shared_keys.push(key.clone());
                 }
             }
         }
-        if shared.is_empty() {
-            return Ok(());
+        if !shared_keys.is_empty() {
+            let shared_results = self.shared.multi_get_versioned(&shared_keys).await?;
+            for (idx, val) in shared_indices.into_iter().zip(shared_results) {
+                results[idx] = val;
+            }
         }
-        self.shared.write_batch(shared).await
+        Ok(results)
     }
 
     /// A scan is served from wherever its start key lives: scans are made
@@ -1368,6 +1322,231 @@ impl StorageEngine for SessionStorage {
         }
         self.shared.prev_key(key, low).await
     }
+}
+
+/// The reads of [`StorageRead`], through the [`Overlay`] `$overlay` builds.
+macro_rules! overlay_reads {
+    ($ty:ty, |$s:ident| $overlay:expr) => {
+        #[async_trait]
+        impl StorageRead for $ty {
+            async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $overlay.get(key).await
+            }
+
+            async fn get_versioned(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+                let $s = self;
+                $overlay.get_versioned(key).await
+            }
+
+            async fn multi_get_versioned(
+                &self,
+                keys: &[Vec<u8>],
+            ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+                let $s = self;
+                $overlay.multi_get_versioned(keys).await
+            }
+
+            async fn scan(
+                &self,
+                start: Option<&[u8]>,
+                end: Option<&[u8]>,
+            ) -> StorageResult<Vec<KeyValue>> {
+                let $s = self;
+                $overlay.scan(start, end).await
+            }
+
+            async fn open_scan(
+                &self,
+                start: Option<Vec<u8>>,
+                end: Option<Vec<u8>>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $overlay.open_scan(start, end).await
+            }
+
+            async fn open_reverse_scan(
+                &self,
+                start: Option<Vec<u8>>,
+                end: Option<Vec<u8>>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $overlay.open_reverse_scan(start, end).await
+            }
+
+            async fn multi_get(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Option<Vec<u8>>>> {
+                let $s = self;
+                $overlay.multi_get(keys).await
+            }
+
+            async fn open_multi_range(
+                &self,
+                ranges: Vec<KeyRange>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $overlay.open_multi_range(ranges).await
+            }
+
+            async fn open_reverse_multi_range(
+                &self,
+                ranges: Vec<KeyRange>,
+            ) -> StorageResult<Box<dyn StorageScan>> {
+                let $s = self;
+                $overlay.open_reverse_multi_range(ranges).await
+            }
+
+            async fn next_key(&self, key: &[u8], high: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $overlay.next_key(key, high).await
+            }
+
+            async fn prev_key(&self, key: &[u8], low: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+                let $s = self;
+                $overlay.prev_key(key, low).await
+            }
+        }
+    };
+}
+
+overlay_reads!(SessionStorage, |s| Overlay {
+    temp: &s.temp,
+    has_temp: &s.has_temp,
+    shared: &*s.shared,
+});
+
+/// A session's snapshot: see [`StorageEngine::snapshot`].
+struct SessionReadAt {
+    temp: Arc<RwLock<TempState>>,
+    has_temp: Arc<AtomicBool>,
+    shared: Arc<dyn StorageRead>,
+}
+
+overlay_reads!(SessionReadAt, |s| Overlay {
+    temp: &s.temp,
+    has_temp: &s.has_temp,
+    shared: &*s.shared,
+});
+
+#[async_trait]
+impl StorageEngine for SessionStorage {
+    async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        // Temporary rows are never durable.
+        if self.owns(key) {
+            return Ok(None);
+        }
+        self.shared.get_durable(key).await
+    }
+
+    async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+        if self.owns(key) {
+            self.temp.write().insert(key.to_vec(), value.to_vec());
+            return Ok(());
+        }
+        self.shared.put(key, value).await
+    }
+
+    async fn delete(&self, key: &[u8]) -> StorageResult<()> {
+        if self.owns(key) {
+            self.temp.write().remove(key);
+            return Ok(());
+        }
+        self.shared.delete(key).await
+    }
+
+    /// A forgotten range, like a scan, belongs to whichever side its start
+    /// key lives on: ranges are those of one table at a time. This session's
+    /// rows in the range go in either case. The shared engine is told only
+    /// when the range is not one of this session's temporary tables: a
+    /// temporary table's keys are under an ID this process alone gave out,
+    /// so the shared engine holds nothing there, and nothing about a
+    /// temporary table is ever stored - a forgotten range is, in the
+    /// manifest.
+    async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
+        if !self.has_temp.load(Ordering::Relaxed) {
+            return self.shared.write_batch(batch).await;
+        }
+        let mut shared = Vec::new();
+        {
+            let mut temp = self.temp.write();
+            for write in batch {
+                match write {
+                    WriteOp::Put(key, value) if temp.owns(&key) => temp.insert(key, value),
+                    WriteOp::Delete(key) if temp.owns(&key) => temp.remove(&key),
+                    WriteOp::ForgetRange { start, end } => {
+                        if start >= end {
+                            continue;
+                        }
+                        use std::ops::Bound::{Excluded, Included};
+                        let keys: Vec<Vec<u8>> = temp
+                            .rows
+                            .range::<[u8], _>((Included(&start[..]), Excluded(&end[..])))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys {
+                            temp.remove(&key);
+                        }
+                        if !temp.owns(&start) {
+                            shared.push(WriteOp::ForgetRange { start, end });
+                        }
+                    }
+                    write => shared.push(write),
+                }
+            }
+        }
+        if shared.is_empty() {
+            return Ok(());
+        }
+        self.shared.write_batch(shared).await
+    }
+
+    async fn write_batch_at(&self, seq: u64, batch: Vec<WriteOp>) -> StorageResult<()> {
+        // Temporary rows have one version: no sequence applies to them.
+        if self.has_temp.load(Ordering::Relaxed)
+            && batch.iter().any(|write| match write {
+                WriteOp::Put(key, _) | WriteOp::Delete(key) => self.owns(key),
+                WriteOp::ForgetRange { start, .. } => self.owns(start),
+            })
+        {
+            return Err(crate::storage::StorageError::Serialization(
+                "a sequenced write cannot hold temporary rows".to_string(),
+            ));
+        }
+        self.shared.write_batch_at(seq, batch).await
+    }
+
+    fn visible_seq(&self) -> u64 {
+        self.shared.visible_seq()
+    }
+
+    fn status(&self) -> crate::storage::StorageStatus {
+        self.shared.status()
+    }
+
+    /// The shared engine's: temporary rows are never flushed.
+    async fn snapshot_view(&self) -> StorageResult<Arc<dyn crate::storage::traits::SnapshotView>> {
+        self.shared.snapshot_view().await
+    }
+
+    /// Replaces the shared engine's contents; temporary rows are this
+    /// session's own and stay.
+    async fn ingest(
+        self: Arc<Self>,
+        seq: u64,
+    ) -> StorageResult<Box<dyn crate::storage::traits::Ingest>> {
+        self.shared.clone().ingest(seq).await
+    }
+
+    fn snapshot(&self) -> crate::storage::Snapshot {
+        let shared = self.shared.snapshot();
+        crate::storage::Snapshot::new(
+            shared.seq(),
+            Arc::new(SessionReadAt {
+                temp: Arc::clone(&self.temp),
+                has_temp: Arc::clone(&self.has_temp),
+                shared: shared.reader(),
+            }),
+        )
+    }
 
     async fn flush(&self) -> StorageResult<()> {
         self.shared.flush().await
@@ -1396,10 +1575,30 @@ mod tests {
     struct Untouched;
 
     #[async_trait]
-    impl StorageEngine for Untouched {
+    impl StorageRead for Untouched {
         async fn get(&self, _key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
             Ok(Some(b"shared".to_vec()))
         }
+        async fn get_versioned(&self, _key: &[u8]) -> StorageResult<Option<(Vec<u8>, u64)>> {
+            Ok(Some((b"shared".to_vec(), 0)))
+        }
+        async fn multi_get_versioned(
+            &self,
+            keys: &[Vec<u8>],
+        ) -> StorageResult<Vec<Option<(Vec<u8>, u64)>>> {
+            Ok(keys.iter().map(|_| Some((b"shared".to_vec(), 0))).collect())
+        }
+        async fn scan(
+            &self,
+            _start: Option<&[u8]>,
+            _end: Option<&[u8]>,
+        ) -> StorageResult<Vec<KeyValue>> {
+            Ok(vec![(b"shared-key".to_vec(), b"shared".to_vec())])
+        }
+    }
+
+    #[async_trait]
+    impl StorageEngine for Untouched {
         async fn get_durable(&self, _key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
             Ok(Some(b"shared".to_vec()))
         }
@@ -1415,12 +1614,29 @@ mod tests {
             }
             panic!("temporary rows written to shared storage: {batch:?}");
         }
-        async fn scan(
+        async fn write_batch_at(&self, seq: u64, batch: Vec<WriteOp>) -> StorageResult<()> {
+            panic!("rows written to shared storage at {seq}: {batch:?}");
+        }
+        fn visible_seq(&self) -> u64 {
+            0
+        }
+        fn status(&self) -> crate::storage::StorageStatus {
+            crate::storage::StorageStatus::default()
+        }
+        async fn snapshot_view(
             &self,
-            _start: Option<&[u8]>,
-            _end: Option<&[u8]>,
-        ) -> StorageResult<Vec<KeyValue>> {
-            Ok(vec![(b"shared-key".to_vec(), b"shared".to_vec())])
+        ) -> StorageResult<Arc<dyn crate::storage::traits::SnapshotView>> {
+            panic!("shared storage viewed for a snapshot in a temporary-table test");
+        }
+        async fn ingest(
+            self: Arc<Self>,
+            _seq: u64,
+        ) -> StorageResult<Box<dyn crate::storage::traits::Ingest>> {
+            panic!("shared storage replaced in a temporary-table test");
+        }
+        /// The shared engine's reads, at sequence 0.
+        fn snapshot(&self) -> crate::storage::Snapshot {
+            crate::storage::Snapshot::new(0, Arc::new(Untouched))
         }
         async fn flush(&self) -> StorageResult<()> {
             Ok(())
@@ -1470,7 +1686,7 @@ mod tests {
         assert_eq!(temp.len(), 2);
         assert_eq!(shared.len(), 1);
         storage.check(&temp, false).unwrap();
-        storage.apply(7, temp, false);
+        storage.apply(temp, false);
 
         let rows = storage
             .scan(
@@ -1480,7 +1696,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(&rows[0].1[17..], b"one");
+        assert_eq!(&rows[0].1, b"one");
         // Other tables still come from the shared engine.
         assert_eq!(
             storage.get(&key("other", 1)).await.unwrap(),
@@ -1496,35 +1712,58 @@ mod tests {
         );
     }
 
+    /// A snapshot reads the shared engine's snapshot, with the session's
+    /// temporary rows over it as they are now.
+    #[tokio::test]
+    async fn snapshots_keep_temporary_rows() {
+        let storage = SessionStorage::new(Arc::new(Untouched));
+        storage.add_table(temp_def("tmp")).unwrap();
+        storage.apply(
+            vec![RowChange::insert(key("tmp", 1), b"one".to_vec())],
+            false,
+        );
+        let past = storage.snapshot();
+        assert_eq!(past.seq(), 0);
+        assert_eq!(&past.get(&key("tmp", 1)).await.unwrap().unwrap(), b"one");
+        assert_eq!(past.get(&key("tmp", 2)).await.unwrap(), None);
+        assert_eq!(
+            past.get(&key("other", 1)).await.unwrap(),
+            Some(b"shared".to_vec())
+        );
+        let rows = past
+            .scan(
+                Some(&table_key_prefix(tid("tmp"))),
+                Some(&table_key_end(tid("tmp"))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        // A sequenced write may not hold temporary rows.
+        assert!(storage
+            .write_batch_at(9, vec![WriteOp::Put(key("tmp", 3), b"x".to_vec())])
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn duplicates_are_refused_and_deletes_free_the_key() {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
-        storage.apply(
-            1,
-            vec![RowChange::insert(key("tmp", 1), b"a".to_vec())],
-            false,
-        );
+        storage.apply(vec![RowChange::insert(key("tmp", 1), b"a".to_vec())], false);
 
         let dup = vec![RowChange::insert(key("tmp", 1), b"b".to_vec())];
         assert!(storage.check(&dup, false).is_err());
         assert!(storage.check(&dup, true).is_ok());
-        storage.apply(2, dup, true);
-        assert_eq!(
-            &storage.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
-            b"a"
-        );
+        storage.apply(dup, true);
+        assert_eq!(&storage.get(&key("tmp", 1)).await.unwrap().unwrap(), b"a");
 
         let replace = vec![
             RowChange::delete(key("tmp", 1)),
             RowChange::insert(key("tmp", 1), b"c".to_vec()),
         ];
         storage.check(&replace, false).unwrap();
-        storage.apply(3, replace, false);
-        assert_eq!(
-            &storage.get(&key("tmp", 1)).await.unwrap().unwrap()[17..],
-            b"c"
-        );
+        storage.apply(replace, false);
+        assert_eq!(&storage.get(&key("tmp", 1)).await.unwrap().unwrap(), b"c");
 
         let twice = vec![
             RowChange::insert(key("tmp", 9), b"x".to_vec()),
@@ -1546,7 +1785,7 @@ mod tests {
             let checked = storage.check(&big, false);
             if round < 4 {
                 checked.unwrap();
-                storage.apply(1, big, false);
+                storage.apply(big, false);
             } else {
                 let err = checked.unwrap_err();
                 assert!(err.contains("is full"), "{err}");
@@ -1576,7 +1815,7 @@ mod tests {
         };
         let inserted = rows(1);
         storage.check(&inserted, false).unwrap();
-        storage.apply(1, inserted, false);
+        storage.apply(inserted, false);
         let updated: Vec<RowChange> = rows(2)
             .into_iter()
             .map(|mut change| {
@@ -1585,12 +1824,12 @@ mod tests {
             })
             .collect();
         storage.check(&updated, false).unwrap();
-        storage.apply(2, updated, false);
+        storage.apply(updated, false);
 
         // Deleting frees the room at once: nothing is kept for a deleted row.
         let deleted: Vec<RowChange> = (0..3u8).map(|i| RowChange::delete(key("tmp", i))).collect();
         storage.check(&deleted, false).unwrap();
-        storage.apply(3, deleted, false);
+        storage.apply(deleted, false);
         assert_eq!(storage.temp.read().bytes, 0);
         assert!(storage.temp.read().rows.is_empty());
         let again = rows(3);
@@ -1601,7 +1840,7 @@ mod tests {
     async fn an_empty_or_inverted_range_holds_nothing() {
         let storage = SessionStorage::new(Arc::new(Untouched));
         storage.add_table(temp_def("tmp")).unwrap();
-        storage.apply(1, vec![RowChange::insert(key("tmp", 5), vec![1])], false);
+        storage.apply(vec![RowChange::insert(key("tmp", 5), vec![1])], false);
         let high = key("tmp", 9);
         let low = key("tmp", 1);
         assert!(storage
@@ -1626,7 +1865,6 @@ mod tests {
         storage.add_table(temp_def("a")).unwrap();
         storage.add_table(temp_def("b")).unwrap();
         storage.apply(
-            1,
             vec![
                 RowChange::insert(key("a", 1), b"a".to_vec()),
                 RowChange::insert(key("b", 1), b"b".to_vec()),
@@ -1656,7 +1894,6 @@ mod tests {
         storage.add_table(temp_def("a")).unwrap();
         storage.add_table(temp_def("b")).unwrap();
         storage.apply(
-            1,
             vec![
                 RowChange::insert(key("a", 1), b"a".to_vec()),
                 RowChange::insert(key("a", 2), b"a".to_vec()),

@@ -46,6 +46,7 @@ pub mod status_flags {
     pub const SERVER_STATUS_METADATA_CHANGED: u16 = 0x0400;
     pub const SERVER_QUERY_WAS_SLOW: u16 = 0x0800;
     pub const SERVER_PS_OUT_PARAMS: u16 = 0x1000;
+    pub const SERVER_STATUS_IN_TRANS_READONLY: u16 = 0x2000;
 }
 
 /// Authentication plugin name
@@ -98,6 +99,11 @@ impl HandshakeV10 {
             | capabilities::CLIENT_SECURE_CONNECTION
             | capabilities::CLIENT_PLUGIN_AUTH
             | capabilities::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            // A CALL's result sets, then its OK, in one reply: connectors
+            // that use only what the server offers see a procedure's
+            // SELECTs only with this. (CLIENT_PS_MULTI_RESULTS waits for
+            // CALL as a prepared statement.)
+            | capabilities::CLIENT_MULTI_RESULTS
             | capabilities::CLIENT_DEPRECATE_EOF;
 
         HandshakeV10 {

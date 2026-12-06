@@ -99,7 +99,7 @@ async fn propose_on_leader(
 
 /// Helper to create a ChangeSet with a single insert
 fn insert_change(key: &[u8], value: &[u8]) -> ChangeSet {
-    let mut cs = ChangeSet::new(1);
+    let mut cs = ChangeSet::new();
     cs.push(RowChange::insert(key.to_vec(), value.to_vec()));
     cs
 }
@@ -400,7 +400,7 @@ async fn test_write_delete_sequence() {
     tokio::time::sleep(Duration::from_millis(OPERATION_WAIT_MS)).await;
 
     // Propose a delete
-    let mut delete_cs = ChangeSet::new(2);
+    let mut delete_cs = ChangeSet::new();
     delete_cs.push(RowChange::delete(b"delete_test_key".to_vec()));
     propose_on_leader(&nodes, delete_cs, LEADER_ELECTION_TIMEOUT_MS)
         .await

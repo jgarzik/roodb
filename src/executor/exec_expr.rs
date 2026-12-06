@@ -6,6 +6,8 @@
 //! a flat `Arc<[Datum]>` parameter slice without cloning or rewriting the plan.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::catalog::DataType;
@@ -19,9 +21,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
 use super::eval::{
-    eval_binary_op_with_flags, eval_cast, eval_function_upper, eval_unary_op,
-    run_correlated_subquery_exists, run_correlated_subquery_scalar, run_correlated_subquery_values,
-    substitute_outer_refs_in_select, StrictFlags,
+    eval_binary_op_with_flags, eval_cast, eval_function_upper, eval_unary_op, sleep_duration,
+    StrictFlags,
 };
 use super::key::{Binary, CanonicalKey, KeyDomain};
 use super::row::Row;
@@ -529,6 +530,33 @@ pub enum ExecExpr {
         negated: bool,
     },
     WindowFunction,
+    /// `COALESCE(a, b, ...)` and `IFNULL(a, b)`: the first argument that is
+    /// not NULL. As in MySQL, the arguments after it are not evaluated.
+    Coalesce(Vec<ExecExpr>),
+    /// A correlated subquery, bound to the statement it runs in: it reads
+    /// in the statement's transaction, with its session's temporary tables,
+    /// variables and parameters. Run for each row; the reads are awaited.
+    Correlated {
+        test: SubqueryTest,
+        query: Box<ResolvedSelect>,
+        env: Arc<super::engine::StatementEnv>,
+    },
+    /// The root of an expression that waits while it is evaluated (it has
+    /// a correlated subquery, or calls `SLEEP`). Operators evaluate their
+    /// expressions with [`eval`], which awaits these and evaluates any
+    /// other synchronously. Placed when the executor tree is built.
+    Awaits(Box<ExecExpr>),
+}
+
+/// What a [`ExecExpr::Correlated`] subquery yields.
+#[derive(Debug, Clone)]
+pub enum SubqueryTest {
+    /// Its one value (NULL if it has no rows).
+    Scalar,
+    /// Whether it has rows.
+    Exists { negated: bool },
+    /// Whether `expr` is among its values.
+    In { expr: Box<ExecExpr>, negated: bool },
 }
 
 impl ExecExpr {
@@ -674,6 +702,11 @@ impl ExecExpr {
 
             ResolvedExpr::Function { name, args, .. } => {
                 let name_upper = name.to_uppercase();
+                if (name_upper == "COALESCE" && !args.is_empty())
+                    || (name_upper == "IFNULL" && args.len() == 2)
+                {
+                    return ExecExpr::Coalesce(args.iter().map(Self::compile).collect());
+                }
                 if name_upper == "IF" && args.len() == 3 {
                     return ExecExpr::If {
                         cond: Box::new(Self::compile(&args[0])),
@@ -739,9 +772,13 @@ impl ExecExpr {
             ExecExpr::ScalarSubquery { .. }
             | ExecExpr::InSubquery { .. }
             | ExecExpr::ExistsSubquery { .. } => true,
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Function { args: v, .. } => {
-                v.iter().any(Self::contains_subquery)
-            }
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::Function { args: v, .. } => v.iter().any(Self::contains_subquery),
+            // Bound already: nothing left to materialize
+            ExecExpr::Correlated { .. } => false,
+            ExecExpr::Awaits(expr) => expr.contains_subquery(),
             ExecExpr::Assign { expr, .. }
             | ExecExpr::UnaryOp { expr, .. }
             | ExecExpr::IsNull { expr, .. }
@@ -789,13 +826,97 @@ impl ExecExpr {
         }
     }
 
+    /// True if evaluating this expression may wait: it has a subquery that
+    /// depends on the row (a correlated one, bound or not yet bound), or
+    /// calls `SLEEP`. Such an expression is evaluated by awaiting it.
+    pub fn contains_awaiting(&self) -> bool {
+        match self {
+            ExecExpr::Correlated { .. } | ExecExpr::Awaits(_) => true,
+            ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
+                select_has_outer_refs(query)
+            }
+            ExecExpr::InSubquery { expr, query, .. } => {
+                expr.contains_awaiting() || select_has_outer_refs(query)
+            }
+            ExecExpr::Function {
+                name_upper, args, ..
+            } => {
+                matches!(name_upper.as_str(), "SLEEP" | "GET_LOCK")
+                    || args.iter().any(Self::contains_awaiting)
+            }
+            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
+                v.iter().any(Self::contains_awaiting)
+            }
+            ExecExpr::Assign { expr, .. }
+            | ExecExpr::UnaryOp { expr, .. }
+            | ExecExpr::IsNull { expr, .. }
+            | ExecExpr::BooleanTest { expr, .. }
+            | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::Regex { expr, .. }
+            | ExecExpr::Cast { expr, .. } => expr.contains_awaiting(),
+            ExecExpr::BinaryOp { left, right, .. } => {
+                left.contains_awaiting() || right.contains_awaiting()
+            }
+            ExecExpr::Between {
+                expr, low, high, ..
+            } => expr.contains_awaiting() || low.contains_awaiting() || high.contains_awaiting(),
+            ExecExpr::InParameterized {
+                expr, items: list, ..
+            }
+            | ExecExpr::InDynamic { expr, list, .. } => {
+                expr.contains_awaiting() || list.iter().any(Self::contains_awaiting)
+            }
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.contains_awaiting()
+                    || then_expr.contains_awaiting()
+                    || else_expr.contains_awaiting()
+            }
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } => {
+                operand.as_ref().is_some_and(|e| e.contains_awaiting())
+                    || conditions.iter().any(Self::contains_awaiting)
+                    || results.iter().any(Self::contains_awaiting)
+                    || else_result.as_ref().is_some_and(|e| e.contains_awaiting())
+            }
+            ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::Column(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::WindowFunction => false,
+        }
+    }
+
+    /// This expression, marked [`ExecExpr::Awaits`] if evaluating it may
+    /// wait.
+    pub fn marked_if_awaiting(self: &Arc<Self>) -> Arc<Self> {
+        if !matches!(**self, ExecExpr::Awaits(_)) && self.contains_awaiting() {
+            Arc::new(ExecExpr::Awaits(Box::new((**self).clone())))
+        } else {
+            Arc::clone(self)
+        }
+    }
+
     /// True if this expression tree contains any [`ExecExpr::InParameterized`] node.
     pub fn contains_param_in(&self) -> bool {
         match self {
             ExecExpr::InParameterized { .. } => true,
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Function { args: v, .. } => {
-                v.iter().any(Self::contains_param_in)
-            }
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::Function { args: v, .. } => v.iter().any(Self::contains_param_in),
+            ExecExpr::Correlated { test, .. } => match test {
+                SubqueryTest::In { expr, .. } => expr.contains_param_in(),
+                SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
+            },
+            ExecExpr::Awaits(expr) => expr.contains_param_in(),
             ExecExpr::Assign { expr, .. }
             | ExecExpr::UnaryOp { expr, .. }
             | ExecExpr::IsNull { expr, .. }
@@ -850,11 +971,21 @@ impl ExecExpr {
             ExecExpr::Column(idx) => {
                 out.insert(*idx);
             }
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Function { args: v, .. } => {
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::Function { args: v, .. } => {
                 for e in v {
                     e.collect_columns(out);
                 }
             }
+            ExecExpr::Correlated { test, query, .. } => {
+                if let SubqueryTest::In { expr, .. } = test {
+                    expr.collect_columns(out);
+                }
+                collect_outer_refs_in_select(query, out);
+            }
+            ExecExpr::Awaits(expr) => expr.collect_columns(out),
             ExecExpr::Assign { expr, .. }
             | ExecExpr::UnaryOp { expr, .. }
             | ExecExpr::IsNull { expr, .. }
@@ -1070,6 +1201,23 @@ impl ExecExpr {
                     .map(|a| a.bind_param_in_ctx(ctx))
                     .collect::<ExecutorResult<Vec<_>>>()?,
             }),
+            ExecExpr::Coalesce(args) => Ok(ExecExpr::Coalesce(
+                args.iter()
+                    .map(|a| a.bind_param_in_ctx(ctx))
+                    .collect::<ExecutorResult<Vec<_>>>()?,
+            )),
+            ExecExpr::Correlated { test, query, env } => Ok(ExecExpr::Correlated {
+                test: match test {
+                    SubqueryTest::In { expr, negated } => SubqueryTest::In {
+                        expr: Box::new(expr.bind_param_in_ctx(ctx)?),
+                        negated: *negated,
+                    },
+                    other => other.clone(),
+                },
+                query: query.clone(),
+                env: Arc::clone(env),
+            }),
+            ExecExpr::Awaits(expr) => Ok(ExecExpr::Awaits(Box::new(expr.bind_param_in_ctx(ctx)?))),
             ExecExpr::InSubquery {
                 expr,
                 query,
@@ -1193,6 +1341,14 @@ fn collect_resolved_expr_columns_inner(
             ResolvedExpr::Literal(_) | ResolvedExpr::UserVariable { .. } => {}
         }
     }
+}
+
+/// Whether `select` uses a column of a query around it: a correlated
+/// subquery, run again for each row of the outer query.
+pub(crate) fn select_has_outer_refs(select: &ResolvedSelect) -> bool {
+    let mut refs = std::collections::BTreeSet::new();
+    collect_outer_refs_in_select(select, &mut refs);
+    !refs.is_empty()
 }
 
 fn collect_outer_refs_in_select(
@@ -1570,52 +1726,328 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
         }
 
-        ExecExpr::ScalarSubquery { query } => {
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, ctx.row);
-            run_correlated_subquery_scalar(bound)
-        }
-
-        ExecExpr::InSubquery {
-            expr,
-            query,
-            negated,
-            ..
-        } => {
-            let left = evaluate(expr, ctx)?;
-            if left.is_null() {
-                return Ok(Datum::Null);
-            }
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, ctx.row);
-            let values = run_correlated_subquery_values(bound)?;
-            let mut found = false;
-            let mut has_null = false;
-            for v in &values {
-                if v.is_null() {
-                    has_null = true;
-                } else if left.sql_eq(v) {
-                    found = true;
-                    break;
+        ExecExpr::Coalesce(args) => {
+            for arg in args {
+                let val = evaluate(arg, ctx)?;
+                if !val.is_null() {
+                    return Ok(val);
                 }
             }
-            if !found && has_null {
-                Ok(Datum::Null)
-            } else {
-                Ok(Datum::Bool(if *negated { !found } else { found }))
-            }
+            Ok(Datum::Null)
         }
 
-        ExecExpr::ExistsSubquery { query, negated } => {
-            let mut bound = (**query).clone();
-            substitute_outer_refs_in_select(&mut bound, ctx.row);
-            let exists = run_correlated_subquery_exists(bound)?;
-            Ok(Datum::Bool(if *negated { !exists } else { exists }))
-        }
+        // Materialized, or bound and marked, when the executor is built
+        ExecExpr::ScalarSubquery { .. }
+        | ExecExpr::InSubquery { .. }
+        | ExecExpr::ExistsSubquery { .. }
+        | ExecExpr::Correlated { .. }
+        | ExecExpr::Awaits(_) => Err(ExecutorError::Internal(
+            "an expression that waits was evaluated without awaiting it".to_string(),
+        )),
 
         ExecExpr::WindowFunction => Err(ExecutorError::Internal(
             "WindowFunction must be pre-computed by Window executor".to_string(),
         )),
+    }
+}
+
+/// Evaluate an operator's expression (`eval!(expr, &ctx)`, in an async
+/// function): synchronously, unless it is marked [`ExecExpr::Awaits`], when
+/// what it waits for is awaited. A macro, so that the synchronous path is a
+/// plain call, with no future around it.
+macro_rules! eval {
+    ($expr:expr, $ctx:expr) => {{
+        let expr: &$crate::executor::exec_expr::ExecExpr = $expr;
+        match expr {
+            $crate::executor::exec_expr::ExecExpr::Awaits(inner) => {
+                $crate::executor::exec_expr::evaluate_awaiting(inner, $ctx).await
+            }
+            _ => $crate::executor::exec_expr::evaluate(expr, $ctx),
+        }
+    }};
+}
+pub(crate) use eval;
+
+type EvalFuture<'a> = Pin<Box<dyn Future<Output = ExecutorResult<Datum>> + Send + 'a>>;
+
+/// Evaluate a part of an expression that waits: awaiting it if it may wait,
+/// synchronously otherwise.
+async fn eval_part(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
+    if expr.contains_awaiting() {
+        evaluate_awaiting(expr, ctx).await
+    } else {
+        evaluate(expr, ctx)
+    }
+}
+
+/// [`evaluate`] for an expression that may wait (operators reach it through
+/// [`eval!`]). Each node evaluates its
+/// parts as [`evaluate`] does, in the same order and as lazily, then
+/// combines their values in the same way: the node is rebuilt with its
+/// parts' values as literals and handed to [`evaluate`].
+pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFuture<'a> {
+    Box::pin(async move {
+        let lit = |d: Datum| Box::new(ExecExpr::Literal(d));
+        match expr {
+            ExecExpr::Awaits(inner) => eval_part(inner, ctx).await,
+
+            ExecExpr::Correlated { test, query, env } => match test {
+                SubqueryTest::Scalar => env.scalar(query, ctx.row).await,
+                SubqueryTest::Exists { negated } => {
+                    let exists = env.exists(query, ctx.row).await?;
+                    Ok(Datum::Bool(exists != *negated))
+                }
+                SubqueryTest::In { expr, negated } => {
+                    let left = eval_part(expr, ctx).await?;
+                    if left.is_null() {
+                        return Ok(Datum::Null);
+                    }
+                    let values = env.values(query, ctx.row).await?;
+                    Ok(in_values(&left, &values, *negated))
+                }
+            },
+
+            ExecExpr::Function {
+                name,
+                name_upper,
+                args,
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(eval_part(a, ctx).await?);
+                }
+                if name_upper == "SLEEP" {
+                    let duration = sleep_duration(&arg_vals)?;
+                    let interrupted = super::cancel::sleep(duration).await;
+                    return Ok(Datum::Int(i64::from(interrupted)));
+                }
+                if name_upper == "GET_LOCK" {
+                    return super::user_lock::get_lock(&arg_vals).await;
+                }
+                eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
+            }
+
+            ExecExpr::Assign { name, expr } => {
+                let rval = eval_part(expr, ctx).await?;
+                evaluate(
+                    &ExecExpr::Assign {
+                        name: name.clone(),
+                        expr: lit(rval),
+                    },
+                    ctx,
+                )
+            }
+
+            ExecExpr::And(terms) => {
+                let mut saw_null = false;
+                for term in terms {
+                    match eval_part(term, ctx).await?.as_bool() {
+                        Some(false) => return Ok(Datum::Bool(false)),
+                        Some(true) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null {
+                    Datum::Null
+                } else {
+                    Datum::Bool(true)
+                })
+            }
+
+            ExecExpr::Or(terms) => {
+                let mut saw_null = false;
+                for term in terms {
+                    match eval_part(term, ctx).await?.as_bool() {
+                        Some(true) => return Ok(Datum::Bool(true)),
+                        Some(false) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null {
+                    Datum::Null
+                } else {
+                    Datum::Bool(false)
+                })
+            }
+
+            ExecExpr::Coalesce(args) => {
+                for arg in args {
+                    let val = eval_part(arg, ctx).await?;
+                    if !val.is_null() {
+                        return Ok(val);
+                    }
+                }
+                Ok(Datum::Null)
+            }
+
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if eval_part(cond, ctx).await?.as_bool().unwrap_or(false) {
+                    eval_part(then_expr, ctx).await
+                } else {
+                    eval_part(else_expr, ctx).await
+                }
+            }
+
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } => {
+                if let Some(op) = operand {
+                    let op_val = eval_part(op, ctx).await?;
+                    for (cond, result) in conditions.iter().zip(results.iter()) {
+                        let cond_val = eval_part(cond, ctx).await?;
+                        if !op_val.is_null() && !cond_val.is_null() && op_val == cond_val {
+                            return eval_part(result, ctx).await;
+                        }
+                    }
+                } else {
+                    for (cond, result) in conditions.iter().zip(results.iter()) {
+                        if eval_part(cond, ctx).await?.as_bool() == Some(true) {
+                            return eval_part(result, ctx).await;
+                        }
+                    }
+                }
+                match else_result {
+                    Some(e) => eval_part(e, ctx).await,
+                    None => Ok(Datum::Null),
+                }
+            }
+
+            ExecExpr::InParameterized {
+                expr,
+                items: list,
+                negated,
+                ..
+            }
+            | ExecExpr::InDynamic {
+                expr,
+                list,
+                negated,
+            } => {
+                if list.is_empty() {
+                    return Ok(Datum::Bool(*negated));
+                }
+                let val = eval_part(expr, ctx).await?;
+                if val.is_null() {
+                    return Ok(Datum::Null);
+                }
+                let mut has_null = false;
+                for item in list {
+                    let item_val = eval_part(item, ctx).await?;
+                    if item_val.is_null() {
+                        has_null = true;
+                    } else if val.sql_eq(&item_val) {
+                        return Ok(Datum::Bool(!*negated));
+                    }
+                }
+                Ok(if has_null {
+                    Datum::Null
+                } else {
+                    Datum::Bool(*negated)
+                })
+            }
+
+            ExecExpr::BinaryOp { left, op, right } => {
+                let lval = eval_part(left, ctx).await?;
+                let rval = eval_part(right, ctx).await?;
+                eval_binary_op_with_flags(op, &lval, &rval, ctx.strict)
+            }
+            ExecExpr::UnaryOp { op, expr } => {
+                let val = eval_part(expr, ctx).await?;
+                evaluate(
+                    &ExecExpr::UnaryOp {
+                        op: *op,
+                        expr: lit(val),
+                    },
+                    ctx,
+                )
+            }
+            ExecExpr::IsNull { expr, negated } => {
+                let val = eval_part(expr, ctx).await?;
+                Ok(Datum::Bool(val.is_null() != *negated))
+            }
+            ExecExpr::BooleanTest { expr, test } => {
+                let val = eval_part(expr, ctx).await?;
+                evaluate(
+                    &ExecExpr::BooleanTest {
+                        expr: lit(val),
+                        test: *test,
+                    },
+                    ctx,
+                )
+            }
+            ExecExpr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let val = eval_part(expr, ctx).await?;
+                let low_val = eval_part(low, ctx).await?;
+                let high_val = eval_part(high, ctx).await?;
+                evaluate(
+                    &ExecExpr::Between {
+                        expr: lit(val),
+                        low: lit(low_val),
+                        high: lit(high_val),
+                        negated: *negated,
+                    },
+                    ctx,
+                )
+            }
+            ExecExpr::InPrepared { expr, set, negated } => {
+                let val = eval_part(expr, ctx).await?;
+                Ok(set.eval(&val, *negated))
+            }
+            ExecExpr::Regex { expr, compiled } => {
+                let val = eval_part(expr, ctx).await?;
+                evaluate(
+                    &ExecExpr::Regex {
+                        expr: lit(val),
+                        compiled: compiled.clone(),
+                    },
+                    ctx,
+                )
+            }
+            ExecExpr::Cast { expr, target_type } => {
+                let val = eval_part(expr, ctx).await?;
+                eval_cast(&val, target_type)
+            }
+
+            // Nothing in these waits
+            ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::Column(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::WindowFunction
+            | ExecExpr::ScalarSubquery { .. }
+            | ExecExpr::InSubquery { .. }
+            | ExecExpr::ExistsSubquery { .. } => evaluate(expr, ctx),
+        }
+    })
+}
+
+/// `left IN (values)`, `left` not NULL: NULL if it is not found and a value
+/// is NULL.
+fn in_values(left: &Datum, values: &[Datum], negated: bool) -> Datum {
+    let mut has_null = false;
+    for v in values {
+        if v.is_null() {
+            has_null = true;
+        } else if left.sql_eq(v) {
+            return Datum::Bool(!negated);
+        }
+    }
+    if has_null {
+        Datum::Null
+    } else {
+        Datum::Bool(negated)
     }
 }
 
@@ -1629,6 +2061,9 @@ pub struct CompiledPlan {
     pub exprs: Vec<Arc<ExecExpr>>,
     pub has_subqueries: bool,
     pub has_param_in: bool,
+    /// An expression may wait (see [`ExecExpr::contains_awaiting`]): the
+    /// executor marks it when it is built.
+    pub has_awaiting: bool,
 }
 
 impl CompiledPlan {
@@ -1644,12 +2079,14 @@ impl CompiledPlan {
             &mut has_subqueries,
             &mut has_param_in,
         );
+        let has_awaiting = exprs.iter().any(|e| e.contains_awaiting());
         Self {
             physical,
             output_columns,
             exprs,
             has_subqueries,
             has_param_in,
+            has_awaiting,
         }
     }
 }

@@ -84,13 +84,13 @@ call p1(3);
 end|
 call p2();
 select * from t1 order by data;
-delete from t1;
-drop procedure p2;
-drop procedure p1;
 id	data
 inner	1
 inner	2
 inner	3
+delete from t1;
+drop procedure p2;
+drop procedure p1;
 #
 # Nested CALL with parameters passed through
 #
@@ -104,6 +104,8 @@ call p1(n, @squared);
 end|
 call p2(7);
 select @squared;
+@squared
+49
 drop procedure p2;
 drop procedure p1;
 #
@@ -117,14 +119,14 @@ create procedure p2(IN v INT)
 begin
 call p1(v * 10);
 end|
-@squared
-49
 create procedure p3(IN v INT)
 begin
 call p2(v + 1);
 end|
 call p3(5);
 select * from t1;
+id	data
+level3	60
 delete from t1;
 drop procedure p3;
 drop procedure p2;
@@ -147,10 +149,12 @@ end;
 end if;
 end|
 call p1(5);
-id	data
-le60el3	60
 select @result;
+@result
+positive
 call p1(-1);
 select @result;
+@result
+non-positive
 drop procedure p1;
 drop table t1;

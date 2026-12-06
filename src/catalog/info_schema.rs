@@ -35,6 +35,8 @@ pub enum InfoSchemaTable {
     Routines,
     Triggers,
     Plugins,
+    /// The open connections (from the server, not the catalog).
+    Processlist,
 }
 
 impl InfoSchemaTable {
@@ -53,6 +55,7 @@ impl InfoSchemaTable {
             "ROUTINES" => Some(Self::Routines),
             "TRIGGERS" => Some(Self::Triggers),
             "PLUGINS" => Some(Self::Plugins),
+            "PROCESSLIST" => Some(Self::Processlist),
             _ => None,
         }
     }
@@ -72,6 +75,7 @@ impl InfoSchemaTable {
             Self::Routines => "ROUTINES",
             Self::Triggers => "TRIGGERS",
             Self::Plugins => "PLUGINS",
+            Self::Processlist => "PROCESSLIST",
         }
     }
 
@@ -90,6 +94,7 @@ impl InfoSchemaTable {
             Self::Routines,
             Self::Triggers,
             Self::Plugins,
+            Self::Processlist,
         ]
     }
 
@@ -290,6 +295,16 @@ impl InfoSchemaTable {
                 s("COLLATION_CONNECTION", 64, false),
                 s("DATABASE_COLLATION", 64, false),
             ],
+            Self::Processlist => vec![
+                ("ID".to_string(), DataType::BigIntUnsigned, false),
+                s("USER", 32, false),
+                s("HOST", 261, false),
+                s("DB", 64, true),
+                s("COMMAND", 16, false),
+                ("TIME".to_string(), DataType::Int, false),
+                s("STATE", 64, true),
+                s("INFO", 65535, true),
+            ],
             Self::Plugins => vec![
                 s("PLUGIN_NAME", 64, false),
                 s("PLUGIN_VERSION", 20, false),
@@ -319,6 +334,8 @@ impl InfoSchemaTable {
     }
 
     /// Materialize all rows of this virtual table from `catalog`.
+    /// `PROCESSLIST` is not in the catalog: its rows come from the server
+    /// (`server::connections::ProcessList`), and here it is empty.
     pub fn materialize(self, catalog: &Catalog) -> Vec<Row> {
         match self {
             Self::Schemata => materialize_schemata(catalog),
@@ -332,7 +349,7 @@ impl InfoSchemaTable {
             Self::Views => materialize_views(catalog),
             Self::Routines => materialize_routines(catalog),
             Self::Triggers => materialize_triggers(catalog),
-            Self::Plugins => Vec::new(),
+            Self::Plugins | Self::Processlist => Vec::new(),
         }
     }
 }
@@ -1054,10 +1071,18 @@ fn materialize_routines(catalog: &Catalog) -> Vec<Row> {
         .map(|p| {
             let is_fn = p.returns_type.is_some();
             let rtype = if is_fn { "FUNCTION" } else { "PROCEDURE" };
+            // DATA_TYPE is the type's name alone (`varchar` for
+            // `varchar(3)`), DTD_IDENTIFIER the whole type.
             let dtype = p
                 .returns_type
                 .as_deref()
-                .map(|t| s(t.to_ascii_lowercase()))
+                .map(|t| {
+                    let name: String = t
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    s(name.to_ascii_lowercase())
+                })
                 .unwrap_or_else(|| s(""));
             let dtd = p
                 .returns_type

@@ -954,3 +954,155 @@ async fn test_temp_table_pkless_row_ids_defaults_and_bad_db() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `ALTER TABLE`, `TRUNCATE TABLE` and `CREATE INDEX` on a temporary table
+/// commit the open transaction first, as in MySQL; `CREATE TEMPORARY TABLE`
+/// and `DROP TEMPORARY TABLE` do not. A temporary table's rows are
+/// transactional like any other.
+#[tokio::test]
+async fn test_temporary_table_ddl_commits_as_in_mysql() {
+    let server = TestServer::start("temp_table_commit").await;
+    let mut conn = server.connect().await;
+    conn.query_drop("CREATE TABLE ttc_perm (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TEMPORARY TABLE ttc_tmp (id INT)")
+        .await
+        .unwrap();
+    for (n, ddl) in [
+        (1, "ALTER TABLE ttc_tmp ADD COLUMN c INT"),
+        (2, "TRUNCATE TABLE ttc_tmp"),
+        (3, "CREATE INDEX ttc_ix ON ttc_tmp (id)"),
+    ] {
+        conn.query_drop("BEGIN").await.unwrap();
+        conn.query_drop(format!("INSERT INTO ttc_perm VALUES ({n})"))
+            .await
+            .unwrap();
+        conn.query_drop(ddl).await.unwrap();
+        conn.query_drop("ROLLBACK").await.unwrap();
+        let ids: Vec<i32> = conn
+            .query("SELECT id FROM ttc_perm ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(ids, (1..=n).collect::<Vec<_>>(), "`{ddl}` did not commit");
+    }
+
+    conn.query_drop("BEGIN").await.unwrap();
+    conn.query_drop("INSERT INTO ttc_perm VALUES (4)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TEMPORARY TABLE ttc_tmp2 (id INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ttc_tmp2 VALUES (40)")
+        .await
+        .unwrap();
+    conn.query_drop("DROP TEMPORARY TABLE ttc_tmp")
+        .await
+        .unwrap();
+    conn.query_drop("ROLLBACK").await.unwrap();
+    let ids: Vec<i32> = conn
+        .query("SELECT id FROM ttc_perm ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 2, 3], "CREATE or DROP TEMPORARY TABLE committed");
+    let tmp: Vec<i32> = conn.query("SELECT id FROM ttc_tmp2").await.unwrap();
+    assert!(
+        tmp.is_empty(),
+        "the temporary table's row outlived the rollback"
+    );
+}
+
+/// CREATE TEMPORARY TABLE in a procedure body or a prepared statement makes
+/// a temporary table of the session, as from a client: each session that
+/// runs it gets its own, seen by nobody else and listed nowhere.
+#[tokio::test]
+async fn test_temporary_table_from_a_routine_or_prepared_statement() {
+    let server = TestServer::start("temp_table_routine").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+
+    a.query_drop(
+        "CREATE PROCEDURE tt_make() BEGIN \
+         CREATE TEMPORARY TABLE tt_proc (v INT); \
+         INSERT INTO tt_proc VALUES (CONNECTION_ID()); END",
+    )
+    .await
+    .unwrap();
+    a.query_drop("CALL tt_make()").await.unwrap();
+    // The other session makes its own under the same name.
+    b.query_drop("CALL tt_make()").await.unwrap();
+    for c in [&mut a, &mut b] {
+        let id: u64 = c
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows: Vec<u64> = c.query("SELECT v FROM tt_proc").await.unwrap();
+        assert_eq!(rows, vec![id]);
+    }
+    let listed: Option<String> = a
+        .query_first(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME = 'tt_proc'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed, None);
+    a.query_drop("DROP TEMPORARY TABLE tt_proc").await.unwrap();
+    // Gone for its session; the other's is still there.
+    assert!(a.query_drop("SELECT * FROM tt_proc").await.is_err());
+    let rows: Vec<u64> = b.query("SELECT v FROM tt_proc").await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // A prepared statement.
+    a.query_drop("PREPARE tt_ps FROM 'CREATE TEMPORARY TABLE tt_prep (v INT)'")
+        .await
+        .unwrap();
+    a.query_drop("EXECUTE tt_ps").await.unwrap();
+    a.query_drop("INSERT INTO tt_prep VALUES (1)")
+        .await
+        .unwrap();
+    assert!(b.query_drop("SELECT * FROM tt_prep").await.is_err());
+    a.query_drop("DROP TEMPORARY TABLE tt_prep").await.unwrap();
+    // Through the binary protocol (COM_STMT_PREPARE, COM_STMT_EXECUTE).
+    a.exec_drop("CREATE TEMPORARY TABLE tt_bin (v INT)", ())
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO tt_bin VALUES (1)").await.unwrap();
+    assert!(b.query_drop("SELECT * FROM tt_bin").await.is_err());
+    a.query_drop("DROP TEMPORARY TABLE tt_bin").await.unwrap();
+
+    a.query_drop("DROP PROCEDURE tt_make").await.unwrap();
+    drop(a);
+    drop(b);
+    server.shutdown().await;
+}
+
+/// A view cannot read a temporary table: 1352, naming the table.
+#[tokio::test]
+async fn test_view_over_a_temporary_table_is_refused() {
+    let server = TestServer::start("temp_table_view").await;
+    let mut conn = server.connect().await;
+    conn.query_drop("CREATE TEMPORARY TABLE tt_viewed (a INT)")
+        .await
+        .unwrap();
+    let err = conn
+        .query_drop("CREATE VIEW tt_v AS SELECT * FROM tt_viewed")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(e) => assert_eq!(
+            (e.code, e.message.as_str()),
+            (
+                1352,
+                "View's SELECT refers to a temporary table 'tt_viewed'"
+            )
+        ),
+        other => panic!("unexpected error: {other}"),
+    }
+    conn.query_drop("DROP TEMPORARY TABLE tt_viewed")
+        .await
+        .unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

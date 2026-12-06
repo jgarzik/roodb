@@ -19,7 +19,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::prefix_end;
 use super::index_scan::SecondaryIndexScanner;
 use super::row::Row;
@@ -132,18 +133,42 @@ impl PointGet {
         self
     }
 
-    fn decode_and_filter(&self, data: &[u8]) -> ExecutorResult<Option<Row>> {
-        if let Some(ref filter) = self.remaining_filter {
+    /// What the fetched row is decoded and filtered with.
+    fn row_filter(&self) -> RowFilter<'_> {
+        RowFilter {
+            layout: &self.layout,
+            filter: &self.remaining_filter,
+            required_cols: &self.required_cols,
+            params: &self.params,
+            user_variables: &self.user_variables,
+        }
+    }
+}
+
+/// The parts of a [`PointGet`] that decode and filter its row. Apart from
+/// the executor, which is not `Sync`, so that a filter that waits can be
+/// awaited.
+struct RowFilter<'a> {
+    layout: &'a TableLayout,
+    filter: &'a Option<Arc<ExecExpr>>,
+    required_cols: &'a Option<Vec<usize>>,
+    params: &'a Arc<[Datum]>,
+    user_variables: &'a UserVariables,
+}
+
+impl RowFilter<'_> {
+    async fn decode(&self, data: &[u8]) -> ExecutorResult<Option<Row>> {
+        if let Some(ref filter) = self.filter {
             let mut filter_cols = std::collections::BTreeSet::new();
             filter.collect_columns(&mut filter_cols);
             let fvec: Vec<usize> = filter_cols.into_iter().collect();
             let decoder = SelectiveDecoder::new(
-                &self.layout,
+                self.layout,
                 self.layout.shape.len(),
                 self.required_cols.as_deref(),
                 Some(&fvec),
             )?;
-            let strict = StrictFlags::from_vars(&self.user_variables);
+            let strict = StrictFlags::from_vars(self.user_variables);
             match decoder.mode() {
                 super::rowcodec::DecodeMode::FilterBeforeDecode { filter_proj, .. } => {
                     let mut scratch = decoder.make_scratch(&[]);
@@ -154,8 +179,8 @@ impl PointGet {
                         scratch.values_mut(),
                     )?;
                     let ctx =
-                        EvalCtx::with_strict(&scratch, &self.params, &self.user_variables, strict);
-                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                        EvalCtx::with_strict(&scratch, self.params, self.user_variables, strict);
+                    if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                         return Ok(None);
                     }
                     Ok(Some(decoder.materialize_match(
@@ -167,9 +192,8 @@ impl PointGet {
                 }
                 _ => {
                     let row = decoder.decode_direct(&self.layout.shape, data, &[])?;
-                    let ctx =
-                        EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                    let ctx = EvalCtx::with_strict(&row, self.params, self.user_variables, strict);
+                    if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                         return Ok(None);
                     }
                     Ok(Some(row))
@@ -177,7 +201,7 @@ impl PointGet {
             }
         } else if let Some(ref req) = self.required_cols {
             let decoder =
-                SelectiveDecoder::new(&self.layout, self.layout.shape.len(), Some(req), None)?;
+                SelectiveDecoder::new(self.layout, self.layout.shape.len(), Some(req), None)?;
             Ok(Some(decoder.decode_direct(
                 &self.layout.shape,
                 data,
@@ -207,7 +231,7 @@ impl Executor for PointGet {
                 let strict = StrictFlags::from_vars(&self.user_variables);
                 let ctx =
                     EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
-                evaluate(&self.key_expr, &ctx)?
+                eval!(&self.key_expr, &ctx)?
             }
         };
         self.result = None;
@@ -263,7 +287,7 @@ impl Executor for PointGet {
                 use super::context::LockedRow;
                 match ctx.locked_read(&self.mvcc, &storage_key).await? {
                     LockedRow::Row { data, new_lock } => {
-                        self.result = self.decode_and_filter(&data)?;
+                        self.result = self.row_filter().decode(&data).await?;
                         if self.result.is_none() && new_lock && !ctx.locks_gaps() {
                             ctx.unlock_record(&storage_key);
                         }
@@ -293,7 +317,7 @@ impl Executor for PointGet {
             // Check uncommitted transaction write buffer before hitting storage
             if let Some(buffered) = ctx.get_buffered(&storage_key) {
                 if let Some(buf_data) = buffered {
-                    self.result = self.decode_and_filter(buf_data)?;
+                    self.result = self.row_filter().decode(&buf_data).await?;
                 }
                 return Ok(());
             }
@@ -303,7 +327,7 @@ impl Executor for PointGet {
         };
 
         if let Some(data) = value {
-            self.result = self.decode_and_filter(&data)?;
+            self.result = self.row_filter().decode(&data).await?;
         }
 
         Ok(())

@@ -23,7 +23,7 @@ use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::{eval, EvalCtx, ExecExpr};
 use super::index_maint::{row_key_from_suffix, INDEX_KEY_PREFIX_LEN};
 use super::key;
 use super::row::Row;
@@ -303,7 +303,7 @@ impl SecondaryIndexScanner {
                                 &self.user_variables,
                                 strict,
                             );
-                            if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                            if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                                 continue;
                             }
                         }
@@ -313,8 +313,9 @@ impl SecondaryIndexScanner {
                         let Some(raw) = row_map.get(&row_key) else {
                             continue;
                         };
-                        if let VerifyOutcome::Matched(row) =
-                            self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)?
+                        if let VerifyOutcome::Matched(row) = self
+                            .decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)
+                            .await?
                         {
                             self.ready_rows.push_back(row);
                         }
@@ -424,7 +425,10 @@ impl SecondaryIndexScanner {
                 continue;
             };
             let rk_new_lock = *rk_new_lock;
-            match self.decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)? {
+            match self
+                .decode_and_verify_clustered(raw, &idx_key, prefix_len, strict)
+                .await?
+            {
                 VerifyOutcome::Matched(row) => {
                     if locking_read {
                         matched_row_keys.insert(row_key);
@@ -476,7 +480,7 @@ impl SecondaryIndexScanner {
         Ok(true)
     }
 
-    fn decode_and_verify_clustered(
+    async fn decode_and_verify_clustered(
         &mut self,
         raw: &[u8],
         idx_key: &[u8],
@@ -508,7 +512,7 @@ impl SecondaryIndexScanner {
                         &self.user_variables,
                         strict,
                     );
-                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                    if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                         return Ok(VerifyOutcome::FilterFailed);
                     }
                 }
@@ -523,7 +527,7 @@ impl SecondaryIndexScanner {
                 if let Some(ref filter) = self.remaining_filter {
                     let ctx =
                         EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    if !evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                    if !eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                         return Ok(VerifyOutcome::FilterFailed);
                     }
                 }
@@ -815,7 +819,7 @@ pub async fn scan_index_for_dml(
                 let row = layout.decode(&data)?;
                 if let Some(f) = filter {
                     let eval_ctx = EvalCtx::with_strict(&row, params, user_variables, strict);
-                    if !evaluate(f, &eval_ctx)?.as_bool().unwrap_or(false) {
+                    if !eval!(f, &eval_ctx)?.as_bool().unwrap_or(false) {
                         if let Some(ctx) = txn_context {
                             if new_lock && !locks_gaps {
                                 ctx.unlock_record(&cand_key);
@@ -922,7 +926,7 @@ pub async fn scan_index_for_dml(
 
                 if let Some(f) = filter {
                     let eval_ctx = EvalCtx::with_strict(&row, params, user_variables, strict);
-                    if !evaluate(f, &eval_ctx)?.as_bool().unwrap_or(false) {
+                    if !eval!(f, &eval_ctx)?.as_bool().unwrap_or(false) {
                         if let Some(ctx) = txn_context {
                             if !locks_gaps {
                                 if rk_new_lock {

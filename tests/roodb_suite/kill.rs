@@ -37,6 +37,29 @@ async fn connection_id(conn: &mut Conn) -> u64 {
         .unwrap()
 }
 
+/// Wait until connection `id` shows `state` in the process list: a test
+/// that wants a SLEEP's own interruption (it returns 1) must not kill the
+/// statement before the SLEEP has begun (it would fail with 1317).
+async fn until_state(observer: &mut Conn, id: u64, state: &str) {
+    let deadline = tokio::time::Instant::now() + CEILING;
+    loop {
+        let shown: Option<Option<String>> = observer
+            .query_first(format!(
+                "SELECT state FROM information_schema.processlist WHERE id = {id}"
+            ))
+            .await
+            .unwrap();
+        if shown.flatten().as_deref() == Some(state) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection {id} never showed {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Repeat `KILL QUERY id` until `running` ends: a KILL QUERY that arrives
 /// before the statement starts has nothing to interrupt.
 async fn kill_query_until_done<T>(
@@ -110,6 +133,7 @@ async fn test_kill_query_interrupts_sleep() {
         let slept: mysql_async::Result<Option<i64>> = a.query_first("SELECT SLEEP(120)").await;
         (slept, a)
     });
+    until_state(&mut b, id, "User sleep").await;
     let (slept, mut a) = kill_query_until_done(&mut b, id, sleeper).await;
     assert_eq!(slept.unwrap(), Some(1));
 
@@ -253,6 +277,7 @@ async fn test_kill_query_of_a_tds_session() {
         let slept: i64 = row.get(0).unwrap();
         (slept, tds)
     });
+    until_state(&mut b, spid as u64, "User sleep").await;
     let (slept, mut tds) = kill_query_until_done(&mut b, spid as u64, sleeper).await;
     assert_eq!(slept, 1);
 
@@ -397,4 +422,90 @@ async fn test_com_process_kill() {
         .expect("the killed connection answered nothing");
     assert!(gone.is_err(), "a killed connection still serves statements");
     server.shutdown().await;
+}
+
+/// KILL QUERY ends a statement waiting for a row lock with error 1317, as
+/// in MySQL, well before the lock wait timeout. Only the statement is
+/// undone: the transaction's earlier change stays, and the session goes on.
+#[tokio::test]
+async fn test_kill_query_ends_a_row_lock_wait() {
+    let server = TestServer::start("kill_row_wait").await;
+    let mut holder = server.connect().await;
+    let mut killer = server.connect().await;
+    hold_row_lock(&mut holder, "kill_row_wait").await;
+
+    let mut waiter = server.connect().await;
+    let id = connection_id(&mut waiter).await;
+    // Shorter than CEILING: a wait that is not interrupted ends in 1205.
+    waiter
+        .query_drop("SET SESSION innodb_lock_wait_timeout = 25")
+        .await
+        .unwrap();
+    waiter.query_drop("BEGIN").await.unwrap();
+    waiter
+        .query_drop("INSERT INTO kill_row_wait VALUES (2, 0)")
+        .await
+        .unwrap();
+    let running = tokio::spawn(async move {
+        let result = waiter
+            .query_drop("UPDATE kill_row_wait SET v = 2 WHERE id = 1")
+            .await;
+        (waiter, result)
+    });
+    let (mut waiter, result) = kill_query_until_done(&mut killer, id, running).await;
+    assert_eq!(error_code(&result.unwrap_err()), 1317);
+    waiter.query_drop("COMMIT").await.unwrap();
+
+    holder.query_drop("ROLLBACK").await.unwrap();
+    let rows: Vec<(i32, i32)> = waiter
+        .query("SELECT id, v FROM kill_row_wait ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [(1, 0), (2, 0)]);
+    waiter.query_drop("DROP TABLE kill_row_wait").await.unwrap();
+}
+
+/// KILL QUERY ends a schema change waiting for a metadata lock with error
+/// 1317; the table is left as it was.
+#[tokio::test]
+async fn test_kill_query_ends_a_metadata_lock_wait() {
+    let server = TestServer::start("kill_mdl_wait").await;
+    let mut holder = server.connect().await;
+    let mut killer = server.connect().await;
+    holder
+        .query_drop("DROP TABLE IF EXISTS kill_mdl_wait")
+        .await
+        .unwrap();
+    holder
+        .query_drop("CREATE TABLE kill_mdl_wait (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    holder.query_drop("BEGIN").await.unwrap();
+    let _: Vec<i32> = holder.query("SELECT id FROM kill_mdl_wait").await.unwrap();
+
+    let mut waiter = server.connect().await;
+    let id = connection_id(&mut waiter).await;
+    waiter
+        .query_drop("SET SESSION lock_wait_timeout = 25")
+        .await
+        .unwrap();
+    let running = tokio::spawn(async move {
+        let result = waiter
+            .query_drop("ALTER TABLE kill_mdl_wait ADD COLUMN c INT")
+            .await;
+        (waiter, result)
+    });
+    let (mut waiter, result) = kill_query_until_done(&mut killer, id, running).await;
+    assert_eq!(error_code(&result.unwrap_err()), 1317);
+
+    holder.query_drop("COMMIT").await.unwrap();
+    let columns: Vec<String> = waiter
+        .query(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'kill_mdl_wait'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(columns, ["id"]);
+    waiter.query_drop("DROP TABLE kill_mdl_wait").await.unwrap();
 }

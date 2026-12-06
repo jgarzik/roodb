@@ -169,7 +169,7 @@ async fn test_truncate_table_schema_change_semantics() {
     }
 
     // 4. Truncating a temporary table clears rows, resets AUTO_INCREMENT, and
-    //    does NOT implicitly commit an open transaction on permanent tables.
+    //    commits the open transaction first, as in MySQL 8.0.
     conn.query_drop(
         "CREATE TEMPORARY TABLE trunc_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(16))",
     )
@@ -191,8 +191,8 @@ async fn test_truncate_table_schema_change_semantics() {
         .unwrap();
     assert_eq!(
         other_after,
-        vec![(10,)],
-        "TRUNCATE on temporary table must not commit open transaction"
+        vec![(10,), (20,)],
+        "TRUNCATE on a temporary table commits the open transaction"
     );
     let tmp_count: i64 = conn
         .query_first("SELECT COUNT(*) FROM trunc_tmp")
@@ -293,6 +293,75 @@ async fn test_system_tables_protected_with_3554_while_mysql_user_tables_work() {
         .await
         .unwrap();
 
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// A view whose table or column is gone is invalid (1356), named as the
+/// view the statement used, also through another view.
+#[tokio::test]
+async fn a_view_over_a_dropped_table_is_invalid() {
+    let server = TestServer::start("view_invalid").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE vi_t (a INT, b INT)",
+        "CREATE VIEW vi_v AS SELECT a, b FROM vi_t",
+        "CREATE VIEW vi_w AS SELECT * FROM vi_v",
+        "ALTER TABLE vi_t DROP COLUMN b",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let invalid = |view: &str| {
+        format!(
+            "View 'test.{view}' references invalid table(s) or column(s) or function(s) or \
+             definer/invoker of view lack rights to use them"
+        )
+    };
+    for round in 0..2 {
+        for (sql, view) in [
+            ("SELECT * FROM vi_v", "vi_v"),
+            ("SELECT * FROM vi_w", "vi_w"),
+            ("SELECT 1 FROM vi_w WHERE 0", "vi_w"),
+        ] {
+            match conn.query_drop(sql).await.unwrap_err() {
+                mysql_async::Error::Server(e) => {
+                    assert_eq!((e.code, e.message), (1356, invalid(view)), "{sql}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        if round == 0 {
+            conn.query_drop("DROP TABLE vi_t").await.unwrap();
+        }
+    }
+    conn.query_drop("DROP VIEW vi_w, vi_v").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// `DROP TABLES` is `DROP TABLE`, as in MySQL, with `TEMPORARY` and
+/// `IF EXISTS` too.
+#[tokio::test]
+async fn drop_tables_is_drop_table() {
+    let server = TestServer::start("drop_tables").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE dts1 (a INT)",
+        "CREATE TABLE dts2 (a INT)",
+        "CREATE TEMPORARY TABLE dts3 (a INT)",
+        "DROP TABLES dts1, dts2",
+        "drop tables if exists dts1, dts2",
+        "DROP TEMPORARY TABLES dts3",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let left: Option<String> = conn
+        .query_first(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME LIKE 'dts%'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(left, None);
     drop(conn);
     server.shutdown().await;
 }

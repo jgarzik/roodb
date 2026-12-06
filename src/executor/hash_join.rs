@@ -15,7 +15,8 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::key::{Binary, CanonicalKey, KeyDomain};
 use super::row::Row;
 use super::Executor;
@@ -212,13 +213,13 @@ impl HashJoin {
     }
 
     /// Check remaining non-equi condition on combined row
-    fn check_condition(&self, combined: &Row) -> ExecutorResult<bool> {
+    async fn check_condition(&mut self, combined: &Row) -> ExecutorResult<bool> {
         match &self.condition {
             Some(cond) => {
                 let strict = StrictFlags::from_vars(&self.user_variables);
                 let ctx =
                     EvalCtx::with_strict(combined, &self.params, &self.user_variables, strict);
-                let result = evaluate(cond, &ctx)?;
+                let result = eval!(cond, &ctx)?;
                 Ok(result.as_bool().unwrap_or(false))
             }
             None => Ok(true),
@@ -339,7 +340,7 @@ impl Executor for HashJoin {
                     }
                     let combined = Row::concat_ref(&left_row, right_row);
 
-                    if self.check_condition(&combined)? {
+                    if self.check_condition(&combined).await? {
                         self.left_matched = true;
                         if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                             self.right_matched[right_idx] = true;

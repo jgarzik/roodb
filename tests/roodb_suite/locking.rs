@@ -184,6 +184,83 @@ async fn a_deadlock_rolls_one_transaction_back() {
     assert_eq!(rows, [(1, 1), (2, 1)]);
 }
 
+/// With innodb_deadlock_detect OFF (global only, as in MySQL) a row lock
+/// cycle is not looked for: the waits end by innodb_lock_wait_timeout
+/// (1205), each transaction staying open (deadlock_detect.test).
+#[tokio::test]
+async fn without_deadlock_detection_a_cycle_times_out() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    let detect: Option<i64> = a
+        .query_first("SELECT @@innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(1));
+    for (sql, code) in [
+        ("SET innodb_deadlock_detect = OFF", 1229),
+        ("SET SESSION innodb_deadlock_detect = OFF", 1229),
+        ("SELECT @@session.innodb_deadlock_detect", 1238),
+        ("SET GLOBAL innodb_deadlock_detect = 2", 1231),
+    ] {
+        let err = a.query_drop(sql).await.expect_err(sql);
+        assert_eq!(error_code(&err), code, "{sql}: {err}");
+    }
+    a.query_drop("SET GLOBAL innodb_deadlock_detect = OFF")
+        .await
+        .unwrap();
+    let detect: Option<i64> = b
+        .query_first("SELECT @@global.innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(0));
+
+    a.query_drop("CREATE TABLE nodl (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO nodl VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    for conn in [&mut a, &mut b] {
+        conn.query_drop("SET innodb_lock_wait_timeout = 1")
+            .await
+            .unwrap();
+        conn.query_drop("BEGIN").await.unwrap();
+    }
+    a.query_drop("SELECT * FROM nodl WHERE id = 1 FOR UPDATE")
+        .await
+        .unwrap();
+    b.query_drop("SELECT * FROM nodl WHERE id = 2 FOR UPDATE")
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        let result = a
+            .query_drop("SELECT * FROM nodl WHERE id = 2 FOR UPDATE")
+            .await;
+        (a, result)
+    });
+    until_waiting(&mut watcher, 1).await;
+    let second = b
+        .query_drop("SELECT * FROM nodl WHERE id = 1 FOR UPDATE")
+        .await;
+    let (mut a, first) = first.await.unwrap();
+    // Both waits time out (the second may wait until the first gives up).
+    for result in [first, second] {
+        let err = result.expect_err("a wait in the cycle was granted");
+        assert_eq!(error_code(&err), 1205, "{err}");
+    }
+    a.query_drop("ROLLBACK").await.unwrap();
+    b.query_drop("ROLLBACK").await.unwrap();
+
+    a.query_drop("SET GLOBAL innodb_deadlock_detect = DEFAULT")
+        .await
+        .unwrap();
+    let detect: Option<i64> = b
+        .query_first("SELECT @@innodb_deadlock_detect")
+        .await
+        .unwrap();
+    assert_eq!(detect, Some(1));
+}
+
 /// A wait that outlasts innodb_lock_wait_timeout fails with 1205; the
 /// transaction it belongs to stays open.
 #[tokio::test]
@@ -685,11 +762,12 @@ async fn begin_commits_the_open_transaction() {
     assert_eq!(seen, [1]);
 }
 
-/// A deleted row still bounds a gap while its marker is stored, so the gap
-/// around a missing key reaches only as far as the nearest stored key on
-/// each side, deleted or not.
+/// A deleted row is no boundary: storage keeps nothing of it but an older
+/// version, so the gap around a missing key reaches to the live rows on
+/// either side, past the deleted row, as in InnoDB once the deleted record
+/// is purged.
 #[tokio::test]
-async fn a_deleted_row_bounds_the_gap() {
+async fn a_gap_reaches_past_a_deleted_row() {
     let (server, mut a, mut b) = start().await;
     let mut c = connect(&server).await;
     let mut watcher = connect(&server).await;
@@ -707,17 +785,21 @@ async fn a_deleted_row_bounds_the_gap() {
     a.query_drop("DELETE FROM dgap WHERE id = 15")
         .await
         .unwrap();
-    // Past the deleted row: not in the gap.
-    c.query_drop("INSERT INTO dgap VALUES (25)").await.unwrap();
-    // Before it: in the gap.
-    let blocked = tokio::spawn(async move {
+    // Before the deleted row and past it: both in the gap (10, 30).
+    let before = tokio::spawn(async move {
         b.query_drop("INSERT INTO dgap VALUES (17)")
             .await
             .map(|()| b)
     });
-    until_waiting(&mut watcher, 1).await;
+    let past = tokio::spawn(async move {
+        c.query_drop("INSERT INTO dgap VALUES (25)")
+            .await
+            .map(|()| c)
+    });
+    until_waiting(&mut watcher, 2).await;
     a.query_drop("COMMIT").await.unwrap();
-    let mut b = blocked.await.unwrap().unwrap();
+    let mut b = before.await.unwrap().unwrap();
+    past.await.unwrap().unwrap();
     let ids: Vec<i32> = b.query("SELECT id FROM dgap ORDER BY id").await.unwrap();
     assert_eq!(ids, [10, 17, 25, 30]);
 }
@@ -1546,4 +1628,217 @@ async fn nowait_multiget_and_read_committed_point_get_release_locks() {
         .unwrap();
     assert_eq!(rc2, vec![(1,)]);
     b.query_drop("COMMIT").await.unwrap();
+}
+
+/// `SELECT ... FOR UPDATE` in a procedure's body locks the rows it reads,
+/// as it does outside one: another transaction that wants a row waits.
+#[tokio::test]
+async fn a_locking_read_inside_a_procedure_locks_its_rows() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    a.query_drop("CREATE TABLE plr (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO plr VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    a.query_drop(
+        "CREATE PROCEDURE hold_one() BEGIN SELECT v FROM plr WHERE id = 1 FOR UPDATE; END",
+    )
+    .await
+    .unwrap();
+
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("CALL hold_one()").await.unwrap();
+    let blocked = tokio::spawn(async move {
+        b.query_drop("UPDATE plr SET v = 5 WHERE id = 1")
+            .await
+            .map(|()| b)
+    });
+    until_waiting(&mut watcher, 1).await;
+    assert!(!blocked.is_finished());
+    a.query_drop("COMMIT").await.unwrap();
+    let mut b = blocked.await.unwrap().expect("the waiting update failed");
+    let rows: Vec<(i32, i32)> = b.query("SELECT id, v FROM plr ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 5), (2, 0)]);
+}
+
+/// A UNION inside a transaction reads in that transaction: it sees the
+/// transaction's own uncommitted rows, and opens no transaction of its own.
+#[tokio::test]
+async fn a_union_reads_in_the_open_transaction() {
+    let (_server, mut a, _b) = start().await;
+    a.query_drop("CREATE TABLE un (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO un VALUES (1)").await.unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("INSERT INTO un VALUES (2)").await.unwrap();
+    let mut ids: Vec<i32> = a
+        .query("SELECT id FROM un WHERE id = 1 UNION ALL SELECT id FROM un WHERE id = 2")
+        .await
+        .unwrap();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2], "the union missed the transaction's own row");
+    a.query_drop("ROLLBACK").await.unwrap();
+    let ids: Vec<i32> = a
+        .query("SELECT id FROM un WHERE id = 1 UNION ALL SELECT id FROM un WHERE id = 2")
+        .await
+        .unwrap();
+    assert_eq!(ids, [1]);
+}
+
+/// A locking UNION that fails partway (a side naming a table that does not
+/// exist) gives back the locks its first side took.
+#[tokio::test]
+async fn a_failed_locking_union_releases_its_locks() {
+    let (server, mut a, mut b) = start().await;
+    let mut watcher = connect(&server).await;
+    a.query_drop("CREATE TABLE ul (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO ul VALUES (1, 0)").await.unwrap();
+    a.query_drop("SELECT id FROM ul WHERE id = 1 UNION SELECT id FROM no_such_table FOR UPDATE")
+        .await
+        .expect_err("a side names a table that does not exist");
+    b.query_drop("UPDATE ul SET v = 1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(waiting(&mut watcher).await, 0);
+    let locks: Option<(String, String)> = watcher
+        .query_first("SHOW STATUS LIKE 'Roodb_row_locks'")
+        .await
+        .unwrap();
+    assert_eq!(locks.unwrap().1, "0", "the failed union kept its row locks");
+}
+
+/// Whether `sql` on `conn` (with a one-second lock wait timeout) finds a
+/// row lock in its way: it fails with 1205.
+async fn blocked(conn: &mut Conn, sql: &str) -> bool {
+    match conn.query_drop(sql).await {
+        Ok(()) => false,
+        Err(e) if error_code(&e) == 1205 => true,
+        Err(e) => panic!("`{sql}`: {e}"),
+    }
+}
+
+/// SERIALIZABLE as InnoDB has it (probed on MySQL 8.0.46): inside a
+/// transaction - BEGIN, autocommit off, READ ONLY alike - a plain SELECT
+/// is a locking read `FOR SHARE`: it locks the rows it reads (subqueries
+/// and views too) and the gaps around missing keys, so writers wait until
+/// the transaction ends. An autocommit SELECT locks nothing. The level is
+/// set and reported like the others.
+#[tokio::test]
+async fn serializable_reads_lock_what_they_read() {
+    let (_server, mut a, mut b) = start().await;
+    for t in ["sz1", "sz2"] {
+        a.query_drop(format!("CREATE TABLE {t} (id INT PRIMARY KEY, v INT)"))
+            .await
+            .unwrap();
+        a.query_drop(format!("INSERT INTO {t} VALUES (1, 1), (5, 5)"))
+            .await
+            .unwrap();
+    }
+    a.query_drop("CREATE VIEW szv AS SELECT * FROM sz2")
+        .await
+        .unwrap();
+    b.query_drop("SET SESSION innodb_lock_wait_timeout = 1")
+        .await
+        .unwrap();
+    a.query_drop("SET SESSION transaction_isolation = 'SERIALIZABLE'")
+        .await
+        .unwrap();
+    let level: Option<String> = a
+        .query_first("SELECT @@transaction_isolation")
+        .await
+        .unwrap();
+    assert_eq!(level.as_deref(), Some("SERIALIZABLE"));
+    for set in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET @@transaction_isolation = 3",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        a.query_drop(set).await.unwrap();
+    }
+
+    // Autocommit: no locks.
+    let row: Option<(i32, i32)> = a
+        .query_first("SELECT id, v FROM sz1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(row, Some((1, 1)));
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 2 WHERE id = 1").await);
+
+    // In a transaction: the row read, and the gap of a missing key.
+    a.query_drop("BEGIN").await.unwrap();
+    let row: Option<(i32, i32)> = a
+        .query_first("SELECT id, v FROM sz1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(row, Some((1, 2)));
+    let none: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 3")
+        .await
+        .unwrap();
+    assert_eq!(none, None);
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 3 WHERE id = 1").await);
+    assert!(blocked(&mut b, "INSERT INTO sz1 VALUES (3, 3)").await);
+    // Shared: another reader is not held up.
+    let shared: Option<i32> = b
+        .query_first("SELECT v FROM sz1 WHERE id = 1 FOR SHARE")
+        .await
+        .unwrap();
+    assert_eq!(shared, Some(2));
+    a.query_drop("COMMIT").await.unwrap();
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 4 WHERE id = 1").await);
+
+    // A subquery's table and a view's.
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<i32> = a
+        .query("SELECT id FROM sz2 WHERE id IN (SELECT id FROM sz1) ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [1, 5]);
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 6 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<(i32, i32)> = a.query("SELECT id, v FROM szv ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 1), (5, 5)]);
+    assert!(blocked(&mut b, "UPDATE sz2 SET v = 6 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    // A query in SET.
+    a.query_drop("BEGIN").await.unwrap();
+    a.query_drop("SET @szx = (SELECT v FROM sz2 WHERE id = 1)")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz2 SET v = 6 WHERE id = 1").await);
+    a.query_drop("COMMIT").await.unwrap();
+
+    // Autocommit off, and a READ ONLY transaction, lock as well.
+    a.query_drop("SET autocommit = 0").await.unwrap();
+    let _: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 5")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 7 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    a.query_drop("SET autocommit = 1").await.unwrap();
+    a.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    let _: Option<i32> = a
+        .query_first("SELECT v FROM sz1 WHERE id = 5")
+        .await
+        .unwrap();
+    assert!(blocked(&mut b, "UPDATE sz1 SET v = 8 WHERE id = 5").await);
+    a.query_drop("COMMIT").await.unwrap();
+    assert!(!blocked(&mut b, "UPDATE sz1 SET v = 9 WHERE id = 5").await);
+
+    // A temporary table, and no table at all: nothing to lock.
+    a.query_drop("CREATE TEMPORARY TABLE szt (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<i32> = a.query("SELECT id FROM szt").await.unwrap();
+    assert!(rows.is_empty());
+    a.query_drop("SELECT 1").await.unwrap();
+    a.query_drop("COMMIT").await.unwrap();
 }

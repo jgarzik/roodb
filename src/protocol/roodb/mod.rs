@@ -18,7 +18,7 @@ pub mod types;
 pub use handshake::status_flags;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -78,7 +78,7 @@ where
     pub fn new(
         stream: S,
         connection_id: u32,
-        client_ip: IpAddr,
+        peer_addr: SocketAddr,
         scramble: [u8; 20],
         ctx: &ServerContext,
     ) -> Self {
@@ -93,7 +93,7 @@ where
             param_types: HashMap::new(),
             engine: QueryEngine::new(
                 connection_id,
-                client_ip,
+                peer_addr,
                 ctx,
                 Box::new(RooDbSink::new(write_half)),
             ),
@@ -315,6 +315,11 @@ where
             match handled {
                 Ok(true) => {
                     self.out().finish().await?;
+                    // COMMIT ... RELEASE: the reply has gone; now the
+                    // connection closes.
+                    if self.engine.close_after_reply {
+                        return Ok(());
+                    }
                     let cmd_ns = metrics::elapsed_ns(cmd_start);
                     tracing::debug!(
                         target: "roodb::perf",

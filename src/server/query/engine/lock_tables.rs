@@ -1,0 +1,1001 @@
+//! `LOCK TABLES` / `UNLOCK TABLES`, and what a session may do while it
+//! holds table locks ("locked tables mode"), as MySQL 8.0 has it (probed
+//! on 8.0.46).
+//!
+//! A session's table locks are metadata locks held by its table-lock owner
+//! (`owner::table_locks`): `SharedReadOnly` for `READ`, `SharedNoReadWrite`
+//! for `WRITE`. Its statements take their own metadata locks as usual: they
+//! are granted beside the table locks, which cover them (another
+//! connection's are not). While the session holds table locks, each
+//! statement may use only the tables it locked, each lock once, under the
+//! name (alias) it was locked by; a `READ` lock may not be written.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{self as sp, Visit, Visitor};
+
+use super::*;
+use crate::catalog::{TableName, TriggerEvent};
+use crate::server::session::{LockedTables, TableLock, TxnView};
+use crate::sql::txn_stmt::TableLockSpec;
+
+/// MySQL's error 1100.
+fn not_locked(name: &str) -> QueryError {
+    QueryError::new(
+        1100,
+        states::GENERAL_ERROR,
+        format!("Table '{name}' was not locked with LOCK TABLES"),
+    )
+}
+
+/// MySQL's error 1099.
+fn read_locked(name: &str) -> QueryError {
+    QueryError::new(
+        1099,
+        states::GENERAL_ERROR,
+        format!("Table '{name}' was locked with a READ lock and can't be updated"),
+    )
+}
+
+/// MySQL's error 1192: what a session holding table locks may not do.
+pub(super) fn locked_or_active() -> QueryError {
+    QueryError::new(
+        1192,
+        states::GENERAL_ERROR,
+        "Can't execute the given command because you have active locked tables or an active \
+         transaction",
+    )
+}
+
+/// MySQL's error 1314, for `LOCK` or `UNLOCK` in a stored routine.
+pub(super) fn not_in_routine(what: &str) -> QueryError {
+    QueryError::new(
+        1314,
+        "0A000",
+        format!("{what} is not allowed in stored procedures"),
+    )
+}
+
+/// A table a statement names.
+#[derive(Debug)]
+struct Use {
+    name: sp::ObjectName,
+    alias: Option<String>,
+    /// The statement writes it.
+    write: bool,
+}
+
+impl Use {
+    /// What the statement calls it: its alias, or its own name.
+    fn known_as(&self) -> String {
+        self.alias.clone().unwrap_or_else(|| last_part(&self.name))
+    }
+}
+
+fn last_part(name: &sp::ObjectName) -> String {
+    name.0
+        .last()
+        .map(|part| match part.as_ident() {
+            Some(ident) => ident.value.clone(),
+            None => part.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// The tables `stmt` names, in the order they appear (a statement's
+/// target first), with those it writes marked: the target of `INSERT` and
+/// `REPLACE`, the tables `UPDATE` assigns to and `DELETE` deletes from,
+/// and every table of a `SELECT ... FOR UPDATE` (or those after `OF`).
+/// Names of `WITH` queries are not tables.
+fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
+    struct Collect {
+        uses: Vec<Use>,
+        /// The query block each use is in.
+        blocks_of: Vec<usize>,
+        /// The query blocks being visited, innermost last.
+        open: Vec<usize>,
+        next_block: usize,
+        ctes: Vec<String>,
+    }
+    impl Visitor for Collect {
+        type Break = ();
+        fn post_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
+            let block = self.open.pop().unwrap_or(0);
+            // FOR UPDATE writes the tables of its own query block (or
+            // those after OF), not those of a subquery inside it.
+            for lock in &query.locks {
+                if lock.lock_type != sp::LockType::Update {
+                    continue;
+                }
+                let of = lock.of.as_ref().map(last_part);
+                for (u, b) in self.uses.iter_mut().zip(&self.blocks_of) {
+                    let named = match &of {
+                        None => true,
+                        Some(key) => match &u.alias {
+                            Some(alias) => alias == key,
+                            None => last_part(&u.name) == *key,
+                        },
+                    };
+                    if *b == block && named {
+                        u.write = true;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
+            self.next_block += 1;
+            self.open.push(self.next_block);
+            if let Some(with) = &query.with {
+                self.ctes.extend(
+                    with.cte_tables
+                        .iter()
+                        .map(|cte| cte.alias.name.value.clone()),
+                );
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &sp::TableFactor) -> ControlFlow<()> {
+            if let sp::TableFactor::Table { name, alias, .. } = factor {
+                self.uses.push(Use {
+                    name: name.clone(),
+                    alias: alias.as_ref().map(|a| a.name.value.clone()),
+                    write: false,
+                });
+                self.blocks_of.push(self.open.last().copied().unwrap_or(0));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collect = Collect {
+        uses: Vec::new(),
+        blocks_of: Vec::new(),
+        open: Vec::new(),
+        next_block: 0,
+        ctes: Vec::new(),
+    };
+    let _ = stmt.visit(&mut collect);
+    let Collect { mut uses, ctes, .. } = collect;
+    uses.retain(|u| !(u.name.0.len() == 1 && ctes.iter().any(|c| *c == last_part(&u.name))));
+
+    // Whether `u` is the table `key` names (an alias, or a table's name
+    // where it has none).
+    let named = |u: &Use, key: &str| match &u.alias {
+        Some(alias) => alias == key,
+        None => last_part(&u.name) == key,
+    };
+    match stmt {
+        sp::Statement::Insert(insert) => {
+            if let sp::TableObject::TableName(name) = &insert.table {
+                uses.insert(
+                    0,
+                    Use {
+                        name: name.clone(),
+                        alias: insert.table_alias.as_ref().map(|a| a.value.clone()),
+                        write: true,
+                    },
+                );
+            }
+        }
+        sp::Statement::Update(update) => {
+            // The tables assigned to, by the qualifier of each column; a
+            // column without one is the first table's.
+            let mut targets: Vec<String> = Vec::new();
+            for assignment in &update.assignments {
+                if let sp::AssignmentTarget::ColumnName(column) = &assignment.target {
+                    if column.0.len() >= 2 {
+                        let qualifier = &column.0[column.0.len() - 2];
+                        targets.push(match qualifier.as_ident() {
+                            Some(ident) => ident.value.clone(),
+                            None => qualifier.to_string(),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(first) = uses.first() {
+                    targets.push(first.known_as());
+                }
+            }
+            for u in &mut uses {
+                if targets.iter().any(|t| named(u, t)) {
+                    u.write = true;
+                }
+            }
+        }
+        sp::Statement::Delete(delete) => {
+            if delete.using.is_some() {
+                // `DELETE FROM t1, ... USING <tables>`: the FROM list names
+                // the targets among the USING tables, which are what the
+                // statement uses. The FROM tables were visited first.
+                let from = match &delete.from {
+                    sp::FromTable::WithFromKeyword(tables)
+                    | sp::FromTable::WithoutKeyword(tables) => tables.as_slice(),
+                };
+                let targets: Vec<String> = from
+                    .iter()
+                    .filter_map(|t| match &t.relation {
+                        sp::TableFactor::Table { name, .. } => Some(last_part(name)),
+                        _ => None,
+                    })
+                    .collect();
+                uses.drain(..targets.len().min(uses.len()));
+                for key in &targets {
+                    if let Some(u) = uses.iter_mut().find(|u| !u.write && named(u, key)) {
+                        u.write = true;
+                    }
+                }
+            } else if delete.tables.is_empty() {
+                if let Some(first) = uses.first_mut() {
+                    first.write = true;
+                }
+            } else {
+                for target in &delete.tables {
+                    let key = last_part(target);
+                    if let Some(u) = uses.iter_mut().find(|u| !u.write && named(u, &key)) {
+                        u.write = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    uses
+}
+
+/// The trigger events a statement that writes a table fires.
+fn events_of(stmt: &sp::Statement) -> Vec<TriggerEvent> {
+    match stmt {
+        sp::Statement::Insert(insert) => {
+            let mut events = vec![TriggerEvent::Insert];
+            if insert.replace_into {
+                events.push(TriggerEvent::Delete);
+            }
+            if insert.on.is_some() {
+                events.push(TriggerEvent::Update);
+            }
+            events
+        }
+        sp::Statement::Update(_) => vec![TriggerEvent::Update],
+        sp::Statement::Delete(_) => vec![TriggerEvent::Delete],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `name` is in a schema whose tables are not locked
+/// (`information_schema`, `performance_schema`).
+fn needs_no_lock(name: &TableName) -> bool {
+    name.database.eq_ignore_ascii_case("information_schema")
+        || name.database.eq_ignore_ascii_case("performance_schema")
+}
+
+impl QueryEngine {
+    /// The owner of this connection's table locks.
+    fn table_lock_owner(&self) -> u64 {
+        crate::txn::owner::table_locks(self.connection_id)
+    }
+
+    /// `name` as the catalog knows it, a bare name taken to be in
+    /// `database` (the session's, if `None`). `None` if it cannot be
+    /// (no database selected: the statement fails on that elsewhere).
+    fn canonical_in(&self, name: &sp::ObjectName, database: Option<&str>) -> Option<TableName> {
+        let catalog = self.catalog.read();
+        let database = database
+            .map(str::to_string)
+            .or_else(|| self.session.database.clone());
+        crate::sql::Resolver::new(&catalog)
+            .for_session(None, database)
+            .canonical(name)
+            .ok()
+    }
+
+    /// `LOCK TABLES`: commit the open transaction, give up the table
+    /// locks held, then lock each table named - all of them, or none.
+    pub(super) async fn lock_tables(
+        &mut self,
+        specs: Vec<TableLockSpec>,
+    ) -> Result<(), QueryError> {
+        if specs.iter().any(|spec| spec.write) && self.read_only() {
+            return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
+        }
+        if let Err(e) = self.commit_open_transaction().await {
+            let (code, state, message) = commit_error(&e);
+            return Err(QueryError::new(code, state, message));
+        }
+        self.release_table_locks();
+        // Checked once the transaction is over, against the session's
+        // setting: a read-only session may not lock WRITE (1792).
+        if specs.iter().any(|spec| spec.write) && self.next_traits(None).read_only {
+            return Err(read_only_transaction_error());
+        }
+
+        let locks = self.table_locks_of(&specs)?;
+        let required: Vec<RequiredPrivilege> = locks
+            .iter()
+            .filter(|lock| !lock.implicit && !lock.temporary)
+            .map(|lock| RequiredPrivilege::select(&lock.table.database, &lock.table.table))
+            .collect();
+        if let Err(message) = self.check_authorization(&required).await {
+            return Err(QueryError::new(
+                codes::ER_ACCESS_DENIED,
+                states::GENERAL_ERROR,
+                message,
+            ));
+        }
+        let names: Vec<(TableName, crate::txn::MdlMode)> = locks
+            .iter()
+            .filter(|lock| !lock.temporary)
+            .map(|lock| {
+                let mode = if lock.write {
+                    crate::txn::MdlMode::SharedNoReadWrite
+                } else {
+                    crate::txn::MdlMode::SharedReadOnly
+                };
+                (lock.table.clone(), mode)
+            })
+            .collect();
+        let wait = self.session.metadata_lock_wait;
+        if let Err(e) = self
+            .mdl
+            .lock_all(self.table_lock_owner(), &names, wait)
+            .await
+        {
+            let (code, state, message) = match metadata_lock_error(e) {
+                ProtocolError::Executor(e) => executor_error_code_and_state(&e),
+                other => (
+                    codes::ER_UNKNOWN_ERROR,
+                    states::GENERAL_ERROR,
+                    other.to_string(),
+                ),
+            };
+            return Err(QueryError::new(code, state, message));
+        }
+        if specs.iter().any(|spec| spec.low_priority) {
+            self.session.add_warning(
+                "Warning",
+                1287,
+                "'LOW_PRIORITY WRITE' is deprecated and will be removed in a future release. \
+                 Please use WRITE instead"
+                    .to_string(),
+            );
+        }
+        // A secondary's locks keep nothing out: the primary's writes go on
+        // arriving. What the session reads stands still instead.
+        let view = self.read_only().then(|| {
+            let catalog_version = self
+                .catalog_version
+                .load(std::sync::atomic::Ordering::Acquire);
+            TxnView {
+                view: self.statement_view(),
+                catalog_version,
+            }
+        });
+        self.session.locked_tables = Some(LockedTables { locks, view });
+        Ok(())
+    }
+
+    /// The locks `specs` asks for, with those they bring: a view's tables,
+    /// and for a table locked `WRITE` the tables its triggers use. Fails
+    /// as MySQL does: 1146 for a table that does not exist, 1066 for an
+    /// alias given twice.
+    fn table_locks_of(&self, specs: &[TableLockSpec]) -> Result<Vec<TableLock>, QueryError> {
+        let mut locks: Vec<TableLock> = Vec::new();
+        let mut implicit: Vec<TableLock> = Vec::new();
+        for spec in specs {
+            let database = match spec
+                .database
+                .clone()
+                .or_else(|| self.session.database.clone())
+            {
+                Some(database) => database,
+                None => return Err(QueryError::new(1046, "3D000", "No database selected")),
+            };
+            let parts = [database, spec.table.clone()];
+            let table = {
+                let catalog = self.catalog.read();
+                crate::sql::Resolver::new(&catalog)
+                    .for_session(None, None)
+                    .canonical_parts(&parts)
+                    .map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?
+            };
+            let alias = spec.alias.clone().unwrap_or_else(|| spec.table.clone());
+            if locks.iter().any(|lock| lock.alias == alias) {
+                return Err(QueryError::new(
+                    1066,
+                    "42000",
+                    format!("Not unique table/alias: '{alias}'"),
+                ));
+            }
+            let temporary = self.temp.is_temp_table(&table);
+            // A temporary table is opened once per statement (MySQL 1137),
+            // named as the statement first called it.
+            if temporary {
+                if let Some(first) = locks
+                    .iter()
+                    .find(|lock| lock.temporary && lock.table == table)
+                {
+                    return Err(QueryError::new(
+                        1137,
+                        "HY000",
+                        format!("Can't reopen table: '{}'", first.alias),
+                    ));
+                }
+            }
+            let mut covers = Vec::new();
+            // A view locked WRITE writes only what its query joins; the
+            // tables it reads elsewhere are locked READ, as in MySQL.
+            let mut main: Vec<TableName> = Vec::new();
+            if !temporary {
+                let catalog = self.catalog.read();
+                if let Some(view) = catalog.get_view(&table) {
+                    // What the view reads, with the views it reads.
+                    let stmt = crate::sql::Parser::parse_one(&view.query_sql).map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?;
+                    let resolver = crate::sql::Resolver::new(&catalog)
+                        .for_session(None, Some(table.database.clone()));
+                    resolver.resolve(stmt).map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?;
+                    covers = resolver
+                        .used_tables()
+                        .into_iter()
+                        .filter(|name| *name != table)
+                        .collect();
+                    if spec.write {
+                        view_main_tables(&catalog, &view.query_sql, &table.database, 0, &mut main);
+                    }
+                } else if !catalog.table_exists(&table) {
+                    return Err(QueryError::new(
+                        codes::ER_NO_SUCH_TABLE,
+                        states::NO_SUCH_TABLE,
+                        format!("Table '{}.{}' doesn't exist", table.database, table.table),
+                    ));
+                }
+            }
+            for covered in &covers {
+                implicit.push(TableLock {
+                    table: covered.clone(),
+                    alias: covered.table.clone(),
+                    write: spec.write && main.contains(covered),
+                    implicit: true,
+                    covers: Vec::new(),
+                    temporary: false,
+                });
+            }
+            if spec.write && !temporary && covers.is_empty() {
+                for (name, write) in self.trigger_tables(&table, None) {
+                    implicit.push(TableLock {
+                        alias: name.table.clone(),
+                        table: name,
+                        write,
+                        implicit: true,
+                        covers: Vec::new(),
+                        temporary: false,
+                    });
+                }
+            }
+            locks.push(TableLock {
+                table,
+                alias,
+                write: spec.write,
+                implicit: false,
+                covers,
+                temporary,
+            });
+        }
+        locks.extend(implicit);
+        Ok(locks)
+    }
+
+    /// The tables the triggers of `table` use (those for `events` only,
+    /// if given), each once, with whether one of them writes it.
+    fn trigger_tables(
+        &self,
+        table: &TableName,
+        events: Option<&[TriggerEvent]>,
+    ) -> Vec<(TableName, bool)> {
+        let triggers = self.catalog.read().triggers_on_table(table);
+        let mut tables: Vec<(TableName, bool)> = Vec::new();
+        for trigger in triggers {
+            if events.is_some_and(|events| !events.contains(&trigger.event)) {
+                continue;
+            }
+            for u in uses_of(&trigger.body) {
+                let Some(name) = self.canonical_in(&u.name, Some(&table.database)) else {
+                    continue;
+                };
+                if name == *table || self.temp.is_temp_table(&name) {
+                    continue;
+                }
+                match tables.iter_mut().find(|(t, _)| *t == name) {
+                    Some((_, write)) => *write |= u.write,
+                    None => tables.push((name, u.write)),
+                }
+            }
+        }
+        tables
+    }
+
+    /// `UNLOCK TABLES`: if the session holds table locks, commit the open
+    /// transaction and give them up; otherwise nothing.
+    pub(super) async fn unlock_tables(&mut self) -> Result<(), QueryError> {
+        if self.session.locked_tables.is_none() {
+            return Ok(());
+        }
+        if let Err(e) = self.commit_open_transaction().await {
+            let (code, state, message) = commit_error(&e);
+            return Err(QueryError::new(code, state, message));
+        }
+        self.release_table_locks();
+        Ok(())
+    }
+
+    /// Give up the session's table locks, if it holds any.
+    pub(super) fn release_table_locks(&mut self) {
+        if self.session.locked_tables.take().is_some() {
+            self.mdl.release(self.table_lock_owner());
+        }
+    }
+
+    /// The owners whose metadata locks outlive the statement: the open
+    /// transaction's, and the table locks'.
+    pub(super) fn lasting_lock_owners(&self) -> Vec<u64> {
+        let mut owners: Vec<u64> = self.session.current_txn.into_iter().collect();
+        if self.session.locked_tables.is_some() {
+            owners.push(self.table_lock_owner());
+        }
+        owners
+    }
+
+    /// Whether the session holds `table` by `LOCK TABLES ... WRITE`.
+    pub(super) fn locked_for_write(&self, table: &TableName) -> bool {
+        self.session.locked_tables.as_ref().is_some_and(|locked| {
+            locked
+                .locks
+                .iter()
+                .any(|lock| lock.write && !lock.temporary && lock.table == *table)
+        })
+    }
+
+    /// The snapshot a secondary's `LOCK TABLES ... READ` reads through.
+    pub(super) fn locked_tables_view(&self) -> Option<TxnView> {
+        self.session
+            .locked_tables
+            .as_ref()
+            .and_then(|locked| locked.view.clone())
+    }
+
+    /// Whether `stmt`, a statement a client sent or a routine runs, may run
+    /// while the session holds table locks; the error MySQL gives if not.
+    /// Statements a trigger runs are not checked: the statement that fired
+    /// it was, its trigger tables included.
+    pub(super) fn check_locked_tables(&self, stmt: &sp::Statement) -> Result<(), QueryError> {
+        use sp::Statement as S;
+        let Some(locked) = &self.session.locked_tables else {
+            return Ok(());
+        };
+        if self.trigger_depth > 0 {
+            return Ok(());
+        }
+        match stmt {
+            S::CreateView(_)
+            | S::AlterView { .. }
+            | S::CreateDatabase { .. }
+            | S::CreateSchema { .. }
+            | S::CreateProcedure { .. }
+            | S::CreateFunction(_)
+            | S::DropProcedure { .. }
+            | S::DropFunction(_)
+            | S::Drop {
+                object_type:
+                    sp::ObjectType::View | sp::ObjectType::Schema | sp::ObjectType::Database,
+                ..
+            }
+            | S::Flush {
+                read_lock: true, ..
+            } => return Err(locked_or_active()),
+            // They change, or read again, the account tables (MySQL's
+            // `mysql.user`), which are not locked.
+            S::Flush {
+                object_type: sp::FlushType::Privileges,
+                ..
+            }
+            | S::CreateUser(_)
+            | S::AlterUser(_)
+            | S::CreateRole(_)
+            | S::Grant(_)
+            | S::Revoke(_)
+            | S::Drop {
+                object_type: sp::ObjectType::User | sp::ObjectType::Role,
+                ..
+            } => return Err(not_locked("user")),
+            _ => {}
+        }
+        // FLUSH TABLES needs a WRITE lock on every table it flushes: the
+        // tables named (temporary ones too, which are not exempt here), or
+        // every table locked by name.
+        if let S::Flush {
+            object_type: sp::FlushType::Tables,
+            read_lock: false,
+            tables,
+            ..
+        } = stmt
+        {
+            if tables.is_empty() {
+                if let Some(lock) = locked.locks.iter().find(|l| !l.implicit && !l.write) {
+                    return Err(read_locked(&lock.table.table));
+                }
+                return Ok(());
+            }
+            for name in tables {
+                let Some(table) = self.canonical_in(name, None) else {
+                    return Err(not_locked(&last_part(name)));
+                };
+                let mine = locked.locks.iter().filter(|l| l.table == table);
+                match mine.map(|l| l.write).max() {
+                    None => return Err(not_locked(&table.table)),
+                    Some(false) => return Err(read_locked(&table.table)),
+                    Some(true) => {}
+                }
+            }
+            return Ok(());
+        }
+        match stmt {
+            // CREATE TABLE ... SELECT makes a table that is not locked.
+            S::CreateTable(create) if create.query.is_some() && !create.temporary => {
+                return Err(not_locked(&last_part(&create.name)));
+            }
+            _ => {}
+        }
+        let uses = match stmt {
+            S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Set(_) => uses_of(stmt),
+            S::CreateTable(create) => match &create.query {
+                Some(query) => uses_of(&S::Query(query.clone())),
+                None => Vec::new(),
+            },
+            S::ShowCreate {
+                obj_type: sp::ShowCreateObject::Table,
+                obj_name,
+            } => vec![Use {
+                name: obj_name.clone(),
+                alias: None,
+                write: false,
+            }],
+            _ => return Ok(()),
+        };
+
+        // Each lock serves one use in a statement. First every table must
+        // have a lock (1100), the tables a written table's triggers use
+        // too; then a written one must have a WRITE lock (1099).
+        let mut taken = vec![false; locked.locks.len()];
+        let mut written: Vec<(usize, String)> = Vec::new();
+        for u in &uses {
+            let Some(table) = self.canonical_in(&u.name, None) else {
+                continue;
+            };
+            if needs_no_lock(&table) || self.temp.is_temp_table(&table) {
+                continue;
+            }
+            let known_as = u.known_as();
+            // A temporary table's lock holds no metadata lock: it never
+            // stands for the permanent table of its name, which a dropped
+            // temporary table uncovers.
+            let fits =
+                |lock: &TableLock| !lock.temporary && lock.table == table && lock.alias == known_as;
+            // A named lock before one brought by another; for a write, a
+            // WRITE lock if there is one.
+            let found = (0..locked.locks.len())
+                .filter(|&i| !taken[i] && fits(&locked.locks[i]))
+                .min_by_key(|&i| {
+                    let lock = &locked.locks[i];
+                    (u.write && !lock.write, lock.implicit)
+                });
+            let Some(i) = found else {
+                return Err(not_locked(&known_as));
+            };
+            taken[i] = true;
+            // Using a view uses a lock of each table it reads.
+            for covered in &locked.locks[i].covers {
+                let lock = (0..locked.locks.len()).find(|&j| {
+                    !taken[j]
+                        && locked.locks[j].implicit
+                        && !locked.locks[j].temporary
+                        && locked.locks[j].table == *covered
+                });
+                match lock {
+                    Some(j) => taken[j] = true,
+                    // Dropped under the lock: the view is invalid, which
+                    // the statement reports (1356), as in MySQL.
+                    None if !self.catalog.read().table_exists(covered) => {}
+                    None => return Err(not_locked(&covered.table)),
+                }
+            }
+            if u.write {
+                written.push((i, known_as));
+            }
+        }
+        let events = events_of(stmt);
+        for (i, _) in &written {
+            let table = &locked.locks[*i].table;
+            for (name, _) in self.trigger_tables(table, Some(&events)) {
+                if !locked
+                    .locks
+                    .iter()
+                    .any(|lock| !lock.temporary && lock.table == name)
+                {
+                    return Err(not_locked(&name.table));
+                }
+            }
+        }
+        for (i, known_as) in &written {
+            if !locked.locks[*i].write {
+                return Err(read_locked(known_as));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the session, holding table locks, may load rows into
+    /// `table` (`LOAD DATA`): it needs a `WRITE` lock on it, and locks on
+    /// the tables its insert triggers use.
+    pub(super) fn check_locked_write(&self, table: &TableName) -> Result<(), QueryError> {
+        let Some(locked) = &self.session.locked_tables else {
+            return Ok(());
+        };
+        if self.temp.is_temp_table(table) {
+            return Ok(());
+        }
+        let mut locks = locked
+            .locks
+            .iter()
+            .filter(|lock| !lock.temporary && lock.table == *table && lock.alias == table.table);
+        let found = locks
+            .clone()
+            .find(|lock| lock.write)
+            .or_else(|| locks.next());
+        if found.is_some() {
+            for (name, _) in self.trigger_tables(table, Some(&[TriggerEvent::Insert])) {
+                if !locked
+                    .locks
+                    .iter()
+                    .any(|lock| !lock.temporary && lock.table == name)
+                {
+                    return Err(not_locked(&name.table));
+                }
+            }
+        }
+        match found {
+            None => Err(not_locked(&table.table)),
+            Some(lock) if !lock.write => Err(read_locked(&table.table)),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Whether the session, holding table locks, may make the schema
+    /// change `plan`: a table it changes, drops or renames must be locked
+    /// `WRITE` (a temporary one need not be); a new table cannot be
+    /// created (it is not locked); databases cannot be created or dropped.
+    pub(super) fn check_locked_schema_change(&self, plan: &PhysicalPlan) -> Result<(), QueryError> {
+        let Some(locked) = &self.session.locked_tables else {
+            return Ok(());
+        };
+        let changed = |name: &TableName| self.locked_for_change(locked, name);
+        match plan {
+            PhysicalPlan::CreateTable { name, .. } => {
+                if self.temp.is_temp_table(name) {
+                    Ok(())
+                } else {
+                    Err(not_locked(&name.table))
+                }
+            }
+            PhysicalPlan::DropTable { name, .. }
+            | PhysicalPlan::TruncateTable { table: name }
+            | PhysicalPlan::AlterTable { table: name, .. }
+            | PhysicalPlan::CreateIndex { table: name, .. }
+            | PhysicalPlan::DropIndex {
+                table: Some(name), ..
+            } => changed(name),
+            PhysicalPlan::DropMultipleTables { names, .. } => names.iter().try_for_each(changed),
+            PhysicalPlan::RenameTable { pairs } => {
+                pairs.iter().try_for_each(|(old_name, _)| changed(old_name))
+            }
+            PhysicalPlan::CreateDatabase { .. } | PhysicalPlan::DropDatabase { .. } => {
+                Err(locked_or_active())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A permanent table a statement changes must be locked `WRITE` (1100
+    /// if not locked, 1099 if locked `READ`); a temporary one need not be.
+    pub(super) fn locked_for_change(
+        &self,
+        locked: &LockedTables,
+        name: &TableName,
+    ) -> Result<(), QueryError> {
+        if self.temp.is_temp_table(name) {
+            return Ok(());
+        }
+        let mut locks = locked
+            .locks
+            .iter()
+            .filter(|lock| !lock.temporary && lock.table == *name);
+        match locks
+            .clone()
+            .find(|lock| lock.write)
+            .or_else(|| locks.next())
+        {
+            None => Err(not_locked(&name.table)),
+            Some(lock) if !lock.write => Err(read_locked(&name.table)),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// After a schema change made while the session holds table locks:
+    /// a dropped table's locks go (its name stays locked until `UNLOCK
+    /// TABLES`, as in MySQL), and a renamed table's follow it to its new
+    /// name. Read from the catalog, so a change that failed changes
+    /// nothing.
+    pub(super) async fn after_locked_schema_change(&mut self, plan: &PhysicalPlan) {
+        if self.session.locked_tables.is_none() {
+            return;
+        }
+        let exists = |name: &TableName| {
+            self.temp.is_temp_table(name) || self.catalog.read().table_exists(name)
+        };
+        let gone: Vec<TableName> = match plan {
+            PhysicalPlan::DropTable { name, .. } => vec![name.clone()],
+            PhysicalPlan::DropMultipleTables { names, .. } => names.clone(),
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .filter(|name| !exists(name))
+        .collect();
+        let mut renamed: Vec<(TableName, TableName)> = match plan {
+            PhysicalPlan::RenameTable { pairs } => pairs.clone(),
+            PhysicalPlan::AlterTable { table, ops, .. } => ops
+                .iter()
+                .filter_map(|op| match op {
+                    crate::planner::logical::AlterTableOp::RenameTable { new_name } => {
+                        Some((table.clone(), new_name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        renamed.retain(|(old_name, new_name)| !exists(old_name) && exists(new_name));
+        let Some(locked) = self.session.locked_tables.as_mut() else {
+            return;
+        };
+        let dropped_some = locked.locks.iter().any(|lock| gone.contains(&lock.table));
+        locked.locks.retain(|lock| !gone.contains(&lock.table));
+        // With its last table gone, table-locks mode ends, as in MySQL (the
+        // schema change has committed already). A view's lock is not a
+        // table's: MySQL's list holds the view's tables, not the view.
+        let only_views = {
+            let catalog = self.catalog.read();
+            locked
+                .locks
+                .iter()
+                .all(|lock| !lock.temporary && catalog.view_exists(&lock.table))
+        };
+        if dropped_some && only_views {
+            self.release_table_locks();
+            return;
+        }
+        if renamed.is_empty() {
+            return;
+        }
+        let mut names = Vec::new();
+        for (old_name, new_name) in &renamed {
+            for lock in locked
+                .locks
+                .iter_mut()
+                .filter(|lock| lock.table == *old_name)
+            {
+                if lock.alias == old_name.table {
+                    lock.alias = new_name.table.clone();
+                }
+                lock.table = new_name.clone();
+                names.push((new_name.clone(), crate::txn::MdlMode::SharedNoReadWrite));
+            }
+        }
+        // The statement holds the new names exclusively, and is this
+        // connection's: nothing stands in the way.
+        let wait = self.session.metadata_lock_wait;
+        if let Err(e) = self
+            .mdl
+            .lock_all(self.table_lock_owner(), &names, wait)
+            .await
+        {
+            warn!(error = ?e, "Could not move a table lock to a renamed table");
+        }
+    }
+}
+
+/// The tables (and views) the query of a view joins at its top level,
+/// through the views it joins in turn, into `main`: what a view locked
+/// `WRITE` writes, as MySQL's merged view. Tables in its subqueries, and
+/// all of a view that cannot be merged (grouped, distinct, a set
+/// operation), are only read.
+fn view_main_tables(
+    catalog: &crate::catalog::Catalog,
+    query_sql: &str,
+    database: &str,
+    depth: usize,
+    main: &mut Vec<TableName>,
+) {
+    const MAX_VIEW_DEPTH: usize = 64;
+    if depth > MAX_VIEW_DEPTH {
+        return;
+    }
+    let Ok(sp::Statement::Query(query)) = crate::sql::Parser::parse_one(query_sql) else {
+        return;
+    };
+    let sp::SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    let grouped = !matches!(&select.group_by, sp::GroupByExpr::Expressions(e, _) if e.is_empty());
+    if grouped || select.distinct.is_some() || select.having.is_some() {
+        return;
+    }
+    fn factor(
+        catalog: &crate::catalog::Catalog,
+        factor: &sp::TableFactor,
+        database: &str,
+        depth: usize,
+        main: &mut Vec<TableName>,
+    ) {
+        match factor {
+            sp::TableFactor::Table { name, .. } => {
+                let Ok(table) = crate::sql::Resolver::new(catalog)
+                    .for_session(None, Some(database.to_string()))
+                    .canonical(name)
+                else {
+                    return;
+                };
+                if main.contains(&table) {
+                    return;
+                }
+                main.push(table.clone());
+                if let Some(view) = catalog.get_view(&table) {
+                    view_main_tables(catalog, &view.query_sql, &table.database, depth + 1, main);
+                }
+            }
+            sp::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => joined(catalog, table_with_joins, database, depth, main),
+            _ => {}
+        }
+    }
+    fn joined(
+        catalog: &crate::catalog::Catalog,
+        from: &sp::TableWithJoins,
+        database: &str,
+        depth: usize,
+        main: &mut Vec<TableName>,
+    ) {
+        factor(catalog, &from.relation, database, depth, main);
+        for join in &from.joins {
+            factor(catalog, &join.relation, database, depth, main);
+        }
+    }
+    for from in &select.from {
+        joined(catalog, from, database, depth, main);
+    }
+}

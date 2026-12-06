@@ -1,6 +1,6 @@
 //! Statement execution for one client session.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,7 +31,7 @@ use crate::txn::{IsolationLevel, MvccStorage, TransactionManager};
 
 use super::error::{codes, states, ProtocolError, ProtocolResult};
 use super::metrics;
-use super::prepared::{CachedPlan, PreparedStatementManager};
+use super::prepared::{is_diagnostic, CachedPlan, PreparedStatementManager};
 
 /// Flush buffered result rows to the client once this many bytes are pending.
 const ROW_FLUSH_BYTES: usize = 64 * 1024;
@@ -90,16 +90,36 @@ pub struct QueryEngine {
     /// FOR SHARE, if it did. Set when the statement is parsed, used when it
     /// is executed.
     read_lock: Option<crate::executor::context::ReadLock>,
-    /// Implicit transactions of the autocommit statements now executing
-    /// (a trigger body nests inside its statement); rolled back if the
-    /// statement fails before committing them
-    implicit_txns: Vec<u64>,
+    /// The statement being run is a query whose rows nobody receives
+    /// (`SET @x = ...` runs as `SELECT @x := ...`): a result set it makes
+    /// is reported as an OK.
+    rows_as_ok: bool,
+    /// The implicit transaction of the autocommit statement now executing:
+    /// the statements nested in it (trigger bodies) run in it too, and it
+    /// commits, with all their changes, when the statement that opened it
+    /// ends.
+    implicit_txn: Option<u64>,
+    /// Set while `begin_statement` starts a statement that commits
+    /// implicitly before and after (see `commits_around`): the open
+    /// transaction has been committed, and the statement runs in a
+    /// transaction of its own, as with autocommit, whatever `autocommit` is.
+    autocommit_statement: bool,
     /// The session's metadata locks: shared on the tables its statements
     /// use, exclusive on those its schema changes change.
     mdl: Arc<crate::txn::MdlSession>,
+    /// `COMMIT ... RELEASE` / `ROLLBACK ... RELEASE` ran: the protocol
+    /// closes the connection once the reply has gone.
+    pub(crate) close_after_reply: bool,
+    /// How many triggers are running, one inside another: while any is,
+    /// nothing may commit (MySQL 1422).
+    trigger_depth: u32,
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
+    /// The statement now being run has used a table outside a transaction:
+    /// it was a transaction of its own, and used up what `SET TRANSACTION`
+    /// gave the next one (`end_of_statement`).
+    ran_as_transaction: bool,
     /// The catalog's version, readable without the catalog's lock.
     catalog_version: Arc<std::sync::atomic::AtomicU64>,
     /// Where results are reported
@@ -116,12 +136,46 @@ pub struct QueryEngine {
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
 }
 
+/// How a statement uses the tables of its plan, for their metadata
+/// locks (the table it writes, if any, is locked for writing besides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableUse {
+    /// Their definitions alone (`SHOW CREATE TABLE`, `SHOW INDEX`).
+    Definition,
+    /// Their rows, read.
+    Read,
+    /// Their rows, read and locked for update (`FOR UPDATE`). A read `FOR
+    /// SHARE` (and SERIALIZABLE's plain read) is `Read`, as in MySQL: it
+    /// takes `SR`, which `LOCK TABLES ... READ` lets in.
+    LockingRead,
+}
+
+impl TableUse {
+    fn reading(read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
+        if read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive) {
+            TableUse::LockingRead
+        } else {
+            TableUse::Read
+        }
+    }
+
+    fn of(plan: &PhysicalPlan, read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
+        if plan.reads_definition_only() {
+            TableUse::Definition
+        } else {
+            TableUse::reading(read_lock)
+        }
+    }
+}
+
 /// What a plan was made from: the stored tables and the views it uses,
 /// each as it was when the plan was made. A plan is run only with those
 /// locked and still as they were.
 #[derive(Debug, Clone, Default)]
 struct PlanUse {
     used: Arc<[(TableName, crate::catalog::ObjectStamp)]>,
+    /// Whether it uses a temporary table of the session too.
+    uses_temp: bool,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -141,6 +195,7 @@ impl PlanUse {
             .collect();
         PlanUse {
             used,
+            uses_temp: resolver.used_temp_table(),
             planned_at: catalog.schema_version(),
         }
     }
@@ -241,12 +296,270 @@ fn read_lock_of(
     Ok(Some(ReadLock { mode, wait, of }))
 }
 
+/// Whether a plan is a query that returns rows (rather than a statement
+/// that changes something and reports a count).
+fn returns_rows(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::TableScan { .. }
+            | PhysicalPlan::PointGet { .. }
+            | PhysicalPlan::MultiGet { .. }
+            | PhysicalPlan::RangeScan { .. }
+            | PhysicalPlan::MultiRange { .. }
+            | PhysicalPlan::Empty { .. }
+            | PhysicalPlan::Filter { .. }
+            | PhysicalPlan::Project { .. }
+            | PhysicalPlan::Sort { .. }
+            | PhysicalPlan::Limit { .. }
+            | PhysicalPlan::HashDistinct { .. }
+            | PhysicalPlan::HashAggregate { .. }
+            | PhysicalPlan::NestedLoopJoin { .. }
+            | PhysicalPlan::HashJoin { .. }
+            | PhysicalPlan::Union { .. }
+            | PhysicalPlan::Window { .. }
+            | PhysicalPlan::SingleRow
+            | PhysicalPlan::Materialize { .. }
+            | PhysicalPlan::ShowGrants { .. }
+            | PhysicalPlan::ShowIndex { .. }
+            | PhysicalPlan::ShowCreateTable { .. }
+            | PhysicalPlan::AnalyzeTable { .. }
+            | PhysicalPlan::CheckTable { .. }
+            | PhysicalPlan::Explain { .. }
+    )
+}
+
 /// What a client is told when its transaction lost a conflict found at
 /// commit: the same as for a deadlock, since the remedy is the same.
 const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try restarting transaction";
 
 /// What a write gets on a node that is not the primary.
 use crate::raft::NOT_PRIMARY;
+
+mod lock_tables;
+
+/// A transaction variable's value, checked.
+#[derive(Debug, Clone, Copy)]
+enum TxnVarValue {
+    Isolation(IsolationLevel),
+    Flag(bool),
+    Completion(crate::txn::CompletionType),
+}
+
+/// `sql` with its `?` placeholders replaced, in order, by `params`
+/// (`param_literal`); `None` if the counts differ or a value has no safe
+/// literal. Only the statement's own text, which the client wrote, is
+/// parsed as SQL: a parameter cannot add to it, whatever it holds.
+fn bind_placeholders(sql: &str, params: &[Datum]) -> Option<String> {
+    let at = crate::sql::txn_stmt::placeholders(sql);
+    if at.len() != params.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + 16 * params.len());
+    let mut from = 0;
+    for (offset, param) in at.into_iter().zip(params) {
+        out.push_str(&sql[from..offset]);
+        out.push_str(&param_literal(param)?);
+        from = offset + 1;
+    }
+    out.push_str(&sql[from..]);
+    Some(out)
+}
+
+/// A parameter as SQL that reads back as exactly it under any SQL mode:
+/// numbers as digits; strings quoted with `''` for a quote and no
+/// backslash in them (a backslash is `CHAR(92)`, joined in with
+/// `CONCAT`); bytes in hexadecimal. `None` for a value with no such form.
+fn param_literal(param: &Datum) -> Option<String> {
+    let quoted = |text: &str| {
+        let pieces: Vec<String> = text
+            .split('\\')
+            .map(|piece| format!("'{}'", piece.replace('\'', "''")))
+            .collect();
+        if pieces.len() == 1 {
+            pieces.into_iter().next().unwrap_or_default()
+        } else {
+            format!("CONCAT({})", pieces.join(", CHAR(92), "))
+        }
+    };
+    let numeric = |text: String| {
+        (!text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | 'e' | 'E' | '+')))
+        .then_some(text)
+    };
+    match param {
+        Datum::Null => Some("NULL".to_string()),
+        Datum::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
+        Datum::Int(n) => Some(n.to_string()),
+        Datum::UnsignedInt(n) => Some(n.to_string()),
+        Datum::Float(f) if f.is_finite() => numeric(format!("{f:?}")),
+        Datum::Float(_) => None,
+        Datum::String(text) => Some(quoted(text)),
+        Datum::Bytes(bytes) => Some(format!(
+            "X'{}'",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )),
+        Datum::Decimal { .. } => numeric(param.to_sql_literal()),
+        // Dates, times and the rest: their text, quoted.
+        other => match other.to_sql_literal() {
+            lit if lit.len() >= 2 && lit.starts_with('\'') && lit.ends_with('\'') => {
+                let inner = &lit[1..lit.len() - 1];
+                (!inner.contains('\'') && !inner.contains('\\')).then(|| quoted(inner))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// MySQL's error 1568: the next transaction's characteristics, set inside
+/// a transaction.
+fn characteristics_locked() -> QueryError {
+    QueryError::new(
+        codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
+        "25001",
+        "Transaction characteristics can't be changed while a transaction is in progress",
+    )
+}
+
+/// MySQL's error 1792.
+/// The MySQL error (code, SQLSTATE, message) a resolver or planner error is
+/// reported as.
+fn sql_query_error(e: &crate::sql::SqlError) -> QueryError {
+    use crate::sql::SqlError;
+
+    let (code, state) = match e {
+        SqlError::Parse(_) => (codes::ER_SYNTAX_ERROR, states::SYNTAX_ERROR),
+        SqlError::TableNotFound(_) => (codes::ER_NO_SUCH_TABLE, states::NO_SUCH_TABLE),
+        SqlError::NoDatabaseSelected => (1046, "3D000"),
+        SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
+        SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
+        SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::InvalidOperation(msg) => {
+            if msg.contains("cannot be NULL") {
+                (codes::ER_BAD_NULL_ERROR, "23000")
+            } else if msg.contains("already exists") {
+                if msg.contains("Table") || msg.contains("table") {
+                    (1050, "42S01") // ER_TABLE_EXISTS_ERROR
+                } else {
+                    (codes::ER_DUP_ENTRY, "23000")
+                }
+            } else if msg.contains("columns but") && msg.contains("values") {
+                (codes::ER_WRONG_VALUE_COUNT_ON_ROW, "21S01")
+            } else if msg.contains("Incorrect arguments") {
+                (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
+            } else if msg.contains("can't have a default value") {
+                (codes::ER_BLOB_CANT_HAVE_DEFAULT, states::SYNTAX_ERROR)
+            } else if msg.contains("Incorrect column specifier") {
+                (codes::ER_WRONG_FIELD_SPEC, states::SYNTAX_ERROR)
+            } else if msg.contains("Column length too big") {
+                (codes::ER_TOO_BIG_FIELDLENGTH, states::SYNTAX_ERROR)
+            } else if msg.contains("Display width out of range") {
+                (codes::ER_TOO_BIG_DISPLAYWIDTH, states::SYNTAX_ERROR)
+            } else if msg.contains("Too big scale") {
+                (codes::ER_TOO_BIG_SCALE, states::SYNTAX_ERROR)
+            } else {
+                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR)
+            }
+        }
+        SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::NotSupportedYet(_) => (1235, "42000"),
+        SqlError::Mysql { code, state, .. } => (*code, *state),
+        SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
+        SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
+        SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
+    };
+
+    QueryError::new(code, state, e.to_string())
+}
+
+fn read_only_transaction_error() -> QueryError {
+    QueryError::new(
+        1792,
+        "25006",
+        "Cannot execute statement in a READ ONLY transaction.",
+    )
+}
+
+/// Whether `sql` starts or ends a transaction (`BEGIN`, `START
+/// TRANSACTION`, `COMMIT`, `ROLLBACK`; not savepoints, which a trigger may
+/// use).
+fn ends_transaction(sql: &str) -> bool {
+    use crate::sql::txn_stmt::TxnStmt;
+    matches!(
+        crate::sql::txn_stmt::parse(sql),
+        Some(Ok(TxnStmt::Start { .. }
+            | TxnStmt::Commit(_)
+            | TxnStmt::Rollback(_)))
+    )
+}
+
+/// Whether `stmt` changes the schema of something lasting, which commits
+/// the open transaction first (a temporary table's creation does not).
+fn commits_implicitly(stmt: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement as S;
+    match stmt {
+        S::CreateTable(create) => !create.temporary,
+        S::Drop { temporary, .. } => !temporary,
+        S::AlterTable { .. }
+        | S::CreateIndex(_)
+        | S::Truncate { .. }
+        | S::CreateView { .. }
+        | S::CreateDatabase { .. }
+        | S::CreateSchema { .. }
+        | S::RenameTable(_)
+        | S::CreateProcedure { .. }
+        | S::CreateFunction(_)
+        | S::CreateTrigger { .. }
+        | S::DropProcedure { .. }
+        | S::DropFunction { .. }
+        | S::DropTrigger { .. }
+        | S::Grant { .. }
+        | S::Revoke { .. } => true,
+        _ => false,
+    }
+}
+
+/// How a statement that commits implicitly before and after, as MySQL's
+/// do, but is not a schema change run outside any transaction, runs: it
+/// commits the open transaction first and then runs as with autocommit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitsAround {
+    /// It writes (`CREATE TABLE ... SELECT`, the account statements): as a
+    /// schema change, refused in a read-only session (1792).
+    Writes,
+    /// It writes nothing (`CHECK TABLE`, `ANALYZE TABLE`).
+    Reads,
+}
+
+fn commits_around(plan: &PhysicalPlan) -> Option<CommitsAround> {
+    match plan {
+        PhysicalPlan::CreateTableAs { .. }
+        | PhysicalPlan::CreateUser { .. }
+        | PhysicalPlan::DropUser { .. }
+        | PhysicalPlan::AlterUser { .. }
+        | PhysicalPlan::SetPassword { .. }
+        | PhysicalPlan::Grant { .. }
+        | PhysicalPlan::Revoke { .. } => Some(CommitsAround::Writes),
+        PhysicalPlan::CheckTable { .. } | PhysicalPlan::AnalyzeTable { .. } => {
+            Some(CommitsAround::Reads)
+        }
+        _ => None,
+    }
+}
+
+/// MySQL's error 1422: a trigger (or what it calls) may not end or start a
+/// transaction, explicitly or by a statement that commits implicitly.
+/// A `SET [scope] TRANSACTION` statement's text: what a body's carrier of
+/// it (`@__roodb_txn__`, see `normalize_declare_stmts`) may run.
+static RE_SET_TRANSACTION_TEXT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)^\s*SET\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?TRANSACTION\b").unwrap()
+    });
+
+const COMMIT_IN_TRIGGER: &str =
+    "Explicit or implicit commit is not allowed in stored function or trigger.";
 
 /// What COMMIT gets when the transaction was rolled back because its node
 /// stopped being the primary (MySQL Group Replication's error 3101).
@@ -294,6 +607,42 @@ fn parse_set_lock_wait_timeout(sql_upper: &str) -> Option<(LockWait, bool, u64)>
     Some((which, global, seconds.clamp(1, most)))
 }
 
+/// `SET [GLOBAL | SESSION] innodb_deadlock_detect = value` (also the
+/// `@@` forms): whether the scope is GLOBAL, and the value as written
+/// (unquoted).
+fn parse_set_deadlock_detect(sql: &str) -> Option<(bool, String)> {
+    let rest = sql.trim().trim_end_matches(';').trim();
+    let rest = rest
+        .get(..4)
+        .filter(|set| set.eq_ignore_ascii_case("SET "))
+        .map(|_| &rest[4..])?;
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim().to_ascii_uppercase();
+    let (global, name) = if let Some(n) = name.strip_prefix("GLOBAL ") {
+        (true, n.trim())
+    } else if let Some(n) = name.strip_prefix("@@GLOBAL.") {
+        (true, n)
+    } else if let Some(n) = name
+        .strip_prefix("SESSION ")
+        .or_else(|| name.strip_prefix("LOCAL "))
+    {
+        (false, n.trim())
+    } else if let Some(n) = name
+        .strip_prefix("@@SESSION.")
+        .or_else(|| name.strip_prefix("@@LOCAL."))
+        .or_else(|| name.strip_prefix("@@"))
+    {
+        (false, n)
+    } else {
+        (false, name.as_str())
+    };
+    if name != "INNODB_DEADLOCK_DETECT" {
+        return None;
+    }
+    let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+    Some((global, value.to_string()))
+}
+
 /// Which lock wait a `SET` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockWait {
@@ -323,18 +672,30 @@ impl QueryEngine {
     /// Create the engine for a new session, reporting results to `out`.
     pub fn new(
         connection_id: u32,
-        client_ip: IpAddr,
+        peer_addr: SocketAddr,
         ctx: &ServerContext,
         out: Box<dyn ResponseSink>,
     ) -> Self {
+        let client_ip = peer_addr.ip();
         let temp = Arc::new(SessionStorage::new(ctx.storage.clone()));
         let mvcc = Arc::new(MvccStorage::new(temp.clone(), ctx.txn_manager.clone()));
         let mut session = Session::new(connection_id);
         session.lock_wait_timeout = ctx.txn_manager.locks().default_wait();
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
+        session.apply_defaults(ctx.txn_manager.defaults());
         session.init_eval_flags();
         let interrupt = Interrupt::new();
-        let registration = ctx.connections.register(connection_id, interrupt.clone());
+        // As MySQL shows a TCP client's host: `ip:port`.
+        let host = format!("{}:{}", client_ip, peer_addr.port());
+        let registration = ctx.connections.register(
+            connection_id,
+            host,
+            interrupt.clone(),
+            session.writes().clone(),
+        );
+        let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
+        // GET_LOCK in this connection's expressions takes its locks here.
+        interrupt.set_user_locks(&mdl);
         Self {
             interrupt,
             connections: ctx.connections.clone(),
@@ -353,9 +714,14 @@ impl QueryEngine {
             begin_commits_open: true,
             nested_begins: 0,
             read_lock: None,
-            implicit_txns: Vec::new(),
-            mdl: ctx.txn_manager.metadata_locks().session(),
+            rows_as_ok: false,
+            implicit_txn: None,
+            autocommit_statement: false,
+            mdl,
+            close_after_reply: false,
+            trigger_depth: 0,
             replans: 0,
+            ran_as_transaction: false,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
@@ -374,6 +740,7 @@ impl QueryEngine {
     pub fn set_user(&mut self, user: &str) {
         self.session.set_user(user.to_string());
         self.registration.set_user(user);
+        self.registration.idle(self.session.database.as_deref());
     }
 
     /// `KILL [CONNECTION | QUERY] id`, also `COM_PROCESS_KILL`: interrupt
@@ -388,7 +755,7 @@ impl QueryEngine {
                 format!("Unknown thread id: {id}"),
             ));
         };
-        if target.user != self.session.user && self.session.user != "root" {
+        if target.user() != self.session.user && self.session.user != "root" {
             return Err(QueryError::new(
                 codes::ER_KILL_DENIED_ERROR,
                 states::GENERAL_ERROR,
@@ -414,6 +781,62 @@ impl QueryEngine {
     }
 }
 
+/// The stage MySQL's `SHOW PROCESSLIST` shows for a statement while it
+/// runs (and waits for a row lock): `updating` for `UPDATE` and `DELETE`,
+/// `update` for `INSERT` and `REPLACE`, `init` for `SHOW PROCESSLIST`,
+/// otherwise `executing`.
+fn stage_of(sql: &str) -> &'static str {
+    let mut words = sql
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(')
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|w| !w.is_empty());
+    let first = words.next().unwrap_or("");
+    if first.eq_ignore_ascii_case("UPDATE") || first.eq_ignore_ascii_case("DELETE") {
+        "updating"
+    } else if first.eq_ignore_ascii_case("INSERT") || first.eq_ignore_ascii_case("REPLACE") {
+        "update"
+    } else if first.eq_ignore_ascii_case("SHOW") {
+        let second = words.next().unwrap_or("");
+        let third = words.next().unwrap_or("");
+        let processlist = |w: &str| w.trim_end_matches(';').eq_ignore_ascii_case("PROCESSLIST");
+        if processlist(second) || (second.eq_ignore_ascii_case("FULL") && processlist(third)) {
+            "init"
+        } else {
+            "executing"
+        }
+    } else {
+        "executing"
+    }
+}
+
+/// The MySQL error for a commit that failed with `e`.
+fn commit_error(e: &str) -> (u16, &'static str, String) {
+    if e.contains("Write conflict") {
+        (
+            codes::ER_LOCK_DEADLOCK,
+            "40001",
+            COMMIT_CONFLICT.to_string(),
+        )
+    } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
+        (codes::ER_DUP_ENTRY, "23000", e.to_string())
+    } else {
+        (
+            codes::ER_UNKNOWN_ERROR,
+            states::GENERAL_ERROR,
+            format!("Raft commit failed: {e}"),
+        )
+    }
+}
+
+/// Where a statement started: how far the session's write set reached,
+/// and whether an implicit transaction (of a statement it is nested in) was
+/// open. See `QueryEngine::abandon_statement`.
+#[derive(Debug, Clone, Copy)]
+struct StatementStart {
+    mark: crate::txn::write_set::Mark,
+    in_implicit_txn: bool,
+}
+
 /// MySQL's error for a statement a `KILL` interrupted.
 fn interrupted() -> QueryError {
     QueryError::new(
@@ -431,16 +854,26 @@ impl QueryEngine {
         params: &[Datum],
     ) -> ProtocolResult<()> {
         self.start_statement();
+        // Each statement starts with no warnings. The diagnostic ones that
+        // show the last statement's cannot be prepared, as in MySQL.
+        self.session.clear_warnings();
+        if let Some(ps) = self.prepared_stmts.get(statement_id) {
+            let stage = stage_of(&ps.sql);
+            self.registration
+                .begin("Execute", stage, &ps.sql, self.session.database.as_deref());
+        }
+        let start = self.statement_start();
         let result = match self.execute_prepared_statement(statement_id, params).await {
             // As for a statement sent as text: its failure is reported,
             // and the session goes on.
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
         };
+        self.report_warnings(false);
         self.end_of_statement();
         result
     }
@@ -474,6 +907,7 @@ impl QueryEngine {
                     Arc::clone(&cp.required_privileges),
                     PlanUse {
                         used: Arc::clone(&cp.used),
+                        uses_temp: cp.uses_temp,
                         planned_at: cp.schema_version,
                     },
                 ))
@@ -481,6 +915,27 @@ impl QueryEngine {
             _ => None,
         };
 
+        if let Err(e) = self.check_locked_tables(&ps.parsed_stmt) {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        // CREATE TEMPORARY TABLE: the session's own table, as from text
+        // (a schema statement has no parameters).
+        let temp_create = match &ps.parsed_stmt {
+            sqlparser::ast::Statement::CreateTable(create) if create.temporary => {
+                Some(ps.sql.clone())
+            }
+            _ => None,
+        };
+        if let Some(sql) = temp_create {
+            if let Some(()) = self.try_handle_create_temporary_table(&sql).await? {
+                return Ok(());
+            }
+        }
+        let Some(ps) = self.prepared_stmts.get(statement_id) else {
+            return Err(ProtocolError::Internal(
+                "prepared statement vanished".to_string(),
+            ));
+        };
         self.read_lock = match read_lock_of(&ps.parsed_stmt) {
             Ok(read_lock) => read_lock,
             Err(message) => return self.send_error(3568, "HY000", &message).await,
@@ -537,33 +992,33 @@ impl QueryEngine {
     ) -> ProtocolResult<()> {
         // Handle transaction/SET commands that bypass the resolve/plan pipeline
         match parsed_stmt {
-            sqlparser::ast::Statement::StartTransaction { .. } => {
-                return self.handle_begin().await;
-            }
-            sqlparser::ast::Statement::Commit { .. } => {
-                return self.handle_commit().await;
-            }
-            sqlparser::ast::Statement::Rollback { .. } => {
-                return self.handle_rollback().await;
-            }
-            sqlparser::ast::Statement::Set(_) => {
-                // Handle SET statements via the text path
+            sqlparser::ast::Statement::Commit { .. }
+            | sqlparser::ast::Statement::Rollback { .. }
+            | sqlparser::ast::Statement::Savepoint { .. }
+            | sqlparser::ast::Statement::ReleaseSavepoint { .. } => {
                 let sql = parsed_stmt.to_string();
                 if self.try_handle_transaction_command(&sql).await?.is_some() {
                     return Ok(());
                 }
-                // Other SET forms (user variables, sql_mode, ...) only exist
-                // on the text path, which cannot bind parameters.
-                if params.is_empty() {
-                    return self.handle_query(&sql).await;
-                }
-                return self
-                    .send_error(
-                        codes::ER_UNSUPPORTED_PS,
-                        states::GENERAL_ERROR,
-                        "This SET statement cannot take parameters in a prepared statement",
-                    )
-                    .await;
+            }
+            sqlparser::ast::Statement::Set(_) => {
+                // SET runs on the text path: the parameters go in as
+                // literals.
+                let text = self
+                    .prepared_stmts
+                    .get(statement_id)
+                    .map(|ps| ps.sql.clone())
+                    .unwrap_or_else(|| parsed_stmt.to_string());
+                let Some(bound) = bind_placeholders(&text, params) else {
+                    return self
+                        .send_error(
+                            codes::ER_UNSUPPORTED_PS,
+                            states::GENERAL_ERROR,
+                            "This SET statement cannot take parameters in a prepared statement",
+                        )
+                        .await;
+                };
+                return self.handle_query(&bound).await;
             }
             _ => {}
         }
@@ -629,6 +1084,7 @@ impl QueryEngine {
                 schema_version,
                 temp_version,
                 used: Arc::clone(&plan_use.used),
+                uses_temp: plan_use.uses_temp,
             });
         }
 
@@ -663,13 +1119,38 @@ impl QueryEngine {
     ///
     /// An executor error part-way through is reported to the client in
     /// place of the end-of-rows marker; the connection stays usable.
+    /// Start a result set (nothing, when its rows go to no one).
+    fn begin_rows(&mut self, columns: &[crate::planner::logical::OutputColumn]) {
+        if !self.rows_as_ok {
+            let schema = self.session.database.as_deref().unwrap_or("");
+            self.out.begin_result_set(columns, schema);
+        }
+    }
+
+    /// One row of the result set being sent.
+    fn put_row(&mut self, row: &crate::executor::row::Row) {
+        if !self.rows_as_ok {
+            self.out.row(row);
+        }
+    }
+
+    /// End the result set being sent; an OK in its place when its rows go to
+    /// no one.
+    fn end_rows(&mut self, status: Status) {
+        if self.rows_as_ok {
+            self.out.ok(OkInfo::default(), status);
+        } else {
+            self.out.end_result_set(status);
+        }
+    }
+
     async fn stream_rows(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
+        start: StatementStart,
     ) -> ProtocolResult<()> {
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(columns, schema);
+        self.begin_rows(columns);
 
         let mut row_error = None;
         let mut row_count = 0u64;
@@ -692,7 +1173,7 @@ impl QueryEngine {
                     Ok(()) if self.interrupt.take_sleep_interrupted() => {
                         for row in &batch {
                             row_count += 1;
-                            self.out.row(row);
+                            self.put_row(row);
                         }
                         continue;
                     }
@@ -708,7 +1189,7 @@ impl QueryEngine {
                 Ok(()) => {
                     for row in &batch {
                         row_count += 1;
-                        self.out.row(row);
+                        self.put_row(row);
                         if self.out.buffered_bytes() >= ROW_FLUSH_BYTES {
                             self.out.flush().await?;
                         }
@@ -726,15 +1207,17 @@ impl QueryEngine {
                 }
             }
         }
-        // Track row count for FOUND_ROWS()
-        self.session
-            .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
+        // Track row count for FOUND_ROWS(); a SET is not a query to it
+        if !self.rows_as_ok {
+            self.session
+                .set_user_variable("__sys_found_rows", Datum::Int(row_count as i64));
+        }
 
         if killed {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             self.out.error(&interrupted());
         } else if let Some(e) = row_error {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
                 self.roll_back_open_transaction().await;
             }
@@ -742,7 +1225,7 @@ impl QueryEngine {
             self.out.error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
-            self.out.end_result_set(status);
+            self.end_rows(status);
         }
 
         executor.close().await?;
@@ -764,36 +1247,87 @@ impl QueryEngine {
     /// body needs.)
     pub(crate) async fn handle_statement(&mut self, sql: &str) -> ProtocolResult<()> {
         self.start_statement();
+        self.registration.begin(
+            "Query",
+            stage_of(sql),
+            sql,
+            self.session.database.as_deref(),
+        );
+        let start = self.statement_start();
         let result = match self.handle_query(sql).await {
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
         };
+        self.report_warnings(is_diagnostic(sql));
         self.end_of_statement();
         result
+    }
+
+    /// Put the statement's warning count in the reply that ends it. A
+    /// diagnostic statement (`SHOW WARNINGS`) shows the last statement's
+    /// warnings and counts none of its own, as in MySQL.
+    fn report_warnings(&mut self, diagnostic: bool) {
+        let count = if diagnostic {
+            0
+        } else {
+            self.session.warning_count()
+        };
+        self.out.set_warnings(count);
     }
 
     /// A statement a client sent has been carried out, or has failed: the
     /// metadata locks taken for the statement alone go. Those of the
     /// session's open transaction stay until it ends.
     fn end_of_statement(&mut self) {
-        self.mdl.release_all_but(self.session.current_txn);
+        // Outside a transaction nothing outlives its statement: changes a
+        // statement neither committed nor undid must not be committed by
+        // the next one.
+        let leftover = self.session.current_txn.is_none() && self.session.has_pending_changes();
+        debug_assert!(!leftover, "an autocommit statement left changes behind");
+        if leftover {
+            warn!("Discarding changes an autocommit statement left behind");
+            self.session.clear_pending_changes();
+        }
+        self.mdl.release_all_but(&self.lasting_lock_owners());
+        // A statement that used a table outside a transaction was the next
+        // transaction: what SET TRANSACTION gave that is used up, as in
+        // MySQL. One refused before it used a table, or that used none,
+        // leaves it.
+        if std::mem::take(&mut self.ran_as_transaction) && self.session.current_txn.is_none() {
+            self.session.next_transaction = Default::default();
+        }
         self.replans = 0;
+        self.registration.idle(self.session.database.as_deref());
     }
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Clear warnings at the start of each statement
-        self.session.clear_warnings();
+        // Each statement starts with no warnings, except the diagnostic
+        // ones that show the last statement's.
+        if !is_diagnostic(sql) {
+            self.session.clear_warnings();
+        }
         self.sync_functions();
         self.read_lock = None;
 
         // Check for transaction commands first
         if let Some(()) = self.try_handle_transaction_command(sql).await? {
             return Ok(());
+        }
+
+        // Holding table locks, a statement may use the tables locked alone.
+        // Checked here, before the statement is taken apart by any of the
+        // paths below; what the parser cannot read is checked by none.
+        if self.session.locked_tables.is_some() {
+            if let Ok(stmt) = Parser::parse_one(sql) {
+                if let Err(e) = self.check_locked_tables(&stmt) {
+                    return self.send_error(e.code, &e.sqlstate, &e.message).await;
+                }
+            }
         }
 
         // Check for USE database command
@@ -906,8 +1440,15 @@ impl QueryEngine {
             || starts_with_ci("LOCK TABLES")
             || starts_with_ci("UNLOCK TABLE")
             || starts_with_ci("UNLOCK TABLES")
-            || starts_with_ci("FLUSH ")
         {
+            return self.send_ok().await;
+        }
+        // FLUSH has nothing to do here (tables and privileges are never
+        // cached apart from storage), but commits implicitly, as in MySQL.
+        if starts_with_ci("FLUSH ") {
+            if !self.commit_implicitly().await? {
+                return Ok(());
+            }
             return self.send_ok().await;
         }
         if starts_with_ci("CREATE TRIGGER ") {
@@ -964,7 +1505,6 @@ impl QueryEngine {
         // Handle parsed statements that are no-ops or intercepted
         // Extract data from the statement before calling mutable methods
         enum Intercept {
-            NoOp,
             CreateProc {
                 name: sqlparser::ast::ObjectName,
                 params: Option<Vec<sqlparser::ast::ProcedureParam>>,
@@ -996,7 +1536,6 @@ impl QueryEngine {
         let action = {
             use sqlparser::ast::Statement as S;
             match stmt {
-                S::LockTables { .. } | S::UnlockTables => Intercept::NoOp,
                 S::CreateProcedure {
                     name, params, body, ..
                 } => Intercept::CreateProc {
@@ -1047,7 +1586,6 @@ impl QueryEngine {
         };
 
         let stmt = match action {
-            Intercept::NoOp => return self.send_ok().await,
             Intercept::Kill { id, query_only } => {
                 return match self.kill(id, query_only) {
                     Ok(()) => self.send_ok().await,
@@ -1176,10 +1714,24 @@ impl QueryEngine {
         }
     }
 
-    /// Roll back the implicit transactions of an autocommit statement that
-    /// failed before committing, so they do not stay active forever.
-    async fn abandon_implicit_txn(&mut self) {
-        for txn_id in std::mem::take(&mut self.implicit_txns) {
+    /// Where a statement starting now starts: see `abandon_statement`.
+    fn statement_start(&self) -> StatementStart {
+        StatementStart {
+            mark: self.session.write_mark(),
+            in_implicit_txn: self.implicit_txn.is_some(),
+        }
+    }
+
+    /// A statement that started at `start` failed: undo its changes (a
+    /// statement is atomic; in a transaction, those of the statements
+    /// before it stay), and roll back the implicit transaction it opened,
+    /// if it opened one, so that it does not stay active forever.
+    async fn abandon_statement(&mut self, start: StatementStart) {
+        self.session.undo_writes_since(start.mark);
+        if start.in_implicit_txn {
+            return;
+        }
+        if let Some(txn_id) = self.implicit_txn.take() {
             if let Err(e) = self.txn_manager.rollback(txn_id).await {
                 warn!(txn_id, error = %e, "Failed to roll back implicit transaction");
             }
@@ -1207,11 +1759,12 @@ impl QueryEngine {
         plan_use: PlanUse,
     ) -> ProtocolResult<Ran> {
         let start = Instant::now();
+        let statement = self.statement_start();
         let result = match self.execute_compiled_plan(compiled, params, plan_use).await {
             Ok(ran) => Ok(ran),
             Err(e) => {
                 warn!("Query execution error: {}", e);
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(statement).await;
                 if matches!(
                     e,
                     ProtocolError::Executor(crate::executor::ExecutorError::LockDeadlock)
@@ -1257,6 +1810,7 @@ impl QueryEngine {
                 table,
                 replace,
                 on_duplicate,
+                values,
                 ..
             } => {
                 let mut privs = vec![RequiredPrivilege::insert(&table.database, &table.table)];
@@ -1265,6 +1819,13 @@ impl QueryEngine {
                 }
                 if !on_duplicate.is_empty() {
                     privs.push(RequiredPrivilege::update(&table.database, &table.table));
+                }
+                for expr in values
+                    .iter()
+                    .flatten()
+                    .chain(on_duplicate.iter().map(|(_, e)| e))
+                {
+                    expr_privileges(expr, &mut privs);
                 }
                 privs
             }
@@ -1283,14 +1844,41 @@ impl QueryEngine {
                 if !on_duplicate.is_empty() {
                     privs.push(RequiredPrivilege::update(&table.database, &table.table));
                 }
+                for (_, expr) in on_duplicate {
+                    expr_privileges(expr, &mut privs);
+                }
                 privs.extend(self.extract_required_privileges(source, catalog));
                 privs
             }
-            ResolvedStatement::Update { table, .. } => {
-                vec![RequiredPrivilege::update(&table.database, &table.table)]
+            ResolvedStatement::Update {
+                table,
+                assignments,
+                filter,
+                order_by,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::update(&table.database, &table.table)];
+                for expr in assignments
+                    .iter()
+                    .map(|a| &a.value)
+                    .chain(filter)
+                    .chain(order_by.iter().map(|(e, _)| e))
+                {
+                    expr_privileges(expr, &mut privs);
+                }
+                privs
             }
-            ResolvedStatement::Delete { table, .. } => {
-                vec![RequiredPrivilege::delete(&table.database, &table.table)]
+            ResolvedStatement::Delete {
+                table,
+                filter,
+                order_by,
+                ..
+            } => {
+                let mut privs = vec![RequiredPrivilege::delete(&table.database, &table.table)];
+                for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
+                    expr_privileges(expr, &mut privs);
+                }
+                privs
             }
             ResolvedStatement::CreateTableAs { name, source, .. } => {
                 let mut privs = vec![RequiredPrivilege::create_table(&name.database)];
@@ -1632,34 +2220,7 @@ impl QueryEngine {
         };
         let plan = &compiled.physical;
 
-        // Check if this is a query that returns rows
-        let returns_rows = matches!(
-            plan,
-            PhysicalPlan::TableScan { .. }
-                | PhysicalPlan::PointGet { .. }
-                | PhysicalPlan::MultiGet { .. }
-                | PhysicalPlan::RangeScan { .. }
-                | PhysicalPlan::MultiRange { .. }
-                | PhysicalPlan::Empty { .. }
-                | PhysicalPlan::Filter { .. }
-                | PhysicalPlan::Project { .. }
-                | PhysicalPlan::Sort { .. }
-                | PhysicalPlan::Limit { .. }
-                | PhysicalPlan::HashDistinct { .. }
-                | PhysicalPlan::HashAggregate { .. }
-                | PhysicalPlan::NestedLoopJoin { .. }
-                | PhysicalPlan::HashJoin { .. }
-                | PhysicalPlan::Union { .. }
-                | PhysicalPlan::Window { .. }
-                | PhysicalPlan::SingleRow
-                | PhysicalPlan::Materialize { .. }
-                | PhysicalPlan::ShowGrants { .. }
-                | PhysicalPlan::ShowIndex { .. }
-                | PhysicalPlan::ShowCreateTable { .. }
-                | PhysicalPlan::AnalyzeTable { .. }
-                | PhysicalPlan::CheckTable { .. }
-                | PhysicalPlan::Explain { .. }
-        );
+        let returns_rows = returns_rows(plan);
 
         // Check if this is DDL (no MVCC needed)
         let is_ddl = plan.is_ddl();
@@ -1670,47 +2231,38 @@ impl QueryEngine {
                 .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
                 .await;
         }
-        if !is_ddl {
-            self.ensure_transaction()?;
+        if !is_ddl && self.writes_in_read_only(plan, plan_use, self.read_lock.as_ref()) {
+            let e = read_only_transaction_error();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
-
         // Reuse per-connection MVCC storage wrapper
         let mvcc = self.mvcc.clone();
 
-        // Determine transaction context
-        let (txn_context, implicit_txn_id) = if is_ddl {
-            // DDL operations don't use MVCC
-            (None, None)
-        } else if let Some(txn_id) = self.session.current_txn {
-            // Explicit transaction - use existing txn_id with pending changes for read-your-writes
-            let read_view = self.txn_manager.create_read_view(txn_id)?;
-            let pending = self.session.get_pending_changes();
-            (
-                Some(
-                    TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                        .with_locks(self.lock_handle()),
-                ),
-                None,
-            )
-        } else if (!returns_rows || self.read_lock.is_some()) && self.session.autocommit {
-            // Autocommit DML, or a locking read (which must wait for locks
-            // like anyone else, though it holds its own only until it is
-            // done) - create implicit transaction
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-            (
-                Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle())),
-                Some(txn.txn_id),
-            )
-        } else {
-            // Read-only query in autocommit mode - create snapshot read view
-            // txn_id=0 special case: sees all committed transactions
-            let read_view = self.txn_manager.create_read_view(0)?;
-            (Some(TransactionContext::new(0, read_view)), None)
+        // Some statements commit the open transaction, and then their own
+        // work, as with autocommit (see `commits_around`).
+        let commits = commits_around(plan);
+        let go_on = match commits {
+            Some(CommitsAround::Writes) => self.begin_schema_change(Vec::new()).await?,
+            Some(CommitsAround::Reads) => self.commit_implicitly().await?,
+            None => true,
         };
+        if !go_on {
+            return Ok(());
+        }
+        // A schema change runs outside any transaction; anything else in
+        // the transaction `begin_statement` gives it.
+        let start = self.statement_start();
+        let (txn_context, implicit_txn_id) = if is_ddl {
+            (None, None)
+        } else {
+            let read_lock = self.read_lock.clone();
+            self.autocommit_statement = commits.is_some();
+            let begun = self.begin_statement(!returns_rows, read_lock);
+            self.autocommit_statement = false;
+            let (context, implicit) = begun?;
+            (Some(context), implicit)
+        };
+        let mut txn_context = txn_context;
 
         // Metadata locks. A schema change commits the open transaction and
         // takes the names it changes for itself. Anything else takes each
@@ -1719,6 +2271,9 @@ impl QueryEngine {
         // it was when the plan was made: a schema change may have got in
         // between the planning and the locking.
         if is_ddl {
+            if let Err(e) = self.check_locked_schema_change(plan) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
             let names = self.schema_change_names(plan);
             let took_exclusive_for_alter = names.iter().any(|(n, m)| {
                 matches!(plan, PhysicalPlan::AlterTable { table, .. } if n == table)
@@ -1736,9 +2291,10 @@ impl QueryEngine {
                     algorithm,
                     lock,
                 } if !self.temp.is_temp_table(table) => {
-                    return self
-                        .execute_online_create_index(table, spec, *algorithm, *lock)
-                        .await;
+                    self.online_create_index(table, spec, *algorithm, *lock)
+                        .await?;
+                    self.after_locked_schema_change(plan).await;
+                    return self.send_ok().await;
                 }
                 PhysicalPlan::AlterTable {
                     table,
@@ -1753,15 +2309,16 @@ impl QueryEngine {
                         })
                     };
                     if needs_rebuild {
-                        return self
-                            .execute_alter_table_rebuild(
-                                table,
-                                ops,
-                                *algorithm,
-                                *lock,
-                                took_exclusive_for_alter,
-                            )
-                            .await;
+                        self.alter_table_rebuild(
+                            table,
+                            ops,
+                            *algorithm,
+                            *lock,
+                            took_exclusive_for_alter,
+                        )
+                        .await?;
+                        self.after_locked_schema_change(plan).await;
+                        return self.send_ok().await;
                     }
                     if !took_exclusive_for_alter {
                         // Predicted rebuild before locking, but schema changed:
@@ -1770,9 +2327,11 @@ impl QueryEngine {
                             .await?;
                     }
                     if crate::executor::ddl::alter_ops_add_index(ops) {
-                        return self
-                            .execute_online_alter_add_indexes(table, ops, *algorithm, *lock)
-                            .await;
+                        self.online_alter_add_indexes(table, ops, *algorithm, *lock)
+                            .await?;
+                        // A RENAME among the operations moves the table's lock.
+                        self.after_locked_schema_change(plan).await;
+                        return self.send_ok().await;
                     }
                 }
                 _ => {}
@@ -1789,7 +2348,8 @@ impl QueryEngine {
                 | PhysicalPlan::Delete { table, .. } => Some(table),
                 _ => None,
             };
-            self.lock_used(owner, plan_use, write_target).await?;
+            let how = TableUse::of(plan, self.read_lock.as_ref());
+            self.lock_used(owner, plan_use, write_target, how).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -1797,7 +2357,7 @@ impl QueryEngine {
                 // already the session's, and no schema change can get in
                 // again.
                 if let Some(txn_id) = implicit_txn_id {
-                    self.implicit_txns.retain(|id| *id != txn_id);
+                    self.implicit_txn = None;
                     if let Err(e) = self.txn_manager.rollback(txn_id).await {
                         warn!(txn_id, error = %e, "Failed to roll back implicit transaction");
                     }
@@ -1811,6 +2371,11 @@ impl QueryEngine {
                 *stale = true;
                 return Ok(());
             }
+            if returns_rows && self.read_lock.is_none() && !plan.reads_catalog() {
+                if let Some(context) = txn_context.as_mut() {
+                    self.consistent_read(context, plan_use).await?;
+                }
+            }
         }
 
         if returns_rows {
@@ -1822,16 +2387,14 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&compiled.output_columns, &mut *executor)
+            self.send_result_set(&compiled.output_columns, &mut *executor, start)
                 .await?;
             if let Some(txn_id) = implicit_txn_id {
-                if self.implicit_txns.contains(&txn_id) {
-                    self.txn_manager.commit(txn_id).await?;
-                    self.implicit_txns.retain(|id| *id != txn_id);
-                }
+                self.end_implicit_txn(txn_id, false).await?;
             }
             Ok(())
         } else {
@@ -1855,7 +2418,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -1885,32 +2449,23 @@ impl QueryEngine {
             for temp_name in deferred_temp_drops {
                 self.drop_own_temp_table(&temp_name);
             }
+            if is_ddl {
+                self.after_locked_schema_change(plan).await;
+            }
 
             // Fire triggers for INSERT operations
             if let Some(ref trigger_info) = insert_trigger_info {
                 self.fire_insert_triggers(trigger_info).await?;
             }
 
-            // Collect changes for Raft replication — includes both original INSERT
-            // and any trigger-generated changes
-            let ignore_dups = executor.is_ignore_duplicates();
-            let changes = executor.take_changes();
-            if !changes.is_empty() {
-                if self.session.in_transaction() {
-                    // Explicit transaction: accumulate changes, propose on COMMIT
-                    self.session.add_pending_changes(changes);
-                } else {
-                    // Autocommit: propose immediately
-                    self.commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                        .await
-                        .map_err(ProtocolError::Raft)?;
-                }
-            }
-
-            // Commit implicit transaction if we created one
+            // The statement's changes, and its triggers', are in the
+            // session's write set. Under autocommit they commit now, in one
+            // proposal; in a transaction, at COMMIT. Duplicates found when
+            // the proposal is applied are skipped only for the statement's
+            // own rows (INSERT IGNORE), never for a trigger's.
             if let Some(txn_id) = implicit_txn_id {
-                self.txn_manager.commit(txn_id).await?;
-                self.implicit_txns.retain(|id| *id != txn_id);
+                let ignore_dups = executor.is_ignore_duplicates() && insert_trigger_info.is_none();
+                self.end_implicit_txn(txn_id, ignore_dups).await?;
             }
 
             // Write DML results to session for LAST_INSERT_ID()/ROW_COUNT().
@@ -1944,7 +2499,7 @@ impl QueryEngine {
     /// `mysql.schema_jobs` row under brief exclusive MDL, release the MDL so
     /// concurrent DML double-writes freely during backfill, and promote to
     /// `Public` (or roll back via `Forget::Index` on 1062 / cancel).
-    async fn execute_online_create_index(
+    async fn online_create_index(
         &mut self,
         table: &TableName,
         spec: &crate::catalog::IndexSpec,
@@ -2004,13 +2559,13 @@ impl QueryEngine {
 
         if !populated {
             let record = crate::catalog::store::TableRecord { def };
-            let mut cs = ChangeSet::new(0);
+            let mut cs = ChangeSet::new();
             cs.push(crate::catalog::store::replace_table(&record));
             self.raft_node
                 .propose_changes(cs)
                 .await
                 .map_err(|e| ProtocolError::Raft(e.to_string()))?;
-            return self.send_ok().await;
+            return Ok(());
         }
 
         let job_id = self
@@ -2041,7 +2596,7 @@ impl QueryEngine {
             .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
 
         let record = crate::catalog::store::TableRecord { def };
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         cs.push(crate::catalog::store::replace_table(&record));
         cs.push(RowChange::insert(job_storage_key(job_id), job_row));
         self.raft_node
@@ -2049,13 +2604,16 @@ impl QueryEngine {
             .await
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
-        let held_exclusive = lock == AlterLock::Exclusive;
+        // Locked WRITE by LOCK TABLES, the table is the session's alone:
+        // no other session gets in during the backfill anyway, and the
+        // job's own lock would wait for the session's.
+        let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
         self.finish_online_add_indexes(job, held_exclusive).await
     }
 
     /// Run `ALTER TABLE` that adds one or more secondary indexes on a permanent
     /// table, using online `LOCK=NONE` backfill whenever the table has live rows.
-    async fn execute_online_alter_add_indexes(
+    async fn online_alter_add_indexes(
         &mut self,
         table: &TableName,
         ops: &[crate::planner::logical::AlterTableOp],
@@ -2228,7 +2786,7 @@ impl QueryEngine {
         };
 
         let mut record = crate::catalog::store::TableRecord { def: new_def };
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         if old_name == record.def.name {
             let mut change = crate::catalog::store::replace_table(&record);
             if let Some(next) = effective_auto_inc {
@@ -2267,10 +2825,55 @@ impl QueryEngine {
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
         if let Some(job) = job {
-            let held_exclusive = lock == AlterLock::Exclusive;
+            let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
             self.finish_online_add_indexes(job, held_exclusive).await
         } else {
-            self.send_ok().await
+            Ok(())
+        }
+    }
+
+    /// For a procedure body's statement, holding exclusive locks on what it
+    /// changes: run `CREATE INDEX`, or an `ALTER TABLE` that rebuilds the
+    /// table or adds indexes, on a permanent table as the client path does
+    /// (building indexes online). True if `plan` was one of these and has
+    /// run; false if it is for the executor.
+    async fn run_online_schema_change(&mut self, plan: &PhysicalPlan) -> ProtocolResult<bool> {
+        match plan {
+            PhysicalPlan::CreateIndex {
+                table,
+                spec,
+                algorithm,
+                lock,
+            } if !self.temp.is_temp_table(table) => {
+                self.online_create_index(table, spec, *algorithm, *lock)
+                    .await?;
+                Ok(true)
+            }
+            PhysicalPlan::AlterTable {
+                table,
+                ops,
+                algorithm,
+                lock,
+            } if !self.temp.is_temp_table(table) => {
+                let needs_rebuild = {
+                    let catalog = self.catalog.read();
+                    catalog.get_table(table).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                    })
+                };
+                if needs_rebuild {
+                    self.alter_table_rebuild(table, ops, *algorithm, *lock, true)
+                        .await?;
+                    Ok(true)
+                } else if crate::executor::ddl::alter_ops_add_index(ops) {
+                    self.online_alter_add_indexes(table, ops, *algorithm, *lock)
+                        .await?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
         }
     }
 
@@ -2287,14 +2890,14 @@ impl QueryEngine {
             .run_add_indexes_job(job, Some(&self.interrupt), held_exclusive)
             .await
             .map_err(ddl_job_to_proto)?;
-        self.send_ok().await
+        Ok(())
     }
 
     /// Execute a table-rebuilding `ALTER TABLE` on a permanent table under
     /// `LOCK=SHARED` (or `LOCK=EXCLUSIVE` when requested / renaming): stages
     /// rows into a fresh `TableId` and swaps atomically via Raft `SwitchTable`
     /// + `Forget::Table(old_id)`.
-    async fn execute_alter_table_rebuild(
+    async fn alter_table_rebuild(
         &mut self,
         table: &TableName,
         ops: &[crate::planner::logical::AlterTableOp],
@@ -2305,6 +2908,9 @@ impl QueryEngine {
         use crate::catalog::system_tables::{
             is_system_database, is_system_table, is_system_table_id,
         };
+        // As for an online index: under LOCK TABLES ... WRITE the table is
+        // the session's alone.
+        let held_exclusive_mdl = held_exclusive_mdl || self.locked_for_write(table);
         use crate::catalog::TriggerDef;
         use crate::executor::ddl::apply_alter_table_ops_for_rebuild;
         use crate::executor::ExecutorError;
@@ -2408,7 +3014,7 @@ impl QueryEngine {
         };
         let job_row = encode_job_row(&job)
             .map_err(|e| ProtocolError::Executor(ExecutorError::Internal(e)))?;
-        let mut cs = ChangeSet::new(0);
+        let mut cs = ChangeSet::new();
         cs.push(RowChange::insert(job_storage_key(job_id), job_row));
         self.raft_node
             .propose_changes(cs)
@@ -2438,7 +3044,7 @@ impl QueryEngine {
             .await
             .map_err(ddl_job_to_proto)?;
 
-        self.send_ok().await
+        Ok(())
     }
 
     async fn execute_show_table_status(&mut self, sql: &str) -> ProtocolResult<()> {
@@ -2732,9 +3338,10 @@ impl QueryEngine {
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
+        start: StatementStart,
     ) -> ProtocolResult<()> {
         executor.open().await?;
-        self.stream_rows(columns, executor).await
+        self.stream_rows(columns, executor, start).await
     }
 
     /// Send a result set from pre-collected rows (used for UNION)
@@ -2743,13 +3350,12 @@ impl QueryEngine {
         columns: &[crate::planner::logical::OutputColumn],
         rows: Vec<crate::executor::row::Row>,
     ) -> ProtocolResult<()> {
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(columns, schema);
+        self.begin_rows(columns);
         for row in &rows {
-            self.out.row(row);
+            self.put_row(row);
         }
         let status = self.status();
-        self.out.end_result_set(status);
+        self.end_rows(status);
         Ok(())
     }
 
@@ -2766,63 +3372,72 @@ impl QueryEngine {
             && !first_word.eq_ignore_ascii_case("SAVEPOINT")
             && !first_word.eq_ignore_ascii_case("RELEASE")
             && !first_word.eq_ignore_ascii_case("SET")
+            && !first_word.eq_ignore_ascii_case("LOCK")
+            && !first_word.eq_ignore_ascii_case("UNLOCK")
         {
             return Ok(None);
         }
+        // BEGIN, START TRANSACTION, COMMIT, ROLLBACK, savepoints and
+        // SET [scope] TRANSACTION: one grammar for every path.
+        if let Some(parsed) = crate::sql::txn_stmt::parse(sql_trimmed) {
+            let result = match parsed {
+                Ok(stmt) => self.run_txn_stmt(stmt).await,
+                Err(e) => Err(QueryError::new(
+                    codes::ER_SYNTAX_ERROR,
+                    states::SYNTAX_ERROR,
+                    e.message(),
+                )),
+            };
+            return self.send_txn_result(result).await.map(Some);
+        }
+        // SET of autocommit, transaction_isolation, transaction_read_only,
+        // completion_type.
+        if let Some(set) = crate::sql::txn_stmt::parse_set_variables(sql_trimmed) {
+            let result = self.set_variables(set.assignments).await;
+            return match (result, set.rest) {
+                // The statement's other assignments: a SET of their own.
+                (Ok(()), Some(rest)) => Box::pin(self.handle_query(&rest)).await.map(Some),
+                (result, _) => self.send_txn_result(result).await.map(Some),
+            };
+        }
         let sql_upper = sql_trimmed.to_uppercase();
 
-        // BEGIN / START TRANSACTION
-        if sql_upper == "BEGIN" || sql_upper.starts_with("START TRANSACTION") {
-            return self.handle_begin().await.map(Some);
-        }
-
-        // COMMIT
-        if sql_upper == "COMMIT" {
-            return self.handle_commit().await.map(Some);
-        }
-
-        // ROLLBACK
-        if sql_upper == "ROLLBACK" {
-            return self.handle_rollback().await.map(Some);
-        }
-
-        // SET autocommit = 0/1
-        if sql_upper.starts_with("SET AUTOCOMMIT") || sql_upper.starts_with("SET @@AUTOCOMMIT") {
-            let value = sql_upper.contains('1') || sql_upper.contains("ON");
-            return self.handle_set_autocommit(value).await.map(Some);
-        }
-
-        // SET TRANSACTION ISOLATION LEVEL
-        if sql_upper.starts_with("SET TRANSACTION ISOLATION LEVEL")
-            || sql_upper.starts_with("SET SESSION TRANSACTION ISOLATION LEVEL")
-        {
-            let level = if sql_upper.contains("READ UNCOMMITTED") {
-                IsolationLevel::ReadUncommitted
-            } else if sql_upper.contains("READ COMMITTED") {
-                IsolationLevel::ReadCommitted
-            } else if sql_upper.contains("REPEATABLE READ") {
-                IsolationLevel::RepeatableRead
-            } else if sql_upper.contains("SERIALIZABLE") {
-                // Serializable isolation is not implemented
+        // SET GLOBAL innodb_deadlock_detect = {ON | OFF | DEFAULT}
+        if let Some((global, value)) = parse_set_deadlock_detect(sql_trimmed) {
+            if !global {
                 return self
                     .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        "SERIALIZABLE isolation level is not implemented",
+                        1229,
+                        "HY000",
+                        "Variable 'innodb_deadlock_detect' is a GLOBAL variable and should \
+                         be set with SET GLOBAL",
                     )
                     .await
-                    .map(|_| Some(()));
-            } else {
+                    .map(Some);
+            }
+            if self.session.user != "root" {
                 return self
                     .send_error(
-                        codes::ER_SYNTAX_ERROR,
-                        states::SYNTAX_ERROR,
-                        "Unknown isolation level",
+                        1227,
+                        "42000",
+                        "Access denied; you need (at least one of) the SUPER or \
+                         SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
                     )
                     .await
-                    .map(|_| Some(()));
+                    .map(Some);
+            }
+            let on = match value.to_ascii_uppercase().as_str() {
+                "ON" | "1" | "TRUE" | "DEFAULT" => true,
+                "OFF" | "0" | "FALSE" => false,
+                _ => {
+                    let message = format!(
+                        "Variable 'innodb_deadlock_detect' can't be set to the value of '{value}'"
+                    );
+                    return self.send_error(1231, "42000", &message).await.map(Some);
+                }
             };
-            return self.handle_set_isolation_level(level).await.map(Some);
+            self.txn_manager.locks().set_detect_deadlocks(on);
+            return self.send_ok().await.map(Some);
         }
 
         // SET [SESSION | GLOBAL] innodb_lock_wait_timeout = seconds
@@ -2878,8 +3493,168 @@ impl QueryEngine {
         Ok(None)
     }
 
-    /// Handle BEGIN / START TRANSACTION
-    async fn handle_begin(&mut self) -> ProtocolResult<()> {
+    /// Report how a transaction statement went.
+    async fn send_txn_result(&mut self, result: Result<(), QueryError>) -> ProtocolResult<()> {
+        match result {
+            Ok(()) => self.send_ok().await,
+            Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+        }
+    }
+
+    /// Run a transaction statement (`sql::txn_stmt`), from whichever path
+    /// it came: a client's text, a prepared statement, a routine's body.
+    /// The caller reports the result.
+    pub(crate) async fn run_txn_stmt(
+        &mut self,
+        stmt: crate::sql::txn_stmt::TxnStmt,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::TxnStmt;
+        match stmt {
+            TxnStmt::Start {
+                access,
+                consistent_snapshot,
+            } => {
+                self.start_transaction(access).await?;
+                // As in MySQL, a transaction started gives up the table
+                // locks.
+                self.release_table_locks();
+                if consistent_snapshot {
+                    self.take_consistent_snapshot();
+                }
+                Ok(())
+            }
+            TxnStmt::Commit(completion) => self.finish_transaction(false, completion).await,
+            TxnStmt::Rollback(completion) => self.finish_transaction(true, completion).await,
+            TxnStmt::Savepoint(name) => self.set_savepoint(name),
+            TxnStmt::RollbackToSavepoint(name) => self.rollback_to_savepoint(&name),
+            TxnStmt::ReleaseSavepoint(name) => self.release_savepoint(&name),
+            TxnStmt::SetTransaction {
+                scope,
+                characteristics,
+            } => self.set_transaction(scope, characteristics),
+            TxnStmt::LockTables(specs) => self.lock_tables(specs).await,
+            TxnStmt::UnlockTables => self.unlock_tables().await,
+        }
+    }
+
+    /// `SAVEPOINT name`: remember where the open transaction is. As in
+    /// MySQL, outside a transaction there is nothing to remember and it
+    /// does nothing, and a name set again moves to the end. Over TDS
+    /// (`SAVE TRAN`) it needs a transaction (628), and names may repeat:
+    /// the latest of a name is the one rolled back to, as in T-SQL.
+    fn set_savepoint(&mut self, name: String) -> Result<(), QueryError> {
+        self.ensure_transaction().map_err(|e| {
+            QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                e.to_string(),
+            )
+        })?;
+        if !self.session.in_transaction() {
+            if self.begin_commits_open {
+                return Ok(());
+            }
+            return Err(QueryError::new(
+                1305,
+                "25000",
+                "Cannot issue SAVE TRANSACTION when there is no BEGIN TRANSACTION.",
+            ));
+        }
+        let level = self.trigger_depth;
+        if self.begin_commits_open {
+            self.session
+                .savepoints
+                .retain(|s| !(s.level == level && s.is(&name, false)));
+        }
+        let at = self.session.writes().lock().mark();
+        self.session
+            .savepoints
+            .push(crate::server::session::Savepoint { name, at, level });
+        Ok(())
+    }
+
+    /// The latest savepoint `name` of the current level (a trigger sees
+    /// only its own), or the error for one that is not there: 1305, as
+    /// MySQL has it; over TDS, T-SQL's message (6401 there).
+    fn find_savepoint(&self, name: &str) -> Result<usize, QueryError> {
+        let level = self.trigger_depth;
+        self.session
+            .savepoints
+            .iter()
+            .rposition(|s| s.level == level && s.is(name, !self.begin_commits_open))
+            .ok_or_else(|| {
+                if self.begin_commits_open {
+                    QueryError::new(1305, "42000", format!("SAVEPOINT {name} does not exist"))
+                } else {
+                    QueryError::new(
+                        1305,
+                        "3B001",
+                        format!(
+                            "Cannot roll back {name}. No transaction or savepoint of that \
+                             name was found."
+                        ),
+                    )
+                }
+            })
+    }
+
+    /// `ROLLBACK [WORK] TO [SAVEPOINT] name`: undo the changes made since
+    /// the savepoint, which stays; the savepoints set after it go. Row
+    /// locks, metadata locks and the transaction's snapshot are kept, as
+    /// in InnoDB.
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), QueryError> {
+        let i = self.find_savepoint(name)?;
+        let at = self.session.savepoints[i].at;
+        self.session.savepoints.truncate(i + 1);
+        self.session.writes().lock().truncate(at);
+        Ok(())
+    }
+
+    /// `RELEASE SAVEPOINT name`: forget the savepoint and those set after
+    /// it; the changes stay.
+    fn release_savepoint(&mut self, name: &str) -> Result<(), QueryError> {
+        let i = self.find_savepoint(name)?;
+        self.session.savepoints.truncate(i);
+        Ok(())
+    }
+
+    /// The characteristics the next transaction gets: the session's, as
+    /// `SET TRANSACTION` (no scope) changed them for it, as `access` (from
+    /// `START TRANSACTION`) changes them in turn.
+    fn next_traits(&self, access: Option<crate::sql::txn_stmt::Access>) -> crate::txn::TxnTraits {
+        use crate::sql::txn_stmt::Access;
+        let next = self.session.next_transaction;
+        crate::txn::TxnTraits {
+            isolation: next.isolation.unwrap_or(self.session.isolation_level),
+            read_only: match access.or(next.access) {
+                Some(Access::ReadOnly) => true,
+                Some(Access::ReadWrite) => false,
+                None => self.session.transaction_read_only,
+            },
+        }
+    }
+
+    /// Begin a transaction of this session with `traits`: the open one, or
+    /// an autocommit statement's.
+    fn begin_txn(
+        &mut self,
+        traits: crate::txn::TxnTraits,
+    ) -> crate::txn::TransactionResult<crate::txn::Transaction> {
+        let txn = self.txn_manager.begin_for(
+            self.connection_id,
+            traits.isolation,
+            // A secondary's transactions only read, whatever they say.
+            traits.read_only || self.read_only(),
+        )?;
+        self.session.active = traits;
+        Ok(txn)
+    }
+
+    /// `BEGIN`, `START TRANSACTION [modes]`.
+    async fn start_transaction(
+        &mut self,
+        access: Option<crate::sql::txn_stmt::Access>,
+    ) -> Result<(), QueryError> {
         if self.session.in_transaction() {
             // T-SQL transactions nest: a second BEGIN TRAN leaves the first
             // uncommitted and only adds a level, which its COMMIT takes
@@ -2887,44 +3662,158 @@ impl QueryEngine {
             // a ROLLBACK at any level undoes everything.
             if !self.begin_commits_open {
                 self.nested_begins = self.transaction_depth() + 1;
-                return self.send_ok().await;
+                return Ok(());
             }
             // In MySQL, starting a transaction ends the one that is open
             // by committing it. Clients rely on it: after a statement fails
             // inside a transaction they simply begin again.
             if let Err(e) = self.commit_open_transaction().await {
-                return self.send_commit_error(&e).await;
+                let (code, state, message) = commit_error(&e);
+                return Err(QueryError::new(code, state, message));
             }
         }
+        let traits = self.next_traits(access);
+        self.open_transaction(traits)
+    }
 
-        // Read-only mode (replica) requires read-only transactions
-        let read_only = self.read_only();
-        match self
-            .txn_manager
-            .begin(self.session.isolation_level, read_only)
-        {
+    /// `WITH CONSISTENT SNAPSHOT`: the transaction just started takes its
+    /// snapshot now rather than at its first read. Only REPEATABLE READ
+    /// keeps one, as in InnoDB; at another level the phrase is ignored,
+    /// with a warning.
+    fn take_consistent_snapshot(&mut self) {
+        if self.session.current_txn.is_none() {
+            return;
+        }
+        if self.session.active.isolation == IsolationLevel::RepeatableRead {
+            self.txn_view();
+        } else {
+            self.session.add_warning(
+                "Warning",
+                138,
+                "InnoDB: WITH CONSISTENT SNAPSHOT was ignored because this phrase can only be \
+                 used with REPEATABLE READ isolation level."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Open the session's transaction with `traits`.
+    fn open_transaction(&mut self, traits: crate::txn::TxnTraits) -> Result<(), QueryError> {
+        match self.begin_txn(traits) {
             Ok(txn) => {
                 self.session.begin_transaction(txn.txn_id);
                 self.nested_begins = 1;
                 debug!(
                     connection_id = self.connection_id,
                     txn_id = txn.txn_id,
-                    read_only = read_only,
+                    ?traits,
                     "Started transaction"
                 );
+                Ok(())
             }
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &e.to_string(),
-                    )
-                    .await;
+            Err(e) => Err(QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                e.to_string(),
+            )),
+        }
+    }
+
+    /// `COMMIT` or `ROLLBACK` (`rollback`), `[AND [NO] CHAIN] [[NO]
+    /// RELEASE]`: end the open transaction (if any); `AND CHAIN` opens a
+    /// new one with the same characteristics, `RELEASE` closes the
+    /// connection after the reply.
+    async fn finish_transaction(
+        &mut self,
+        rollback: bool,
+        completion: crate::sql::txn_stmt::Completion,
+    ) -> Result<(), QueryError> {
+        // The COMMIT of an inner T-SQL level only closes that level.
+        if !rollback && !self.begin_commits_open && self.transaction_depth() > 1 {
+            self.nested_begins = self.transaction_depth() - 1;
+            return Ok(());
+        }
+        let traits = if self.session.in_transaction() {
+            self.session.active
+        } else {
+            self.next_traits(None)
+        };
+        if rollback {
+            self.roll_back_transaction().await?;
+        } else if let Err(e) = self.commit_open_transaction().await {
+            let (code, state, message) = commit_error(&e);
+            return Err(QueryError::new(code, state, message));
+        }
+        // The characteristics SET TRANSACTION gave the next transaction
+        // are used up by this one's end.
+        self.session.next_transaction = Default::default();
+        // What the statement does not say, completion_type does.
+        use crate::txn::CompletionType;
+        let default = self.session.completion_type;
+        if completion
+            .chain
+            .unwrap_or(default == CompletionType::Chain && completion.release != Some(true))
+        {
+            self.open_transaction(traits)?;
+        }
+        if completion
+            .release
+            .unwrap_or(default == CompletionType::Release && completion.chain != Some(true))
+        {
+            self.close_after_reply = true;
+        }
+        Ok(())
+    }
+
+    /// `SET [GLOBAL | SESSION] TRANSACTION characteristics`.
+    fn set_transaction(
+        &mut self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        characteristics: crate::sql::txn_stmt::Characteristics,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{Access, TxnScope};
+        let read_only = characteristics.access.map(|a| a == Access::ReadOnly);
+        match scope {
+            TxnScope::Next => {
+                if self.session.in_transaction() {
+                    return Err(characteristics_locked());
+                }
+                let next = &mut self.session.next_transaction;
+                next.isolation = characteristics.isolation.or(next.isolation);
+                next.access = characteristics.access.or(next.access);
+            }
+            TxnScope::Session => {
+                // A session value replaces what SET TRANSACTION gave the
+                // next transaction for the same characteristic, as in
+                // MySQL (which keeps one value for both).
+                let next = &mut self.session.next_transaction;
+                if characteristics.isolation.is_some() {
+                    next.isolation = None;
+                }
+                if characteristics.access.is_some() {
+                    next.access = None;
+                }
+                if let Some(level) = characteristics.isolation {
+                    self.session.set_isolation_level(level);
+                }
+                if let Some(read_only) = read_only {
+                    self.session.transaction_read_only = read_only;
+                }
+            }
+            TxnScope::Global => {
+                self.require_global_admin()?;
+                // For sessions that start from now on, as in MySQL.
+                self.txn_manager.update_defaults(|d| {
+                    if let Some(level) = characteristics.isolation {
+                        d.traits.isolation = level;
+                    }
+                    if let Some(read_only) = read_only {
+                        d.traits.read_only = read_only;
+                    }
+                });
             }
         }
-
-        self.send_ok().await
+        Ok(())
     }
 
     /// Bring this session's copy of the stored functions up to date.
@@ -2982,6 +3871,47 @@ impl QueryEngine {
     /// truncating, or dropping them touches neither the shared catalog, the
     /// metadata lock table, nor the Raft log.
     async fn drop_temp_tables(&mut self, plan: PhysicalPlan) -> TempDrop {
+        // A read-only transaction drops no table, not even its own (MySQL
+        // 1792).
+        if matches!(
+            plan,
+            PhysicalPlan::DropTable {
+                temporary: true,
+                ..
+            } | PhysicalPlan::DropMultipleTables {
+                temporary: true,
+                ..
+            }
+        ) && self.statement_read_only()
+        {
+            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
+        // `DROP TABLE` of a temporary table is a schema change like any
+        // other: refused if the session is read-only.
+        let drops_temp = match &plan {
+            PhysicalPlan::DropTable {
+                name,
+                temporary: false,
+                ..
+            } => self.temp.is_temp_table(name),
+            PhysicalPlan::DropMultipleTables {
+                names,
+                temporary: false,
+                ..
+            } => names.iter().any(|name| self.temp.is_temp_table(name)),
+            _ => false,
+        };
+        if drops_temp && self.next_traits(None).read_only {
+            return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
         match plan {
             PhysicalPlan::DropTable {
                 name,
@@ -3071,7 +4001,7 @@ impl QueryEngine {
                 lock,
             } => {
                 if let Some(old_def) = self.temp.get_table(&table) {
-                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     let old_name = table.clone();
@@ -3256,7 +4186,7 @@ impl QueryEngine {
                 lock,
             } => {
                 if let Some(mut def) = self.temp.get_table(&table) {
-                    if let Err(e) = self.flush_temp_pending_changes(&table) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
@@ -3340,7 +4270,7 @@ impl QueryEngine {
                     None => self.temp.find_index_by_name(&name).map(|(t, _)| t),
                 };
                 if let Some(target) = target_temp {
-                    if let Err(e) = self.flush_temp_pending_changes(&target) {
+                    if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
                     if let Err(e) = crate::executor::ddl::validate_algorithm_lock(
@@ -3372,56 +4302,26 @@ impl QueryEngine {
                     lock,
                 }))
             }
-            PhysicalPlan::TruncateTable { table } => {
-                if self.truncate_own_temp_table(&table) {
-                    TempDrop::Done
-                } else {
-                    TempDrop::Plan(Box::new(PhysicalPlan::TruncateTable { table }))
+            PhysicalPlan::TruncateTable { table } if self.temp.is_temp_table(&table) => {
+                if let Err(e) = self.commit_for_temp_schema_change().await {
+                    return TempDrop::Error(e);
                 }
+                self.truncate_own_temp_table(&table);
+                TempDrop::Done
             }
             other => TempDrop::Plan(Box::new(other)),
         }
     }
 
-    /// Flush any uncommitted pending changes targeting `table` into `self.temp`
-    /// before executing schema/index DDL on that temporary table, without
-    /// touching pending changes on permanent tables or other temporary tables.
-    fn flush_temp_pending_changes(
-        &mut self,
-        table: &TableName,
-    ) -> crate::executor::ExecutorResult<()> {
-        let Some((start, end)) = self.temp.key_range(table) else {
-            return Ok(());
-        };
-        if !self.session.has_pending_changes() {
-            return Ok(());
-        }
-        let all = self.session.take_pending_changes();
-        let (ours, rest): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|c| start <= c.key && c.key < end);
-        if ours.is_empty() {
-            self.session.add_pending_changes(rest);
-            return Ok(());
-        }
-        if let Err(msg) = self.temp.check(&ours, false) {
-            self.session.add_pending_changes(rest);
-            self.session.add_pending_changes(ours);
-            return Err(crate::executor::ExecutorError::Internal(msg));
-        }
-        self.temp.apply(0, ours, false);
-        self.session.add_pending_changes(rest);
-        Ok(())
-    }
-
     /// Drop one of this session's temporary tables: its rows, its definition in
     /// `self.temp`, and any changes to it that an open transaction has not
-    /// committed yet. False if the table is not one.
+    /// committed yet (`DROP TEMPORARY TABLE` does not commit, in MySQL as
+    /// here). False if the table is not one.
     fn drop_own_temp_table(&mut self, name: &TableName) -> bool {
         let Some((start, end)) = self.temp.key_range(name) else {
             return false;
         };
-        self.session
-            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
+        self.session.forget_writes_in(&start, &end);
         if let Some(id) = self.temp.remove_table(name) {
             // Its AUTO_INCREMENT counter was only ever in memory.
             self.txn_manager.auto_increment().forget(id);
@@ -3431,15 +4331,10 @@ impl QueryEngine {
         }
     }
 
-    /// Truncate one of this session's temporary tables: clear its rows, any
-    /// uncommitted pending changes targeting it, and its in-memory
+    /// Truncate one of this session's temporary tables (the open
+    /// transaction committed first): clear its rows and its in-memory
     /// AUTO_INCREMENT counter. False if the table is not one.
     fn truncate_own_temp_table(&mut self, name: &TableName) -> bool {
-        let Some((start, end)) = self.temp.key_range(name) else {
-            return false;
-        };
-        self.session
-            .retain_pending_changes(|change| !(start <= change.key && change.key < end));
         if let Some(id) = self.temp.truncate_table(name) {
             self.txn_manager.auto_increment().forget(id);
             true
@@ -3533,14 +4428,14 @@ impl QueryEngine {
             tables
         };
         if !shared.is_empty() {
-            let changeset = ChangeSet::new_with_changes_ignore(txn_id, shared, ignore_duplicates)
-                .for_tables(tables);
+            let changeset =
+                ChangeSet::new_with_changes_ignore(shared, ignore_duplicates).for_tables(tables);
             self.raft_node
                 .propose_changes(changeset)
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        self.temp.apply(txn_id, temporary, ignore_duplicates);
+        self.temp.apply(temporary, ignore_duplicates);
         Ok(())
     }
 
@@ -3616,18 +4511,252 @@ impl QueryEngine {
         self.session.is_read_only || !self.txn_manager.is_leader()
     }
 
-    /// The row locking a statement of this session does.
-    fn lock_handle(&self) -> crate::executor::context::LockHandle {
+    /// The view a statement's plain reads go through: a snapshot of
+    /// storage (the session's temporary rows over it) taken now, held until
+    /// the statement and anything streaming its rows are done. Locking
+    /// reads and the rows DML changes are read as they are now instead.
+    fn statement_view(&self) -> crate::txn::ReadView {
+        crate::txn::ReadView::at(self.mvcc.inner().snapshot())
+    }
+
+    /// Whether the open transaction's plain reads all go through one
+    /// snapshot: under REPEATABLE READ, and under SERIALIZABLE on a
+    /// secondary, which takes no locks (`serializable_lock`).
+    fn keeps_snapshot(&self) -> bool {
+        match self.session.active.isolation {
+            IsolationLevel::RepeatableRead => true,
+            IsolationLevel::Serializable => self.read_only(),
+            _ => false,
+        }
+    }
+
+    /// The lock a plain read takes in a SERIALIZABLE transaction: InnoDB
+    /// reads it `FOR SHARE`, every table it reads (subqueries and views
+    /// included), gaps too. An autocommit read outside a transaction
+    /// locks nothing, nor does a secondary, which takes no locks at all:
+    /// its transaction reads one snapshot instead (`keeps_snapshot`).
+    fn serializable_lock(&self) -> Option<crate::executor::context::ReadLock> {
+        use crate::executor::context::{LockWait, ReadLock};
+        (self.session.current_txn.is_some()
+            && self.session.active.isolation == IsolationLevel::Serializable
+            && !self.read_only())
+        .then(|| ReadLock {
+            mode: crate::txn::LockMode::Shared,
+            wait: LockWait::Wait,
+            of: Vec::new(),
+        })
+    }
+
+    /// The open transaction's snapshot, taken now if it has none yet.
+    fn txn_view(&mut self) -> crate::server::session::TxnView {
+        if let Some(view) = &self.session.txn_view {
+            return view.clone();
+        }
+        // Read before the snapshot is taken: a schema change the snapshot
+        // misses moves the catalog past it, sooner or later.
+        let catalog_version = self
+            .catalog_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        let view = crate::server::session::TxnView {
+            view: self.statement_view(),
+            catalog_version,
+        };
+        self.session.txn_view = Some(view.clone());
+        view
+    }
+
+    /// Make `context`, a plain read of `plan_use`'s tables whose metadata
+    /// locks are held, read as its isolation level has it:
+    ///
+    /// - REPEATABLE READ, in a transaction: through the transaction's
+    ///   snapshot, which this read takes if it is the transaction's first
+    ///   of a table (as InnoDB's first consistent read does).
+    /// - READ UNCOMMITTED: the latest committed rows, with every other
+    ///   session's uncommitted changes over them, and its own over those.
+    /// - Otherwise `context` keeps the statement's own snapshot.
+    ///
+    /// A table whose definition has changed since the snapshot - altered,
+    /// truncated, indexed, created - cannot be read through it: 1412, as
+    /// InnoDB refuses an index newer than the read view. Every such change
+    /// stores the next version of the table's record, so the record the
+    /// snapshot holds tells.
+    async fn consistent_read(
+        &mut self,
+        context: &mut TransactionContext,
+        plan_use: &PlanUse,
+    ) -> ProtocolResult<()> {
+        if plan_use.used.is_empty() && !plan_use.uses_temp {
+            return Ok(());
+        }
+        // The statement's level: its transaction's, or, for a plain read
+        // outside one, the one the next transaction would have. A statement
+        // nested in another's implicit transaction reads as it is given.
+        let in_transaction = context.txn_id != 0;
+        let level = if !in_transaction {
+            self.next_traits(None).isolation
+        } else if self.session.current_txn == Some(context.txn_id) {
+            self.session.active.isolation
+        } else {
+            return Ok(());
+        };
+        // A secondary's LOCK TABLES ... READ: the snapshot taken then,
+        // whatever the level.
+        let pinned = if let Some(pinned) = self.locked_tables_view() {
+            pinned
+        } else {
+            if level == IsolationLevel::ReadUncommitted {
+                context
+                    .reading_uncommitted(self.connections.uncommitted_except(self.connection_id));
+                return Ok(());
+            }
+            if !in_transaction || !self.keeps_snapshot() {
+                return Ok(());
+            }
+            self.txn_view()
+        };
+        let now = self
+            .catalog_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now != pinned.catalog_version {
+            let reader = pinned.view.reader(self.mvcc.inner().as_ref());
+            for (name, stamp) in plan_use.used.iter() {
+                let crate::catalog::ObjectStamp::Table { id, version } = stamp else {
+                    continue;
+                };
+                if self.temp.is_temp_table(name) {
+                    continue;
+                }
+                let key = crate::catalog::store::table_key(name);
+                let then = reader
+                    .get(&key)
+                    .await
+                    .map_err(crate::executor::ExecutorError::from)?;
+                // Unchanged, or changed in its metadata only.
+                let unchanged = then
+                    .as_deref()
+                    .and_then(crate::catalog::store::decode_table)
+                    .is_some_and(|record| {
+                        (record.def.id == *id && record.def.version == *version)
+                            || self
+                                .catalog
+                                .read()
+                                .get_table(name)
+                                .is_some_and(|now| record.def.stores_rows_as(now))
+                    });
+                if unchanged {
+                    continue;
+                }
+                // A table with no record of its own (a system table) has no
+                // definition to have changed.
+                if then.is_none()
+                    && self
+                        .mvcc
+                        .inner()
+                        .get(&key)
+                        .await
+                        .map_err(crate::executor::ExecutorError::from)?
+                        .is_none()
+                {
+                    continue;
+                }
+                return Err(ProtocolError::Sql(
+                    crate::sql::SqlError::TableDefinitionChanged,
+                ));
+            }
+        }
+        context.read_view = pinned.view;
+        Ok(())
+    }
+
+    /// Start a statement that is not a schema change, wherever it comes
+    /// from (a client, a procedure or trigger body, a side of a UNION,
+    /// LOAD DATA): find the transaction it runs in and build the context
+    /// its executors read and write through. Returns the context, and the
+    /// ID of the implicit transaction opened for this statement alone, if
+    /// one was: the caller commits it with `end_implicit_txn` when the
+    /// statement is done; a failure leaves it to `abandon_statement`.
+    ///
+    /// - With autocommit off, a statement that finds no transaction open
+    ///   starts one.
+    /// - In an open transaction the statement runs in it: it sees the
+    ///   transaction's own changes and takes its locks for it.
+    /// - Otherwise a statement that `writes`, or reads with `read_lock`,
+    ///   runs in an implicit transaction of its own, so that it takes
+    ///   locks like any other transaction; a plain read takes none.
+    fn begin_statement(
+        &mut self,
+        writes: bool,
+        read_lock: Option<crate::executor::context::ReadLock>,
+    ) -> ProtocolResult<(TransactionContext, Option<u64>)> {
+        self.ensure_transaction()?;
+        let writes_to = self.session.writes().clone();
+        let read_lock = match read_lock {
+            None if !writes => self.serializable_lock(),
+            given => given,
+        };
+        // The open transaction, or the implicit one of the statement this
+        // one is nested in.
+        if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
+            let read_view = self.statement_view();
+            let context = TransactionContext::in_write_set(txn_id, read_view, writes_to)
+                .with_locks(self.lock_handle(read_lock));
+            return Ok((context, None));
+        }
+        if writes || read_lock.is_some() {
+            let traits = self.next_traits(None);
+            let txn = self.begin_txn(traits)?;
+            self.implicit_txn = Some(txn.txn_id);
+            let read_view = self.statement_view();
+            let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
+                .with_locks(self.lock_handle(read_lock));
+            return Ok((context, Some(txn.txn_id)));
+        }
+        let read_view = self.statement_view();
+        Ok((
+            TransactionContext::in_write_set(0, read_view, writes_to),
+            None,
+        ))
+    }
+
+    /// Commit the implicit transaction `begin_statement` opened for a
+    /// statement that has finished, with the changes it and the statements
+    /// nested in it made (in one proposal), unless something has ended it
+    /// already. On failure the transaction is left for `abandon_statement`.
+    async fn end_implicit_txn(
+        &mut self,
+        txn_id: u64,
+        ignore_duplicates: bool,
+    ) -> ProtocolResult<()> {
+        if self.implicit_txn != Some(txn_id) {
+            return Ok(());
+        }
+        let changes = self.session.take_pending_changes();
+        if !changes.is_empty() {
+            self.commit_changes(txn_id, changes, ignore_duplicates)
+                .await
+                .map_err(ProtocolError::Raft)?;
+        }
+        self.txn_manager.commit(txn_id).await?;
+        self.implicit_txn = None;
+        Ok(())
+    }
+
+    /// The row locking a statement of this session does; `read` is the
+    /// statement's `FOR UPDATE` / `FOR SHARE`, if it has one.
+    fn lock_handle(
+        &self,
+        read: Option<crate::executor::context::ReadLock>,
+    ) -> crate::executor::context::LockHandle {
         crate::executor::context::LockHandle {
             manager: self.txn_manager.locks().clone(),
             timeout: self.session.lock_wait_timeout,
             // READ COMMITTED locks rows only; REPEATABLE READ also locks the
             // ranges it has read against inserts.
             gap_locks: !matches!(
-                self.session.isolation_level,
+                self.session.active.isolation,
                 IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
             ),
-            read: self.read_lock.clone(),
+            read,
         }
     }
 
@@ -3635,26 +4764,34 @@ impl QueryEngine {
     /// is: the session itself. (Out of the way of transaction IDs, which
     /// count up from one.)
     fn lock_owner(&self) -> u64 {
-        (1 << 62) | u64::from(self.connection_id)
+        crate::txn::owner::statement(self.connection_id)
     }
 
     /// Lock, shared, each table and view a statement uses, for `owner`: a
     /// schema change then waits until the owner has finished with them. A
     /// statement that finds a schema change holding or waiting for one of
-    /// them waits its turn.
+    /// them waits its turn. A locking read takes them as a writer does.
     async fn lock_used(
         &mut self,
         owner: u64,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
+        how: TableUse,
     ) -> ProtocolResult<()> {
+        if self.session.current_txn.is_none() && (!plan_use.used.is_empty() || plan_use.uses_temp) {
+            self.ran_as_transaction = true;
+        }
         if plan_use.used.is_empty() {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
-        let locking_read = self.read_lock.is_some();
         for (name, _) in plan_use.used.iter() {
-            if locking_read || write_target == Some(name) {
+            if how == TableUse::Definition {
+                self.mdl
+                    .lock_metadata(owner, name, wait)
+                    .await
+                    .map_err(metadata_lock_error)?;
+            } else if how == TableUse::LockingRead || write_target == Some(name) {
                 self.mdl
                     .lock_shared_write(owner, name, wait)
                     .await
@@ -3678,12 +4815,13 @@ impl QueryEngine {
         &mut self,
         plan_use: &PlanUse,
         write_target: Option<&TableName>,
+        how: TableUse,
     ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use, write_target).await?;
+        self.lock_used(owner, plan_use, write_target, how).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -3822,6 +4960,22 @@ impl QueryEngine {
         names
     }
 
+    /// Commit the open transaction, as MySQL does before a statement that
+    /// commits implicitly; a trigger may not (MySQL 1422). False if the
+    /// statement cannot go on; the client has been told why.
+    async fn commit_implicitly(&mut self) -> ProtocolResult<bool> {
+        if self.trigger_depth > 0 {
+            self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await?;
+            return Ok(false);
+        }
+        if let Err(message) = self.commit_open_transaction().await {
+            self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
+                .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Begin a schema change: commit the open transaction, as MySQL does
     /// before any statement that changes the schema, then lock `names`.
     /// The locks are the statement's own and go when it ends. False if the
@@ -3830,9 +4984,14 @@ impl QueryEngine {
         &mut self,
         names: Vec<(TableName, crate::txn::MdlMode)>,
     ) -> ProtocolResult<bool> {
-        if let Err(message) = self.commit_open_transaction().await {
-            self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
-                .await?;
+        if !self.commit_implicitly().await? {
+            return Ok(false);
+        }
+        // Checked once the transaction is over: against the session's
+        // setting (MySQL 1792).
+        if self.next_traits(None).read_only {
+            let e = read_only_transaction_error();
+            self.send_error(e.code, &e.sqlstate, &e.message).await?;
             return Ok(false);
         }
         match self.lock_schema_change(&names).await {
@@ -3881,10 +5040,12 @@ impl QueryEngine {
     /// With autocommit off, a statement that finds no transaction open
     /// starts one; it stays open until COMMIT or ROLLBACK.
     fn ensure_transaction(&mut self) -> ProtocolResult<()> {
-        if !self.session.autocommit && self.session.current_txn.is_none() {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
+        if !self.session.autocommit
+            && !self.autocommit_statement
+            && self.session.current_txn.is_none()
+        {
+            let traits = self.next_traits(None);
+            let txn = self.begin_txn(traits)?;
             self.session.begin_transaction(txn.txn_id);
             // A new transaction is one level deep, whatever depth the last
             // one ended at.
@@ -3896,6 +5057,7 @@ impl QueryEngine {
     /// Roll the session's open transaction back, if it has one: its
     /// uncommitted changes are dropped and its locks released.
     async fn roll_back_open_transaction(&mut self) {
+        self.session.next_transaction = Default::default();
         self.session.clear_pending_changes();
         if let Some(txn_id) = self.session.current_txn {
             match self.txn_manager.rollback(txn_id).await {
@@ -3910,6 +5072,9 @@ impl QueryEngine {
     /// Commit the session's open transaction, if it has one. On failure the
     /// transaction has been rolled back.
     async fn commit_open_transaction(&mut self) -> Result<(), String> {
+        // A commit, explicit or implicit (a schema change's, a BEGIN's),
+        // uses up what SET TRANSACTION gave the next transaction.
+        self.session.next_transaction = Default::default();
         let Some(txn_id) = self.session.current_txn else {
             return Ok(());
         };
@@ -3954,21 +5119,31 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Report a commit that failed.
-    async fn send_commit_error(&mut self, e: &str) -> ProtocolResult<()> {
-        if e.contains("Write conflict") {
-            self.send_error(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
-                .await
-        } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
-            self.send_error(codes::ER_DUP_ENTRY, "23000", e).await
-        } else {
-            self.send_error(
-                codes::ER_UNKNOWN_ERROR,
-                states::GENERAL_ERROR,
-                &format!("Raft commit failed: {}", e),
-            )
-            .await
+    /// Commit the open transaction, as a schema change to a temporary table
+    /// (ALTER TABLE, CREATE or DROP INDEX, TRUNCATE TABLE) does first in
+    /// MySQL; a schema change to an ordinary table does the same.
+    async fn commit_for_temp_schema_change(&mut self) -> crate::executor::ExecutorResult<()> {
+        if self.trigger_depth > 0 {
+            return Err(crate::executor::ExecutorError::mysql(
+                1422,
+                "HY000",
+                COMMIT_IN_TRIGGER,
+            ));
         }
+        self.commit_open_transaction().await.map_err(|e| {
+            let (code, state, message) = commit_error(&e);
+            crate::executor::ExecutorError::mysql(code, state, message)
+        })?;
+        // Checked once the transaction is over: against the session's
+        // setting (MySQL 1792), as for any schema change.
+        if self.next_traits(None).read_only {
+            return Err(crate::executor::ExecutorError::mysql(
+                1792,
+                "25006",
+                read_only_transaction_error().message,
+            ));
+        }
+        Ok(())
     }
 
     /// How many BEGINs deep the session is: 0 outside a transaction, 1 in
@@ -3983,31 +5158,17 @@ impl QueryEngine {
         }
     }
 
-    /// Handle COMMIT
-    async fn handle_commit(&mut self) -> ProtocolResult<()> {
-        // The COMMIT of an inner level only closes that level.
-        if !self.begin_commits_open && self.transaction_depth() > 1 {
-            self.nested_begins = self.transaction_depth() - 1;
-            return self.send_ok().await;
-        }
-        // COMMIT without BEGIN is a no-op
-        match self.commit_open_transaction().await {
-            Ok(()) => self.send_ok().await,
-            Err(e) => self.send_commit_error(&e).await,
-        }
-    }
-
-    /// Handle ROLLBACK
-    async fn handle_rollback(&mut self) -> ProtocolResult<()> {
+    /// `ROLLBACK`: undo the open transaction, if any.
+    async fn roll_back_transaction(&mut self) -> Result<(), QueryError> {
         // Clear any pending changes (not proposed to Raft)
         self.session.clear_pending_changes();
-
         if let Some(txn_id) = self.session.current_txn {
-            match self.txn_manager.rollback(txn_id).await {
+            let result = self.txn_manager.rollback(txn_id).await;
+            self.end_session_transaction();
+            match result {
                 // Not found: it was rolled back already, when this node
                 // stopped being the primary. That is what was asked for.
                 Ok(()) | Err(crate::txn::TransactionError::NotFound(_)) => {
-                    self.end_session_transaction();
                     debug!(
                         connection_id = self.connection_id,
                         txn_id = txn_id,
@@ -4015,61 +5176,336 @@ impl QueryEngine {
                     );
                 }
                 Err(e) => {
-                    self.end_session_transaction();
-                    return self
-                        .send_error(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            &e.to_string(),
-                        )
-                        .await;
+                    return Err(QueryError::new(
+                        codes::ER_UNKNOWN_ERROR,
+                        states::GENERAL_ERROR,
+                        e.to_string(),
+                    ))
                 }
             }
         }
-        // ROLLBACK without BEGIN is a no-op
-        self.send_ok().await
+        Ok(())
     }
 
-    /// Handle SET autocommit = value
-    async fn handle_set_autocommit(&mut self, value: bool) -> ProtocolResult<()> {
-        // Turning autocommit on commits the open transaction, changes and
-        // all. (Turning it off opens nothing yet: the next statement does.)
+    /// `SET autocommit`. Turning it on commits the open transaction,
+    /// changes and all. (Turning it off opens nothing yet: the next
+    /// statement does.)
+    async fn set_autocommit(&mut self, value: bool) -> Result<(), QueryError> {
         if value && !self.session.autocommit {
             if let Err(e) = self.commit_open_transaction().await {
                 self.session.set_autocommit(value);
-                return self.send_commit_error(&e).await;
+                let (code, state, message) = commit_error(&e);
+                return Err(QueryError::new(code, state, message));
             }
         }
-
         self.session.set_autocommit(value);
         debug!(
             connection_id = self.connection_id,
             autocommit = value,
             "Set autocommit"
         );
-        self.send_ok().await
+        Ok(())
     }
 
-    /// Handle SET TRANSACTION ISOLATION LEVEL
-    async fn handle_set_isolation_level(&mut self, level: IsolationLevel) -> ProtocolResult<()> {
-        // Can only change isolation level outside of a transaction
-        if self.session.in_transaction() {
-            return self
-                .send_error(
-                    codes::ER_CANT_CHANGE_TX_CHARACTERISTICS,
-                    states::GENERAL_ERROR,
-                    "Cannot change isolation level inside a transaction",
-                )
-                .await;
+    /// `SET` of the transaction variables: every value is checked before
+    /// any is set, as in MySQL.
+    async fn set_variables(
+        &mut self,
+        assignments: Vec<crate::sql::txn_stmt::VarAssignment>,
+    ) -> Result<(), QueryError> {
+        let mut checked = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let value = self.txn_var_value(&assignment).await?;
+            self.check_txn_var(assignment.scope, assignment.var)?;
+            checked.push((assignment.scope, assignment.var, value));
         }
+        for (scope, var, value) in checked {
+            self.set_txn_var(scope, var, value).await?;
+        }
+        Ok(())
+    }
 
-        self.session.set_isolation_level(level);
-        debug!(
-            connection_id = self.connection_id,
-            isolation_level = ?level,
-            "Set isolation level"
-        );
-        self.send_ok().await
+    /// The value `assignment` gives its variable, checked as MySQL checks
+    /// it: 1231 for a value the variable does not take, 1232 for one of the
+    /// wrong type (a fraction).
+    async fn txn_var_value(
+        &mut self,
+        assignment: &crate::sql::txn_stmt::VarAssignment,
+    ) -> Result<TxnVarValue, QueryError> {
+        use crate::sql::txn_stmt::{TxnScope, TxnVar, VarValue};
+        let var = assignment.var;
+        let value = match &assignment.value {
+            VarValue::Default => {
+                // GLOBAL: the server's own default; SESSION: the GLOBAL
+                // value; the next transaction: the session's.
+                let defaults = match assignment.scope {
+                    TxnScope::Global => crate::txn::SessionDefaults::default(),
+                    TxnScope::Session => self.txn_manager.defaults(),
+                    TxnScope::Next => crate::txn::SessionDefaults {
+                        traits: crate::txn::TxnTraits {
+                            isolation: self.session.isolation_level,
+                            read_only: self.session.transaction_read_only,
+                        },
+                        autocommit: self.session.autocommit,
+                        completion: self.session.completion_type,
+                    },
+                };
+                return Ok(match var {
+                    TxnVar::Autocommit => TxnVarValue::Flag(defaults.autocommit),
+                    TxnVar::TransactionIsolation => {
+                        TxnVarValue::Isolation(defaults.traits.isolation)
+                    }
+                    TxnVar::TransactionReadOnly => TxnVarValue::Flag(defaults.traits.read_only),
+                    TxnVar::CompletionType => TxnVarValue::Completion(defaults.completion),
+                });
+            }
+            VarValue::Other(expr) => self.evaluate_var_expr(var, expr).await?,
+            other => other.clone(),
+        };
+        let refused = || {
+            QueryError::new(
+                1231,
+                "42000",
+                format!(
+                    "Variable '{}' can't be set to the value of '{}'",
+                    var.name(),
+                    value.shown()
+                ),
+            )
+        };
+        let index = match &value {
+            VarValue::Int(n) => Some(*n),
+            _ => None,
+        };
+        let text = match &value {
+            VarValue::Text(t) => t.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        match var {
+            TxnVar::TransactionIsolation => {
+                use IsolationLevel as L;
+                let level = match (index, text.as_str()) {
+                    (Some(0), _) | (None, "READ-UNCOMMITTED") => L::ReadUncommitted,
+                    (Some(1), _) | (None, "READ-COMMITTED") => L::ReadCommitted,
+                    (Some(2), _) | (None, "REPEATABLE-READ") => L::RepeatableRead,
+                    (Some(3), _) | (None, "SERIALIZABLE") => L::Serializable,
+                    _ => return Err(refused()),
+                };
+                Ok(TxnVarValue::Isolation(level))
+            }
+            TxnVar::Autocommit | TxnVar::TransactionReadOnly => match (index, text.as_str()) {
+                (Some(0), _) | (None, "OFF") => Ok(TxnVarValue::Flag(false)),
+                (Some(1), _) | (None, "ON") => Ok(TxnVarValue::Flag(true)),
+                _ => Err(refused()),
+            },
+            TxnVar::CompletionType => {
+                use crate::txn::CompletionType as C;
+                match (index, text.as_str()) {
+                    (Some(0), _) | (None, "NO_CHAIN") => Ok(TxnVarValue::Completion(C::NoChain)),
+                    (Some(1), _) | (None, "CHAIN") => Ok(TxnVarValue::Completion(C::Chain)),
+                    (Some(2), _) | (None, "RELEASE") => Ok(TxnVarValue::Completion(C::Release)),
+                    _ => Err(refused()),
+                }
+            }
+        }
+    }
+
+    /// A value given as an expression (`@x`, `1 + 0`, `1.5`), evaluated.
+    async fn evaluate_var_expr(
+        &mut self,
+        var: crate::sql::txn_stmt::TxnVar,
+        expr: &str,
+    ) -> Result<crate::sql::txn_stmt::VarValue, QueryError> {
+        use crate::sql::txn_stmt::VarValue;
+        let query = format!("SELECT {expr}");
+        // Read as the client's own query is: with the client's privileges
+        // (the evaluated value may be shown in error 1231).
+        let required = {
+            let stmt = crate::sql::Parser::parse_one(&query).map_err(|e| {
+                QueryError::new(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, e.to_string())
+            })?;
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog)
+                .for_session(temp_map.as_ref(), self.session.database.clone());
+            let resolved = resolver
+                .resolve(stmt)
+                .map_err(|e| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", e.to_string()))?;
+            self.extract_required_privileges(&resolved, &catalog)
+        };
+        if !required.is_empty() {
+            self.check_authorization(&required)
+                .await
+                .map_err(|message| {
+                    QueryError::new(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, message)
+                })?;
+        }
+        let rows = self
+            .execute_select_buffered(&query)
+            .await
+            .map_err(|message| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", message))?;
+        let datum = rows
+            .first()
+            .and_then(|row| row.values().first().cloned())
+            .unwrap_or(Datum::Null);
+        Ok(match datum {
+            Datum::Int(n) => VarValue::Int(n),
+            Datum::UnsignedInt(n) => VarValue::Int(i64::try_from(n).unwrap_or(i64::MAX)),
+            Datum::Bool(b) => VarValue::Int(i64::from(b)),
+            Datum::String(text) => VarValue::Text(text),
+            Datum::Bytes(bytes) => VarValue::Text(String::from_utf8_lossy(&bytes).into_owned()),
+            Datum::Null => VarValue::Text("NULL".to_string()),
+            _ => {
+                return Err(QueryError::new(
+                    1232,
+                    "42000",
+                    format!("Incorrect argument type to variable '{}'", var.name()),
+                ))
+            }
+        })
+    }
+
+    /// Whether a variable may be set here and now: what setting it would
+    /// refuse, refused before anything is set.
+    fn check_txn_var(
+        &self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        var: crate::sql::txn_stmt::TxnVar,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{TxnScope, TxnVar};
+        if scope == TxnScope::Next && self.session.in_transaction() {
+            return Err(characteristics_locked());
+        }
+        if scope == TxnScope::Global {
+            self.require_global_admin()?;
+        }
+        if var == TxnVar::Autocommit && self.trigger_depth > 0 {
+            return Err(QueryError::new(
+                1445,
+                "HY000",
+                "Not allowed to set autocommit from a stored function or trigger",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Set a transaction variable to a checked value.
+    async fn set_txn_var(
+        &mut self,
+        scope: crate::sql::txn_stmt::TxnScope,
+        var: crate::sql::txn_stmt::TxnVar,
+        value: TxnVarValue,
+    ) -> Result<(), QueryError> {
+        use crate::sql::txn_stmt::{Access, Characteristics, TxnScope};
+        match value {
+            TxnVarValue::Isolation(level) => self.set_transaction(
+                scope,
+                Characteristics {
+                    isolation: Some(level),
+                    access: None,
+                },
+            ),
+            TxnVarValue::Flag(read_only)
+                if var == crate::sql::txn_stmt::TxnVar::TransactionReadOnly =>
+            {
+                self.set_transaction(
+                    scope,
+                    Characteristics {
+                        isolation: None,
+                        access: Some(if read_only {
+                            Access::ReadOnly
+                        } else {
+                            Access::ReadWrite
+                        }),
+                    },
+                )
+            }
+            TxnVarValue::Flag(on) => {
+                if scope == TxnScope::Global {
+                    self.require_global_admin()?;
+                    self.txn_manager.update_defaults(|d| d.autocommit = on);
+                    Ok(())
+                } else {
+                    self.set_autocommit(on).await
+                }
+            }
+            TxnVarValue::Completion(completion) => {
+                if scope == TxnScope::Global {
+                    self.require_global_admin()?;
+                    self.txn_manager
+                        .update_defaults(|d| d.completion = completion);
+                } else {
+                    self.session.completion_type = completion;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A server-wide setting is the administrator's to change.
+    fn require_global_admin(&self) -> Result<(), QueryError> {
+        if self.session.user == "root" {
+            return Ok(());
+        }
+        Err(QueryError::new(
+            1227,
+            "42000",
+            "Access denied; you need (at least one of) the SUPER or \
+             SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
+        ))
+    }
+
+    /// Whether the statement about to run runs in a read-only transaction:
+    /// the open one (or the statement's this one is nested in), or else
+    /// the one it would begin.
+    fn statement_read_only(&self) -> bool {
+        if self.session.in_transaction() || self.implicit_txn.is_some() {
+            self.session.active.read_only
+        } else {
+            self.next_traits(None).read_only
+        }
+    }
+
+    /// Whether `plan`, run in a read-only transaction, is refused with
+    /// 1792: it changes a lasting table, or locks one's rows `FOR UPDATE`
+    /// (temporary tables are the session's own and exempt, as in MySQL).
+    fn writes_in_read_only(
+        &self,
+        plan: &PhysicalPlan,
+        plan_use: &PlanUse,
+        read_lock: Option<&crate::executor::context::ReadLock>,
+    ) -> bool {
+        // Account changes are schema changes in MySQL: they commit, then
+        // are checked against the session's setting.
+        if matches!(
+            plan,
+            PhysicalPlan::CreateUser { .. }
+                | PhysicalPlan::DropUser { .. }
+                | PhysicalPlan::AlterUser { .. }
+                | PhysicalPlan::SetPassword { .. }
+                | PhysicalPlan::Grant { .. }
+                | PhysicalPlan::Revoke { .. }
+        ) {
+            return self.next_traits(None).read_only;
+        }
+        if !self.statement_read_only() {
+            return false;
+        }
+        let target = match plan {
+            PhysicalPlan::Insert { table, .. }
+            | PhysicalPlan::InsertSelect { table, .. }
+            | PhysicalPlan::Update { table, .. }
+            | PhysicalPlan::Delete { table, .. } => Some(table),
+            _ => None,
+        };
+        if let Some(table) = target {
+            return !self.temp.is_temp_table(table);
+        }
+        read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
+            && plan_use
+                .used
+                .iter()
+                .any(|(name, _)| !self.temp.is_temp_table(name))
     }
 
     /// Handle UNION queries by parsing with sqlparser, executing each side,
@@ -4104,6 +5540,18 @@ impl QueryEngine {
         if !is_union {
             return Ok(None);
         }
+        let read_lock = match read_lock_of(&stmt) {
+            Ok(read_lock) => read_lock,
+            Err(message) => {
+                return self
+                    .send_error(3568, "HY000", &message)
+                    .await
+                    .map(|_| Some(()))
+            }
+        };
+        let locking_read = read_lock.is_some();
+        // Each side's tables, as a plain read (or `FOR UPDATE`) uses them.
+        let side_use = TableUse::reading(read_lock.as_ref());
 
         // Extract the parts of the UNION by splitting the SQL
         // This is a simplified approach — split on UNION keyword
@@ -4132,16 +5580,36 @@ impl QueryEngine {
                     .map_err(ProtocolError::Planner)?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None).await?;
+        self.lock_used_now(&plan_use, None, TableUse::reading(read_lock.as_ref()))
+            .await?;
 
         let columns = plan.output_columns();
         let mvcc = self.mvcc.clone();
 
-        // Create a read-only transaction context for UNION queries
-        let txn = self.txn_manager.begin(self.session.isolation_level, true)?;
-        let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-        let txn_context =
-            Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()));
+        // A locking read FOR UPDATE of a lasting table, in a read-only
+        // transaction: 1792.
+        if self.statement_read_only()
+            && read_lock
+                .as_ref()
+                .is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
+            && plan_use
+                .used
+                .iter()
+                .any(|(name, _)| !self.temp.is_temp_table(name))
+        {
+            let e = read_only_transaction_error();
+            return self
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await
+                .map(Some);
+        }
+        // Every side of the UNION reads in the statement's transaction.
+        let start = self.statement_start();
+        let (mut txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
+        if !locking_read {
+            self.consistent_read(&mut txn_context, &plan_use).await?;
+        }
+        let mut txn_context = Some(txn_context);
 
         // Execute first query
         let engine = ExecutorEngine::with_raft(
@@ -4151,7 +5619,8 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
@@ -4197,15 +5666,35 @@ impl QueryEngine {
             };
             let plan = match planned {
                 Ok((plan, plan_use)) => {
-                    self.lock_used_now(&plan_use, None).await?;
+                    self.lock_used_now(
+                        &plan_use,
+                        None,
+                        if plan.reads_definition_only() {
+                            TableUse::Definition
+                        } else {
+                            side_use
+                        },
+                    )
+                    .await?;
+                    if !locking_read {
+                        if let Some(context) = txn_context.as_mut() {
+                            self.consistent_read(context, &plan_use).await?;
+                        }
+                    }
                     plan
                 }
-                Err(e) => return self.send_sql_error(&e).await.map(|_| Some(())),
+                Err(e) => {
+                    // The statement is over: what its first sides locked is
+                    // given back.
+                    self.abandon_statement(start).await;
+                    return self.send_sql_error(&e).await.map(|_| Some(()));
+                }
             };
 
             // Validate column count matches first SELECT
             let part_cols = plan.output_columns();
             if part_cols.len() != columns.len() {
+                self.abandon_statement(start).await;
                 return self
                     .send_error(
                         1222,
@@ -4223,7 +5712,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
@@ -4302,8 +5792,9 @@ impl QueryEngine {
             }
         }
 
-        // Clean up read-only transaction
-        self.txn_manager.commit(txn.txn_id).await?;
+        if let Some(txn_id) = implicit_txn_id {
+            self.end_implicit_txn(txn_id, false).await?;
+        }
 
         // Send result set
         self.send_collected_result_set(&columns, all_rows).await?;
@@ -4330,10 +5821,32 @@ impl QueryEngine {
         );
     }
 
-    /// Handle CREATE TEMPORARY TABLE. The table is known to the catalog but
-    /// not to the system tables, and its rows are kept in this session's
-    /// memory: nothing about it is logged or replicated.
+    /// Handle CREATE TEMPORARY TABLE from a client: [`create_temporary_table`]
+    /// (Self::create_temporary_table), and its reply.
     async fn try_handle_create_temporary_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        match self.create_temporary_table(sql).await? {
+            None => Ok(None),
+            Some(Ok(0)) => self.send_ok().await.map(|_| Some(())),
+            Some(Ok(affected)) => self
+                .send_row_count(OkCommand::Insert, affected, 0)
+                .await
+                .map(|_| Some(())),
+            Some(Err(e)) => self
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await
+                .map(|_| Some(())),
+        }
+    }
+
+    /// CREATE TEMPORARY TABLE, from a client, a routine body or a prepared
+    /// statement: None if `sql` is not one. The table is known to the
+    /// catalog but not to the system tables, and its rows are kept in this
+    /// session's memory: nothing about it is logged or replicated. Gives
+    /// the rows `... AS SELECT` stored, or the statement's error.
+    async fn create_temporary_table(
+        &mut self,
+        sql: &str,
+    ) -> ProtocolResult<Option<Result<u64, QueryError>>> {
         let trimmed = sql.trim();
         if trimmed.len() < 23
             || !trimmed.as_bytes()[..23].eq_ignore_ascii_case(b"CREATE TEMPORARY TABLE ")
@@ -4353,12 +5866,20 @@ impl QueryEngine {
         let stmt = match crate::sql::Parser::parse_one(&rewritten) {
             Ok(s) => s,
             Err(e) => {
-                return self
-                    .send_error(1064, "42000", &format!("Parse error: {}", e))
-                    .await
-                    .map(|_| Some(()));
+                return Ok(Some(Err(QueryError::new(
+                    1064,
+                    "42000",
+                    format!("Parse error: {}", e),
+                ))));
             }
         };
+
+        // A read-only transaction creates no table, not even its own
+        // (MySQL 1792).
+        if self.statement_read_only() {
+            let e = read_only_transaction_error();
+            return Ok(Some(Err(e)));
+        }
 
         // Resolve, type-check, and gather MDL/privilege requirements (drop catalog guard before await)
         let resolved_res = (|| {
@@ -4375,16 +5896,17 @@ impl QueryEngine {
         let (resolved, plan_use, required_privileges) = match resolved_res {
             Ok(r) => r,
             Err(e) => {
-                return self.send_sql_error(&e).await.map(|_| Some(()));
+                return Ok(Some(Err(sql_query_error(&e))));
             }
         };
 
         if !required_privileges.is_empty() {
             if let Err(e) = self.check_authorization(&required_privileges).await {
-                return self
-                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
-                    .await
-                    .map(|_| Some(()));
+                return Ok(Some(Err(QueryError::new(
+                    codes::ER_ACCESS_DENIED,
+                    states::GENERAL_ERROR,
+                    &e,
+                ))));
             }
         }
 
@@ -4425,37 +5947,28 @@ impl QueryEngine {
                     Some(*source),
                 ),
                 _ => {
-                    return self
-                        .send_error(
-                            1064,
-                            "42000",
-                            "Unexpected resolved statement for TEMPORARY TABLE",
-                        )
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        "Unexpected resolved statement for TEMPORARY TABLE",
+                    ))));
                 }
             };
 
         if crate::catalog::system_tables::is_system_table(&name) {
-            return self
-                .send_error(
-                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
-                    states::GENERAL_ERROR,
-                    &format!("Access to system table '{}' is rejected.", name),
-                )
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                codes::ER_NO_SYSTEM_TABLE_ACCESS,
+                states::GENERAL_ERROR,
+                format!("Access to system table '{}' is rejected.", name),
+            ))));
         }
 
         if !self.catalog.read().database_exists(&name.database) {
-            return self
-                .send_error(
-                    codes::ER_BAD_DB_ERROR,
-                    states::SYNTAX_ERROR,
-                    &format!("Unknown database '{}'", name.database),
-                )
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                codes::ER_BAD_DB_ERROR,
+                states::SYNTAX_ERROR,
+                format!("Unknown database '{}'", name.database),
+            ))));
         }
 
         // Duplicate check is scoped strictly to this session's temporary tables:
@@ -4463,12 +5976,13 @@ impl QueryEngine {
         // session's temporary table name.
         if self.temp.is_temp_table(&name) {
             if if_not_exists {
-                return self.send_ok().await.map(|_| Some(()));
+                return Ok(Some(Ok(0)));
             }
-            return self
-                .send_error(1050, "42S01", &format!("Table '{}' already exists", name))
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                1050,
+                "42S01",
+                format!("Table '{}' already exists", name),
+            ))));
         }
 
         // Build TableDef with is_temporary flag
@@ -4500,14 +6014,15 @@ impl QueryEngine {
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
         let source_rows = if let Some(source_stmt) = source_opt {
-            self.lock_used_now(&plan_use, None).await?;
+            self.lock_used_now(&plan_use, None, TableUse::Read).await?;
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
                 Err(e) => {
-                    return self
-                        .send_error(1064, "42000", &format!("Planning error: {e}"))
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        format!("Planning error: {e}"),
+                    ))));
                 }
             };
             let optimized = Optimizer::new().optimize(logical);
@@ -4519,22 +6034,22 @@ impl QueryEngine {
             let physical = match physical_res {
                 Ok(p) => p,
                 Err(e) => {
-                    return self
-                        .send_error(1064, "42000", &format!("Planning error: {e}"))
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        format!("Planning error: {e}"),
+                    ))));
                 }
             };
 
             let compiled = crate::executor::exec_expr::CompiledPlan::compile(physical);
-            let txn_ctx = if let Some(txn_id) = self.session.current_txn {
-                let read_view = self.txn_manager.create_read_view(txn_id)?;
-                let pending = self.session.get_pending_changes();
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-            } else {
-                let read_view = self.txn_manager.create_read_view(0)?;
-                TransactionContext::new(0, read_view)
-            };
+            // The source query reads in the session's transaction; the rows
+            // it gives go to the session's own storage, not through Raft.
+            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, None)?;
+            debug_assert!(
+                implicit_txn_id.is_none(),
+                "a plain read opens no transaction"
+            );
             let engine = ExecutorEngine::with_raft(
                 self.mvcc.clone(),
                 self.catalog.clone(),
@@ -4542,7 +6057,8 @@ impl QueryEngine {
                 self.raft_node.clone(),
                 self.session.user_variables(),
             )
-            .with_temp_storage(self.temp.clone());
+            .with_temp_storage(self.temp.clone())
+            .with_processes(self.process_list());
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
                 let mut exec = engine
@@ -4569,7 +6085,7 @@ impl QueryEngine {
                 Ok(rows) => rows,
                 Err(err) => {
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
         } else {
@@ -4600,7 +6116,7 @@ impl QueryEngine {
                     self.temp.remove_table(&name);
                     self.txn_manager.auto_increment().forget(table_id);
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
         }
@@ -4610,13 +6126,7 @@ impl QueryEngine {
                 .set(table_id, next_auto_inc);
         }
 
-        if affected > 0 {
-            self.send_row_count(OkCommand::Insert, affected, 0)
-                .await
-                .map(|_| Some(()))
-        } else {
-            self.send_ok().await.map(|_| Some(()))
-        }
+        Ok(Some(Ok(affected)))
     }
 
     /// Handle SQL-level PREPARE/EXECUTE/DEALLOCATE for text protocol prepared statements.
@@ -4635,86 +6145,107 @@ impl QueryEngine {
         {
             return Ok(None);
         }
-        let upper = trimmed.to_uppercase();
+        let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("PREPARE ") {
             // PREPARE stmt_name FROM 'sql_text'
             let rest = trimmed[8..].trim();
-            if let Some(from_pos) = rest.to_uppercase().find(" FROM ") {
-                let stmt_name = rest[..from_pos].trim().to_string();
-                let sql_text = rest[from_pos + 6..].trim();
-                // Strip surrounding quotes
-                let sql_text = if (sql_text.starts_with('\'') && sql_text.ends_with('\''))
-                    || (sql_text.starts_with('"') && sql_text.ends_with('"'))
-                {
-                    &sql_text[1..sql_text.len() - 1]
-                } else {
-                    sql_text
+            if let Some(from_pos) = rest.to_ascii_uppercase().find(" FROM ") {
+                let name_text = &rest[..from_pos];
+                let Some(stmt_name) = prepare_name(name_text) else {
+                    self.send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &crate::sql::txn_stmt::SyntaxError {
+                            near: rest.to_string(),
+                        }
+                        .message(),
+                    )
+                    .await?;
+                    return Ok(Some(()));
                 };
+                let source = rest[from_pos + 6..].trim().trim_end_matches(';').trim();
+                // A string literal, read as MySQL reads it, or a user
+                // variable holding the text.
+                let sql_text = match prepare_source(source) {
+                    Some(PrepareSource::Text(text)) => text,
+                    Some(PrepareSource::Variable(name)) => {
+                        let value = self.session.user_variables().read().get(&name).cloned();
+                        match value {
+                            Some(Datum::String(text)) => text,
+                            Some(Datum::Bytes(bytes)) => {
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            }
+                            Some(Datum::Null) | None => "NULL".to_string(),
+                            Some(other) => other.to_display_string(),
+                        }
+                    }
+                    None => source.to_string(),
+                };
+                let sql_text = sql_text.as_str();
+                if let Err(e) = super::prepared::refuse_unpreparable(sql_text) {
+                    self.send_error_from_protocol_error(&e).await?;
+                    return Ok(Some(()));
+                }
                 self.session
                     .sql_prepared_stmts
                     .insert(stmt_name, sql_text.to_string());
                 self.send_ok().await?;
                 return Ok(Some(()));
             }
-        } else if upper.starts_with("EXECUTE ") {
+        } else {
             // EXECUTE stmt_name [USING @var1, @var2, ...]
-            let rest = trimmed[8..].trim();
-            let parts: Vec<&str> = rest.splitn(2, |c: char| c.is_whitespace()).collect();
-            let stmt_name = parts[0].trim_end_matches(';').to_string();
-            if let Some(sql_text) = self.session.sql_prepared_stmts.get(&stmt_name).cloned() {
-                // Substitute ? placeholders with USING variable values
-                let mut final_sql = sql_text.clone();
-                if let Some(using_part) = rest.to_uppercase().find("USING ") {
-                    let vars_str = &rest[using_part + 6..];
-                    let var_names: Vec<&str> = vars_str
-                        .split(',')
-                        .map(|s| s.trim().trim_end_matches(';'))
-                        .collect();
-                    for var_name in var_names {
-                        let var_key = var_name.trim_start_matches('@').to_lowercase();
-                        let val = self.session.user_variables().read().get(&var_key).cloned();
-                        let replacement = match val {
-                            Some(ref d) => d.to_sql_literal(),
-                            None => "NULL".to_string(),
-                        };
-                        // Replace first ? with the value
-                        if let Some(pos) = final_sql.find('?') {
-                            final_sql = format!(
-                                "{}{}{}",
-                                &final_sql[..pos],
-                                replacement,
-                                &final_sql[pos + 1..]
-                            );
-                        }
-                    }
+            // {DEALLOCATE | DROP} PREPARE stmt_name
+            match sql_ps_command(trimmed) {
+                None => {}
+                Some(Err(near)) => {
+                    self.send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        &crate::sql::txn_stmt::SyntaxError { near }.message(),
+                    )
+                    .await?;
+                    return Ok(Some(()));
                 }
-                return self.handle_query(&final_sql).await.map(|_| Some(()));
-            } else {
-                self.send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &format!(
-                        "Unknown prepared statement handler ({}) given to EXECUTE",
-                        stmt_name
-                    ),
-                )
-                .await?;
-                return Ok(Some(()));
+                Some(Ok(SqlPsCommand::Execute { name, vars })) => {
+                    let Some(sql_text) = self.session.sql_prepared_stmts.get(&name).cloned() else {
+                        self.send_error(
+                            codes::ER_UNKNOWN_STMT_HANDLER,
+                            states::GENERAL_ERROR,
+                            &format!(
+                                "Unknown prepared statement handler ({name}) given to EXECUTE"
+                            ),
+                        )
+                        .await?;
+                        return Ok(Some(()));
+                    };
+                    // Bind the USING variables' values to the ? placeholders.
+                    let values: Vec<_> = {
+                        let user_vars = self.session.user_variables();
+                        let user_vars = user_vars.read();
+                        vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                    };
+                    let final_sql =
+                        crate::executor::procedure::bind_placeholders(&sql_text, &values);
+                    return self.handle_query(&final_sql).await.map(|_| Some(()));
+                }
+                Some(Ok(SqlPsCommand::Deallocate(name))) => {
+                    if self.session.sql_prepared_stmts.remove(&name).is_some() {
+                        self.send_ok().await?;
+                    } else {
+                        self.send_error(
+                            codes::ER_UNKNOWN_STMT_HANDLER,
+                            states::GENERAL_ERROR,
+                            &format!(
+                                "Unknown prepared statement handler ({name}) given to \
+                                 DEALLOCATE PREPARE"
+                            ),
+                        )
+                        .await?;
+                    }
+                    return Ok(Some(()));
+                }
             }
-        } else if upper.starts_with("DEALLOCATE PREPARE ") || upper.starts_with("DROP PREPARE ") {
-            let prefix_len = if upper.starts_with("DEALLOCATE") {
-                19
-            } else {
-                13
-            };
-            let stmt_name = trimmed[prefix_len..]
-                .trim()
-                .trim_end_matches(';')
-                .to_string();
-            self.session.sql_prepared_stmts.remove(&stmt_name);
-            self.send_ok().await?;
-            return Ok(Some(()));
         }
 
         Ok(None)
@@ -4776,6 +6307,55 @@ impl QueryEngine {
     }
 
     /// Send a result set from in-memory column names and rows
+    /// The open connections this session may see, as rows of
+    /// `SHOW PROCESSLIST`, with `info` shaping each statement's text. A
+    /// user sees their own connections; `root` (in place of MySQL's PROCESS
+    /// privilege) every one.
+    fn processlist_rows(&self, info: impl Fn(&str) -> String) -> Vec<crate::executor::row::Row> {
+        let user = &self.session.user;
+        self.connections
+            .processes(user, user == "root")
+            .iter()
+            .map(|p| p.row(&info))
+            .collect()
+    }
+
+    /// The connections this session may see, for
+    /// `information_schema.PROCESSLIST`.
+    fn process_list(&self) -> crate::server::connections::ProcessList {
+        crate::server::connections::ProcessList::new(
+            self.connections.clone(),
+            self.session.user.clone(),
+        )
+    }
+
+    /// Send a result set of `rows` under columns of the given names and types.
+    async fn send_typed_result_set(
+        &mut self,
+        columns: &[(&str, crate::catalog::DataType)],
+        rows: Vec<crate::executor::row::Row>,
+    ) -> ProtocolResult<()> {
+        let columns: Vec<crate::planner::logical::OutputColumn> = columns
+            .iter()
+            .enumerate()
+            .map(
+                |(i, (name, data_type))| crate::planner::logical::OutputColumn {
+                    id: i,
+                    name: (*name).to_string(),
+                    data_type: data_type.clone(),
+                    nullable: true,
+                },
+            )
+            .collect();
+        self.begin_rows(&columns);
+        for row in &rows {
+            self.put_row(row);
+        }
+        let status = self.status();
+        self.end_rows(status);
+        Ok(())
+    }
+
     async fn send_custom_result_set(
         &mut self,
         col_names: &[&str],
@@ -4795,8 +6375,7 @@ impl QueryEngine {
             })
             .collect();
 
-        let schema = self.session.database.as_deref().unwrap_or("");
-        self.out.begin_result_set(&columns, schema);
+        self.begin_rows(&columns);
         for row_data in rows {
             let row = crate::executor::row::Row::new(
                 row_data
@@ -4804,10 +6383,10 @@ impl QueryEngine {
                     .map(|v| crate::executor::datum::Datum::String(v.clone()))
                     .collect(),
             );
-            self.out.row(&row);
+            self.put_row(&row);
         }
         let status = self.status();
-        self.out.end_result_set(status);
+        self.end_rows(status);
         Ok(())
     }
 
@@ -5106,12 +6685,18 @@ impl QueryEngine {
             // using its table. (A shared lock on a table nobody is changing
             // is not there, and not counted.)
             let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
-            let status = [
-                ("Innodb_row_lock_current_waits", waiting),
-                ("Roodb_row_locks", record_locks),
-                ("Roodb_gap_locks", gap_locks),
-                ("Roodb_metadata_locks", metadata_locks),
-                ("Roodb_metadata_lock_waits", metadata_waiting),
+            let storage = self.mvcc.inner().status();
+            let status: [(&str, u64); 10] = [
+                ("Innodb_row_lock_current_waits", waiting as u64),
+                ("Roodb_row_locks", record_locks as u64),
+                ("Roodb_gap_locks", gap_locks as u64),
+                ("Roodb_metadata_locks", metadata_locks as u64),
+                ("Roodb_metadata_lock_waits", metadata_waiting as u64),
+                ("Roodb_snapshots", storage.snapshots),
+                ("Roodb_history_length", storage.history),
+                ("Roodb_tombstones", storage.tombstones),
+                ("Roodb_tombstone_compactions", storage.tombstone_compactions),
+                ("Threads_connected", self.connections.count() as u64),
             ];
             // The pattern, if any, is the quoted text after LIKE.
             let pattern = sql_upper.split_once(" LIKE ").map(|(_, p)| {
@@ -5149,12 +6734,30 @@ impl QueryEngine {
         else if sql_upper.starts_with("SHOW PROCESSLIST")
             || sql_upper.starts_with("SHOW FULL PROCESSLIST")
         {
-            let rows: Vec<Vec<String>> = Vec::new();
-            self.send_custom_result_set(
+            // As in MySQL: without FULL, Info shows the first 100
+            // characters of the statement. A user sees their own
+            // connections; `root` (in place of the PROCESS privilege) all.
+            let full = sql_upper.starts_with("SHOW FULL");
+            use crate::catalog::DataType;
+            let rows = self.processlist_rows(|info| {
+                if full {
+                    info.to_string()
+                } else {
+                    info.chars().take(100).collect()
+                }
+            });
+            self.send_typed_result_set(
                 &[
-                    "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
+                    ("Id", DataType::BigIntUnsigned),
+                    ("User", DataType::Varchar(32)),
+                    ("Host", DataType::Varchar(261)),
+                    ("db", DataType::Varchar(64)),
+                    ("Command", DataType::Varchar(16)),
+                    ("Time", DataType::Int),
+                    ("State", DataType::Varchar(64)),
+                    ("Info", DataType::Varchar(65535)),
                 ],
-                &rows,
+                rows,
             )
             .await
             .map(Some)
@@ -5353,172 +6956,108 @@ impl QueryEngine {
     // DATABASE() is handled by the eval pipeline via __sys_database user variable.
     // No special intercept needed.
 
-    /// Handle SET @var = expr (user variable assignment).
-    /// Supports multiple assignments: SET @a = 1, @b = 2, @c = 3
+    /// `SET @a = expr [, @b = expr ...]`: carried out as the query
+    /// `SELECT @a := expr, @b := expr` whose result set is reported as an
+    /// OK. The expressions are evaluated in order, each seeing the
+    /// assignments before it, in the session's transaction and with its
+    /// temporary tables, as any query; an expression that fails fails the
+    /// statement.
     async fn handle_set_user_variable(&mut self, sql: &str) -> ProtocolResult<()> {
-        let trimmed = sql.trim();
-        // Strip the SET keyword
-        let rest = match trimmed
-            .strip_prefix("SET ")
-            .or_else(|| trimmed.strip_prefix("set "))
-        {
-            Some(r) => r.trim(),
-            None => return self.send_ok().await,
+        let Some(query) = Self::user_variable_assignments_as_query(sql) else {
+            return self.send_ok().await;
         };
-
-        // Split into individual assignments at top-level commas
-        // (respecting parentheses and string literals)
-        let assignments = Self::split_set_assignments(rest);
-
-        for assignment in &assignments {
-            let assignment = assignment.trim();
-            // Each assignment should be @var = expr or @var := expr
-            let assignment = match assignment.strip_prefix('@') {
-                Some(r) => r,
-                None => continue,
-            };
-            // Find = or :=
-            let (var_name, val_str) = if let Some(pos) = assignment.find(":=") {
-                (&assignment[..pos], assignment[pos + 2..].trim())
-            } else if let Some(pos) = assignment.find('=') {
-                (&assignment[..pos], assignment[pos + 1..].trim())
-            } else {
-                continue;
-            };
-            let var_name = var_name.trim().to_lowercase();
-
-            // Try to evaluate the value expression by wrapping in SELECT
-            let scope_expr = format!("SELECT {} AS v", val_str);
-
-            // Resolve inside a block so the catalog guard is dropped before await
-            let datum = (|| -> Option<Datum> {
-                let val_stmt = Parser::parse_one(&scope_expr).ok()?;
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog = self.catalog.read();
-                let resolver = Resolver::new(&catalog)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                let resolved = resolver.resolve(val_stmt).ok()?;
-
-                if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
-                    if let Some(crate::planner::logical::ResolvedSelectItem::Expr {
-                        expr: resolved_expr,
-                        ..
-                    }) = sel.columns.first()
-                    {
-                        let empty_row = crate::executor::row::Row::empty();
-                        let vars = self.session.user_variables();
-                        return crate::executor::eval::evaluate(resolved_expr, &empty_row, &vars)
-                            .ok();
-                    }
-                }
-                None
-            })();
-
-            let value = datum.unwrap_or(Datum::String(val_str.to_string()));
-            self.session.set_user_variable(&var_name, value);
-        }
-        self.send_ok().await
+        self.rows_as_ok = true;
+        let result = self.handle_query(&query).await;
+        self.rows_as_ok = false;
+        result
     }
 
-    /// Handle SET @var = expr silently (no client response packets).
-    /// Used within trigger bodies and other internal execution paths.
-    fn execute_set_user_variable_silent(&self, sql: &str) {
-        let trimmed = sql.trim();
-        // Strip "SET " prefix case-insensitively
-        let rest = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("SET ") {
-            trimmed[4..].trim()
-        } else {
-            return;
-        };
+    /// `SET @a = expr, ...` in a procedure or trigger body.
+    async fn execute_set_user_variable_silent(&mut self, sql: &str) -> Result<(), String> {
+        if let Some(query) = Self::user_variable_assignments_as_query(sql) {
+            self.execute_select_buffered(&query).await?;
+        }
+        Ok(())
+    }
 
-        let assignments = Self::split_set_assignments(rest);
-
-        for assignment in &assignments {
+    /// The query that carries out `SET @a = expr, ...`: `SELECT @a :=
+    /// expr, ...`. Assignments to other than user variables in the list are
+    /// left out; `None` if none is left.
+    fn user_variable_assignments_as_query(sql: &str) -> Option<String> {
+        let trimmed = sql.trim().trim_end_matches(';');
+        let rest = trimmed
+            .get(..4)
+            .filter(|set| set.eq_ignore_ascii_case("SET "))
+            .map(|_| trimmed[4..].trim())?;
+        let mut items = Vec::new();
+        for assignment in Self::split_set_assignments(rest) {
             let assignment = assignment.trim();
-            let assignment = match assignment.strip_prefix('@') {
-                Some(r) => r,
-                None => continue,
-            };
-            let (var_name, val_str) = if let Some(pos) = assignment.find(":=") {
-                (&assignment[..pos], assignment[pos + 2..].trim())
-            } else if let Some(pos) = assignment.find('=') {
-                (&assignment[..pos], assignment[pos + 1..].trim())
-            } else {
+            let Some(name) = assignment.strip_prefix('@') else {
                 continue;
             };
-            let var_name = var_name.trim().to_lowercase();
-
-            let scope_expr = format!("SELECT {} AS v", val_str);
-
-            let datum = (|| -> Option<Datum> {
-                let val_stmt = Parser::parse_one(&scope_expr).ok()?;
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog = self.catalog.read();
-                let resolver = Resolver::new(&catalog)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                let resolved = resolver.resolve(val_stmt).ok()?;
-
-                if let crate::planner::logical::ResolvedStatement::Select(sel) = resolved {
-                    if let Some(crate::planner::logical::ResolvedSelectItem::Expr {
-                        expr: resolved_expr,
-                        ..
-                    }) = sel.columns.first()
-                    {
-                        let empty_row = crate::executor::row::Row::empty();
-                        let vars = self.session.user_variables();
-                        return crate::executor::eval::evaluate(resolved_expr, &empty_row, &vars)
-                            .ok();
-                    }
-                }
-                None
-            })();
-
-            let value = datum.unwrap_or(Datum::String(val_str.to_string()));
-            self.session.set_user_variable(&var_name, value);
+            if name.starts_with('@') {
+                continue;
+            }
+            // The name, plain or quoted, then `=` or `:=`.
+            let name_end = 1 + Self::quoted_prefix_len(name).unwrap_or_else(|| {
+                name.find(|c: char| c == '=' || c == ':' || c.is_whitespace())
+                    .unwrap_or(name.len())
+            });
+            let after = assignment[name_end..].trim_start();
+            let Some(value) = after.strip_prefix(":=").or_else(|| after.strip_prefix('=')) else {
+                continue;
+            };
+            items.push(format!("{} := {}", &assignment[..name_end], value.trim()));
         }
+        (!items.is_empty()).then(|| format!("SELECT {}", items.join(", ")))
+    }
+
+    /// The length of the quoted text `s` starts with (`'...'`, `"..."` or
+    /// `` `...` ``, a doubled quote and, in a string, a backslash escape
+    /// within it); `None` if `s` does not start with a quote or the quote
+    /// is not closed.
+    fn quoted_prefix_len(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let quote = *bytes.first().filter(|b| matches!(b, b'\'' | b'"' | b'`'))?;
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && quote != b'`' {
+                i += 2;
+            } else if b == quote {
+                if bytes.get(i + 1) == Some(&quote) {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
     }
 
     /// Split a SET assignment list at top-level commas, respecting
-    /// parentheses and string literals.
+    /// parentheses, strings and quoted names.
     fn split_set_assignments(s: &str) -> Vec<&str> {
         let mut parts = Vec::new();
         let mut depth = 0u32;
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
         let mut start = 0;
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            let b = bytes[i];
-            if in_single_quote {
-                if b == b'\'' {
-                    // Check for escaped quote ''
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single_quote = false;
+            match bytes[i] {
+                b'\'' | b'"' | b'`' => {
+                    i += Self::quoted_prefix_len(&s[i..]).unwrap_or(bytes.len() - i);
+                    continue;
                 }
-            } else if in_double_quote {
-                if b == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
-                    }
-                    in_double_quote = false;
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
                 }
-            } else {
-                match b {
-                    b'\'' => in_single_quote = true,
-                    b'"' => in_double_quote = true,
-                    b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        parts.push(&s[start..i]);
-                        start = i + 1;
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
             i += 1;
         }
@@ -5580,13 +7119,28 @@ impl QueryEngine {
 
         // Extract variable names from the query
         lazy_static::lazy_static! {
-            static ref VAR_RE: Regex = Regex::new(r"@@(?:global\.|session\.)?(\w+)").unwrap();
+            static ref VAR_RE: Regex =
+                Regex::new(r"(?i)@@(global\.|session\.|local\.)?(\w+)").unwrap();
         }
 
-        let vars: Vec<&str> = VAR_RE
+        // (scope as written, name); GLOBAL or not.
+        let vars: Vec<(&str, &str)> = VAR_RE
             .captures_iter(sql)
-            .map(|c| c.get(1).unwrap().as_str())
+            .map(|c| {
+                (
+                    c.get(1).map_or("", |m| m.as_str()),
+                    c.get(2).unwrap().as_str(),
+                )
+            })
             .collect();
+        let defaults = self.txn_manager.defaults();
+        // Removed in MySQL 8.0.
+        if let Some((_, gone)) = vars.iter().find(|(_, v)| {
+            v.eq_ignore_ascii_case("tx_isolation") || v.eq_ignore_ascii_case("tx_read_only")
+        }) {
+            let message = format!("Unknown system variable '{}'", gone.to_lowercase());
+            return self.send_error(1193, "HY000", &message).await.map(Some);
+        }
 
         if vars.is_empty() {
             return Ok(None);
@@ -5602,8 +7156,10 @@ impl QueryEngine {
         let mut datums: Vec<Datum> = Vec::new();
         let mut col_names: Vec<String> = Vec::new();
 
-        for var in &vars {
+        for (scope, var) in &vars {
             let var_lower = var.to_lowercase();
+            let global = scope.eq_ignore_ascii_case("global.");
+            let flag = |on: bool| Datum::String(if on { "1" } else { "0" }.to_string());
             let datum = match var_lower.as_str() {
                 "max_allowed_packet" => Datum::String("16777216".to_string()),
                 "wait_timeout" => Datum::String("28800".to_string()),
@@ -5618,14 +7174,51 @@ impl QueryEngine {
                 "sql_mode" => Datum::String(self.session.sql_mode_string()),
                 "time_zone" => Datum::String("SYSTEM".to_string()),
                 "system_time_zone" => Datum::String("UTC".to_string()),
-                "transaction_isolation" | "tx_isolation" => {
-                    Datum::String("REPEATABLE-READ".to_string())
-                }
-                "autocommit" => {
-                    Datum::String(if self.session.autocommit { "1" } else { "0" }.to_string())
-                }
+                // The session's value, not what SET TRANSACTION gave the
+                // next transaction alone, as in MySQL.
+                "transaction_isolation" => Datum::String(
+                    if global {
+                        defaults.traits.isolation
+                    } else {
+                        self.session.isolation_level
+                    }
+                    .to_sql()
+                    .to_string(),
+                ),
+                "transaction_read_only" => flag(if global {
+                    defaults.traits.read_only
+                } else {
+                    self.session.transaction_read_only
+                }),
+                "completion_type" => Datum::String(
+                    if global {
+                        defaults.completion
+                    } else {
+                        self.session.completion_type
+                    }
+                    .name()
+                    .to_string(),
+                ),
+                "autocommit" => flag(if global {
+                    defaults.autocommit
+                } else {
+                    self.session.autocommit
+                }),
                 "innodb_lock_wait_timeout" => {
                     Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
+                }
+                "innodb_deadlock_detect" => {
+                    if !scope.is_empty() && !global {
+                        return self
+                            .send_error(
+                                1238,
+                                "HY000",
+                                "Variable 'innodb_deadlock_detect' is a GLOBAL variable",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    flag(self.txn_manager.locks().detects_deadlocks())
                 }
                 "lock_wait_timeout" => {
                     Datum::String(self.session.metadata_lock_wait.as_secs().to_string())
@@ -5641,7 +7234,7 @@ impl QueryEngine {
                 "have_openssl" | "have_ssl" => Datum::String("YES".to_string()),
                 _ => Datum::String(String::new()), // Unknown variable, return empty string
             };
-            col_names.push(format!("@@{}", var_lower));
+            col_names.push(format!("@@{}{}", scope.to_lowercase(), var_lower));
             datums.push(datum);
         }
 
@@ -5709,26 +7302,26 @@ impl QueryEngine {
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(temp_map.as_ref(), self.session.database.clone());
             let res = resolver.resolve(view_stmt);
-            if resolver.used_temp_table() {
-                Err(None)
+            if let Some(temp) = resolver.first_temp_table() {
+                Err(Err(temp))
             } else if let Err(e @ crate::sql::SqlError::TableNotFound(_)) = res {
-                Err(Some(e))
+                Err(Ok(e))
             } else {
                 Ok(())
             }
         };
         match view_check {
             Ok(()) => {}
-            Err(None) => {
+            Err(Err(temp)) => {
                 return self
                     .send_error(
                         1352,
                         states::GENERAL_ERROR,
-                        "View's SELECT refers to a temporary table",
+                        &format!("View's SELECT refers to a temporary table '{temp}'"),
                     )
                     .await;
             }
-            Err(Some(e)) => {
+            Err(Ok(e)) => {
                 return self.send_sql_error(&e).await;
             }
         }
@@ -5769,7 +7362,7 @@ impl QueryEngine {
             &view_def_to_row(&view_def),
         ));
 
-        let changeset = ChangeSet::new_with_changes(0, changes);
+        let changeset = ChangeSet::new_with_changes(changes);
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
             Err(e) => {
@@ -5789,7 +7382,7 @@ impl QueryEngine {
         names: &[String],
         if_exists: bool,
     ) -> ProtocolResult<()> {
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
 
         let mut locks = Vec::new();
         for raw_name in names {
@@ -5888,6 +7481,12 @@ impl QueryEngine {
                     .await;
             }
         };
+        // A trigger runs inside the statement that fires it: it may not end
+        // or start a transaction, nor change the schema, which commits
+        // (MySQL 1422).
+        if ends_transaction(&def.body.to_string()) || commits_implicitly(&def.body) {
+            return self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await;
+        }
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
@@ -5924,6 +7523,13 @@ impl QueryEngine {
                     &format!("Access to system table '{}' is rejected.", def.table_name),
                 )
                 .await;
+        }
+        // Holding table locks, a trigger is created only on a table locked
+        // WRITE (1100, 1099), as in MySQL.
+        if let Some(locked) = &self.session.locked_tables {
+            if let Err(e) = self.locked_for_change(locked, &def.table_name) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
         }
         // Nor on a temporary table: the trigger would be stored for everyone
         // and outlive the table.
@@ -5964,13 +7570,10 @@ impl QueryEngine {
 
         // A trigger is schema: it is stored in a system table through Raft
         // like the rest, and the catalog picks it up when that is applied.
-        let changeset = ChangeSet::new_with_changes(
-            0,
-            vec![crate::catalog::store::insert_row(
-                SYSTEM_TRIGGERS,
-                &trigger_def_to_row(&def),
-            )],
-        );
+        let changeset = ChangeSet::new_with_changes(vec![crate::catalog::store::insert_row(
+            SYSTEM_TRIGGERS,
+            &trigger_def_to_row(&def),
+        )]);
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
             Err(e) => {
@@ -6027,6 +7630,13 @@ impl QueryEngine {
                 }
                 _ => None,
             });
+        // Holding table locks, a trigger is dropped only from a table locked
+        // WRITE (1100, 1099), as in MySQL.
+        if let (Some(locked), Some(table)) = (&self.session.locked_tables, &on_table) {
+            if let Err(e) = self.locked_for_change(locked, table) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
+        }
         let locks = on_table
             .map(|table| self.object_change(&table))
             .unwrap_or_default();
@@ -6064,7 +7674,7 @@ impl QueryEngine {
         }
         match self
             .raft_node
-            .propose_changes(ChangeSet::new_with_changes(0, changes))
+            .propose_changes(ChangeSet::new_with_changes(changes))
             .await
         {
             Ok(()) => self.send_ok().await,
@@ -6205,7 +7815,12 @@ impl QueryEngine {
                 let callers = self.session.database.clone();
                 self.session
                     .set_database(Some(trigger.table_name.database.clone()));
+                self.trigger_depth += 1;
                 let result = self.execute_sql_silent(&sql).await;
+                self.trigger_depth -= 1;
+                // The trigger's savepoints end with it.
+                let depth = self.trigger_depth;
+                self.session.savepoints.retain(|s| s.level <= depth);
                 self.session.set_database(callers);
                 result
                     .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::InvalidOperation(e)))?;
@@ -6277,6 +7892,25 @@ impl QueryEngine {
         raw_sql: &str,
     ) -> ProtocolResult<()> {
         let (database, proc_name) = self.routine_name(&name.to_string())?;
+        // As in MySQL: a body may not lock or unlock tables (1314).
+        let mut refused = None;
+        let _ = sqlparser::ast::visit_statements(ast_body, |stmt| {
+            refused = match stmt {
+                sqlparser::ast::Statement::LockTables { .. } => Some("LOCK"),
+                sqlparser::ast::Statement::UnlockTables => Some("UNLOCK"),
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            std::ops::ControlFlow::Break(())
+        });
+        if let Some(what) = refused {
+            let e = lock_tables::not_in_routine(what);
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        // Holding table locks, no routine may be created (1192).
+        if self.session.locked_tables.is_some() {
+            let e = lock_tables::locked_or_active();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         // Creating a routine is a schema change: the open transaction is
         // committed first.
         if !self.begin_schema_change(Vec::new()).await? {
@@ -6334,7 +7968,7 @@ impl QueryEngine {
         use crate::catalog::system_tables::procedure_def_to_row;
         let change =
             crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(0, vec![change]);
+        let changeset = ChangeSet::new_with_changes(vec![change]);
 
         match self.raft_node.propose_changes(changeset).await {
             Ok(()) => self.send_ok().await,
@@ -6418,6 +8052,9 @@ impl QueryEngine {
         };
         let table = TableName::new(&db, &stmt.table_name);
         let is_temp = self.temp.is_temp_table(&table);
+        if let Err(e) = self.check_locked_write(&table) {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
 
         // Enforce INSERT (and DELETE for REPLACE) privileges on permanent tables.
         if !is_temp {
@@ -6432,28 +8069,13 @@ impl QueryEngine {
             }
         }
 
-        self.ensure_transaction()?;
-
-        // Set up transaction context (explicit or implicit autocommit).
-        let (mut txn_context, implicit_txn_id) = if let Some(txn_id) = self.session.current_txn {
-            let read_view = self.txn_manager.create_read_view(txn_id)?;
-            let pending = self.session.get_pending_changes();
-            (
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                    .with_locks(self.lock_handle()),
-                None,
-            )
-        } else {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self.txn_manager.create_read_view(txn.txn_id)?;
-            (
-                TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle()),
-                Some(txn.txn_id),
-            )
-        };
+        if !is_temp && self.statement_read_only() {
+            let e = read_only_transaction_error();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        let start = self.statement_start();
+        let (txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
+        let mut txn_context = txn_context.current();
 
         // Acquire shared metadata lock on permanent tables before reading schema.
         let mdl_owner = if txn_context.txn_id != 0 {
@@ -6464,7 +8086,7 @@ impl QueryEngine {
         if !is_temp {
             let wait = self.session.metadata_lock_wait;
             if let Err(e) = self.mdl.lock_shared_write(mdl_owner, &table, wait).await {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 return self
                     .send_error_from_protocol_error(&metadata_lock_error(e))
                     .await;
@@ -6513,7 +8135,7 @@ impl QueryEngine {
         let (table_def, layout, indexes, compiled_sets) = match prep_result {
             Ok(v) => v,
             Err(e) => {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 if implicit_txn_id.is_some() {
                     self.mdl.release(mdl_owner);
                 }
@@ -6540,7 +8162,7 @@ impl QueryEngine {
         let report = match exec_res {
             Ok(r) => r,
             Err(e) => {
-                self.abandon_implicit_txn().await;
+                self.abandon_statement(start).await;
                 if implicit_txn_id.is_some() {
                     self.mdl.release(mdl_owner);
                 }
@@ -6555,28 +8177,15 @@ impl QueryEngine {
             }
         };
 
-        let changes = txn_context.take_changes();
-        let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
-        if !changes.is_empty() {
-            if self.session.in_transaction() {
-                self.session.add_pending_changes(changes);
-            } else if let Err(e) = self
-                .commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                .await
-            {
-                self.abandon_implicit_txn().await;
-                if implicit_txn_id.is_some() {
-                    self.mdl.release(mdl_owner);
-                }
-                return self
-                    .send_error_from_protocol_error(&ProtocolError::Raft(e))
-                    .await;
-            }
-        }
-
+        drop(txn_context);
         if let Some(txn_id) = implicit_txn_id {
-            self.txn_manager.commit(txn_id).await?;
-            self.implicit_txns.retain(|id| *id != txn_id);
+            let ignore_dups = stmt.duplicate == LoadDataDuplicate::Ignore;
+            let committed = self.end_implicit_txn(txn_id, ignore_dups).await;
+            if let Err(e) = committed {
+                self.abandon_statement(start).await;
+                self.mdl.release(mdl_owner);
+                return self.send_error_from_protocol_error(&e).await;
+            }
             self.mdl.release(mdl_owner);
         }
 
@@ -6608,11 +8217,24 @@ impl QueryEngine {
     }
 
     async fn handle_create_function_text(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Parse: CREATE FUNCTION name(params) RETURNS type BEGIN ... END
-        let re = regex::Regex::new(
-            r"(?is)CREATE\s+FUNCTION\s+((?:`[^`]+`|\w+)(?:\s*\.\s*(?:`[^`]+`|\w+))?)\s*\(([^)]*)\)\s+RETURNS\s+(\w+)\s+(BEGIN\b.+\bEND)",
-        )
-        .unwrap();
+        // CREATE FUNCTION name(params) RETURNS type [characteristic ...]
+        // body: the type with its length, sign and character set, and a
+        // body that is BEGIN ... END or a single statement, as in MySQL.
+        static RE_CREATE_FUNCTION: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(concat!(
+                    r"(?is)CREATE\s+FUNCTION\s+((?:`[^`]+`|\w+)(?:\s*\.\s*(?:`[^`]+`|\w+))?)",
+                    r"\s*\(((?:[^()]|\([^()]*\))*)\)\s*RETURNS\s+",
+                    r"(\w+(?:\s*\([^()]*\))?(?:\s+(?:UNSIGNED|SIGNED|ZEROFILL)\b)*)",
+                    r"(?:\s+(?:CHARSET|CHARACTER\s+SET)\s+\w+)?(?:\s+COLLATE\s+\w+)?",
+                    r"(?:\s+(?:(?:NOT\s+DETERMINISTIC|DETERMINISTIC|CONTAINS\s+SQL|NO\s+SQL",
+                    r"|READS\s+SQL\s+DATA|MODIFIES\s+SQL\s+DATA|LANGUAGE\s+SQL",
+                    r"|SQL\s+SECURITY\s+(?:DEFINER|INVOKER))\b|COMMENT\s+'(?:[^'\\]|\\.|'')*'))*",
+                    r"\s+(\S.*?)\s*;?\s*$",
+                ))
+                .unwrap()
+            });
+        let re = &*RE_CREATE_FUNCTION;
 
         let caps = match re.captures(sql) {
             Some(c) => c,
@@ -6628,16 +8250,60 @@ impl QueryEngine {
         };
 
         let (database, func_name) = self.routine_name(caps.get(1).unwrap().as_str())?;
+        // As for procedures: holding table locks, no routine may be created
+        // (1192), and a body may not lock or unlock tables (1314).
+        if self.session.locked_tables.is_some() {
+            let e = lock_tables::locked_or_active();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        if let Some(what) = routine_body_locks(caps.get(4).map_or("", |m| m.as_str())) {
+            let e = lock_tables::not_in_routine(what);
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         if !self.begin_schema_change(Vec::new()).await? {
             return Ok(());
         }
         let params_str = caps.get(2).unwrap().as_str();
-        let returns_type = caps.get(3).unwrap().as_str().to_string();
-        let body_sql = caps.get(4).unwrap().as_str().to_string();
+        // The type as MySQL shows it: one space between words, none before
+        // a parenthesis (`varchar(3)`, `int unsigned`).
+        let returns_type = caps
+            .get(3)
+            .unwrap()
+            .as_str()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" (", "(");
+        // A body of one statement runs as a block of that statement.
+        let body = caps.get(4).unwrap().as_str();
+        let is_block = body
+            .get(..5)
+            .is_some_and(|w| w.eq_ignore_ascii_case("BEGIN"))
+            && !body[5..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        let body_sql = if is_block {
+            body.to_string()
+        } else {
+            format!("BEGIN {body}; END")
+        };
 
-        // Parse parameters: "inputvar CHAR, ..."
-        let our_params: Vec<ProcedureParam> = params_str
-            .split(',')
+        // Parse parameters: "inputvar CHAR, n DECIMAL(5,2), ..." (commas
+        // inside a type's parentheses do not separate parameters).
+        let mut param_texts = Vec::new();
+        let (mut depth, mut start) = (0usize, 0usize);
+        for (i, c) in params_str.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    param_texts.push(&params_str[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        param_texts.push(&params_str[start..]);
+        let our_params: Vec<ProcedureParam> = param_texts
+            .into_iter()
             .filter(|s| !s.trim().is_empty())
             .map(|s| {
                 let parts: Vec<&str> = s.trim().splitn(2, char::is_whitespace).collect();
@@ -6672,7 +8338,7 @@ impl QueryEngine {
         use crate::catalog::system_tables::procedure_def_to_row;
         let change =
             crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(0, vec![change]);
+        let changeset = ChangeSet::new_with_changes(vec![change]);
         self.raft_node
             .propose_changes(changeset)
             .await
@@ -6717,7 +8383,7 @@ impl QueryEngine {
         let rows = crate::catalog::store::scan_rows(self.storage.as_ref(), SYSTEM_PROCEDURES)
             .await
             .map_err(|e| ProtocolError::Internal(format!("Storage error: {}", e)))?;
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         for stored in &rows {
             let is_the_routine = matches!(
                 stored.row.values(),
@@ -6867,9 +8533,10 @@ impl QueryEngine {
         // Pre-process: convert MySQL DECLARE variable statements to SET.
         // DECLARE var_name TYPE [DEFAULT expr]; → SET var_name = expr;
         // DECLARE var_name CURSOR FOR query; → kept as-is (sqlparser handles this)
-        // Normalize := to = for SET statements (MySQL supports both)
-        let inner = inner.replace(":=", "=");
-        let processed = Self::normalize_declare_stmts(&inner);
+        // `:=` is left as written: the parser reads it as `=` where it
+        // assigns in a SET list, and elsewhere it is the assignment
+        // operator (`SELECT @n := @n + 1`) or a string's text.
+        let processed = Self::normalize_declare_stmts(inner);
 
         // Wrap in BEGIN...END and CREATE PROCEDURE for parsing
         let wrapper = format!("CREATE PROCEDURE __body__() BEGIN {} END", processed);
@@ -6960,8 +8627,7 @@ impl QueryEngine {
                 if !result.is_empty() {
                     result.push(' ');
                 }
-                result.push_str(trimmed);
-                result.push(';');
+                result.push_str(&set_transaction_rewrite(&format!("{trimmed};")));
             }
         }
         result
@@ -7090,16 +8756,18 @@ impl QueryEngine {
                             handlers.iter().find(|(_, state, _)| *state == sqlstate);
 
                         if let Some((handler_type, _, handler_sql)) = matching_handler {
-                            // Record the error as a session warning
-                            self.session.add_warning(
-                                "Error",
-                                Self::sqlstate_to_error_code(&sqlstate),
-                                err_msg.clone(),
-                            );
+                            // A handled condition is cleared, as in MySQL: it
+                            // leaves no warning.
 
-                            // Execute the handler SQL
+                            // The handler's action runs in the routine's own
+                            // context: it sets the routine's variables.
                             if !handler_sql.is_empty() {
-                                let _ = self.handle_query(handler_sql).await;
+                                let action = Self::parse_body_to_stmts(handler_sql)?;
+                                if let ProcControlFlow::Return =
+                                    self.execute_procedure_body(&action, ctx).await?
+                                {
+                                    return Ok(ProcControlFlow::Return);
+                                }
                             }
 
                             if handler_type == "CONTINUE" {
@@ -7140,17 +8808,6 @@ impl QueryEngine {
         }
     }
 
-    /// Map SQLSTATE to MySQL error code
-    fn sqlstate_to_error_code(sqlstate: &str) -> u16 {
-        match sqlstate {
-            "22003" => 1690, // ER_DATA_OUT_OF_RANGE (in procedure context)
-            "23000" => 1062, // ER_DUP_ENTRY
-            "22012" => 1365, // ER_DIVISION_BY_ZERO
-            "22001" => 1265, // WARN_DATA_TRUNCATED
-            _ => 1105,       // ER_UNKNOWN_ERROR
-        }
-    }
-
     /// Dispatch a single procedure body statement.
     async fn execute_procedure_stmt(
         &mut self,
@@ -7175,7 +8832,7 @@ impl QueryEngine {
                             .first()
                             .map(|i| i.value.to_lowercase())
                             .unwrap_or_default();
-                        let query_sql = query.to_string();
+                        let query_sql = crate::executor::procedure::render_sql(query.as_ref());
                         ctx.cursors
                             .insert(cursor_name, CursorState::Declared { query_sql });
                     } else {
@@ -7202,6 +8859,30 @@ impl QueryEngine {
                         variable, values, ..
                     } => {
                         let var_name_full = variable.to_string();
+                        // SET ... TRANSACTION, carried as its text (see
+                        // normalize_declare_stmts): run as a client's is.
+                        // A body can name the carrier itself, so only that
+                        // statement is run from it; any other value is a
+                        // plain assignment to a variable of that name.
+                        if var_name_full == "@__roodb_txn__" {
+                            if let Some(expr) = values.first() {
+                                let text = eval_sp_expr(expr, ctx, &user_vars)?.to_display_string();
+                                match crate::sql::txn_stmt::parse(&text) {
+                                    Some(Ok(
+                                        stmt @ crate::sql::txn_stmt::TxnStmt::SetTransaction {
+                                            ..
+                                        },
+                                    )) => {
+                                        self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+                                        return Ok(ProcControlFlow::Continue);
+                                    }
+                                    Some(Err(e)) if RE_SET_TRANSACTION_TEXT.is_match(&text) => {
+                                        return Err(e.message());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         // Detect FETCH sentinel: SET @__roodb_fetch__ = 'cursor INTO var1,var2'
                         if var_name_full == "@@__roodb_fetch__"
                             || var_name_full == "@__roodb_fetch__"
@@ -7458,7 +9139,7 @@ impl QueryEngine {
             // CALL procedure(args) — nested procedure call
             S::Call(_) => {
                 // Route through handle_query which has the Call intercept
-                let sql = stmt.to_string();
+                let sql = crate::executor::procedure::render_sql(stmt);
                 let substituted = self.substitute_locals(&sql, ctx);
                 self.handle_query(&substituted)
                     .await
@@ -7468,7 +9149,7 @@ impl QueryEngine {
 
             // Everything else: fallback to string-based execution with local var substitution
             _ => {
-                let sql = stmt.to_string();
+                let sql = crate::executor::procedure::render_sql(stmt);
 
                 // Handle SELECT ... INTO var (MySQL stored procedure syntax)
                 // Must be checked BEFORE substitute_locals to preserve variable names
@@ -7506,13 +9187,19 @@ impl QueryEngine {
     ) {
         let trimmed = var_name.trim();
         if let Some(stripped) = trimmed.strip_prefix('@') {
-            // User variable
-            let name = stripped.trim_start_matches('@').trim().to_lowercase();
+            // User variable: `@a`, `@`a b``, `@'a b'`, `@"a b"`.
+            let name = crate::sql::parser::user_variable_ref(trimmed)
+                .unwrap_or_else(|| stripped.trim_start_matches('@').trim().to_lowercase());
             self.session.set_user_variable(&name, val);
         } else {
-            // Local variable
-            let name = trimmed.to_lowercase();
-            ctx.locals.insert(name, val);
+            // Local variable; a name in backticks is the name
+            // (`SET transaction = ...` arrives so, see
+            // Parser::quote_set_transaction_name).
+            let name = match trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                Some(quoted) => quoted.replace("``", "`"),
+                None => trimmed.to_string(),
+            };
+            ctx.locals.insert(name.to_lowercase(), val);
         }
     }
 
@@ -7522,14 +9209,7 @@ impl QueryEngine {
         sql: &str,
         ctx: &crate::executor::procedure::ProcedureContext,
     ) -> String {
-        let mut result = sql.to_string();
-        // Sort by name length descending to avoid partial matches
-        let mut vars: Vec<(&String, &Datum)> = ctx.locals.iter().collect();
-        vars.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        for (name, val) in vars {
-            result = result.replace(name, &val.to_sql_literal());
-        }
-        result
+        crate::executor::procedure::substitute_locals(sql, &ctx.locals)
     }
 
     /// Execute a FETCH sentinel produced by normalization.
@@ -7580,57 +9260,14 @@ impl QueryEngine {
         Ok(ProcControlFlow::Continue)
     }
 
-    /// Execute a SELECT inside a stored procedure and send the result set to the client.
+    /// Execute a SELECT inside a stored procedure and send the result set
+    /// to the client: the query's own columns, as for a client's SELECT.
     async fn execute_sp_select(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Extract column names first (works even when result is empty)
-        let col_names = Self::extract_select_column_names(sql, 100);
-
-        // Buffer all rows
-        let rows = self
-            .execute_select_buffered(sql)
+        let (columns, rows) = self
+            .execute_select_buffered_with_columns(sql)
             .await
             .map_err(|e| ProtocolError::Unsupported(format!("SP SELECT failed: {}", e)))?;
-
-        let columns: Vec<crate::planner::logical::OutputColumn> = col_names
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| crate::planner::logical::OutputColumn {
-                id: i,
-                name,
-                data_type: crate::catalog::DataType::Varchar(255),
-                nullable: true,
-            })
-            .collect();
         self.send_collected_result_set(&columns, rows).await
-    }
-
-    /// Extract column names from a SELECT statement (best-effort)
-    fn extract_select_column_names(sql: &str, count: usize) -> Vec<String> {
-        // Try parsing the SELECT to get column names
-        if let Ok(sqlparser::ast::Statement::Query(q)) =
-            crate::sql::parser::Parser::parse_one(sql).as_ref()
-        {
-            if let sqlparser::ast::SetExpr::Select(sel) = q.body.as_ref() {
-                let mut names = Vec::new();
-                for item in &sel.projection {
-                    let name = match item {
-                        sqlparser::ast::SelectItem::UnnamedExpr(e) => e.to_string(),
-                        sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } => {
-                            alias.value.clone()
-                        }
-                        _ => "?column?".to_string(),
-                    };
-                    names.push(name);
-                    if names.len() >= count {
-                        break;
-                    }
-                }
-                if !names.is_empty() {
-                    return names;
-                }
-            }
-        }
-        (0..count).map(|i| format!("col{}", i)).collect()
     }
 
     /// Handle `SELECT expr INTO var [FROM ...]` in a stored procedure context.
@@ -7648,8 +9285,12 @@ impl QueryEngine {
 
         // Find "INTO var" pattern — could be "SELECT expr INTO var" or
         // "SELECT expr INTO var FROM ..."
-        // Use case-insensitive search for INTO followed by a variable name
-        let into_re = regex::Regex::new(r"(?i)\bINTO\s+(@?\w+(?:\s*,\s*@?\w+)*)")
+        // Use case-insensitive search for INTO followed by a variable name:
+        // a local, `@name`, or `@` and a quoted name.
+        const VAR: &str =
+            r#"(?:@`(?:[^`]|``)*`|@'(?:[^'\\]|\\.|'')*'|@"(?:[^"\\]|\\.|"")*"|@?\w+)"#;
+        let var_re = regex::Regex::new(VAR).map_err(|e| e.to_string())?;
+        let into_re = regex::Regex::new(&format!(r"(?i)\bINTO\s+({VAR}(?:\s*,\s*{VAR})*)"))
             .map_err(|e| e.to_string())?;
 
         let caps = match into_re.captures(sql) {
@@ -7659,7 +9300,7 @@ impl QueryEngine {
 
         // Extract variable names
         let var_list = caps.get(1).unwrap().as_str();
-        let var_names: Vec<&str> = var_list.split(',').map(|s| s.trim()).collect();
+        let var_names: Vec<&str> = var_re.find_iter(var_list).map(|m| m.as_str()).collect();
 
         // Remove the "INTO var1, var2, ..." from the SQL
         let into_full = caps.get(0).unwrap();
@@ -7687,8 +9328,25 @@ impl QueryEngine {
         &mut self,
         sql: &str,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
-        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
+        Ok(self.execute_select_buffered_with_columns(sql).await?.1)
+    }
 
+    /// `execute_select_buffered`, with the query's output columns.
+    async fn execute_select_buffered_with_columns(
+        &mut self,
+        sql: &str,
+    ) -> Result<
+        (
+            Vec<crate::planner::logical::OutputColumn>,
+            Vec<crate::executor::row::Row>,
+        ),
+        String,
+    > {
+        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
+        self.check_locked_tables(&stmt).map_err(|e| e.message)?;
+
+        let read_lock = read_lock_of(&stmt)?;
+        let locking_read = read_lock.is_some();
         let (plan, plan_use) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
@@ -7704,28 +9362,41 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use)
         };
-        self.lock_used_now(&plan_use, None)
+        self.lock_used_now(&plan_use, None, TableUse::reading(read_lock.as_ref()))
             .await
             .map_err(|e| e.to_string())?;
 
+        let start = self.statement_start();
+        let (mut txn_context, implicit_txn_id) = self
+            .begin_statement(false, read_lock)
+            .map_err(|e| e.to_string())?;
+        if !locking_read {
+            self.consistent_read(&mut txn_context, &plan_use)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let columns = plan.output_columns();
+        let result = self.run_select_buffered(plan, txn_context).await;
+        match (&result, implicit_txn_id) {
+            (Ok(_), Some(txn_id)) => self
+                .end_implicit_txn(txn_id, false)
+                .await
+                .map_err(|e| e.to_string())?,
+            (Err(_), _) => self.abandon_statement(start).await,
+            (Ok(_), None) => {}
+        }
+        Ok((columns, result?))
+    }
+
+    /// Run a planned query of `execute_select_buffered` in `txn_context`
+    /// and collect its rows.
+    async fn run_select_buffered(
+        &mut self,
+        plan: PhysicalPlan,
+        txn_context: TransactionContext,
+    ) -> Result<Vec<crate::executor::row::Row>, String> {
         let mvcc = self.mvcc.clone();
-        let txn_context = if let Some(txn_id) = self.session.current_txn {
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn_id)
-                .map_err(|e| e.to_string())?;
-            let pending = self.session.get_pending_changes();
-            Some(
-                TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                    .with_locks(self.lock_handle()),
-            )
-        } else {
-            let read_view = self
-                .txn_manager
-                .create_read_view(0)
-                .map_err(|e| e.to_string())?;
-            Some(TransactionContext::new(0, read_view))
-        };
+        let txn_context = Some(txn_context);
 
         let engine = ExecutorEngine::with_raft(
             mvcc,
@@ -7734,7 +9405,8 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -7749,9 +9421,10 @@ impl QueryEngine {
     /// Used for executing DML/DDL within procedure bodies and trigger bodies.
     /// Returns the number of rows affected.
     async fn execute_sql_silent(&mut self, sql: &str) -> Result<u64, String> {
+        let start = self.statement_start();
         let result = self.execute_sql_silent_inner(sql).await;
         if let Err(message) = &result {
-            self.abandon_implicit_txn().await;
+            self.abandon_statement(start).await;
             // A deadlock ends the whole transaction wherever it is found,
             // in a procedure or trigger body as in a plain statement.
             if message.contains(DEADLOCK_TEXT) {
@@ -7762,24 +9435,63 @@ impl QueryEngine {
     }
 
     async fn execute_sql_silent_inner(&mut self, sql: &str) -> Result<u64, String> {
+        // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
+        if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
+            let stmt = parsed.map_err(|e| e.message())?;
+            // Refused when the routine is created; a body has none.
+            match stmt {
+                crate::sql::txn_stmt::TxnStmt::LockTables(_) => {
+                    return Err(lock_tables::not_in_routine("LOCK").message);
+                }
+                crate::sql::txn_stmt::TxnStmt::UnlockTables => {
+                    return Err(lock_tables::not_in_routine("UNLOCK").message);
+                }
+                _ => {}
+            }
+            // Not inside a trigger, even through a procedure it calls.
+            if self.trigger_depth > 0 && ends_transaction(sql) {
+                return Err(COMMIT_IN_TRIGGER.to_string());
+            }
+            self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+            return Ok(0);
+        }
+        if let Some(set) = crate::sql::txn_stmt::parse_set_variables(sql) {
+            self.set_variables(set.assignments)
+                .await
+                .map_err(|e| e.message)?;
+            return match set.rest {
+                Some(rest) => Box::pin(self.execute_sql_silent_inner(&rest)).await,
+                None => Ok(0),
+            };
+        }
         // Handle SET @var = expr (user variable assignment) — not handled by the planner
         {
             let upper = sql.trim().to_uppercase();
             if upper.starts_with("SET @") && !upper.starts_with("SET @@") {
-                self.execute_set_user_variable_silent(sql);
+                self.execute_set_user_variable_silent(sql).await?;
                 return Ok(0);
             }
+        }
+        // CREATE TEMPORARY TABLE: the session's own table, as from a client.
+        if let Some(outcome) = self
+            .create_temporary_table(sql)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return outcome.map_err(|e| e.message);
         }
 
         // Parse, plan, and acquire MDL, re-planning if a concurrent schema
         // change landed between planning and locking (while holding the newly
         // acquired MDL so the retry cannot race again).
         let mut replans = 0u8;
-        let (plan, sp_deferred_temps, is_ddl) = loop {
+        let (plan, plan_use, sp_deferred_temps, is_ddl, read_lock) = loop {
             let stmt = match crate::sql::Parser::parse_one(sql) {
                 Ok(s) => s,
                 Err(e) => return Err(e.to_string()),
             };
+            self.check_locked_tables(&stmt).map_err(|e| e.message)?;
+            let read_lock = read_lock_of(&stmt)?;
 
             let (plan, plan_use) = {
                 let temp_map = self.temp.table_defs_snapshot();
@@ -7811,18 +9523,41 @@ impl QueryEngine {
             // A schema change commits the open transaction and takes the names
             // it changes; anything else takes what it uses shared.
             if is_ddl {
+                self.check_locked_schema_change(&plan)
+                    .map_err(|e| e.message)?;
                 let mut names = self.schema_change_names(&plan);
                 for (_, mode) in &mut names {
                     if *mode == crate::txn::MdlMode::SharedNoWrite {
                         *mode = crate::txn::MdlMode::Exclusive;
                     }
                 }
+                // A schema change commits; a trigger may not (MySQL 1422).
+                if self.trigger_depth > 0 {
+                    return Err(COMMIT_IN_TRIGGER.to_string());
+                }
                 self.commit_open_transaction().await?;
+                // Checked once the transaction is over: against the
+                // session's setting.
+                if self.next_traits(None).read_only {
+                    return Err(read_only_transaction_error().message);
+                }
                 self.lock_schema_change(&names)
                     .await
                     .map_err(|e| e.to_string())?;
-                break (plan, sp_deferred_temps, is_ddl);
+                break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock);
             } else {
+                if let Some(commits) = commits_around(&plan) {
+                    if self.trigger_depth > 0 {
+                        return Err(COMMIT_IN_TRIGGER.to_string());
+                    }
+                    self.commit_open_transaction().await?;
+                    if commits == CommitsAround::Writes && self.next_traits(None).read_only {
+                        return Err(read_only_transaction_error().message);
+                    }
+                }
+                if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
+                    return Err(read_only_transaction_error().message);
+                }
                 let write_target = match &plan {
                     PhysicalPlan::Insert { table, .. }
                     | PhysicalPlan::InsertSelect { table, .. }
@@ -7830,8 +9565,15 @@ impl QueryEngine {
                     | PhysicalPlan::Delete { table, .. } => Some(table),
                     _ => None,
                 };
-                match self.lock_used_now(&plan_use, write_target).await {
-                    Ok(()) => break (plan, sp_deferred_temps, is_ddl),
+                match self
+                    .lock_used_now(
+                        &plan_use,
+                        write_target,
+                        TableUse::of(&plan, read_lock.as_ref()),
+                    )
+                    .await
+                {
+                    Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock),
                     Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
                         if replans < MAX_REPLANS =>
                     {
@@ -7842,46 +9584,35 @@ impl QueryEngine {
                 }
             }
         };
-        if !is_ddl {
-            self.ensure_transaction().map_err(|e| e.to_string())?;
-        }
         let mvcc = self.mvcc.clone();
+
+        // Index builds and table rebuilds on a permanent table run online,
+        // as for a client's statement (the routine's locks are exclusive).
+        if self
+            .run_online_schema_change(&plan)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if self.session.locked_tables.is_some() {
+                self.after_locked_schema_change(&plan).await;
+            }
+            return Ok(0);
+        }
 
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
-        } else if let Some(txn_id) = self.session.current_txn {
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn_id)
-                .map_err(|e| e.to_string())?;
-            let pending = self.session.get_pending_changes();
-            (
-                Some(
-                    TransactionContext::with_pending_changes(txn_id, read_view, pending)
-                        .with_locks(self.lock_handle()),
-                ),
-                None,
-            )
-        } else if self.session.autocommit {
-            let txn = self
-                .txn_manager
-                .begin(self.session.isolation_level, self.read_only())
-                .map_err(|e| e.to_string())?;
-            self.implicit_txns.push(txn.txn_id);
-            let read_view = self
-                .txn_manager
-                .create_read_view(txn.txn_id)
-                .map_err(|e| e.to_string())?;
-            (
-                Some(TransactionContext::new(txn.txn_id, read_view).with_locks(self.lock_handle())),
-                Some(txn.txn_id),
-            )
         } else {
-            let read_view = self
-                .txn_manager
-                .create_read_view(0)
-                .map_err(|e| e.to_string())?;
-            (Some(TransactionContext::new(0, read_view)), None)
+            let plain_read = returns_rows(&plan) && read_lock.is_none() && !plan.reads_catalog();
+            self.autocommit_statement = commits_around(&plan).is_some();
+            let begun = self.begin_statement(!returns_rows(&plan), read_lock);
+            self.autocommit_statement = false;
+            let (mut context, implicit) = begun.map_err(|e| e.to_string())?;
+            if plain_read {
+                self.consistent_read(&mut context, &plan_use)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            (Some(context), implicit)
         };
 
         let engine = ExecutorEngine::with_raft(
@@ -7891,7 +9622,10 @@ impl QueryEngine {
             self.raft_node.clone(),
             self.session.user_variables(),
         )
-        .with_temp_storage(self.temp.clone());
+        .with_temp_storage(self.temp.clone())
+        .with_processes(self.process_list());
+        // A schema change made holding table locks moves them after.
+        let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -7910,25 +9644,21 @@ impl QueryEngine {
         for temp_name in sp_deferred_temps {
             self.drop_own_temp_table(&temp_name);
         }
-
-        // Handle changes
-        let ignore_dups = executor.is_ignore_duplicates();
-        let changes = executor.take_changes();
-        if !changes.is_empty() {
-            if self.session.in_transaction() {
-                self.session.add_pending_changes(changes);
-            } else {
-                self.commit_changes(implicit_txn_id.unwrap_or(0), changes, ignore_dups)
-                    .await?;
-            }
+        if let Some(plan) = locked_change {
+            self.after_locked_schema_change(&plan).await;
         }
 
+        // Under autocommit, a statement that opened its own implicit
+        // transaction (one not nested in another statement's) commits now.
         if let Some(txn_id) = implicit_txn_id {
-            self.txn_manager
-                .commit(txn_id)
+            match self
+                .end_implicit_txn(txn_id, executor.is_ignore_duplicates())
                 .await
-                .map_err(|e| e.to_string())?;
-            self.implicit_txns.retain(|id| *id != txn_id);
+            {
+                Ok(()) => {}
+                Err(ProtocolError::Raft(message)) => return Err(message),
+                Err(e) => return Err(e.to_string()),
+            }
         }
 
         Ok(affected)
@@ -7950,11 +9680,15 @@ impl QueryEngine {
         }
         self.cleanup_temp_tables().await;
         self.prepared_stmts.clear();
+        // As at a reconnect, user-level locks (GET_LOCK) and table locks go.
+        self.mdl.release_user_locks();
+        self.release_table_locks();
         self.session.reset();
         // The reset cleared the session's copy of the stored functions.
         self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();
         self.session.metadata_lock_wait = self.txn_manager.metadata_locks().default_wait();
+        self.session.apply_defaults(self.txn_manager.defaults());
     }
 
     /// Transaction status of the session, reported with every result.
@@ -7962,6 +9696,7 @@ impl QueryEngine {
         Status {
             in_transaction: self.session.in_transaction(),
             autocommit: self.session.autocommit,
+            read_only_transaction: self.session.in_transaction() && self.session.active.read_only,
         }
     }
 
@@ -8025,52 +9760,8 @@ impl QueryEngine {
 
     /// Send error from SQL error
     async fn send_sql_error(&mut self, e: &crate::sql::SqlError) -> ProtocolResult<()> {
-        use crate::sql::SqlError;
-
-        let (code, state) = match e {
-            SqlError::Parse(_) => (codes::ER_SYNTAX_ERROR, states::SYNTAX_ERROR),
-            SqlError::TableNotFound(_) => (codes::ER_NO_SUCH_TABLE, states::NO_SUCH_TABLE),
-            SqlError::NoDatabaseSelected => (1046, "3D000"),
-            SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
-            SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
-            SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::InvalidOperation(msg) => {
-                if msg.contains("cannot be NULL") {
-                    (codes::ER_BAD_NULL_ERROR, "23000")
-                } else if msg.contains("already exists") {
-                    if msg.contains("Table") || msg.contains("table") {
-                        (1050, "42S01") // ER_TABLE_EXISTS_ERROR
-                    } else {
-                        (codes::ER_DUP_ENTRY, "23000")
-                    }
-                } else if msg.contains("columns but") && msg.contains("values") {
-                    (codes::ER_WRONG_VALUE_COUNT_ON_ROW, "21S01")
-                } else if msg.contains("Incorrect arguments") {
-                    (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
-                } else if msg.contains("can't have a default value") {
-                    (codes::ER_BLOB_CANT_HAVE_DEFAULT, states::SYNTAX_ERROR)
-                } else if msg.contains("Incorrect column specifier") {
-                    (codes::ER_WRONG_FIELD_SPEC, states::SYNTAX_ERROR)
-                } else if msg.contains("Column length too big") {
-                    (codes::ER_TOO_BIG_FIELDLENGTH, states::SYNTAX_ERROR)
-                } else if msg.contains("Display width out of range") {
-                    (codes::ER_TOO_BIG_DISPLAYWIDTH, states::SYNTAX_ERROR)
-                } else if msg.contains("Too big scale") {
-                    (codes::ER_TOO_BIG_SCALE, states::SYNTAX_ERROR)
-                } else {
-                    (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR)
-                }
-            }
-            SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::NotSupportedYet(_) => (1235, "42000"),
-            SqlError::Mysql { code, state, .. } => (*code, *state),
-            SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
-            SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
-            SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
-        };
-
-        self.send_error(code, state, &e.to_string()).await
+        let e = sql_query_error(e);
+        self.send_error(e.code, &e.sqlstate, &e.message).await
     }
 
     /// Send error from planner error
@@ -8146,6 +9837,14 @@ fn executor_error_code_and_state(
             exec_err.to_string(),
         ),
         ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        // The statement's snapshot is older than a DROP, TRUNCATE or
+        // snapshot install that wiped what it reads: MySQL's answer to a
+        // consistent read of a table changed under it.
+        ExecutorError::Storage(crate::storage::StorageError::SnapshotInvalidated { .. }) => (
+            1412,
+            states::GENERAL_ERROR,
+            "Table definition has changed, please retry transaction".to_string(),
+        ),
         ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
         ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
         ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
@@ -8271,6 +9970,7 @@ fn metadata_lock_error(e: crate::txn::MdlError) -> ProtocolError {
     ProtocolError::Executor(match e {
         crate::txn::MdlError::Deadlock => crate::executor::ExecutorError::LockDeadlock,
         crate::txn::MdlError::Timeout => crate::executor::ExecutorError::LockWaitTimeout,
+        crate::txn::MdlError::Interrupted => crate::executor::ExecutorError::QueryInterrupted,
     })
 }
 
@@ -8311,6 +10011,101 @@ fn select_privileges(
             (None, Some(inner)) => select_privileges(inner, required),
             // DUAL
             (None, None) => {}
+        }
+    }
+    // What its expressions read: a subquery anywhere in them.
+    for item in &select.columns {
+        if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+            expr_privileges(expr, required);
+        }
+    }
+    for join in &select.joins {
+        if let Some(condition) = &join.condition {
+            expr_privileges(condition, required);
+        }
+    }
+    let rest = select
+        .filter
+        .iter()
+        .chain(&select.group_by)
+        .chain(&select.having)
+        .chain(select.order_by.iter().map(|item| &item.expr));
+    for expr in rest {
+        expr_privileges(expr, required);
+    }
+}
+
+/// The SELECT privileges the subqueries in `expr` need.
+fn expr_privileges(
+    expr: &crate::planner::logical::ResolvedExpr,
+    required: &mut Vec<RequiredPrivilege>,
+) {
+    use crate::planner::logical::ResolvedExpr as E;
+    match expr {
+        E::Column(_) | E::Literal(_) | E::UserVariable { .. } => {}
+        E::BinaryOp { left, right, .. } => {
+            expr_privileges(left, required);
+            expr_privileges(right, required);
+        }
+        E::UnaryOp { expr, .. }
+        | E::IsNull { expr, .. }
+        | E::BooleanTest { expr, .. }
+        | E::Cast { expr, .. } => expr_privileges(expr, required),
+        E::Function { args, .. } => {
+            for arg in args {
+                expr_privileges(arg, required);
+            }
+        }
+        E::InList { expr, list, .. } => {
+            expr_privileges(expr, required);
+            for item in list {
+                expr_privileges(item, required);
+            }
+        }
+        E::Between {
+            expr, low, high, ..
+        } => {
+            expr_privileges(expr, required);
+            expr_privileges(low, required);
+            expr_privileges(high, required);
+        }
+        E::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            for e in operand
+                .iter()
+                .map(|b| b.as_ref())
+                .chain(conditions)
+                .chain(results)
+                .chain(else_result.iter().map(|b| b.as_ref()))
+            {
+                expr_privileges(e, required);
+            }
+        }
+        E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
+            select_privileges(query, required)
+        }
+        E::InSubquery { expr, query, .. } => {
+            expr_privileges(expr, required);
+            select_privileges(query, required);
+        }
+        E::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for e in args
+                .iter()
+                .chain(partition_by)
+                .chain(order_by.iter().map(|(e, _)| e))
+            {
+                expr_privileges(e, required);
+            }
         }
     }
 }
@@ -8447,6 +10242,33 @@ fn name_parts(written: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn parameters_are_values() {
+        let s = |t: &str| Datum::String(t.to_string());
+        assert_eq!(param_literal(&s("it's")).unwrap(), "'it''s'");
+        assert_eq!(
+            param_literal(&s("a\\'b")).unwrap(),
+            "CONCAT('a', CHAR(92), '''b')"
+        );
+        assert_eq!(param_literal(&Datum::Int(-3)).unwrap(), "-3");
+        assert_eq!(param_literal(&Datum::Null).unwrap(), "NULL");
+        assert_eq!(
+            param_literal(&Datum::Bytes(vec![0, 0x27])).unwrap(),
+            "X'0027'"
+        );
+        assert!(param_literal(&Datum::Float(f64::NAN)).is_none());
+        assert_eq!(
+            bind_placeholders("SET @a = ?, @b = '?', c = ?", &[s("x"), Datum::Int(1)]).unwrap(),
+            "SET @a = 'x', @b = '?', c = 1"
+        );
+        assert!(bind_placeholders("SET @a = ?", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::DataType;
@@ -8572,7 +10394,7 @@ mod tests {
         let ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
         let engine = QueryEngine::new(
             1,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3307),
             &ctx,
             Box::new(RecordingSink::new(errors)),
         );
@@ -8603,6 +10425,11 @@ mod tests {
             (
                 ExecutorError::Internal("boom".to_string()),
                 codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+            ),
+            (
+                ExecutorError::Storage(StorageError::SnapshotInvalidated { seq: 4, fence: 9 }),
+                1412,
                 states::GENERAL_ERROR,
             ),
             (
@@ -8640,7 +10467,8 @@ mod tests {
                 emitted_first: false,
                 err: Some(err),
             };
-            engine.stream_rows(&cols, &mut exec).await.unwrap();
+            let start = engine.statement_start();
+            engine.stream_rows(&cols, &mut exec, start).await.unwrap();
             let recorded = errors.lock();
             assert_eq!(recorded.len(), 1, "expected exactly one error");
             assert_eq!(
@@ -8655,4 +10483,269 @@ mod tests {
             );
         }
     }
+
+    /// Only a SET TRANSACTION statement travels in the carrier, as one
+    /// literal; its words in a string or a comment are text.
+    #[test]
+    fn set_transaction_rewrite_takes_only_the_statement() {
+        assert_eq!(
+            set_transaction_rewrite("BEGIN IF 1 THEN set session transaction read only;"),
+            "BEGIN IF 1 THEN SET @__roodb_txn__ = 'set session transaction read only';"
+        );
+        assert_eq!(
+            set_transaction_rewrite("SET TRANSACTION ISOLATION LEVEL 'x\\'';"),
+            "SET @__roodb_txn__ = 'SET TRANSACTION ISOLATION LEVEL ''x\\\\''''';"
+        );
+        for stmt in [
+            "INSERT INTO t1 VALUES (LENGTH('then set transaction read only'));",
+            "INSERT INTO t1 /* then set transaction read only */ VALUES (1);",
+            "SET transaction = 1;",
+            "SELECT 1, 'unterminated;",
+        ] {
+            assert_eq!(set_transaction_rewrite(stmt), stmt);
+        }
+    }
+}
+
+/// A routine body statement's text (ending in `;`), with a `SET [GLOBAL |
+/// SESSION | LOCAL] TRANSACTION {ISOLATION | READ} ...` statement in it (as
+/// the statement, or right after the keyword that opens a block: `BEGIN`,
+/// `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`) rewritten: the parser loses its
+/// scope, so it travels as its text in a carrier `SET @__roodb_txn__ =
+/// '...'` that execute_procedure_stmt runs through txn_stmt. Read by
+/// MySQL's tokens, so strings and comments are only text; `SET transaction
+/// = ...` assigns a local (see `Parser::quote_set_transaction_name`).
+/// Anything else is returned as it is.
+fn set_transaction_rewrite(stmt: &str) -> String {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, stmt).tokenize_with_location() else {
+        return stmt.to_string();
+    };
+    let significant: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let word = |i: usize| match significant.get(i).map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let offset = crate::executor::procedure::byte_offsets(stmt);
+    for (k, set) in significant.iter().enumerate() {
+        if word(k).as_deref() != Some("SET") {
+            continue;
+        }
+        let at_start = k == 0
+            || matches!(
+                word(k - 1).as_deref(),
+                Some("BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT")
+            );
+        if !at_start {
+            continue;
+        }
+        let scoped = matches!(word(k + 1).as_deref(), Some("GLOBAL" | "SESSION" | "LOCAL"));
+        let name = if scoped { k + 2 } else { k + 1 };
+        if word(name).as_deref() != Some("TRANSACTION") {
+            continue;
+        }
+        if matches!(word(name + 1).as_deref(), Some("ISOLATION" | "READ")) {
+            let at = set.span.start;
+            let Some(start) = offset(at.line, at.column) else {
+                return stmt.to_string();
+            };
+            let text = stmt[start..].trim_end().trim_end_matches(';').trim_end();
+            return format!(
+                "{}SET @__roodb_txn__ = {};",
+                &stmt[..start],
+                crate::executor::procedure::mysql_string_literal(text)
+            );
+        }
+    }
+    stmt.to_string()
+}
+
+/// What `PREPARE name FROM ...` names as its statement.
+enum PrepareSource {
+    /// A string literal's value.
+    Text(String),
+    /// A user variable (lower-cased, without its `@`).
+    Variable(String),
+}
+
+/// `source` read as one string literal (its value, escapes undone, as
+/// MySQL reads it) or one user variable; `None` for anything else.
+fn prepare_source(source: &str) -> Option<PrepareSource> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, source).tokenize().ok()?;
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)));
+    match (significant.next()?, significant.next()) {
+        (Token::SingleQuotedString(text) | Token::DoubleQuotedString(text), None) => {
+            Some(PrepareSource::Text(text))
+        }
+        // `@name`, `@`name``, `@'name'`, `@"name"`.
+        _ => crate::sql::parser::user_variable_ref(source).map(PrepareSource::Variable),
+    }
+}
+
+/// `EXECUTE` or `{DEALLOCATE | DROP} PREPARE`, read as MySQL reads it.
+#[derive(Debug, PartialEq)]
+enum SqlPsCommand {
+    /// `EXECUTE name [USING @var [, @var] ...]`: the statement's name
+    /// (lower-cased) and the user variables (lower-cased, without `@`).
+    Execute { name: String, vars: Vec<String> },
+    /// `{DEALLOCATE | DROP} PREPARE name`: the name, lower-cased.
+    Deallocate(String),
+}
+
+/// `sql` read as `EXECUTE` or `{DEALLOCATE | DROP} PREPARE`: `None` when
+/// it is neither, `Some(Err(near))` when it is one but not well formed
+/// (MySQL's error 1064; `near` is the text from the first token not
+/// understood).
+fn sql_ps_command(sql: &str) -> Option<Result<SqlPsCommand, String>> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, sql).tokenize().ok()?;
+    // Trailing `;`s and spaces end the statement.
+    while matches!(
+        tokens.last(),
+        Some(Token::SemiColon) | Some(Token::Whitespace(_))
+    ) {
+        tokens.pop();
+    }
+    let mut pos = 0;
+    // The next token that is not a space or a comment.
+    let next = |pos: &mut usize| -> Option<Token> {
+        while let Some(Token::Whitespace(_)) = tokens.get(*pos) {
+            *pos += 1;
+        }
+        let token = tokens.get(*pos).cloned();
+        *pos += 1;
+        token
+    };
+    let is_keyword = |token: &Option<Token>, keyword: &str| {
+        matches!(token, Some(Token::Word(w))
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
+    };
+    // The text from the token at `at` to the end.
+    let near = |at: usize| -> String {
+        let at = (at..tokens.len())
+            .find(|&i| !matches!(tokens[i], Token::Whitespace(_)))
+            .unwrap_or(tokens.len());
+        tokens[at..].iter().map(|t| t.to_string()).collect()
+    };
+    // A statement name: one plain or backquoted word.
+    let name = |token: Option<Token>| match token {
+        Some(Token::Word(w)) if matches!(w.quote_style, None | Some('`')) => {
+            Some(w.value.to_lowercase())
+        }
+        _ => None,
+    };
+
+    let first = next(&mut pos);
+    let execute = is_keyword(&first, "EXECUTE");
+    if !execute {
+        if !is_keyword(&first, "DEALLOCATE") && !is_keyword(&first, "DROP") {
+            return None;
+        }
+        if !is_keyword(&next(&mut pos), "PREPARE") {
+            return None;
+        }
+    }
+    let at = pos;
+    let Some(stmt) = name(next(&mut pos)) else {
+        return Some(Err(near(at)));
+    };
+    if !execute {
+        let at = pos;
+        return Some(match next(&mut pos) {
+            None => Ok(SqlPsCommand::Deallocate(stmt)),
+            Some(_) => Err(near(at)),
+        });
+    }
+    let mut vars = Vec::new();
+    let at = pos;
+    match next(&mut pos) {
+        None => {
+            return Some(Ok(SqlPsCommand::Execute { name: stmt, vars }));
+        }
+        token if is_keyword(&token, "USING") => {}
+        Some(_) => return Some(Err(near(at))),
+    }
+    loop {
+        // `@name`, or `@` right before a quoted name: `@`x``, `@'x'`.
+        let at = pos;
+        let var = match next(&mut pos) {
+            Some(Token::Word(w)) if w.quote_style.is_none() && w.value.starts_with('@') => {
+                let var = &w.value[1..];
+                (!var.is_empty() && !var.starts_with('@')).then(|| var.to_lowercase())
+            }
+            Some(Token::AtSign) => match tokens.get(pos) {
+                Some(Token::Word(w)) if w.quote_style.is_some() => {
+                    pos += 1;
+                    Some(w.value.to_lowercase())
+                }
+                Some(Token::SingleQuotedString(s)) | Some(Token::DoubleQuotedString(s)) => {
+                    pos += 1;
+                    Some(s.to_lowercase())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(var) = var else {
+            return Some(Err(near(at)));
+        };
+        vars.push(var);
+        let at = pos;
+        match next(&mut pos) {
+            None => return Some(Ok(SqlPsCommand::Execute { name: stmt, vars })),
+            Some(Token::Comma) => {}
+            Some(_) => return Some(Err(near(at))),
+        }
+    }
+}
+
+/// A `PREPARE` statement's name, `text` read as one plain or backquoted
+/// word, lower-cased (statement names ignore case, as in MySQL).
+fn prepare_name(text: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, text).tokenize().ok()?;
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)));
+    let first = significant.next()?;
+    if significant.next().is_some() {
+        return None;
+    }
+    match first {
+        Token::Word(w) if matches!(w.quote_style, None | Some('`')) => Some(w.value.to_lowercase()),
+        _ => None,
+    }
+}
+
+/// Whether a routine body's text locks or unlocks tables, outside its
+/// strings and comments: `LOCK` or `UNLOCK`, for error 1314.
+fn routine_body_locks(body: &str) -> Option<&'static str> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, body).tokenize().ok()?;
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+            Token::Whitespace(_) => None,
+            _ => Some(String::new()),
+        })
+        .collect();
+    words
+        .windows(2)
+        .find_map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
+            ("LOCK", "TABLE" | "TABLES") => Some("LOCK"),
+            ("UNLOCK", "TABLE" | "TABLES") => Some("UNLOCK"),
+            _ => None,
+        })
 }

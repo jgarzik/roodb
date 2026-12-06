@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use roodb::io::{IoBackend, IoEngine, Urgency};
 use roodb::storage::lsm::engine::LsmConfig;
 use roodb::storage::lsm::LsmEngine;
-use roodb::storage::StorageEngine;
+use roodb::storage::{StorageEngine, StorageRead};
 
 fn test_dir(name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
@@ -33,10 +33,10 @@ fn test_memtable_put_get() {
     mem.put(b"key2", b"value2");
     mem.put(b"key3", b"value3");
 
-    assert_eq!(mem.get(b"key1"), Some(Some(b"value1".to_vec())));
-    assert_eq!(mem.get(b"key2"), Some(Some(b"value2".to_vec())));
-    assert_eq!(mem.get(b"key3"), Some(Some(b"value3".to_vec())));
-    assert_eq!(mem.get(b"key4"), None);
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(Some(b"value1".to_vec())));
+    assert_eq!(mem.get(b"key2", u64::MAX), Some(Some(b"value2".to_vec())));
+    assert_eq!(mem.get(b"key3", u64::MAX), Some(Some(b"value3".to_vec())));
+    assert_eq!(mem.get(b"key4", u64::MAX), None);
 }
 
 #[test]
@@ -44,11 +44,11 @@ fn test_memtable_delete() {
     let mem = Memtable::new();
 
     mem.put(b"key1", b"value1");
-    assert_eq!(mem.get(b"key1"), Some(Some(b"value1".to_vec())));
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(Some(b"value1".to_vec())));
 
     mem.delete(b"key1");
     // Should return Some(None) for tombstone
-    assert_eq!(mem.get(b"key1"), Some(None));
+    assert_eq!(mem.get(b"key1", u64::MAX), Some(None));
 }
 
 #[test]
@@ -62,13 +62,13 @@ fn test_memtable_scan() {
     mem.put(b"e", b"5");
 
     // Scan range [b, d)
-    let result = mem.scan(Some(b"b"), Some(b"d"));
+    let result = mem.scan(Some(b"b"), Some(b"d"), u64::MAX);
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].0, b"b".to_vec());
     assert_eq!(result[1].0, b"c".to_vec());
 
     // Scan all
-    let all = mem.scan(None, None);
+    let all = mem.scan(None, None, u64::MAX);
     assert_eq!(all.len(), 5);
 }
 
@@ -80,9 +80,9 @@ use roodb::storage::lsm::block::{BlockBuilder, BlockReader, Entry};
 fn test_block_write_read() {
     let mut builder = BlockBuilder::new();
 
-    builder.add(Entry::new(b"apple".to_vec(), b"red".to_vec()));
-    builder.add(Entry::new(b"banana".to_vec(), b"yellow".to_vec()));
-    builder.add(Entry::new(b"cherry".to_vec(), b"red".to_vec()));
+    builder.add(Entry::new(b"apple".to_vec(), 0, b"red".to_vec()));
+    builder.add(Entry::new(b"banana".to_vec(), 0, b"yellow".to_vec()));
+    builder.add(Entry::new(b"cherry".to_vec(), 0, b"red".to_vec()));
 
     let block = builder.build();
     let reader = BlockReader::parse(&block, 0).unwrap();
@@ -102,8 +102,8 @@ fn test_block_write_read() {
 fn test_block_tombstone() {
     let mut builder = BlockBuilder::new();
 
-    builder.add(Entry::new(b"key1".to_vec(), b"value1".to_vec()));
-    builder.add(Entry::tombstone(b"key2".to_vec()));
+    builder.add(Entry::new(b"key1".to_vec(), 0, b"value1".to_vec()));
+    builder.add(Entry::tombstone(b"key2".to_vec(), 0));
 
     let block = builder.build();
     let reader = BlockReader::parse(&block, 0).unwrap();
@@ -132,18 +132,18 @@ async fn test_sstable_write_read() {
             .unwrap();
 
         writer
-            .add(b"apple".to_vec(), Some(b"red".to_vec()))
+            .add(b"apple".to_vec(), 0, Some(b"red".to_vec()))
             .await
             .unwrap();
         writer
-            .add(b"banana".to_vec(), Some(b"yellow".to_vec()))
+            .add(b"banana".to_vec(), 0, Some(b"yellow".to_vec()))
             .await
             .unwrap();
         writer
-            .add(b"cherry".to_vec(), Some(b"red".to_vec()))
+            .add(b"cherry".to_vec(), 0, Some(b"red".to_vec()))
             .await
             .unwrap();
-        writer.add(b"date".to_vec(), None).await.unwrap(); // Tombstone
+        writer.add(b"date".to_vec(), 0, None).await.unwrap(); // Tombstone
 
         writer.finish().await.unwrap();
     }
@@ -175,6 +175,118 @@ async fn test_sstable_write_read() {
     cleanup_dir(&dir);
 }
 
+/// A key whose versions fill several blocks: lookups find the version asked
+/// for whichever block it is in, and scans give every version in order.
+#[tokio::test]
+async fn versions_of_a_key_span_blocks() {
+    let dir = test_dir("sstable_versions");
+    cleanup_dir(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let path = dir.join("versions.sst");
+
+    // "k" at sequences 300 down to 1, a tombstone at every tenth; values
+    // large enough that its versions fill about eight blocks.
+    let value_of = |seq: u64| (!seq.is_multiple_of(10)).then(|| vec![seq as u8; 100]);
+    {
+        let mut writer = SstableWriter::create(&factory, &path, Urgency::Background)
+            .await
+            .unwrap();
+        writer
+            .add(b"a".to_vec(), 5, Some(b"a".to_vec()))
+            .await
+            .unwrap();
+        for seq in (1..=300u64).rev() {
+            writer.add(b"k".to_vec(), seq, value_of(seq)).await.unwrap();
+        }
+        writer.add(b"z".to_vec(), 2, None).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+
+    let reader = SstableReader::open(&factory, &path, Urgency::Background)
+        .await
+        .unwrap();
+    assert!(reader.metadata().num_blocks > 4);
+    assert_eq!(reader.get(b"k").await.unwrap(), Some(None), "newest is 300");
+    for at in [299u64, 250, 200, 151, 150, 100, 57, 2, 1] {
+        assert_eq!(
+            reader.get_at(b"k", at).await.unwrap(),
+            Some(value_of(at)),
+            "at {at}"
+        );
+    }
+    assert_eq!(reader.get_at(b"k", 0).await.unwrap(), None, "none so old");
+    assert_eq!(reader.get_at(b"a", 4).await.unwrap(), None);
+    assert_eq!(
+        reader.get_at(b"a", 5).await.unwrap(),
+        Some(Some(b"a".to_vec()))
+    );
+    let got = reader
+        .multi_get(&[b"a", b"k", b"z"], u64::MAX)
+        .await
+        .unwrap();
+    let values = |got: Vec<Option<(u64, Option<Vec<u8>>)>>| -> Vec<Option<Option<Vec<u8>>>> {
+        got.into_iter().map(|v| v.map(|(_, value)| value)).collect()
+    };
+    assert_eq!(
+        values(got),
+        [Some(Some(b"a".to_vec())), Some(None), Some(None)]
+    );
+
+    // Neighbours are judged by a key's newest version.
+    assert_eq!(
+        reader.prev_before(b"z", u64::MAX).await.unwrap(),
+        Some((b"k".to_vec(), true))
+    );
+    assert_eq!(
+        reader.next_after(b"a", u64::MAX).await.unwrap(),
+        Some((b"k".to_vec(), true))
+    );
+    assert_eq!(
+        reader.next_after(b"k", u64::MAX).await.unwrap(),
+        Some((b"z".to_vec(), true))
+    );
+
+    // And by the version the read sees.
+    assert_eq!(
+        reader.prev_before(b"z", 299).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    assert_eq!(
+        reader.prev_before(b"z", 4).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    assert_eq!(reader.next_after(b"a", 0).await.unwrap(), None);
+    assert_eq!(
+        reader.next_after(b"j", 1).await.unwrap(),
+        Some((b"k".to_vec(), false))
+    );
+    let at_150 = reader.multi_get(&[b"a", b"k", b"z"], 150).await.unwrap();
+    assert_eq!(
+        values(at_150),
+        [Some(Some(b"a".to_vec())), Some(None), Some(None)]
+    );
+    let at_151 = reader.multi_get(&[b"k"], 151).await.unwrap();
+    assert_eq!(
+        at_151,
+        [Some((151, value_of(151)))],
+        "the version's sequence"
+    );
+
+    let all = reader.scan().await.unwrap();
+    assert_eq!(all.len(), 302);
+    let seqs: Vec<u64> = all.iter().filter(|e| e.0 == b"k").map(|e| e.1).collect();
+    assert_eq!(seqs, (1..=300u64).rev().collect::<Vec<_>>());
+    let (back, ended) = reader
+        .scan_chunk_reverse(None, None, 1 << 20)
+        .await
+        .unwrap();
+    assert!(ended);
+    assert_eq!(back, all);
+
+    cleanup_dir(&dir);
+}
+
 #[tokio::test]
 async fn test_sstable_large() {
     let dir = test_dir("sstable_large");
@@ -194,7 +306,7 @@ async fn test_sstable_large() {
             let key = format!("key{:06}", i);
             let value = format!("value{:06}", i);
             writer
-                .add(key.into_bytes(), Some(value.into_bytes()))
+                .add(key.into_bytes(), 0, Some(value.into_bytes()))
                 .await
                 .unwrap();
         }
@@ -435,7 +547,7 @@ async fn test_uring_sstable_write_read() {
             let key = format!("key{:04}", i);
             let value = format!("val{:04}", i);
             writer
-                .add(key.into_bytes(), Some(value.into_bytes()))
+                .add(key.into_bytes(), 0, Some(value.into_bytes()))
                 .await
                 .unwrap();
         }

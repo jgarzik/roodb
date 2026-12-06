@@ -17,6 +17,8 @@ pub struct Status {
     pub in_transaction: bool,
     /// Autocommit is enabled
     pub autocommit: bool,
+    /// The open transaction is read-only
+    pub read_only_transaction: bool,
 }
 
 impl Status {
@@ -24,6 +26,7 @@ impl Status {
     pub const AUTOCOMMIT: Status = Status {
         in_transaction: false,
         autocommit: true,
+        read_only_transaction: false,
     };
 }
 
@@ -91,6 +94,12 @@ pub trait ResponseSink: Send + Sync + 'static {
 
     /// Report a failed statement.
     fn error(&mut self, error: &QueryError);
+
+    /// The number of warnings the statement left, for the reply ending it
+    /// that is still pending (an OK or the end of rows): what MySQL clients
+    /// read to know there is something for `SHOW WARNINGS`. Protocols that
+    /// send warnings another way ignore it.
+    fn set_warnings(&mut self, _count: u16) {}
 
     /// Bytes encoded but not yet written to the client.
     fn buffered_bytes(&self) -> usize;

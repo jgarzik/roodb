@@ -453,6 +453,30 @@ impl TableDef {
         }
     }
 
+    /// Whether `other`, another version of this table's definition, stores
+    /// and indexes its rows as this one does: the same table, the same
+    /// columns (by number, type, nullability and what a row without them
+    /// reads as) in the same order, and the same indexes. What only names
+    /// or describes - column and index names, defaults, constraints,
+    /// index visibility and comments - may differ. A REPEATABLE READ
+    /// snapshot taken before such a change can still read the table, as
+    /// InnoDB's can after a change that only touches metadata.
+    pub fn stores_rows_as(&self, other: &TableDef) -> bool {
+        let column = |c: &ColumnDef| (c.id, c.data_type.clone(), c.nullable, c.missing.clone());
+        let index = |i: &IndexDef| (i.id, i.parts.clone(), i.unique, i.state);
+        self.id == other.id
+            && self
+                .columns
+                .iter()
+                .map(column)
+                .eq(other.columns.iter().map(column))
+            && self
+                .indexes
+                .iter()
+                .map(index)
+                .eq(other.indexes.iter().map(index))
+    }
+
     /// Give the table its number.
     #[must_use]
     pub fn with_id(mut self, id: crate::executor::encoding::TableId) -> Self {

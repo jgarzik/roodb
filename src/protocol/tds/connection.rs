@@ -16,7 +16,7 @@
 
 use crate::executor::cancel::{reason, Interrupt};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
@@ -46,7 +46,9 @@ use super::prelogin::{
     encode_prelogin_response, negotiate_encryption, parse_prelogin, Encryption, SERVER_VERSION,
 };
 use super::rpc::{bind_parameters, declared_names, parse_rpc, Procedure, RpcCall};
-use super::shims::{is_plain, split_batch, translate, Action, ShimContext};
+use super::shims::{
+    begin_transaction_name, is_plain, quote_name, split_batch, translate, Action, ShimContext,
+};
 use super::sink::TdsSink;
 use super::token::{
     put_done, put_envchange_binary, put_envchange_string, put_error, put_featureextack_none,
@@ -96,6 +98,7 @@ const ERROR_CANNOT_OPEN_DATABASE: i32 = 4060;
 const TM_BEGIN_XACT: u16 = 5;
 const TM_COMMIT_XACT: u16 = 7;
 const TM_ROLLBACK_XACT: u16 = 8;
+const TM_SAVE_XACT: u16 = 9;
 
 /// TLS acceptors for the two TDS transports.
 #[derive(Clone)]
@@ -150,7 +153,7 @@ pub async fn serve(
     }
 
     // Transport setup and login must finish within the handshake timeout.
-    let login = establish(stream, peer_addr.ip(), connection_id, &acceptors, &ctx);
+    let login = establish(stream, peer_addr, connection_id, &acceptors, &ctx);
     let mut conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, login).await {
         Ok(Ok(Some(conn))) => conn,
         Ok(Ok(None)) => {
@@ -175,7 +178,6 @@ pub async fn serve(
     }
     conn.close().await;
 
-    crate::server::locks::global_lock_manager().release_all_for_connection(connection_id);
     info!(%peer_addr, connection_id, "TDS client disconnected");
 }
 
@@ -284,7 +286,7 @@ fn negotiate_packet_size(requested: u32) -> usize {
 /// client was refused.
 async fn establish(
     stream: TcpStream,
-    client_ip: IpAddr,
+    peer_addr: SocketAddr,
     connection_id: u32,
     acceptors: &TdsAcceptors,
     ctx: &ServerContext,
@@ -315,11 +317,13 @@ async fn establish(
         return Ok(None);
     }
 
-    let authenticated =
-        auth::authenticate(&ctx.storage, &login.username, client_ip, |stored_hash| {
-            auth::verify_cleartext_password(&login.password, stored_hash)
-        })
-        .await;
+    let authenticated = auth::authenticate(
+        &ctx.storage,
+        &login.username,
+        peer_addr.ip(),
+        |stored_hash| auth::verify_cleartext_password(&login.password, stored_hash),
+    )
+    .await;
     match authenticated {
         Ok(()) => {}
         Err(AuthError::Denied) => {
@@ -344,7 +348,7 @@ async fn establish(
 
     let (read_half, write_half) = tokio::io::split(tls);
     let sink: Sink = TdsSink::new(write_half);
-    let mut engine = QueryEngine::new(connection_id, client_ip, ctx, Box::new(sink));
+    let mut engine = QueryEngine::new(connection_id, peer_addr, ctx, Box::new(sink));
     // T-SQL transactions nest; see `QueryEngine::handle_begin`.
     engine.begin_commits_open = false;
     engine.set_user(&login.username);
@@ -373,6 +377,7 @@ async fn establish(
         next_handle: 1,
         statement_cache: HashMap::new(),
         statement_cache_bytes: 0,
+        transaction_name: None,
     };
     conn.send_login_response(&login).await?;
 
@@ -434,6 +439,10 @@ struct TdsConnection {
     statement_cache: HashMap<(String, String), Prepared>,
     /// Total key size of `statement_cache`
     statement_cache_bytes: usize,
+    /// The name the outermost BEGIN TRAN (or transaction manager begin)
+    /// gave a transaction, with that transaction's ID: `ROLLBACK TRAN`
+    /// with it rolls the whole transaction back, as in SQL Server.
+    transaction_name: Option<(u64, String)>,
 }
 
 /// What a procedure call produced besides its results.
@@ -487,10 +496,30 @@ struct Environment {
 /// Arguments of a transaction manager commit or rollback request.
 #[derive(Debug, PartialEq, Eq)]
 struct EndTransaction {
-    /// A transaction (savepoint) name was given
-    named: bool,
+    /// The transaction or savepoint name given, if one was
+    name: Option<String>,
     /// Start another transaction afterwards, at this isolation level
     begin_next: Option<u8>,
+}
+
+/// A transaction manager request's name: its length in UTF-16 units (one
+/// byte), then the text. `None` when it is empty or absent.
+fn parse_name(args: &[u8]) -> Result<Option<String>, TdsError> {
+    let bad = || TdsError::Protocol("malformed transaction request");
+    let Some(&chars) = args.first() else {
+        return Ok(None);
+    };
+    let bytes = args.get(1..1 + usize::from(chars) * 2).ok_or_else(bad)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    String::from_utf16(&units).map(Some).map_err(|_| bad())
 }
 
 /// Parse the arguments of a commit or rollback request: a name (length
@@ -501,10 +530,11 @@ fn parse_end_transaction(args: &[u8]) -> Result<EndTransaction, TdsError> {
     // Old clients send no arguments at all.
     let Some(&name_chars) = args.first() else {
         return Ok(EndTransaction {
-            named: false,
+            name: None,
             begin_next: None,
         });
     };
+    let name = parse_name(args)?;
     let after_name = 1 + usize::from(name_chars) * 2;
     let rest = args.get(after_name..).ok_or_else(bad)?;
     let flags = rest.first().copied().unwrap_or(0);
@@ -513,10 +543,7 @@ fn parse_end_transaction(args: &[u8]) -> Result<EndTransaction, TdsError> {
     } else {
         None
     };
-    Ok(EndTransaction {
-        named: name_chars != 0,
-        begin_next,
-    })
+    Ok(EndTransaction { name, begin_next })
 }
 
 /// Skip the ALL_HEADERS block that starts every request: a total length
@@ -666,6 +693,11 @@ impl TdsConnection {
                 }
                 _ => return Err(TdsError::Protocol("unexpected message type")),
             }
+            // COMMIT ... RELEASE: the reply has gone; now the connection
+            // closes.
+            if self.engine.close_after_reply {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -690,10 +722,22 @@ impl TdsConnection {
             connection_id: self.connection_id,
             in_transaction: session.in_transaction(),
             transaction_depth: self.engine.transaction_depth(),
+            transaction_name: self.open_transaction_name(),
             database: session.database.as_deref().unwrap_or(DEFAULT_DATABASE),
             user: &session.user,
             product_version: PRODUCT_VERSION,
         }
+    }
+
+    /// The name the open transaction was given, if it was given one.
+    fn open_transaction_name(&self) -> Option<&str> {
+        let (txn, name) = self.transaction_name.as_ref()?;
+        (self.engine.session.current_txn == Some(*txn)).then_some(name.as_str())
+    }
+
+    /// Remember `name` as the name of the transaction just begun.
+    fn name_transaction(&mut self, name: Option<String>) {
+        self.transaction_name = self.engine.session.current_txn.zip(name);
     }
 
     /// Run SQL text as a client sent it. Returns whether a rollback ended
@@ -725,8 +769,12 @@ impl TdsConnection {
                 Action::Run(sql) => {
                     let was_in_transaction = self.engine.session.in_transaction();
                     self.run_one(&sql, params).await?;
-                    if was_in_transaction && !self.engine.session.in_transaction() {
+                    let in_transaction = self.engine.session.in_transaction();
+                    if was_in_transaction && !in_transaction {
                         rolled_back = sql.trim_start().to_uppercase().starts_with("ROLLBACK");
+                    }
+                    if !was_in_transaction && in_transaction {
+                        self.name_transaction(begin_transaction_name(&statement));
                     }
                 }
                 Action::Accept => self.engine.send_ok().await?,
@@ -1096,23 +1144,44 @@ impl TdsConnection {
 
         match u16::from_le_bytes([kind[0], kind[1]]) {
             TM_BEGIN_XACT => {
+                let was_in_transaction = self.engine.session.in_transaction();
                 self.begin_transaction(args.first().copied().unwrap_or(0))
                     .await?;
+                if !was_in_transaction && self.engine.session.in_transaction() {
+                    let name = parse_name(args.get(1..).unwrap_or(&[]))?;
+                    self.name_transaction(name);
+                }
+                Ok(false)
+            }
+            TM_SAVE_XACT => {
+                match parse_name(args)? {
+                    Some(name) => {
+                        self.execute(&format!("SAVEPOINT {}", quote_name(&name)))
+                            .await?
+                    }
+                    None => self.engine.out.error(&QueryError::new(
+                        codes::ER_UNKNOWN_COM_ERROR,
+                        states::GENERAL_ERROR,
+                        "A savepoint needs a name",
+                    )),
+                }
                 Ok(false)
             }
             kind @ (TM_COMMIT_XACT | TM_ROLLBACK_XACT) => {
                 let rollback = kind == TM_ROLLBACK_XACT;
                 let end = parse_end_transaction(args)?;
-                if end.named {
-                    // A named commit or rollback targets a savepoint.
-                    // Ending the whole transaction instead would silently
-                    // discard or keep more than the client asked for.
-                    self.engine.out.error(&QueryError::new(
-                        codes::ER_UNKNOWN_COM_ERROR,
-                        states::GENERAL_ERROR,
-                        "Savepoints are not supported",
-                    ));
-                    return Ok(false);
+                // A named rollback goes back to a savepoint, unless it names
+                // the transaction itself or there is no transaction to go
+                // back in (as `ROLLBACK TRAN name`); a commit's name means
+                // nothing, as
+                // `COMMIT TRAN name`'s does not.
+                let in_transaction = self.engine.session.in_transaction();
+                if let Some(name) = end.name.filter(|_| rollback && in_transaction) {
+                    if self.open_transaction_name() != Some(name.as_str()) {
+                        self.execute(&format!("ROLLBACK TO SAVEPOINT {}", quote_name(&name)))
+                            .await?;
+                        return Ok(false);
+                    }
                 }
                 self.execute(if rollback { "ROLLBACK" } else { "COMMIT" })
                     .await?;
@@ -1133,7 +1202,10 @@ impl TdsConnection {
     }
 
     /// Start a transaction at the isolation level a transaction manager
-    /// request names (0 keeps the session's level).
+    /// request names (0 keeps the session's level). The level becomes the
+    /// session's, as SQL Server's does, through the same statement a
+    /// client would send: a level the server refuses is reported, leaves
+    /// the session as it was, and begins nothing.
     async fn begin_transaction(&mut self, isolation: u8) -> Result<(), TdsError> {
         let level = match isolation {
             1 => Some(IsolationLevel::ReadUncommitted),
@@ -1144,7 +1216,18 @@ impl TdsConnection {
             _ => None,
         };
         if let Some(level) = level {
-            self.engine.session.set_isolation_level(level);
+            use crate::sql::txn_stmt::{Characteristics, TxnScope, TxnStmt};
+            let set = TxnStmt::SetTransaction {
+                scope: TxnScope::Session,
+                characteristics: Characteristics {
+                    isolation: Some(level),
+                    access: None,
+                },
+            };
+            if let Err(e) = self.engine.run_txn_stmt(set).await {
+                self.engine.out.error(&e);
+                return Ok(());
+            }
         }
         self.execute("BEGIN").await
     }
@@ -1222,7 +1305,7 @@ mod tests {
     fn end_transaction_arguments() {
         let parsed = |args: &[u8]| parse_end_transaction(args).unwrap();
         let plain = EndTransaction {
-            named: false,
+            name: None,
             begin_next: None,
         };
         assert_eq!(parsed(&[]), plain);
@@ -1232,7 +1315,7 @@ mod tests {
         assert_eq!(
             parsed(&[0, 1, 2, 0]),
             EndTransaction {
-                named: false,
+                name: None,
                 begin_next: Some(2)
             }
         );
@@ -1240,7 +1323,7 @@ mod tests {
         assert_eq!(
             parsed(&[2, b's', 0, b'p', 0, 0]),
             EndTransaction {
-                named: true,
+                name: Some("sp".to_string()),
                 begin_next: None
             }
         );

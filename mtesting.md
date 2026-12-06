@@ -77,11 +77,34 @@ python3 tests/mysql_compat/run_mtr_tests.py --list             # list available 
 | 40 | insert_odku, update_join | INSERT ON DUPLICATE KEY UPDATE, UPDATE with JOIN |
 | 41 | cte_basic, window_basic | WITH...AS CTEs, ROW_NUMBER/RANK/DENSE_RANK/SUM/COUNT/AVG/MIN/MAX OVER, LEAD/LAG |
 | 42 | correlated_subquery, tuple_in_union_sub, window_aggregate, interval_hex_set | Correlated subqueries, multi-column IN, UNION in subquery, JSON WHERE, window+agg, INTERVAL +/-, hex=int, SET defaults |
+| 43 | sp_basic, sp_cursor, sp_show, sp_fib, sp_nested | Stored procedures: control flow, cursors and NOT FOUND handlers, SHOW, nested CALL |
+| 44 | consistent_snapshot, trans_read_only, lock_tables_lost_commit, commit, user_lock, innodb_consistent, temp_table_savepoint, lock, implicit_commit, sp_trans, lock_multi, deadlock_detect | Transactions and locking: snapshots, isolation, completion, savepoints, read-only, implicit commits, GET_LOCK, LOCK TABLES across sessions, deadlock detection on and off |
 
 ## Current Status
 
-**180 MySQL compat tests across 42 tiers — all pass**
-**452+ Rust integration tests — all pass**
+**197 official MySQL test extracts across 44 tiers: 164 match their
+recorded result, 33 do not** (`run_mtr_tests.py` lists them; each is a known
+gap, kept so a fix shows up). **23/23 custom tests pass.**
+
+Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
+recorded result is MySQL's output, line for line. Where RooDB cannot run a
+part yet, the extract drops it with a `# [RooDB-skip]` note, or adjusts it
+with a `# [RooDB-changed]` note, naming the reason and its roadmap item
+(MTS, MTD, ACL). Tier 44's known differences:
+
+| Test | Known differences |
+|------|-------------------|
+| consistent_snapshot, lock_tables_lost_commit | No session counting (`count_sessions.inc`) |
+| trans_read_only | No `wait_until_disconnected.inc`; `@@` in a statement is answered as a variable query |
+| commit | No `ALTER TABLE ... COMMENT`, `HANDLER`, stored functions that change rows; a write in a `READ ONLY` transaction is refused at `EXECUTE`, not `PREPARE` |
+| user_lock | Trigger body errors are 1105; `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types; other character sets |
+| innodb_consistent | `innodb_lock_wait_timeout` set by the session |
+| temp_table_savepoint | No truncation when not strict; `UPDATE IGNORE`, `INTO OUTFILE`, `LOAD DATA`; `INSERT IGNORE` warnings |
+| lock | Multi-table `DELETE` (MTD); `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables, 1442, `LOW_PRIORITY` |
+| implicit_commit | Statements not parsed yet: accounts and grants, events, tablespaces, key caches, `HANDLER`, profiling, replication `SHOW`s, `ALTER VIEW/PROCEDURE/FUNCTION` |
+| sp_trans | Functions and triggers that change rows; `SQLEXCEPTION` handlers; multi-table `UPDATE` (MTD) |
+| lock_multi | MyISAM `READ LOCAL` concurrent inserts; expression labels keep their parsed form (`GET_LOCK('l',100)`) |
+| deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC`; no `SHOW ENGINE INNODB STATUS` |
 
 ### Tier 1 — 6/6 pass
 
@@ -228,7 +251,7 @@ python3 tests/mysql_compat/run_mtr_tests.py --list             # list available 
 | Nested subqueries | Subqueries inside subqueries — recursive materialization |
 | EXISTS/NOT EXISTS | `WHERE [NOT] EXISTS (SELECT ...)` — materialized to boolean |
 | LTRIM/RTRIM custom char | LTRIM/RTRIM accept optional second argument for custom trim character |
-| MySQL RAND(seed) | Deterministic LCG matching MySQL's algorithm; thread-local state |
+| MySQL RAND(seed) | Deterministic LCG matching MySQL's algorithm; per-session state |
 | B'...' bit string literals | `B'10101'` parsed as unsigned integer from binary |
 | CAST signed overflow | CAST(float AS SIGNED) returns ER_DATA_OUT_OF_RANGE when value >= 2^63 |
 | Scalar-wrapping aggregates | `CRC32(SUM(a))`, `FUNC(AGG(...))` in SELECT, HAVING, ORDER BY |
@@ -301,7 +324,7 @@ python3 tests/mysql_compat/run_mtr_tests.py --list             # list available 
 | UPDATE with JOIN | `UPDATE t1 JOIN t2 ON cond SET t1.b = val` — rewrite JOIN to IN-subquery filter |
 | CTEs (WITH...AS) | Common Table Expressions — resolve CTE body, inject as derived table into main query |
 | Window functions | Full pipeline: resolver → planner → executor. ROW_NUMBER, RANK, DENSE_RANK, SUM/COUNT/AVG/MIN/MAX OVER, LEAD, LAG, FIRST_VALUE, LAST_VALUE, NTILE with PARTITION BY and ORDER BY |
-| Correlated subqueries | Outer scope chain in resolver (is_outer_ref), per-row substitution + inline execution via thread-local engine context. EXISTS, NOT EXISTS, scalar subqueries. |
+| Correlated subqueries | Outer scope chain in resolver (is_outer_ref), per-row substitution + inline async execution in the statement's own context (`StatementEnv`). EXISTS, NOT EXISTS, scalar subqueries. |
 | Multi-column IN tuples | `(a,b) IN ((1,2),(3,4))` rewritten to `(a=1 AND b=2) OR (a=3 AND b=4)` |
 | UNION in IN subquery | `a IN (SELECT 1 UNION SELECT 2)` — resolver uses resolve_query for subquery body |
 | JSON in WHERE | JSON type allowed in boolean contexts; JSON_EXTRACT comparison works |

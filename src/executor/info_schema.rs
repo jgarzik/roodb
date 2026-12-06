@@ -7,12 +7,14 @@ use parking_lot::RwLock;
 
 use crate::catalog::info_schema::InfoSchemaTable;
 use crate::catalog::Catalog;
+use crate::server::connections::ProcessList;
 use crate::server::session::UserVariables;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
@@ -24,6 +26,8 @@ pub struct InfoSchemaScan {
     filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
     user_variables: UserVariables,
+    /// Where `PROCESSLIST` rows come from; without it the table is empty.
+    processes: Option<ProcessList>,
     rows: Vec<Row>,
     cursor: usize,
 }
@@ -35,6 +39,7 @@ impl InfoSchemaScan {
         filter: Option<Arc<ExecExpr>>,
         params: Arc<[Datum]>,
         user_variables: UserVariables,
+        processes: Option<ProcessList>,
     ) -> Self {
         Self {
             table,
@@ -42,6 +47,7 @@ impl InfoSchemaScan {
             filter,
             params,
             user_variables,
+            processes,
             rows: Vec::new(),
             cursor: 0,
         }
@@ -51,9 +57,12 @@ impl InfoSchemaScan {
 #[async_trait]
 impl Executor for InfoSchemaScan {
     async fn open(&mut self) -> ExecutorResult<()> {
-        let all_rows = {
-            let guard = self.catalog.read();
-            self.table.materialize(&guard)
+        let all_rows = match (self.table, &self.processes) {
+            (InfoSchemaTable::Processlist, Some(processes)) => processes.rows(),
+            _ => {
+                let guard = self.catalog.read();
+                self.table.materialize(&guard)
+            }
         };
         if let Some(ref filter) = self.filter {
             let strict = StrictFlags::from_vars(&self.user_variables);
@@ -63,7 +72,7 @@ impl Executor for InfoSchemaScan {
                     super::cancel::yield_checkpoint().await?;
                 }
                 let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                if evaluate(filter, &ctx)?.as_bool().unwrap_or(false) {
+                if eval!(filter, &ctx)?.as_bool().unwrap_or(false) {
                     filtered.push(row);
                 }
             }

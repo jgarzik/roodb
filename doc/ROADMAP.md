@@ -10,7 +10,7 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| TXN | Transaction semantics |
+| MTD | Multi-table DELETE and UPDATE |
 | COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
 | ACL | Accounts and authorization |
@@ -20,17 +20,24 @@ multi-core machines.
 
 ---
 
-## TXN — Transaction semantics
+## MTD — Multi-table DELETE and UPDATE
 
-- Removal of the markers deleted rows and index entries leave behind, once
-  no reader can need them (first: unique checks and gap searches read past
-  them, and slow down as they pile up); old row versions kept for readers
-  and removed likewise.
-- `REPEATABLE READ`: one snapshot for the whole transaction. Today every
-  statement takes a new one.
-- Savepoints; `COMMIT WORK`, `AND CHAIN`.
-- `SERIALIZABLE`.
-- `LOCK TABLES`, `GET_LOCK`.
+`DELETE t1 FROM t1 JOIN t2 ON ...` and `UPDATE t1 JOIN t2 ...` work only
+as a rewrite: one target table, the join's equality pairs turned into
+`IN` subqueries, `WHERE` and `SET` seeing the target's columns alone. The
+comma and `USING` forms (`DELETE t1 FROM t1, t2`, `DELETE FROM t1 USING
+t1, t2`) fail with 1146.
+
+- A join-driven DML path: the statement's tables joined as a `SELECT`
+  would join them (any join, aliases, `WHERE` over every table), each
+  target's matching rows found once however many join rows name them, then
+  changed, with row locks, triggers, statement atomicity and table locks
+  as for one table.
+- `DELETE t1, t2 FROM ...`, `DELETE FROM t1, t2 USING ...` (several
+  targets); `UPDATE t1, t2 SET t1.a = t2.b, t2.c = ...` (several targets,
+  values from any joined table); MySQL's errors (1066 for a repeated name,
+  1093 for a target read in a subquery, 1706 / 1288 where they apply).
+- `ORDER BY` and `LIMIT` refused as MySQL refuses them for these forms.
 
 ## COL — Character sets and collations
 
@@ -61,13 +68,21 @@ Both are stored and never enforced.
 
 Only `root` can log in, and `root` bypasses every check.
 
-- `CREATE USER`, `ALTER USER`, `DROP USER`, `SET PASSWORD`, `SHOW GRANTS`,
-  roles; `mysql_native_password`; account statements commit implicitly.
+- `CREATE USER`, `ALTER USER`, `DROP USER`, `RENAME USER`, `SET PASSWORD`,
+  `SHOW GRANTS`, roles; `mysql_native_password`. Account statements commit
+  implicitly, before and after, as `GRANT` and `REVOKE` do (add new ones
+  to `commits_around`).
 - The privilege model: database-level grants that do not depend on the
   session's current database, the full set of MySQL privileges, `SUPER` in
   place of the name `root`.
   - `KILL` of another user's connection: `CONNECTION_ADMIN` or `SUPER`
     (now the name `root`).
+  - Seeing other users' connections in `SHOW PROCESSLIST`: `PROCESS`
+    (now the name `root`).
+  - `LOCK TABLES`: the `LOCK TABLES` privilege besides `SELECT` on each
+    table (now `SELECT` alone).
+  - A connection's owner is its account (`user@host`), not its user name,
+    for `KILL` and the process list.
 - Enforcement at one choke point for planned statements, and in every
   statement handled outside the planner (views, procedures, functions,
   triggers, `LOAD DATA`, `SET GLOBAL`).
@@ -90,10 +105,10 @@ Only `root` can log in, and `root` bypasses every check.
 ## MIG — Data directory format versions and migration
 
 A data directory written by an earlier build cannot be opened. `MANIFEST`
-(version 2), table files (version 3) and log segments (version 1) carry a
+(version 4), table files (version 4) and log segments (version 1) carry a
 version and are refused on a mismatch, with a message that says to delete
 the directory. The schema version marker (`m:schema_version`) is written
-by `roodb_init` and compared at startup (refusing mismatches). Row values, the MVCC row header, row
+by `roodb_init` and compared at startup (refusing mismatches). Row values, row
 keys, system-table rows and the bincode records in the Raft log carry no
 version at all.
 
@@ -147,11 +162,21 @@ Run the MySQL test suite shipped with Debian and Ubuntu and fix what it
 finds. Known already, from an audit of SQL.md against a running server:
 
 **Wrong results**
+- `FOR UPDATE` / `FOR SHARE` count only on the outermost query: one in a
+  subquery or derived table locks no rows (InnoDB locks that block's
+  rows), and the outer query's clause is applied to every scan of the
+  statement by table name. The clause belongs on the scans of its own
+  query block, set when the plan is built.
 - `JOIN ... USING` and `NATURAL JOIN` return a cross join.
 - `UNION DISTINCT` drops its right-hand side.
+- `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
+  `UNION` uses only its first `SELECT`.
 - A decimal inserted into an integer column is stored as 0.
+- A `DECIMAL(p,s)` value is shown without its trailing zeros (`100.55` in
+  `DECIMAL(6,3)`; MySQL shows `100.550`).
 - No range or length checks on any type, strict mode or not.
 - Any statement containing `@@` is answered as a system-variable query.
+- `CAST(X'6869' AS CHAR)` gives the text `0x6869`, not the string `hi`.
 - `GROUP_CONCAT` ignores `ORDER BY` and `DISTINCT`; `JSON_OBJECTAGG` returns
   nulls; `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` return NULL; a running
   `SUM() OVER (ORDER BY ...)` returns the partition total.
@@ -166,20 +191,104 @@ finds. Known already, from an audit of SQL.md against a running server:
   insert; `INSERT ... SELECT` fires nothing.
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
+- `KILL` takes a literal ID only: `KILL @id` is a syntax error.
+- An integer display width (`INT(11)`) and `ZEROFILL` give no deprecation
+  warning 1681; `ZEROFILL` is dropped (no zero padding).
+- `UPDATE LOW_PRIORITY` is not parsed; a trigger that changes its own
+  table is not refused (1442).
+- A temporary table used twice in one query (`FROM tt a, tt b`, or in a
+  subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
+- `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
+  with a result row: a note that it does not repair; recreate and analyze).
+- The `mysql.time_zone*` tables do not exist, nor `LOCK TABLES`' rule for
+  system tables (1428: one locked `WRITE` means all, and only those).
+- Most native functions do not check their argument count (MySQL's 1582);
+  only the user-lock functions and `SLEEP` are in the resolver's arity
+  table.
+- A table named twice in one `FROM` under one name (`FROM t, t`) is
+  accepted (MySQL: 1066); holding table locks it is 1100.
+- A write prepared in a `READ ONLY` transaction is refused (1792) when it
+  is executed; MySQL refuses the `PREPARE`.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
+- Not parsed (found by implicit_commit.test): `SHOW KEYS`, `SHOW TRIGGERS`,
+  `SHOW OPEN TABLES`, `SHOW ENGINE ...`, `SHOW CREATE DATABASE`,
+  `SHOW CREATE TRIGGER`, `SHOW PRIVILEGES`, `SHOW PROFILE`, `SHOW EVENTS`,
+  `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`, `RENAME USER`,
+  `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
+  Those that change something commit implicitly in MySQL, before and
+  after (`commits_around` in the engine).
+- `INSERT ... SET a = ((1) IN (SELECT ...))`: a comparison stored into an
+  integer column is a type error (1105); MySQL stores 0 or 1.
 
 **Stored routines**
-- Local variables are substituted as text, inside string literals too.
-- `CONTINUE HANDLER` cannot set a local variable.
+- Every error a procedure or trigger body raises is reported as 1105
+  (`Procedure execution error: ...`, `Invalid operation: ...`), not with
+  its own code.
+- A `CONTINUE HANDLER` whose action is a `BEGIN ... END` block does not
+  parse (`Multiple statements not supported`).
+- Handlers take only `SQLSTATE 'xxxxx'`: not `SQLEXCEPTION`, `SQLWARNING`,
+  `NOT FOUND`, an error code or a named condition; a condition's SQLSTATE is
+  guessed from its message text; `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`,
+  labels, `SIGNAL` and `RESIGNAL` are missing (sp_trans BUG#14840).
+- `DROP FUNCTION` of a missing function says `PROCEDURE ... does not
+  exist`; a function's value is not converted to its return type.
+- A procedure whose body is one schema statement without `BEGIN ... END`
+  (`CREATE PROCEDURE p() CREATE INDEX ...`) fails to parse.
+- `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
+  offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
+  gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
+- No statement that can be prepared raises a warning, so a prepared
+  statement's own warning count is untested.
+- An error is not put in the diagnostics area: after a failed statement
+  `SHOW WARNINGS` / `SHOW ERRORS` do not list it (after a refused
+  `COM_STMT_PREPARE` they list the statement before's warnings); MySQL
+  lists the error (`Error 1295 ...` after a refused prepare).
+- `SHOW COUNT(*) ERRORS` sent as text has no handler; `SHOW WARNINGS
+  LIMIT n` ignores the limit; `SHOW COUNT(*) WARNINGS` returns its count as
+  a VARCHAR column (MySQL: BIGINT `@@session.warning_count`).
+- In a procedure, `ORDER BY a` / `GROUP BY a` where `a` is a local becomes
+  `ORDER BY 5`, read as a column position ("Unknown column '5'"); MySQL
+  uses the local's value as a constant.
+- Procedure bodies are still split and rewritten as text in places:
+  `normalize_declare_stmts` splits on every `;` (inside string literals
+  too) and rejoins with `"; "`; both FETCH regexes (engine.rs, parser.rs)
+  ignore quotes, and the engine one escapes its carrier by doubling quotes
+  only. Read the body with the tokenizer instead.
+- `SELECT ... INTO @a, @b` with more than one variable fails to parse
+  (1064 at the comma), both as a statement and in a `CREATE PROCEDURE`
+  body (`SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`, `SELECT 6, 7
+  INTO @'j 1', @`j 2``); MySQL accepts both.
+- An account name that is a keyword followed by a space and a quoted host
+  (`... user @'h'`) is read as a user variable `@'h'`.
+- A procedure argument that is a subquery expression
+  (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
+- A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
+  `SELECT expr INTO var` of one expression, which reads no table (`SELECT
+  f2 INTO v FROM t WHERE ...` gives NULL); anything else (`SET SESSION
+  TRANSACTION`, DML) is skipped. Functions should run in the engine, as
+  procedure bodies do.
+- `LOCK TABLES` of a view or a table with triggers does not lock the
+  tables of the stored functions they call (MySQL's prelocking).
 
 **Session and metadata**
-- `SHOW WARNINGS` is always empty; `SHOW VARIABLES` and `SHOW PROCESSLIST`
-  are empty: the ID `KILL` takes comes only from that session's
-  `CONNECTION_ID()` or `@@SPID` (the registry of open connections,
-  `server/connections.rs`, has what PROCESSLIST lists).
+- Almost no statement raises a warning (MySQL's truncation and conversion
+  warnings: 1265, 1292, 1366, ...), so `SHOW WARNINGS` is mostly empty;
+  `SHOW VARIABLES` is empty.
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
+- A stored function call is labelled in capitals (`F1()` for `f1()`).
+- An unaliased expression is labelled with its parsed form, not its text:
+  `GET_LOCK('t',0)` for `GET_LOCK('t', 0)`, `CAST(2 AS CHAR(1))`.
+- A duplicate key is named `db.table.key` in 1062's message; MySQL says
+  `table.key`.
+- An unknown column in `ORDER BY` is `Column 'x' not found`; MySQL says
+  `Unknown column 'x' in 'order clause'`.
+- `CREATE TABLE ... SELECT` gives `GET_LOCK` and the other user-lock
+  functions `BIGINT NOT NULL` columns (MySQL: `int`, `bigint unsigned`,
+  nullable).
+- `INSERT ... SELECT` evaluates every source row before a duplicate key
+  stops it (MySQL stops evaluating at the failing row).
 - `SET` of an unknown variable is accepted silently.
 
 **Protocol and interruption**
@@ -187,8 +296,11 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
   exchange (it takes no reply); `COM_CHANGE_USER` is refused.
 - An unknown command byte closes the connection without an error packet.
-- `KILL` and a client that goes away during a lock wait still run until
-  the wait ends (operator and DML loops are interrupted per batch in QEX).
+- `XA` transactions.
+- `FLUSH TABLES WITH READ LOCK`.
+- Trigger bodies see the `INSERT`'s `VALUES` evaluated a second time; a
+  projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
+  fixed for a statement; every error of `DO` is reported as out of range.
 
 ## OPT — Deep CPU and adaptive performance
 
@@ -209,6 +321,10 @@ item.
   earlier only if an MTS test hits a timeout).
 - Mid-query adaptive algorithm switching and moving connections to quieter
   connection threads between statements.
+- Lock-free read path for storage: the engine's read state (memtables,
+  manifest, readers) swapped atomically instead of read under locks, and
+  a skip-list memtable in place of the `RwLock<BTreeMap>`; each kept only
+  if measured faster (moved here from TXN: correctness first).
 
 ---
 

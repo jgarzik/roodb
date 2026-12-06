@@ -46,7 +46,7 @@ Distributed SQL database in Rust. TLS-only networking, Raft consensus, MVCC tran
 **Implication**: CPU-heavy scans and operators yield cooperatively at batch boundaries (and check `Interrupt` for `KILL`/disconnect), bounding tail latency for concurrent short queries on the same connection thread.
 
 **Shared State** (via `Arc<>`):
-- `StorageEngine` - LSM storage backend
+- `StorageEngine` - LSM storage backend (its reads are the `StorageRead` trait, which a `Snapshot` from `StorageEngine::snapshot` also gives, as of one sequence)
 - `Catalog` - schema metadata (wrapped in `RwLock`)
 - `TransactionManager` - MVCC coordination
 - `RaftNode` - consensus and replication
@@ -101,6 +101,37 @@ protocol front-end (RooDbConnection / TdsConnection)
 
 **Catalog Lock**: Held during planning phase only. Released before executor I/O.
 
+**Statement start**: every statement that is not a schema change gets its
+transaction and executor context from `QueryEngine::begin_statement`,
+whichever path it comes by (a client's statement, a prepared statement, a
+side of a `UNION`, `LOAD DATA`, the source of `CREATE TEMPORARY TABLE ...
+AS`, a statement of a procedure or trigger body): the open transaction if
+there is one (its own changes visible, its locks taken for it), else an
+implicit transaction for a statement that writes or locks, else a plain
+read that takes no locks. The statement's `FOR UPDATE` / `FOR SHARE` is
+passed in, not kept by the engine, so a body statement carries its own.
+A statement nested in an autocommit statement (a trigger body) runs in
+that statement's implicit transaction.
+
+**Write set** (`txn/write_set.rs`): a session's uncommitted changes, kept
+in the order made, each linked to the change before it of the same key,
+with an index from each key to its latest change. The session owns it
+(`Arc<Mutex<WriteSet>>`, never locked across an await) and every
+`TransactionContext` of its statements shares it. A context records where
+its statement began (a `Mark`, the number of changes before it). Operators
+that read rows for the statement see the write set as of that mark, never
+the statement's own changes (so an `UPDATE` does not meet the rows it
+moved); operators that change rows (`TransactionContext::current`) see it
+whole, so that their duplicate checks see what the statement wrote so far.
+A statement that fails is undone by truncating to its mark
+(`QueryEngine::abandon_statement`), which leaves earlier statements'
+changes in place. Under autocommit the statement that opened the implicit
+transaction commits the whole write set, its triggers' changes included,
+as one Raft proposal when it ends (`end_implicit_txn`); in a transaction,
+`COMMIT` does. `DROP TEMPORARY TABLE` forgets the table's changes
+(`forget_range`); `ALTER TABLE`, `CREATE`/`DROP INDEX` and `TRUNCATE` on a
+temporary table commit first, as in MySQL.
+
 ---
 
 ## Module Reference
@@ -136,7 +167,10 @@ Raft snapshot installs (`rebuild_catalog_from_system_tables`) never disturb
 live sessions' temporary tables. `Resolver`, `PhysicalPlanner` (via
 `SchemaView`), and `ExecutorEngine` consult the session's `SessionStorage`
 overlay before the shared `Catalog`; stored views ignore the overlay so
-they always resolve against permanent tables. Triggers and views cannot be
+they always resolve against permanent tables. Temporary rows have one
+version: a session's snapshot (`SessionStorage::snapshot`) reads a
+snapshot of the shared engine with the session's temporary rows over it as
+they are now. Triggers and views cannot be
 created on temporary tables, nor triggers on system tables.
 
 **Types**:
@@ -196,7 +230,7 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 | `SingleRow` | Constant eval | Expressions with no FROM clause |
 | `Insert` | DML | Collects RowChanges via `take_changes()` |
 | `Update` | DML | Scan + modify, collects RowChanges |
-| `Delete` | DML | Scan + tombstone, collects RowChanges |
+| `Delete` | DML | Scan + lock, collects RowChanges (applied as tombstones) |
 | `CreateTable` | DDL | System table writes |
 | `DropTable` | DDL | System table deletes |
 | `CreateIndex` | DDL | Index metadata + backfill |
@@ -210,6 +244,28 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 | `ShowGrants` | Auth | `mysql.grants` query |
 
 **Expression Eval** (`exec_expr.rs`, `eval.rs`): Plans are compiled once into thin `ExecExpr` trees (`CompiledPlan`), pre-building 3-tier `PreparedInSet` structures (`Single` / `SortedArray <= 32` / `HashSet > 32` with memory cap), compiling constant `REGEXP` patterns once, and reading `?` parameters directly from `&[Datum]` without cloning plans on prepared-statement execution. Iterative `AND`/`OR` short-circuiting prevents stack overflow on wide predicates.
+
+**Expressions that wait**: evaluation is synchronous except for expressions
+that may wait (`ExecExpr::contains_awaiting`): a correlated subquery, or a
+call of `SLEEP`. When the executor tree is built (`ExecutorEngine::build_compiled[_async]`),
+uncorrelated subqueries are run once and replaced by their results,
+correlated ones are bound to a `StatementEnv` (the statement's engine:
+storage, catalog, temporary tables, transaction context, variables; and
+its parameters) as `ExecExpr::Correlated`, and the root of every expression
+that may wait is marked `ExecExpr::Awaits`. Operators evaluate with the
+`eval!` macro, which checks only the root: unmarked expressions take the
+synchronous `evaluate` as a plain call (an `async fn` wrapper cost 3.5% CPU
+on scans), marked ones the boxed `evaluate_awaiting`,
+which mirrors `evaluate` node for node (as lazily) and awaits only the
+parts that wait. A correlated subquery runs inline on the statement's task
+for each row; `SLEEP` awaits `cancel::sleep`, `GET_LOCK` the metadata
+lock table (`executor/user_lock.rs`). The evaluator of stored routine
+bodies is synchronous: its `SLEEP` and `GET_LOCK` wait through
+`cancel::block_on`, which hands the connection thread's worker over
+(`block_in_place`) and runs the wait to its end, interruptible as an
+awaited one.
+`SET @a = expr, ...` runs as the query `SELECT @a := expr, ...`, its result
+set reported as an OK (`QueryEngine::rows_as_ok`).
 
 **Accumulators**: Count, Sum, Avg, Min, Max
 
@@ -366,9 +422,25 @@ the registry of open connections, `server/connections.rs`, keyed by the
 connection ID both protocols share), and by the client going away. Both
 protocols read requests on a task of their own, so a disconnect is seen
 while a statement runs. The engine checks the interrupt between result
-rows; `SLEEP` waits in slices and checks it through a task-local set for
-the connection (`cancel::scope`); a killed connection's idle loop wakes on
-it and closes without sending the statement's result.
+rows; `SLEEP` is a timer raced against the interrupt, reached through a
+task-local set for the connection (`cancel::scope`, `cancel::sleep`), and
+so is every wait for a row or metadata lock (`cancel::interrupted`, raced
+in `LockManager::acquire` and `MetadataLocks::acquire`: an interrupted
+request leaves the queue, letting through those behind it, and fails with
+error 1317); a
+killed connection's idle loop wakes on it and closes without sending the
+statement's result.
+
+**Process list**: each entry of the registry also holds the connection's
+`Activity` (user, `ip:port` host, database, command, stage, statement text,
+since when), which its `QueryEngine` updates as requests begin
+(`handle_statement`, `execute_prepared`) and end (`end_of_statement`). A
+wait records what it waits for in the connection's `Interrupt`
+(`cancel::waiting`, a guard: metadata locks, user-level locks, `SLEEP`), and that shows as
+the State in its place. `SHOW [FULL] PROCESSLIST` reads the registry
+directly; `information_schema.PROCESSLIST` through the executor, which an
+`ExecutorEngine` gets as a `ProcessList` (the registry and the viewer's
+user: `root` sees all).
 
 **Additional Files**:
 - `prepared.rs` — Prepared statement lifecycle (prepare, execute, close)
@@ -402,8 +474,7 @@ pub enum Command {
 }
 
 pub struct ChangeSet {
-    pub txn_id: u64,
-    pub changes: Vec<RowChange>,
+    pub changes: Vec<RowChange>,  // no transaction ID: rows carry none
 }
 
 pub struct RowChange {
@@ -430,9 +501,9 @@ pub struct RowChange {
 - `LsmRaftStorage` (`lsm_storage.rs`): the state machine. Applies committed entries to the LSM, rebuilds the catalog on apply, and keeps its own position (last applied, membership) in the LSM.
 
 - Cluster membership: every node has an ID, kept in `NODE_ID` in its data directory. The first node is 1; a node started with `--join` asks a member to admit it (`JoinRequest` on the Raft port), the leader allocates the next ID through the log (`Command::AllocNodeId`), adds the node as a learner and promotes it when it has caught up. Peer addresses are part of the replicated membership. A node that is alone runs without timers or elections; they are switched on at run time when a second node is admitted.
-- Snapshots: a snapshot's position is what has been flushed, and its contents are a view of the table files at that moment (`StorageEngine::snapshot_view`), which costs nothing to take; a checkpoint is therefore a flush on a cluster node as on a single one. Only when another node needs the contents are they read, a chunk at a time, and streamed to it (`RaftNetworkConnection::send_snapshot`). The receiver writes them straight into table files of their own (`StorageEngine::ingest`) and switches to them with one manifest change (`Inner::replace_all`), so it holds the old state or the new, never a mixture. The contents are the sender's whole keyspace, the state machine's own records included.
+- Snapshots: a snapshot's position is what has been flushed, and its contents are a view of the table files at that moment (`StorageEngine::snapshot_view`), which costs nothing to take; a checkpoint is therefore a flush on a cluster node as on a single one. Only when another node needs the contents are they read, a chunk at a time, and streamed to it (`RaftNetworkConnection::send_snapshot`). Each row travels with the sequence it was written at (`SeqKeyValue`), and the receiver stores it at that sequence, so a row's version - which changesets are checked against - is the same on every node, however it got there. The receiver writes them straight into table files of their own (`StorageEngine::ingest`, the replacement as a whole at the snapshot's log index; an entry above it is refused, `StorageError::SequenceAhead`) and switches to them with one manifest change (`Inner::replace_all`), so it holds the old state or the new, never a mixture; snapshots of the engine from before are fenced off everything. If the manifest cannot be saved, the old manifest and the old memtables come back together (under the manifest lock) and the visible sequence is not raised, so the same snapshot can be installed again; the visible sequence is raised only once the new manifest is on disk. The contents are the sender's whole keyspace, the state machine's own records included.
 - RPC: each node keeps one TLS connection to each peer and sends its requests over it one after another (`RaftNetworkConnection`); a connection the peer has closed is replaced on the next request. A snapshot travels on a connection of its own.
-- Roles: the leader is the primary; every other node is a read-only secondary. `RaftNode::watch_leadership` tells the server when the node starts or stops leading: the transaction manager is told, a node that stops leading rolls back its open transactions (`TransactionManager::abort_all`), and a node that starts leading moves its row ID counter past everything it had reserved before. Sessions refuse writes, DDL and locking reads with error 1290 unless the node leads.
+- Roles: the leader is the primary; every other node is a read-only secondary. `RaftNode::watch_leadership` tells the server when the node starts or stops leading: the transaction manager is told, a node that stops leading rolls back its open transactions (`TransactionManager::abort_all`) and disconnects the sessions holding table locks or user-level locks, and a node that starts leading moves its row ID counter past everything it had reserved before. Sessions refuse writes, DDL and locking reads with error 1290 unless the node leads.
 - `Command::Seed`: the first entry of a new cluster's log carries what `roodb_init` wrote to storage before there was a log, so that the log accounts for everything in storage and a joining node receives it.
 
 **Read Path**: Direct to local LSM (no Raft)
@@ -461,6 +532,7 @@ TCP server and connection management.
 - `current_txn`: Active transaction ID (None = autocommit)
 - `autocommit`: Default true
 - `isolation_level`: Default RepeatableRead
+- `writes`: the write set (uncommitted changes), shared with its statements' executors
 - Transaction control: BEGIN, COMMIT, ROLLBACK, SET AUTOCOMMIT
 
 ### `service.rs` (Windows only)
@@ -491,6 +563,25 @@ SQL parsing and semantic analysis.
 - Validates expression types
 - Infers result types for operations
 
+**Transaction statements** (`txn_stmt.rs`):
+- A small grammar over its own tokens for MySQL's transaction statements
+  (`BEGIN [WORK]`, `START TRANSACTION` modes, `COMMIT` / `ROLLBACK`
+  `[WORK] [AND [NO] CHAIN] [[NO] RELEASE]`, savepoints (kept in
+  `Session::savepoints` as marks in the write set, each with the trigger
+  depth it was set at; `ROLLBACK TO` truncates the write set to its mark),
+  `SET [GLOBAL |
+  SESSION | LOCAL] TRANSACTION`), whose details the general parser drops
+- `parse()` → `TxnStmt`, or `None` for any other statement; the engine
+  runs the result (`QueryEngine::run_txn_stmt`) for client text, prepared
+  statements and procedure bodies alike
+- `parse_set_variables()`: a `SET` of the transaction variables only
+  (`autocommit`, `transaction_isolation`, `transaction_read_only`,
+  `completion_type`), each with its scope (`GLOBAL`, `SESSION`, or the
+  next transaction for `SET @@transaction_isolation`); the engine checks
+  every value before setting any (`QueryEngine::set_variables`). The
+  GLOBAL values live in `TransactionManager::defaults` (`SessionDefaults`)
+  and are what a session starts with, at login and reset
+
 **Privileges** (`privileges.rs`):
 - MySQL-compatible privilege checking with hierarchical scope: global (`*.*`), database (`db.*`), table (`db.table`)
 - `Privilege` enum: All, Select, Insert, Update, Delete, Create, Drop, Alter, Index, GrantOption
@@ -514,8 +605,17 @@ LSM-Tree storage engine.
 └─────────────┘
 ```
 
+**Versions**: every stored entry is one version of its key, tagged with a 64-bit sequence: the key, the sequence, and a value or a tombstone. Entries are ordered by key, and for one key newest (highest sequence) first. A write at the sequence a version already has replaces it; of versions with equal sequences in different memtables or tables, the newer source's wins.
+
+**Sequences**: `write_batch_at(seq, batch)` stores a batch at `seq`, which may not be below the engine's visible sequence (`StorageError::SequenceBehind`); `write_batch`, `put` and `delete` store at the visible sequence itself, replacing what is there. A write takes its sequence, is applied to the memtable and published as the visible sequence under one short mutex (`write_order`), so writes are published in sequence order and a read at the visible sequence sees each batch whole. Reads of the engine see everything written; `snapshot()` gives a `Snapshot`, the same reads (`StorageRead`) as of the visible sequence, which stay as they are however the engine changes: each source drops the versions above its sequence and the merge keeps each key's newest of the rest. A neighbour search (`next_key` / `prev_key`) steps over keys with nothing visible at the sequence. `get_versioned` / `multi_get_versioned` give each live value with the sequence it was written at (a temporary row's is 0: it has one version). On open the visible sequence is the highest any table holds (each table's footer records its own). Raft's apply writes each entry's batch at the entry's log index, so the visible sequence is the last applied index and a sequence names the same state on every node; a snapshot install writes the incoming contents at the snapshot's index (Raft installs only a snapshot past what the node has committed, so past every sequence written there). Writes outside Raft (bootstrap rows, a single node's local `TRUNCATE` without Raft) use `write_batch`/`put` at the visible sequence, which a snapshot at that sequence does see.
+
+**Snapshot registry** (`lsm/registry.rs`): a snapshot registers its sequence for as long as it, a clone of it, or a scan opened through it lives (`Pin`, counted per sequence in 32 lock stripes). The *horizon* is the oldest sequence registered, or the visible sequence if none is. Flush and compaction work it out when they start and keep every version above it, and of the rest each key's newest - the version a read at the horizon sees (`VersionGc`). Flush keeps tombstones; compaction drops one that is a key's newest at or below the horizon when no deeper table overlaps the output. A snapshot registering just as a horizon is worked out could be missed, so a horizon, once worked out, is published as a floor that only grows, and the registrations are looked at again; a snapshot that finds the floor above the sequence it registered starts again at the visible sequence. With `SeqCst` on both sides, either the second look sees the snapshot or the snapshot sees the floor. A snapshot held open keeps every version written since, as InnoDB's history list does; nothing cuts it short. `StorageEngine::status` reports the open snapshots and how many sequences of history the oldest holds back (`Roodb_snapshots`, `Roodb_history_length` in `SHOW STATUS`), with the tombstones in tables and the compactions run for them (`Roodb_tombstones`, `Roodb_tombstone_compactions`).
+
+**Fences**: forgetting a range (and replacing everything, `Ingest::commit`) is not versioned: the keys' old versions go at once. A snapshot older than that would find the keys empty instead of as they were, so the change first puts up a fence, the range and the sequence of the change (a replacement takes the next sequence and fences the whole key space); a snapshot read below a fence's sequence that touches its range fails with `StorageError::SnapshotInvalidated` (a scan checks after every chunk). Reads check after reading, so a read that saw the change finds its fence. Reads elsewhere, and newer snapshots, are not affected. Fences live in memory only (no snapshot outlives a restart) and go once the horizon reaches them.
+
 **Memtable** (`lsm/memtable.rs`):
-- `crossbeam_skiplist::SkipMap<Vec<u8>, Option<Vec<u8>>>` — lock-free concurrent skip list (None = tombstone)
+- `parking_lot::RwLock<BTreeMap<key, versions>>`: a key's newest version inline, older ones newest first beside it; a batch is applied under the write lock, so readers see all of it or none
+- A write that gives a key a new newest version lets go of that key's versions no snapshot reads: at or below the last horizon worked out, all but the newest (`SnapshotRegistry::settled`, the newest horizon returned, which every snapshot alive then or since is at or above). A write that leaves a key with 8 versions or more works the horizon out afresh, at most once per 8 sequences, so a key written over and over keeps a few versions while no snapshot is older, and every version since the oldest snapshot while one is
 - Flush threshold: `total_cache_bytes / 2` (default 128MB budget → 64MB threshold)
 - Atomic size tracking
 
@@ -523,28 +623,30 @@ LSM-Tree storage engine.
 
 **Background work**: one task writes frozen memtables out (oldest first) and then compacts. The compaction task also clears away what forgotten ranges leave behind. Writers pause when four frozen memtables are waiting.
 
-**SSTable** (`lsm/sstable.rs`), format 3. Every region is a whole number of 4 KiB pages:
+**SSTable** (`lsm/sstable.rs`), format 4. Every region is a whole number of 4 KiB pages:
 ```
 | Data block 0   |  one page, or more for an oversized entry
 | Data block 1   |
 | ...            |
-| Index          |  per block: offset, length, first key; then the last key; CRC32
+| Index          |  per block: offset, length, first sequence, first key; then the last key; CRC32
 | Bloom filter   |
-| Footer (4KB)   |  index and bloom location, counts, CRC32, magic "LSMT", version
+| Footer (4KB)   |  index and bloom location, counts, highest sequence, CRC32, magic "LSMT", version
 ```
 
 **Block Format** (`lsm/block.rs`):
 ```
 | Block Len (4B) | Num Entries (4B) | Entry... | Padding | CRC32 (4B) |
-Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
+Entry: | Key Len (2B) | Val Len (4B) | Sequence (8B) | Key | Value |
 ```
 - Tombstone: `Val Len = 0xFFFFFFFF`
 - A block is one page unless a single entry needs more; the index records each block's length.
+- A key's versions may run on from one block into the next. A lookup finds its block by key and sequence together (the index's first key and first sequence); a block that ends before the version asked for hands over to the next one, which then starts with it. The bloom filter holds each key once.
+- A chunk of a scan (`scan_chunk`, `scan_chunk_reverse`) ends between keys, never between two versions of one key, so whichever version a read needs is in the chunk that has the key.
 
 **Operations**:
 - `get()`: Check memtable → immutables → SSTables (newest first)
 - `put()`: Insert to memtable; a full memtable is frozen and handed to the background task
-- `snapshot_view()`: the table files as they are at one moment, readable in chunks while the engine goes on changing; `ingest()`: a complete replacement of the contents, written as table files and switched to atomically.
+- `snapshot_view()`: the table files as they are at one moment, readable in chunks (live rows, each with its sequence) while the engine goes on changing; `ingest(seq)`: a complete replacement of the contents at sequence `seq`, each row at the sequence it comes with, written as table files and switched to atomically.
 - `next_key()` / `prev_key()`: the nearest live key after or before a key, found by asking each memtable and table for its own nearest entry (one block read per table) instead of reading the range.
 - `open_scan()` / `scan()`: Bounded streaming merge (`LsmScan`) pulling chunks of keys with per-SSTable bounded block lookahead (up to 1 MiB coalesced runs via `fetch_blocks`), re-capturing `ReadSources` per chunk so slow streaming scans never pin flushed memtables or retired SSTable handles.
 - `multi_get()`: Single-snapshot batched lookup over sorted keys with per-SSTable bloom filtering and one coalesced `fetch_blocks` per SSTable.
@@ -556,7 +658,7 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 
 **Block Cache** (`lsm/block_cache.rs`): LRU block cache with dynamic sizing, split into up to 16 shards with a lock each. Part of the unified memory budget (128MB default) shared with memtables. Starts at full budget, shrinks as memtable grows (minimum 4MB).
 
-**Merge Iterator** (`lsm/merge_iter.rs`): Multi-way merge iterator for range scans across memtables and SSTables. Deduplicates by key, resolves to newest version.
+**Merge Iterator** (`lsm/merge_iter.rs`): Multi-way merge iterator for range scans across memtables and SSTables. Keeps one version per key: the highest sequence, and of equal sequences the newest source's.
 
 **Memory Budget**: Unified 128MB default (`DEFAULT_TOTAL_CACHE_BYTES`) shared between block cache and memtables. Block cache dynamically rebalances as memtable pressure changes.
 
@@ -567,10 +669,12 @@ Entry: | Key Len (2B) | Val Len (4B) | Key | Value |
 - Deepest level: 6
 - Process: pick a level over its limit → merge its files with the overlapping files one level down → write one new SSTable → update manifest → delete inputs
 - The merge reads its inputs and writes its output about 4 MiB at a time (`merged_chunk`, shared with the snapshot view), so a compaction's memory does not grow with its tables
-- Tombstones are carried down and dropped only when no deeper table overlaps the output's key range
+- Every version above the snapshot horizon is kept; at or below it, each key's newest (see Snapshot registry)
+- Tombstones are carried down and dropped only when at or below the horizon and no deeper table overlaps the output's key range
 - What a forgotten range forgets of an input is left out of the output. When no level is over its limit, a table that may still hold such keys is compacted anyway: all of L0 into L1 if it is in L0, otherwise that table alone, rewritten in its own level (the last level included)
+- Deletions: each table's manifest entry counts its versions, its tombstones and its highest sequence (`TableContents`, counted by the writer). When no level is over its limit and no table holds forgotten keys, a table with at least 1024 tombstones (`tombstone_compaction_trigger`) making up half or more of it, and wholly at or below the horizon (no snapshot reads under its tombstones), is compacted for that alone: all of L0 into L1 if it is in L0, otherwise the table merged into the next level, or rewritten in place on the last. Every such job drops tombstones or moves them a level down, so it ends; deletions do not pile up in front of the unique checks, gap searches and scans that step over them. A table a snapshot still reads under is picked once the horizon has passed it, at the next flush's check
 
-**Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (3). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.
+**Manifest** (`lsm/manifest.rs`): JSON file tracking SSTable metadata per level and the forgotten ranges, with a layout version (4). Replaced atomically (temp file → fsync → rename → fsync directory). A directory written with another version is refused.
 
 **Forgotten ranges** (`WriteOp::ForgetRange` in `StorageEngine::write_batch`): a key range `[start, end)` that the engine is told to forget, on the caller's promise that nothing is written there again. It is how a whole table's or index's rows can go without a delete marker per row. Raft changesets carry `ChangeSet.forget: Vec<Forget>` (`Forget::Table(TableId)`), validated at apply so a table's range is only forgotten when the same changeset drops or replaces its table record and writes nothing new under that ID. `DROP TABLE` and `DROP DATABASE` use `Forget::Table` so drop log entries are O(1) in row count and cover all indexes under `table_range(id)`. `TRUNCATE TABLE` likewise switches the table record to a fresh `TableId` (`ChangeOp::SwitchTable` / `CatalogOp::Switch`), forgets the old ID's range, and drops the old `AUTO_INCREMENT` counter in one Raft entry. Measured via `bench/drop_l0.py` (60 transient tables × 6,000 rows + 40,000 retained rows sharing L0 SSTables, 240 B pad): `DROP TABLE` avg 0.90 ms (p95 1.85 ms, max 2.28 ms) with retained point-select avg 0.08 ms (p95 0.08 ms).
 
@@ -583,7 +687,7 @@ Forgetting a range is a write of its batch, like the puts and deletes next to it
 - *Flush and compaction*: a flush leaves nothing out (no listed range applies to a memtable). A compaction leaves out of its output what the ranges listed when it was picked forget of each input, and the output records the counter's value at that moment as its `filtered_seq`.
 - *Space*: the compaction task (woken after a flush, and at startup if ranges are listed; `flush()` runs it before returning) takes tables that lie wholly inside a range that applies to them off the manifest and deletes their files, with no merge, then compacts the tables that may hold forgotten keys among others. Files are retired as compaction retires its inputs: unlisted durably first, then deleted; a file a snapshot view still holds open stays readable through that handle.
 - *Retirement*: a range leaves the list once no listed table it applies to overlaps it. The compaction task checks this while holding the compaction lock, inside the change of the manifest that retires the ranges, so that a range listed by a flush at the last moment is judged against the tables as they are then. Memtables and flushes in progress do not matter: all that a range forgets is in listed tables from the moment the range is listed, and what a later flush lists was written after it. After that nothing is left for the range to hide, and the list stays short.
-- *Snapshots*: a view shows what the ranges listed when it was taken left of the tables it holds. A view taken before a range was listed - before the range was forgotten, or before that was flushed - is unaffected: it goes on showing all of the range's keys from the files it holds. `ingest()` clears the list, and the memtables with the ranges they hold, when it commits: the incoming contents were produced by a view that had already left out what was forgotten and flushed before it, and anything forgotten after the view's position is forgotten again when the log is replayed from there. Ingested tables get `filtered_seq` 0.
+- *Snapshots*: a view shows what the ranges listed when it was taken left of the tables it holds. A view taken before a range was listed - before the range was forgotten, or before that was flushed - is unaffected: it goes on showing all of the range's keys from the files it holds. `ingest()` clears the list, and the memtables with the ranges they hold, when it commits: the incoming contents were produced by a view that had already left out what was forgotten and flushed before it, and anything forgotten after the view's position is forgotten again when the log is replayed from there. Ingested tables get `filtered_seq` 0. (`filtered_seq` counts ranges listed in the manifest; it is not a write sequence.)
 - *Crash safety*: every state a crash can leave is one the engine starts from. Table written, manifest not replaced: the file is unlisted and startup deletes it; the range and the rest of its batch are not on disk. Manifest replaced: the range and its batch are durable together, and startup wakes the compaction task to carry on. Tables unlisted, files not yet deleted: startup deletes them.
 
 **Crash safety**: a table is written and synced, then listed in the manifest, and only then is its source (a memtable, or the tables a compaction replaced) released. At startup, table files the manifest does not list are deleted, and a listed table that is missing or fails its checksums stops startup.
@@ -618,40 +722,26 @@ pub struct Transaction {
 ```
 
 **Isolation Levels**:
-- `ReadUncommitted`: See uncommitted changes
+- `ReadUncommitted`: a plain read takes no snapshot and reads the latest committed rows, with every other session's write set over them and its own over those (`TransactionContext::reading_uncommitted`; the write sets come from `Connections::uncommitted_except`, each session's registered with its connection). DML and locking reads are as under `ReadCommitted` (`TransactionContext::current` drops the others). A commit drains its write set before its proposal is applied, so for a moment a reader may find a row in neither place and read it as committed before: never a value that did not exist
 - `ReadCommitted`: Fresh snapshot per statement
-- `RepeatableRead`: the default level. Today it also takes a fresh snapshot per statement, so reads behave as under `ReadCommitted`; a single snapshot per transaction is not implemented yet
-- `Serializable`: Not yet implemented
+- `RepeatableRead`: the default level. The transaction's first plain read of a table takes a snapshot (`Session::txn_view`, with the catalog version read just before it), after the statement's metadata locks are held, and every later plain read of the transaction goes through it (`QueryEngine::consistent_read`); `START TRANSACTION WITH CONSISTENT SNAPSHOT` takes it at once. DML and locking reads read the latest rows and take none. If the catalog has moved since, each table the read uses is checked: its record in `system.tables` as the snapshot holds it must be the catalog's (same ID and version: every schema change stores the next version) or store its rows as the catalog's does (`TableDef::stores_rows_as`: a change of names, defaults, constraints or index visibility only), or the read fails with 1412 (`SqlError::TableDefinitionChanged`). Plans that show the catalog (`PhysicalPlan::reads_catalog`: `SHOW CREATE TABLE`, `SHOW INDEX`, `CHECK`, `ANALYZE`, `EXPLAIN`) are not checked; a table with no record (system tables) is exempt. The snapshot is dropped when the transaction ends (`Session::end_transaction`)
+- `Serializable`: in a transaction, a statement that only reads (`begin_statement` with `writes` false and no `FOR` clause of its own) reads `FOR SHARE` (`QueryEngine::serializable_lock`): every table it reads, rows and gaps, locked as a locking read locks them. Outside a transaction it reads as under `RepeatableRead`. A secondary takes no locks: there `keeps_snapshot` holds, and the transaction reads one snapshot
+- `LOCK TABLES ... READ` on a secondary: the snapshot is taken at `LOCK TABLES` (`LockedTables::view`) and every plain read goes through it, at any level and outside transactions, until the locks end; `consistent_read` checks it as it checks a transaction's.
 
 **Row locks** (`lock.rs`): `LockManager` holds the locks transactions take on rows: shared/exclusive record locks, gap locks, insert intentions, with FIFO granting, deadlock detection and wait timeouts. It lives in the `TransactionManager`, which releases a transaction's locks when it ends. `UPDATE`, `DELETE` and `INSERT` lock the rows they touch and then read them as they stand now (`MvccStorage::get_current`), so writers wait for each other. Under REPEATABLE READ they also lock the gaps they read (the whole table for a scan; the gap around a missing key for a lookup), which keeps other transactions from inserting there. `SELECT ... FOR UPDATE` / `FOR SHARE` lock the same way where the scan executors read the tables. The version check when a changeset is applied remains as a backstop for rows changed without a lock. The locks are local to the node and are not replicated: they protect changes that are still buffered in a session.
 
 **TransactionManager** (`manager.rs`):
-- Monotonic `txn_id` allocation
-- Active transaction tracking
-- Committed transaction set
+- Monotonic `txn_id` allocation. Transaction IDs are local to the node: they name the owners of row locks and nothing else; no stored row and no changeset carries one
+- Active transaction tracking (idle timeouts, rolling everything back when leadership is lost)
 - Leader check for writes
 
-**ReadView** (`read_view.rs`) - InnoDB-style visibility:
-```rust
-impl ReadView {
-    pub fn is_visible(&self, row_txn_id: u64) -> bool {
-        // Own writes: visible
-        // Before min_active: visible (committed)
-        // After max_txn_id: invisible (future)
-        // In active set: invisible (uncommitted)
-        // Otherwise: visible (committed between)
-    }
-}
-```
+**Rows and versions**: a row is stored as its encoding alone, with no header; an index entry is its key with an empty value. A deleted row is a storage tombstone (`WriteOp::Delete`), which reads as absent and which flush and compaction drop once no snapshot can read past it. A row's *version*, which a changeset may require to be unchanged when it is applied (`KeyExpectation::LiveVersion`, `RowChange` versions checked at apply), is the sequence it was written at - its Raft log index, the same on every node (`StorageRead::get_versioned`). Temporary rows have one version, 0.
 
-**MvccStorage** (`mvcc_storage.rs`):
-- Row header: `[txn_id:8][roll_ptr:8][deleted:1][data]`
-- `get()`: Check visibility, traverse version chain if needed
-- `put()`: Log old version to undo, write new with txn_id
+**Statement snapshots**: `begin_statement` gives every statement a `ReadView` carrying a storage `Snapshot` (`StorageEngine::snapshot` of the session's `SessionStorage`, so temporary rows show as they are now), held until the statement's executors and any stream of its rows are done. Every `MvccStorage` read that takes a view reads through its snapshot (`ReadView::reader`), or the latest contents for a view without one (executor unit tests); `MvccStorage` adds nothing to what storage returns. Locking reads (`FOR UPDATE` / `FOR SHARE`, gap searches) and the rows DML locks are read from the latest contents (`MvccStorage::get_current`, `inner()`), as InnoDB reads them. A snapshot read crossing a fence (a table dropped or truncated, or a snapshot installed, since it began - on a secondary, where applying the log takes no metadata locks) fails with 1412 (`StorageError::SnapshotInvalidated`).
 
-**UndoLog**: Version chain storage for MVCC rollback
+**MvccStorage** (`mvcc_storage.rs`): reads through a `ReadView`'s snapshot (`get`, `multi_get`, scans, and `get_with_version` / `multi_get_with_versions` / `open_scan_with_versions` with each row's version: a versioned scan reads each chunk's rows again with `multi_get_versioned` through the same view), current reads (`get_current`, `multi_get_current`), the gap around a missing key (`gap_around`: the nearest live rows), and AUTO_INCREMENT counters.
 
-**Purge** (`purge.rs`): Background garbage collection of old MVCC versions. Periodically removes undo records no longer needed for visibility — safe when no active transaction references the old version. Uses `min_active_txn_id()` to determine the purge horizon.
+**ReadView** (`read_view.rs`): the snapshot a statement reads, or none (the latest contents). Old versions are kept and reclaimed by storage itself (see Snapshot registry): there is no undo log and no purge task; a rollback discards the session's buffered changes, which never reached storage.
 
 **TimeoutConfig** (`mod.rs`):
 - `idle_in_transaction_timeout`: 10 minutes (600s) — kills idle transactions
@@ -670,6 +760,7 @@ impl ReadView {
 | Block cache size | Dynamic (budget minus memtable usage) | `storage/lsm/engine.rs` |
 | SSTable block size | 4 KB | `storage/lsm/block.rs` |
 | L0 compaction trigger | 4 files | `storage/lsm/compaction.rs` |
+| Tombstone compaction trigger | 1024 tombstones, half the table | `storage/lsm/compaction.rs` |
 | Level size ratio | 10x | `storage/lsm/compaction.rs` |
 | io_uring queue depth | 64 | `io/uring.rs` |
 | Max packet size | 16 MB - 1 | `protocol/roodb/packet.rs` |

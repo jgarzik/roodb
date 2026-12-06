@@ -4,14 +4,17 @@
 //!
 //! Each connection has one [`Interrupt`]. Its engine checks it between
 //! result rows; its protocol checks it between statements and while idle;
-//! and a connection runs inside [`scope`], so that work which waits inside
-//! an expression (`SLEEP`) can ask [`requested`]. Without a scope nothing
-//! is ever interrupted.
+//! and a connection runs inside [`scope`], so that work which waits (a
+//! `SLEEP` in an expression) can ask [`requested`] or wait for
+//! [`interrupted`]. Without a scope nothing is ever interrupted.
+//!
+//! A wait also records what it waits for ([`waiting`]), for
+//! `SHOW PROCESSLIST` to show as the connection's state.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Notify;
@@ -41,9 +44,58 @@ pub struct Interrupt {
     sleep_interrupted: AtomicBool,
     /// Wakes the connection when it is idle and is killed.
     wake: Notify,
+    /// Wakes everything of the connection's work that is waiting for an
+    /// interruption ([`interrupted`]).
+    waiters: Notify,
+    /// What the connection's work is waiting for (a [`Wait`]), if anything.
+    wait: AtomicU8,
+    /// The connection's session of metadata locks, through which its
+    /// expressions take user-level locks (`GET_LOCK`). Not kept alive
+    /// from here: the session ends with its engine.
+    user_locks: std::sync::OnceLock<std::sync::Weak<crate::txn::MdlSession>>,
+}
+
+/// What a connection's work can be waiting for, as MySQL names it in
+/// `SHOW PROCESSLIST`'s State.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wait {
+    /// A metadata lock: a table a schema change waits for, or a table a
+    /// schema change holds or waits to change.
+    TableMetadataLock = 1,
+    /// `SLEEP`.
+    UserSleep = 2,
+    /// `GET_LOCK`: a user-level lock another connection holds.
+    UserLock = 3,
+}
+
+impl Wait {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::TableMetadataLock),
+            2 => Some(Self::UserSleep),
+            3 => Some(Self::UserLock),
+            _ => None,
+        }
+    }
+
+    /// The State MySQL shows for this wait.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::TableMetadataLock => "Waiting for table metadata lock",
+            Self::UserSleep => "User sleep",
+            Self::UserLock => "User lock",
+        }
+    }
 }
 
 impl Interrupt {
+    /// Give the connection's session of metadata locks, for its user-level
+    /// locks. Once: later calls change nothing.
+    pub fn set_user_locks(&self, session: &Arc<crate::txn::MdlSession>) {
+        let _ = self.user_locks.set(Arc::downgrade(session));
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -54,6 +106,23 @@ impl Interrupt {
         // One waiter, the connection itself; a permit is kept if it is not
         // waiting yet.
         self.wake.notify_one();
+        // Any number; each checks the reasons after registering, so none
+        // misses this.
+        self.waiters.notify_waiters();
+    }
+
+    /// Wait until the connection's work is interrupted, for any reason.
+    pub async fn wait_raised(&self) {
+        loop {
+            let notified = self.waiters.notified();
+            tokio::pin!(notified);
+            // Registered before the check: a raise in between still wakes it.
+            notified.as_mut().enable();
+            if self.is_raised() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Whether any of `reasons` is raised.
@@ -77,6 +146,11 @@ impl Interrupt {
         self.sleep_interrupted.swap(false, Ordering::Relaxed)
     }
 
+    /// The State of what the connection's work is waiting for, if anything.
+    pub fn wait_state(&self) -> Option<&'static str> {
+        Wait::from_u8(self.wait.load(Ordering::Relaxed)).map(Wait::state)
+    }
+
     /// Wait until the connection is killed (`KILL CONNECTION`).
     pub async fn killed(&self) {
         while !self.has(reason::KILL_CONNECTION) {
@@ -95,11 +169,86 @@ pub async fn scope<F: Future>(interrupt: Arc<Interrupt>, future: F) -> F::Output
     CURRENT.scope(interrupt, future).await
 }
 
+/// Record that the running connection's work waits for `wait`, until the
+/// returned guard is dropped (which restores what was recorded before).
+/// Outside a [`scope`], nothing is recorded.
+pub fn waiting(wait: Wait) -> Waiting {
+    let previous = CURRENT
+        .try_with(|interrupt| {
+            let previous = interrupt.wait.swap(wait as u8, Ordering::Relaxed);
+            (interrupt.clone(), previous)
+        })
+        .ok();
+    Waiting { previous }
+}
+
+/// See [`waiting`].
+pub struct Waiting {
+    previous: Option<(Arc<Interrupt>, u8)>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some((interrupt, previous)) = self.previous.take() {
+            interrupt.wait.store(previous, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The running connection's session of metadata locks, for user-level
+/// locks; none outside a [`scope`] (or once the connection's engine is
+/// gone).
+pub fn user_locks() -> Option<Arc<crate::txn::MdlSession>> {
+    CURRENT
+        .try_with(|interrupt| {
+            interrupt
+                .user_locks
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+        })
+        .ok()
+        .flatten()
+}
+
 /// Whether the running connection's work has been interrupted.
 pub fn requested() -> bool {
     CURRENT
         .try_with(|interrupt| interrupt.is_raised())
         .unwrap_or(false)
+}
+
+/// Wait until the running connection's work is interrupted; outside a
+/// [`scope`], never.
+pub async fn interrupted() {
+    match CURRENT.try_with(Arc::clone) {
+        Ok(interrupt) => interrupt.wait_raised().await,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Wait for `duration` (forever, if `None`) unless the connection's work is
+/// interrupted first; true if it was. The task yields while it waits: other
+/// connections on its thread carry on, and no thread is held.
+pub async fn sleep(duration: Option<Duration>) -> bool {
+    let timer = async {
+        match duration {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending().await,
+        }
+    };
+    if requested() {
+        note_sleep_interrupted();
+        return true;
+    }
+    let _waiting = waiting(Wait::UserSleep);
+    tokio::select! {
+        biased;
+        () = interrupted() => {
+            note_sleep_interrupted();
+            true
+        }
+        () = timer => false,
+    }
 }
 
 /// Synchronously check whether the current statement has been interrupted.
@@ -126,34 +275,35 @@ fn note_sleep_interrupted() {
         CURRENT.try_with(|interrupt| interrupt.sleep_interrupted.store(true, Ordering::Relaxed));
 }
 
-/// How often a wait looks for an interruption.
-const POLL: Duration = Duration::from_millis(10);
-
-/// Wait for `duration` (forever, if `None`) unless the connection's work is
-/// interrupted first; true if it was. On a multi-threaded runtime the
-/// thread is handed over for the wait, so that other connections on it
-/// carry on.
-pub fn wait(duration: Option<Duration>) -> bool {
-    let deadline = duration.and_then(|d| Instant::now().checked_add(d));
-    let wait = || loop {
-        if requested() {
-            note_sleep_interrupted();
-            return true;
-        }
-        let pause = match deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => left.min(POLL),
-                _ => return false,
-            },
-            None => POLL,
-        };
-        std::thread::sleep(pause);
-    };
+/// Run `future`, which waits, to its end from synchronous code (the
+/// evaluator of stored routines' expressions, which cannot await). On a
+/// multi-threaded runtime (every connection thread's), the thread is
+/// handed over for the wait, so that other connections on it carry on, and
+/// the wait sees the connection's interruption as an awaited one does.
+/// Elsewhere (tests and tools without one) it can only be polled once:
+/// `None` if it was not done then.
+pub fn block_on<F: Future>(future: F) -> Option<F::Output> {
     match Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(wait)
+            Some(tokio::task::block_in_place(|| handle.block_on(future)))
         }
-        _ => wait(),
+        _ => futures_util::FutureExt::now_or_never(future),
+    }
+}
+
+/// [`sleep`] for synchronous code (see [`block_on`]). Without a
+/// multi-threaded runtime, the thread sleeps and nothing interrupts it.
+pub fn wait(duration: Option<Duration>) -> bool {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(sleep(duration)))
+        }
+        _ => {
+            if let Some(duration) = duration {
+                std::thread::sleep(duration);
+            }
+            false
+        }
     }
 }
 
@@ -163,7 +313,7 @@ mod tests {
 
     #[test]
     fn waits_without_a_scope() {
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         assert!(!wait(Some(Duration::from_millis(30))));
         assert!(started.elapsed() >= Duration::from_millis(30));
         assert!(!wait(Some(Duration::ZERO)));
@@ -186,6 +336,29 @@ mod tests {
         })
         .await;
         assert!(interrupted);
+    }
+
+    #[tokio::test]
+    async fn a_sleep_ends_at_its_time_or_at_an_interrupt() {
+        assert!(!sleep(Some(Duration::ZERO)).await);
+        assert!(!sleep(Some(Duration::from_millis(1))).await);
+        let interrupt = Interrupt::new();
+        let raiser = interrupt.clone();
+        let interrupted = scope(interrupt.clone(), async move {
+            let sleeping = sleep(None);
+            tokio::pin!(sleeping);
+            // Not ended by itself.
+            assert!(futures_util::poll!(&mut sleeping).is_pending());
+            raiser.raise(reason::KILL_QUERY);
+            sleeping.await
+        })
+        .await;
+        assert!(interrupted);
+        assert!(interrupt.take_sleep_interrupted());
+        // Already raised: ends at once.
+        let interrupt = Interrupt::new();
+        interrupt.raise(reason::CLIENT_CANCEL);
+        assert!(scope(interrupt, sleep(None)).await);
     }
 
     #[test]

@@ -9,7 +9,8 @@ use async_trait::async_trait;
 
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::key::{Binary, CanonicalKey};
 use super::row::Row;
 use crate::executor::datum::Datum;
@@ -120,10 +121,34 @@ impl Executor for Window {
             })
             .collect();
 
+        // Every expression the window functions use, evaluated once for
+        // each row (awaiting any that waits): partitioning, sorting and
+        // framing then look the values up.
         let strict = StrictFlags::from_vars(&self.user_variables);
-        let eval_row = |expr: &ExecExpr, row: &Row| {
-            let ctx = EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
-            evaluate(expr, &ctx)
+        // (What fails to evaluate counts as missing, as it always has.)
+        let mut values: std::collections::HashMap<usize, Vec<Option<Datum>>> =
+            std::collections::HashMap::new();
+        for wf in &self.window_funcs {
+            let exprs = wf
+                .args
+                .iter()
+                .chain(&wf.partition_by)
+                .chain(wf.order_by.iter().map(|(e, _)| e));
+            for expr in exprs {
+                let key = Arc::as_ptr(expr) as usize;
+                if values.contains_key(&key) {
+                    continue;
+                }
+                let mut column = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let ctx = EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
+                    column.push(eval!(expr, &ctx).ok());
+                }
+                values.insert(key, column);
+            }
+        }
+        let eval_row = |expr: &Arc<ExecExpr>, row: usize| -> Result<Datum, ()> {
+            values[&(Arc::as_ptr(expr) as usize)][row].clone().ok_or(())
         };
 
         for (wf_idx, wf) in self.window_funcs.iter().enumerate() {
@@ -133,7 +158,7 @@ impl Executor for Window {
             let order_by = &wf.order_by;
             // Compute partition keys for all rows
             let mut partition_keys: Vec<Vec<Datum>> = Vec::new();
-            for row in &rows {
+            for row in 0..rows.len() {
                 let key: Vec<Datum> = partition_by
                     .iter()
                     .map(|e| eval_row(e, row).unwrap_or(Datum::Null))
@@ -160,8 +185,8 @@ impl Executor for Window {
                 for partition in &mut partitions {
                     partition.sort_by(|&a, &b| {
                         for (expr, ascending) in order_by {
-                            let va = eval_row(expr, &rows[a]).unwrap_or(Datum::Null);
-                            let vb = eval_row(expr, &rows[b]).unwrap_or(Datum::Null);
+                            let va = eval_row(expr, a).unwrap_or(Datum::Null);
+                            let vb = eval_row(expr, b).unwrap_or(Datum::Null);
                             let cmp = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
                             let cmp = if *ascending { cmp } else { cmp.reverse() };
                             if cmp != std::cmp::Ordering::Equal {
@@ -190,7 +215,7 @@ impl Executor for Window {
                         for (pos, &row_idx) in partition.iter().enumerate() {
                             let key: Vec<Datum> = order_by
                                 .iter()
-                                .map(|(e, _)| eval_row(e, &rows[row_idx]).unwrap_or(Datum::Null))
+                                .map(|(e, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
                                 .collect();
                             if let Some(ref prev) = prev_key {
                                 if key != *prev {
@@ -207,7 +232,7 @@ impl Executor for Window {
                         for &row_idx in partition {
                             let key: Vec<Datum> = order_by
                                 .iter()
-                                .map(|(e, _)| eval_row(e, &rows[row_idx]).unwrap_or(Datum::Null))
+                                .map(|(e, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
                                 .collect();
                             if let Some(ref prev) = prev_key {
                                 if key != *prev {
@@ -220,7 +245,7 @@ impl Executor for Window {
                     }
                     "NTILE" => {
                         let n = if !args.is_empty() {
-                            eval_row(&args[0], &rows[partition[0]])
+                            eval_row(&args[0], partition[0])
                                 .ok()
                                 .and_then(|d| d.as_int())
                                 .unwrap_or(1) as usize
@@ -253,7 +278,7 @@ impl Executor for Window {
                             if is_count_star {
                                 count += 1;
                             } else if !args.is_empty() {
-                                let val = eval_row(&args[0], &rows[row_idx]).unwrap_or(Datum::Null);
+                                let val = eval_row(&args[0], row_idx).unwrap_or(Datum::Null);
                                 if !val.is_null() {
                                     count += 1;
                                     if let Some(f) = val.as_float() {
@@ -300,7 +325,7 @@ impl Executor for Window {
                     }
                     "LEAD" | "LAG" => {
                         let offset = if args.len() > 1 {
-                            eval_row(&args[1], &rows[partition[0]])
+                            eval_row(&args[1], partition[0])
                                 .ok()
                                 .and_then(|d| d.as_int())
                                 .unwrap_or(1) as isize
@@ -308,7 +333,7 @@ impl Executor for Window {
                             1
                         };
                         let default_val = if args.len() > 2 {
-                            eval_row(&args[2], &rows[partition[0]]).unwrap_or(Datum::Null)
+                            eval_row(&args[2], partition[0]).unwrap_or(Datum::Null)
                         } else {
                             Datum::Null
                         };
@@ -324,8 +349,7 @@ impl Executor for Window {
                                 && !args.is_empty()
                             {
                                 let target_row_idx = partition[target_pos as usize];
-                                eval_row(&args[0], &rows[target_row_idx])
-                                    .unwrap_or(default_val.clone())
+                                eval_row(&args[0], target_row_idx).unwrap_or(default_val.clone())
                             } else {
                                 default_val.clone()
                             };
@@ -335,7 +359,7 @@ impl Executor for Window {
                     "FIRST_VALUE" => {
                         if !partition.is_empty() && !args.is_empty() {
                             let first_row = partition[0];
-                            let val = eval_row(&args[0], &rows[first_row]).unwrap_or(Datum::Null);
+                            let val = eval_row(&args[0], first_row).unwrap_or(Datum::Null);
                             for &row_idx in partition {
                                 result_rows[row_idx][col_offset] = val.clone();
                             }
@@ -343,7 +367,7 @@ impl Executor for Window {
                     }
                     "LAST_VALUE" if !partition.is_empty() && !args.is_empty() => {
                         let last_row = *partition.last().unwrap();
-                        let val = eval_row(&args[0], &rows[last_row]).unwrap_or(Datum::Null);
+                        let val = eval_row(&args[0], last_row).unwrap_or(Datum::Null);
                         for &row_idx in partition {
                             result_rows[row_idx][col_offset] = val.clone();
                         }

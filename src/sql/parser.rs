@@ -5,7 +5,9 @@ use std::sync::LazyLock;
 
 use sqlparser::ast::Statement;
 use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser as SqlParser;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser as SqlParser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 
 use crate::sql::error::{SqlError, SqlResult};
 
@@ -49,13 +51,111 @@ pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
 pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
 pub const UPDATE_ORDER_DESC_SENTINEL: &str = "__roodb_upd_ord_desc__";
 
+/// `sql`'s statements, read by sqlparser's MySQL dialect with a user
+/// variable named by a quoted name read as MySQL reads it (see
+/// [`join_quoted_user_variables`]).
+pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()?;
+    join_quoted_user_variables(&mut tokens);
+    SqlParser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+}
+
+/// Make each user variable named by a quoted name, `@` right before a
+/// backquoted name or a string (`@`c d``, `@'c d'`, `@"c d"`), one word
+/// as a plain `@name` is: `@` and the name backquoted (`@`c d``), so it
+/// parses wherever a plain `@name` does and prints back as it reads.
+/// [`user_variable_key`] reads the name. Not `@` after an account's
+/// user name (`'u'@'h'`, `u @'h'`): a string, a quoted name or a word
+/// that is not a keyword, which no user variable follows.
+pub fn join_quoted_user_variables(tokens: &mut Vec<TokenWithSpan>) {
+    fn names_account_user(token: &Token) -> bool {
+        match token {
+            Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) => true,
+            Token::Word(w) => w.quote_style.is_some() || w.keyword == Keyword::NoKeyword,
+            _ => false,
+        }
+    }
+    let mut prev: Option<usize> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].token == Token::AtSign
+            && !prev.is_some_and(|p| names_account_user(&tokens[p].token))
+        {
+            let name = match tokens.get(i + 1).map(|t| &t.token) {
+                Some(Token::Word(w)) if w.quote_style == Some('`') => Some(w.value.clone()),
+                Some(Token::SingleQuotedString(s)) | Some(Token::DoubleQuotedString(s)) => {
+                    Some(s.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                let span = tokens[i].span.union(&tokens[i + 1].span);
+                tokens[i] = TokenWithSpan {
+                    token: Token::Word(Word {
+                        value: format!("@`{}`", name.replace('`', "``")),
+                        quote_style: None,
+                        keyword: Keyword::NoKeyword,
+                    }),
+                    span,
+                };
+                tokens.remove(i + 1);
+            }
+        }
+        if !matches!(tokens[i].token, Token::Whitespace(_)) {
+            prev = Some(i);
+        }
+        i += 1;
+    }
+}
+
+/// A user variable's name as RooDB keys it, from the text after its `@`
+/// as [`parse_statements`] leaves it: a plain name, or a backquoted one
+/// with its quotes taken off and a doubled backquote read as one.
+/// Lower-cased: MySQL's user variable names ignore letter case.
+pub fn user_variable_key(text: &str) -> String {
+    match text.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+        Some(inner) => inner.replace("``", "`").to_lowercase(),
+        None => text.to_lowercase(),
+    }
+}
+
+/// `text`, one user variable as written in SQL (`@a`, `@`c d``, `@'c d'`,
+/// `@"c d"`), as [`user_variable_key`] keys it; `None` if `text` is not
+/// one user variable.
+pub fn user_variable_ref(text: &str) -> Option<String> {
+    let dialect = MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, text)
+        .with_unescape(true)
+        .tokenize_with_location()
+        .ok()?;
+    join_quoted_user_variables(&mut tokens);
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    let first = significant.next()?;
+    if significant.next().is_some() {
+        return None;
+    }
+    match first.token {
+        Token::Word(w) if w.quote_style.is_none() => {
+            let name = w.value.strip_prefix('@')?;
+            (!name.is_empty() && !name.starts_with('@')).then(|| user_variable_key(name))
+        }
+        _ => None,
+    }
+}
+
 /// SQL parser
 pub struct Parser;
 
 impl Parser {
     /// Parse a single SQL statement
     pub fn parse_one(sql: &str) -> SqlResult<Statement> {
-        let dialect = MySqlDialect {};
         // Normalize MySQL-specific syntax that sqlparser doesn't handle
         let normalized = Self::normalize_mysql_syntax(sql);
         // Reject CREATE FULLTEXT/SPATIAL INDEX explicitly with MySQL error 1235.
@@ -76,7 +176,7 @@ impl Parser {
                 ));
             }
         }
-        let mut ast = SqlParser::parse_sql(&dialect, &normalized)?;
+        let mut ast = parse_statements(&normalized)?;
 
         // Fix DIV associativity: sqlparser's MySQL dialect makes DIV right-associative
         // (parses `A DIV B / C` as `A DIV (B / C)` instead of `(A DIV B) / C`).
@@ -201,10 +301,13 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\bMOD\b").unwrap());
         static RE_INSERT_FN: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bINSERT\s*\(").unwrap());
-        static RE_DEFAULT: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\bVALUES\b[^;]*").unwrap());
-        static RE_DEFAULT_KW: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\bDEFAULT\b").unwrap());
+        // MySQL's `DROP [TEMPORARY] TABLES` is `DROP [TEMPORARY] TABLE`.
+        static RE_DROP_TABLES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(\s*DROP\s+(?:TEMPORARY\s+)?TABLE)S\b").unwrap());
+        // MySQL's `FLUSH TABLE` is `FLUSH TABLES`.
+        static RE_FLUSH_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(\s*FLUSH\s+(?:LOCAL\s+|NO_WRITE_TO_BINLOG\s+)?TABLE)\b").unwrap()
+        });
         static RE_ZEROFILL: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
         static RE_BLOB_SIZE: LazyLock<Regex> =
@@ -305,11 +408,23 @@ impl Parser {
 
         // MySQL `DEFAULT` keyword in VALUES context → special marker for resolver
         if contains_ascii_ci(&cur, "VALUES") && contains_ascii_ci(&cur, "DEFAULT") {
-            if let Cow::Owned(s) = RE_DEFAULT.replace_all(&cur, |caps: &regex::Captures| {
-                RE_DEFAULT_KW
-                    .replace_all(&caps[0], "__ROODB_DEFAULT__")
-                    .into_owned()
-            }) {
+            if let Cow::Owned(s) = Self::replace_default_in_values(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        if contains_ascii_ci(&cur, "FLUSH") {
+            if let Cow::Owned(s) = RE_FLUSH_TABLE.replace(&cur, "${1}S") {
+                cur = Cow::Owned(s);
+            }
+        }
+        if cur.contains(":=") {
+            if let Cow::Owned(s) = Self::replace_set_colon_equals(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+        if contains_ascii_ci(&cur, "TABLES") {
+            if let Cow::Owned(s) = RE_DROP_TABLES.replace(&cur, "$1") {
                 cur = Cow::Owned(s);
             }
         }
@@ -393,6 +508,13 @@ impl Parser {
         if contains_ascii_ci(&cur, "BEGIN") {
             let s = Self::normalize_declare_in_body(&cur);
             apply_owned(&mut cur, Cow::Owned(s));
+        }
+
+        // After DECLARE normalization, which writes `SET name = ...`.
+        if contains_ascii_ci(&cur, "TRANSACTION") {
+            if let Cow::Owned(s) = Self::quote_set_transaction_name(&cur) {
+                cur = Cow::Owned(s);
+            }
         }
 
         cur
@@ -1004,6 +1126,271 @@ impl Parser {
             out.push_str(&sql[last..start]);
             out.push_str(&repl);
             last = end;
+        }
+        out.push_str(&sql[last..]);
+        Cow::Owned(out)
+    }
+
+    /// `SET transaction = ...` (or `:=`) at a statement's start (or right
+    /// after the keyword that opens a block: `BEGIN`, `THEN`, `ELSE`, `DO`,
+    /// `LOOP`, `REPEAT`) assigns a variable named `transaction`, as MySQL
+    /// reads it (a routine's local, else an unknown system variable), not
+    /// `SET TRANSACTION`: the name is quoted so sqlparser reads it so.
+    /// Strings and comments are only text.
+    fn quote_set_transaction_name(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let significant: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let word = |i: usize| match significant.get(i).map(|t| &t.token) {
+            Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+            _ => None,
+        };
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let mut out = String::new();
+        let mut copied = 0;
+        for k in 0..significant.len() {
+            let at_start = k == 0
+                || matches!(significant[k - 1].token, Token::SemiColon)
+                || matches!(
+                    word(k - 1).as_deref(),
+                    Some("BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT")
+                );
+            if !at_start
+                || word(k).as_deref() != Some("SET")
+                || word(k + 1).as_deref() != Some("TRANSACTION")
+                || !matches!(
+                    significant.get(k + 2).map(|t| &t.token),
+                    Some(Token::Eq | Token::Assignment)
+                )
+            {
+                continue;
+            }
+            let span = significant[k + 1].span;
+            let (Some(start), Some(end)) = (
+                offset(span.start.line, span.start.column),
+                offset(span.end.line, span.end.column),
+            ) else {
+                return Cow::Borrowed(sql);
+            };
+            if start < copied || end < start {
+                return Cow::Borrowed(sql);
+            }
+            out.push_str(&sql[copied..start]);
+            out.push('`');
+            out.push_str(&sql[start..end]);
+            out.push('`');
+            copied = end;
+        }
+        if copied == 0 {
+            return Cow::Borrowed(sql);
+        }
+        out.push_str(&sql[copied..]);
+        Cow::Owned(out)
+    }
+
+    /// Replace `:=` with `=` where it assigns in a `SET` list: right after
+    /// `SET name` or `, name` of the list (outside parentheses), as MySQL
+    /// reads `SET @a := 1` and `UPDATE t SET a := 1`. Elsewhere `:=` is the
+    /// assignment operator and stays; quoted text is left alone.
+    fn replace_set_colon_equals(sql: &str) -> Cow<'_, str> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tok {
+            Set,
+            Comma,
+            Word,
+            Other,
+        }
+        fn is_word_byte(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'@' | b'.') || b >= 0x80
+        }
+        let bytes = sql.as_bytes();
+        let mut edits = Vec::new();
+        let (mut last, mut before) = (Tok::Other, Tok::Other);
+        let mut set_depth: Option<usize> = None;
+        let mut depth = 0usize;
+        let mut i = 0;
+        let push = |tok: Tok, last: &mut Tok, before: &mut Tok| {
+            *before = *last;
+            *last = tok;
+        };
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'\'' | b'"' | b'`' => {
+                    // `@` right before a quoted name: one user variable,
+                    // the word `@` already is.
+                    let user_variable = i > 0 && bytes[i - 1] == b'@' && last == Tok::Word;
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && b != b'`' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b {
+                            if bytes.get(i + 1) == Some(&b) {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    if user_variable {
+                        continue;
+                    }
+                    // A quoted name is a name.
+                    let tok = if b == b'`' { Tok::Word } else { Tok::Other };
+                    push(tok, &mut last, &mut before);
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                _ if b.is_ascii_whitespace() => i += 1,
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b';' => {
+                    set_depth = None;
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                b',' => {
+                    i += 1;
+                    push(Tok::Comma, &mut last, &mut before);
+                }
+                b':' if bytes.get(i + 1) == Some(&b'=') => {
+                    if set_depth == Some(depth)
+                        && last == Tok::Word
+                        && matches!(before, Tok::Set | Tok::Comma)
+                    {
+                        edits.push(i);
+                    }
+                    i += 2;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+                _ if is_word_byte(b) => {
+                    let start = i;
+                    while i < bytes.len() && is_word_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let tok = if bytes[start..i].eq_ignore_ascii_case(b"SET") {
+                        set_depth = Some(depth);
+                        Tok::Set
+                    } else {
+                        Tok::Word
+                    };
+                    push(tok, &mut last, &mut before);
+                }
+                _ => {
+                    i += 1;
+                    push(Tok::Other, &mut last, &mut before);
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        // Each edit is at an ASCII ':' : a char boundary.
+        let mut out = String::with_capacity(sql.len());
+        let mut at = 0;
+        for start in edits {
+            out.push_str(&sql[at..start]);
+            out.push('=');
+            at = start + 2;
+        }
+        out.push_str(&sql[at..]);
+        Cow::Owned(out)
+    }
+
+    /// Replace the keyword `DEFAULT` after `VALUES` (up to the end of the
+    /// statement) with the marker the resolver takes for a column's
+    /// default. Only the keyword: the word inside a string or a quoted name
+    /// is text and is left as it is.
+    fn replace_default_in_values(sql: &str) -> Cow<'_, str> {
+        let bytes = sql.as_bytes();
+        let word_at = |i: usize, word: &str| {
+            let end = i + word.len();
+            // Bytes, not str: `i` may fall inside a character that is not
+            // ASCII, and an ASCII word never matches there.
+            bytes
+                .get(i..end)
+                .is_some_and(|b| b.eq_ignore_ascii_case(word.as_bytes()))
+                && (i == 0 || !is_word_byte(bytes[i - 1]))
+                && (end == bytes.len() || !is_word_byte(bytes[end]))
+        };
+        fn is_word_byte(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+        }
+        let mut edits = Vec::new();
+        let mut in_values = false;
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'`' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b';' => in_values = false,
+                _ if word_at(i, "VALUES") => {
+                    in_values = true;
+                    i += "VALUES".len();
+                    continue;
+                }
+                _ if in_values && word_at(i, "DEFAULT") => {
+                    edits.push(i);
+                    i += "DEFAULT".len();
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + edits.len() * 10);
+        let mut last = 0;
+        for start in edits {
+            out.push_str(&sql[last..start]);
+            out.push_str("__ROODB_DEFAULT__");
+            last = start + "DEFAULT".len();
         }
         out.push_str(&sql[last..]);
         Cow::Owned(out)
@@ -1711,6 +2098,126 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_transaction_name_is_quoted_only_when_assigned() {
+        let q = |sql| Parser::quote_set_transaction_name(sql).into_owned();
+        assert_eq!(q("SET transaction = 1"), "SET `transaction` = 1");
+        assert_eq!(
+            q("BEGIN SET x = 0; SET Transaction := 2; IF 1 THEN SET transaction = 3; END IF; END"),
+            "BEGIN SET x = 0; SET `Transaction` := 2; IF 1 THEN SET `transaction` = 3; END IF; END"
+        );
+        // SET TRANSACTION itself, strings and comments stay.
+        for sql in [
+            "SET TRANSACTION READ ONLY",
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION transaction = 1",
+            "SELECT 'SET transaction = 1'",
+            "SELECT 1 /* ; SET transaction = 1 */",
+            "SET @a = 1, transaction = 2",
+        ] {
+            assert_eq!(q(sql), sql);
+        }
+    }
+
+    #[test]
+    fn colon_equals_in_a_set_list_is_equals() {
+        let r = |sql| Parser::replace_set_colon_equals(sql).into_owned();
+        assert_eq!(r("SET @a := 1"), "SET @a = 1");
+        assert_eq!(
+            r("set @a:=1, x := (1), @c = 3"),
+            "set @a=1, x = (1), @c = 3"
+        );
+        assert_eq!(
+            r("CREATE TRIGGER t BEFORE INSERT ON t1 FOR EACH ROW SET @a := NEW.x"),
+            "CREATE TRIGGER t BEFORE INSERT ON t1 FOR EACH ROW SET @a = NEW.x"
+        );
+        assert_eq!(
+            r("UPDATE t SET a := 1, b := 2"),
+            "UPDATE t SET a = 1, b = 2"
+        );
+        // The assignment operator elsewhere stays.
+        assert_eq!(r("SET @a = @b := 2"), "SET @a = @b := 2");
+        assert_eq!(r("SELECT @a := 1, @b := 2"), "SELECT @a := 1, @b := 2");
+        assert_eq!(r("SET @a = f(1, @b := 2)"), "SET @a = f(1, @b := 2)");
+        assert_eq!(
+            r("SET @s = ':=', @t := 'x := y'"),
+            "SET @s = ':=', @t = 'x := y'"
+        );
+        assert_eq!(
+            r("SET @a := 1; SELECT 1, @b := 2"),
+            "SET @a = 1; SELECT 1, @b := 2"
+        );
+        assert_eq!(r("SET @é := 1"), "SET @é = 1");
+        assert_eq!(
+            r("SET @`c d` := 1, @'e f' := 2, @\"g\" := 3"),
+            "SET @`c d` = 1, @'e f' = 2, @\"g\" = 3"
+        );
+        assert_eq!(r("SET @a = 'x' := 1"), "SET @a = 'x' := 1");
+    }
+
+    #[test]
+    fn quoted_user_variables_are_one_word() {
+        use super::{parse_statements, user_variable_key, user_variable_ref};
+        let sql = |s: &str| parse_statements(s).unwrap()[0].to_string();
+        assert_eq!(sql("SELECT @`c d`"), "SELECT @`c d`");
+        assert_eq!(sql("SELECT @'c d', @\"e\""), "SELECT @`c d`, @`e`");
+        assert_eq!(sql("SELECT @'a`b' := 1"), "SELECT @`a``b` := 1");
+        assert_eq!(
+            sql("SELECT x FROM t WHERE y = @'it''s'"),
+            "SELECT x FROM t WHERE y = @`it's`"
+        );
+        // An account's `@` stays a separate token.
+        let joined = |s: &str| {
+            let dialect = MySqlDialect {};
+            let mut tokens = Tokenizer::new(&dialect, s)
+                .tokenize_with_location()
+                .unwrap();
+            super::join_quoted_user_variables(&mut tokens);
+            tokens
+                .into_iter()
+                .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+                .map(|t| t.token.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(joined("TO 'u'@'h'"), ["TO", "'u'", "@", "'h'"]);
+        assert_eq!(joined("TO u @'h'"), ["TO", "u", "@", "'h'"]);
+        assert_eq!(joined("TO `u`@`h`"), ["TO", "`u`", "@", "`h`"]);
+        assert_eq!(joined("SET @'u' = 1"), ["SET", "@`u`", "=", "1"]);
+
+        assert_eq!(user_variable_key("A"), "a");
+        assert_eq!(user_variable_key("`C``D`"), "c`d");
+        assert_eq!(user_variable_ref("@Ab").as_deref(), Some("ab"));
+        assert_eq!(user_variable_ref(" @`C D` ").as_deref(), Some("c d"));
+        assert_eq!(user_variable_ref("@'x''y'").as_deref(), Some("x'y"));
+        assert_eq!(user_variable_ref("@\"Q\"").as_deref(), Some("q"));
+        assert_eq!(user_variable_ref("@@x"), None);
+        assert_eq!(user_variable_ref("@a b"), None);
+        assert_eq!(user_variable_ref("x"), None);
+    }
+
+    #[test]
+    fn default_in_values_is_the_keyword_only() {
+        let r = |sql| Parser::replace_default_in_values(sql).into_owned();
+        assert_eq!(
+            r("INSERT INTO t VALUES (DEFAULT, 'default', `default`, \"DEFAULT\")"),
+            "INSERT INTO t VALUES (__ROODB_DEFAULT__, 'default', `default`, \"DEFAULT\")"
+        );
+        assert_eq!(
+            r("INSERT INTO t VALUES ('a;b', default)"),
+            "INSERT INTO t VALUES ('a;b', __ROODB_DEFAULT__)"
+        );
+        assert_eq!(r("SELECT 1; SELECT DEFAULT"), "SELECT 1; SELECT DEFAULT");
+        // Text that is not ASCII, outside quotes as well as in them.
+        assert_eq!(
+            r("INSERT INTO té (ç) VALUES (DEFAULT, 'é') -- ü"),
+            "INSERT INTO té (ç) VALUES (__ROODB_DEFAULT__, 'é') -- ü"
+        );
+        assert_eq!(
+            r("INSERT INTO t VALUES (éDEFAULT, DEFAULTé)"),
+            "INSERT INTO t VALUES (éDEFAULT, DEFAULTé)"
+        );
+    }
 
     #[test]
     fn bang_replacement_keeps_text_intact() {

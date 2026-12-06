@@ -15,7 +15,7 @@ use crate::catalog::system_tables::{
     index_stats_to_row, SYSTEM_INDEX_STATISTICS, SYSTEM_TABLE_STATISTICS,
 };
 use crate::catalog::{Catalog, IndexDef, TableDef};
-use crate::raft::{is_mvcc_tombstone, ChangeSet, RaftNode, MVCC_HEADER_SIZE};
+use crate::raft::{ChangeSet, RaftNode};
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
@@ -173,16 +173,8 @@ impl Executor for AnalyzeTable {
             }
             chunks += 1;
             for (key, value) in &chunk {
-                if is_mvcc_tombstone(value) {
-                    continue;
-                }
                 row_count += 1;
-                let logical_value_len = if value.len() > MVCC_HEADER_SIZE {
-                    value.len() - MVCC_HEADER_SIZE
-                } else {
-                    value.len()
-                };
-                data_size += key.len() as i64 + logical_value_len as i64;
+                data_size += key.len() as i64 + value.len() as i64;
                 if let (Some(counter), Some(pk)) = (pk_counter.as_mut(), primary_index.as_ref()) {
                     counter.observe(&table_def, pk, key);
                 }
@@ -231,10 +223,7 @@ impl Executor for AnalyzeTable {
                     break;
                 }
                 idx_chunks += 1;
-                for (key, value) in &chunk {
-                    if is_mvcc_tombstone(value) {
-                        continue;
-                    }
+                for (key, _) in &chunk {
                     counter.observe(&table_def, idx, key);
                 }
             }
@@ -253,7 +242,7 @@ impl Executor for AnalyzeTable {
             Datum::Int(data_size),
             Datum::Timestamp(now),
         ]);
-        let mut changeset = ChangeSet::new(0);
+        let mut changeset = ChangeSet::new();
         changeset.push(crate::catalog::store::put_row(
             SYSTEM_TABLE_STATISTICS,
             &stats_row,

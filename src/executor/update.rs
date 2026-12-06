@@ -18,7 +18,8 @@ use super::datum::Datum;
 use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
-use super::exec_expr::{empty_params, evaluate, EvalCtx, ExecExpr};
+use super::exec_expr::eval;
+use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::{
     format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
     UniqueCheckOutcome,
@@ -251,15 +252,13 @@ impl Update {
                 None => RowChange::delete(old_key.clone()),
             };
             ctx.add_change(del);
-            ctx.buffer_delete(old_key.clone());
-            ctx.add_change(RowChange::insert(new_key.clone(), new_value.clone()));
+            ctx.add_change(RowChange::insert(new_key.clone(), new_value));
             maintain_indexes(
                 &self.indexes,
                 Some((&old_key, old_row)),
                 Some((&new_key, row)),
                 ctx,
             );
-            ctx.buffer_write(new_key, new_value);
         } else {
             // Same key: lock/check all moved secondary index entries before emitting changes.
             if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
@@ -275,8 +274,8 @@ impl Update {
             }
             // Normal update
             let upd = match row_version {
-                Some(v) => RowChange::update_with_version(old_key.clone(), new_value.clone(), v),
-                None => RowChange::update(old_key.clone(), new_value.clone()),
+                Some(v) => RowChange::update_with_version(old_key.clone(), new_value, v),
+                None => RowChange::update(old_key.clone(), new_value),
             };
             ctx.add_change(upd);
             maintain_indexes(
@@ -285,7 +284,6 @@ impl Update {
                 Some((&old_key, row)),
                 ctx,
             );
-            ctx.buffer_write(old_key, new_value);
         }
 
         self.rows_updated += 1;
@@ -298,7 +296,7 @@ impl Update {
         let key_expr = self.key_value.as_ref().unwrap();
         let empty_row = Row::empty();
         let key_ctx = EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
-        let key_datum = evaluate(key_expr, &key_ctx)?;
+        let key_datum = eval!(key_expr, &key_ctx)?;
         // In the key column's type. A value the column cannot hold is the
         // key of no row: nothing to change, and nothing to lock.
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
@@ -360,7 +358,7 @@ impl Update {
             if let Some(filter) = &self.filter {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let result = evaluate(filter, &eval_ctx)?;
+                let result = eval!(filter, &eval_ctx)?;
                 if !result.as_bool().unwrap_or(false) {
                     if new_lock && !ctx.locks_gaps() {
                         ctx.unlock_record(&storage_key);
@@ -376,7 +374,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = evaluate(expr, &eval_ctx)?;
+                let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -402,7 +400,7 @@ impl Update {
             tuple_vals.clear();
             let mut valid = true;
             for (expr, kt) in tuple_exprs.iter().zip(self.multi_key_types.iter()) {
-                let d = evaluate(expr, &key_ctx)?;
+                let d = eval!(expr, &key_ctx)?;
                 match super::key::for_point(d, Some(kt)) {
                     Some(v) => tuple_vals.push(v),
                     None => {
@@ -433,7 +431,7 @@ impl Update {
             if let Some(filter) = &self.filter {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                if !evaluate(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
+                if !eval!(filter, &eval_ctx)?.as_bool().unwrap_or(false) {
                     if let Some(ctx) = &self.txn_context {
                         if new_lock && !ctx.locks_gaps() {
                             ctx.unlock_record(&storage_key);
@@ -450,7 +448,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = evaluate(expr, &eval_ctx)?;
+                let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -687,7 +685,7 @@ impl Update {
                 if let Some(filter) = &self.filter {
                     let eval_ctx =
                         EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                    let result = evaluate(filter, &eval_ctx)?;
+                    let result = eval!(filter, &eval_ctx)?;
                     if !result.as_bool().unwrap_or(false) {
                         // READ COMMITTED keeps locks only on the rows it
                         // changes. (REPEATABLE READ keeps every row it read as
@@ -750,7 +748,7 @@ impl Update {
                 let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
                 for (expr, _asc) in order_by {
-                    keys.push(evaluate(expr, &eval_ctx)?);
+                    keys.push(eval!(expr, &eval_ctx)?);
                 }
                 sort_keys.push(keys);
             }
@@ -785,7 +783,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = evaluate(expr, &eval_ctx)?;
+                let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
@@ -842,13 +840,6 @@ impl Executor for Update {
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
     }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -859,12 +850,11 @@ mod tests {
     use crate::executor::encoding::encode_pk_key;
     use crate::planner::logical::{BinaryOp, Literal};
     use crate::server::session::UserVariables;
-    use crate::storage::traits::{KeyValue, WriteOp};
-    use crate::storage::{StorageEngine, StorageResult};
+
     use crate::txn::TransactionManager;
     use parking_lot::RwLock;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// A table ID for a test's table, from its name.
     fn tid(name: &str) -> crate::executor::encoding::TableId {
@@ -892,123 +882,28 @@ mod tests {
         Arc::new(RwLock::new(HashMap::new()))
     }
 
-    struct MockStorage {
-        data: Mutex<Vec<KeyValue>>,
-    }
-
-    impl MockStorage {
-        fn new(initial: Vec<KeyValue>) -> Self {
-            MockStorage {
-                data: Mutex::new(initial),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl StorageEngine for MockStorage {
-        async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            let data = self.data.lock().unwrap();
-            Ok(data.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-        }
-
-        async fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            // Update existing or append
-            if let Some(entry) = data.iter_mut().find(|(k, _)| k == key) {
-                entry.1 = value.to_vec();
-            } else {
-                data.push((key.to_vec(), value.to_vec()));
-            }
-            Ok(())
-        }
-
-        async fn delete(&self, key: &[u8]) -> StorageResult<()> {
-            let mut data = self.data.lock().unwrap();
-            data.retain(|(k, _)| k != key);
-            Ok(())
-        }
-
-        async fn get_durable(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            self.get(key).await
-        }
-
-        async fn write_batch(&self, batch: Vec<WriteOp>) -> StorageResult<()> {
-            for write in batch {
-                match write {
-                    WriteOp::Put(key, value) => self.put(&key, &value).await?,
-                    WriteOp::Delete(key) => self.delete(&key).await?,
-                    WriteOp::ForgetRange { start, end } => {
-                        let mut data = self.data.lock().unwrap();
-                        data.retain(|(k, _)| *k < start || *k >= end);
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        async fn scan(
-            &self,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-        ) -> StorageResult<Vec<KeyValue>> {
-            let data = self.data.lock().unwrap();
-            let filtered: Vec<_> = data
-                .iter()
-                .filter(|(k, _)| {
-                    let after_start = start.is_none_or(|s| k.as_slice() >= s);
-                    let before_end = end.is_none_or(|e| k.as_slice() < e);
-                    after_start && before_end
-                })
-                .cloned()
-                .collect();
-            Ok(filtered)
-        }
-
-        async fn flush(&self) -> StorageResult<()> {
-            Ok(())
-        }
-
-        async fn close(&self) -> StorageResult<()> {
-            Ok(())
-        }
-    }
-
-    /// Encode data with MVCC header for test fixtures
-    fn encode_with_mvcc_header(txn_id: u64, data: &[u8]) -> Vec<u8> {
-        let mut result = Vec::with_capacity(17 + data.len());
-        result.extend_from_slice(&txn_id.to_le_bytes()); // DB_TRX_ID
-        result.extend_from_slice(&0u64.to_le_bytes()); // DB_ROLL_PTR
-        result.push(0); // deleted flag
-        result.extend_from_slice(data);
-        result
-    }
-
     #[tokio::test]
     async fn test_update() {
         use crate::executor::context::TransactionContext;
         use crate::txn::ReadView;
 
-        // Setup initial data with MVCC headers (txn_id=0 = committed)
         let row1 = Row::new(vec![Datum::Int(1), Datum::String("alice".to_string())]);
         let row2 = Row::new(vec![Datum::Int(2), Datum::String("bob".to_string())]);
 
         let initial = vec![
             (
                 encode_pk_key(tid("users"), &[Datum::Int(1)]),
-                encode_with_mvcc_header(0, &encode_row(&row1)),
+                encode_row(&row1),
             ),
             (
                 encode_pk_key(tid("users"), &[Datum::Int(2)]),
-                encode_with_mvcc_header(0, &encode_row(&row2)),
+                encode_row(&row2),
             ),
         ];
 
-        let storage = Arc::new(MockStorage::new(initial));
+        let storage = crate::storage::testing::engine_with(initial).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // Update where id = 1
         let filter = ResolvedExpr::BinaryOp {
@@ -1041,6 +936,7 @@ mod tests {
 
         // Provide transaction context (required for Raft-as-WAL)
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut update = Update::new(UpdateParams {
             table: "users".into(),
             layout: layout("users"),
@@ -1066,7 +962,7 @@ mod tests {
         update.close().await.unwrap();
 
         // Verify changes were collected (data written via Raft apply, not directly)
-        let changes = update.take_changes();
+        let changes = written.take_changes();
         assert_eq!(changes.len(), 1);
         // Non-PK update: single Update change at same key
         assert_eq!(changes[0].op, crate::raft::ChangeOp::Update);
@@ -1083,15 +979,12 @@ mod tests {
 
         let initial = vec![(
             encode_pk_key(tid("users"), &[Datum::Int(1)]),
-            encode_with_mvcc_header(0, &encode_row(&row1)),
+            encode_row(&row1),
         )];
 
-        let storage = Arc::new(MockStorage::new(initial));
+        let storage = crate::storage::testing::engine_with(initial).await;
         let txn_manager = Arc::new(TransactionManager::new());
-        let mvcc = Arc::new(MvccStorage::new(
-            storage.clone() as Arc<dyn StorageEngine>,
-            txn_manager,
-        ));
+        let mvcc = Arc::new(MvccStorage::new(Arc::clone(&storage), txn_manager));
 
         // UPDATE users SET id = 10 WHERE id = 1  (PK change!)
         let filter = ResolvedExpr::BinaryOp {
@@ -1123,6 +1016,7 @@ mod tests {
         )];
 
         let txn_context = TransactionContext::new(1, ReadView::default());
+        let mut written = txn_context.clone();
         let mut update = Update::new(UpdateParams {
             table: "users".into(),
             layout: layout("users"),
@@ -1147,7 +1041,7 @@ mod tests {
 
         update.close().await.unwrap();
 
-        let changes = update.take_changes();
+        let changes = written.take_changes();
         // PK changed: should produce DELETE(old_key) + INSERT(new_key) = 2 changes
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].op, ChangeOp::Delete);

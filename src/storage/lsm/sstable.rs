@@ -37,17 +37,20 @@ use std::sync::Arc;
 use crate::io::{AlignedBuffer, File, IoEngine, OpenOptions, Urgency, PAGE_SIZE};
 use crate::storage::error::{StorageError, StorageResult};
 use crate::storage::lsm::block::{
-    check_entry_size, find_in_block, verify_block, BlockBuilder, BlockReader, Entry, BLOCK_SIZE,
+    check_entry_size, find_in_block, verify_block, BlockBuilder, BlockReader, Entry, Lookup,
+    BLOCK_SIZE,
 };
 use crate::storage::lsm::block_cache::BlockCache;
 use crate::storage::lsm::bloom::BloomFilter;
+use crate::storage::lsm::Versioned;
 
 /// SSTable magic number
 const SSTABLE_MAGIC: u32 = 0x4C534D54; // "LSMT"
 
 /// SSTable format version. Version 3 has variable-size blocks, 32-bit value
-/// lengths and checksums on the index and footer.
-const SSTABLE_VERSION: u32 = 3;
+/// lengths and checksums on the index and footer; version 4 a sequence on
+/// every entry.
+const SSTABLE_VERSION: u32 = 4;
 
 /// Footer size (one page)
 const FOOTER_SIZE: usize = PAGE_SIZE;
@@ -66,12 +69,15 @@ const MAX_READ_RUN: usize = 256 * BLOCK_SIZE;
 /// table is held in memory at once.
 const WARM_BATCH: usize = 256;
 
-/// Where one data block is and the first key in it.
+/// Where one data block is, and the first entry in it: its key and
+/// sequence. A key's versions may run on from one block into the next, so
+/// blocks are found by key and sequence together.
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
     pub block_offset: u64,
     pub block_len: u32,
     pub first_key: Vec<u8>,
+    pub first_seq: u64,
 }
 
 /// SSTable metadata from the footer and index
@@ -80,7 +86,10 @@ pub struct SstableMetadata {
     pub index_offset: u64,
     pub index_size: u64,
     pub num_blocks: u32,
+    /// Number of distinct keys
     pub num_entries: u64,
+    /// The highest sequence of any entry
+    pub max_seq: u64,
     pub min_key: Vec<u8>,
     pub max_key: Vec<u8>,
     /// Bloom filter offset
@@ -90,6 +99,10 @@ pub struct SstableMetadata {
     /// Checksum of the bloom filter bytes
     pub bloom_crc: u32,
 }
+
+/// A version of a key: its sequence, and its value or `None` for a
+/// tombstone.
+pub type Version = (u64, Option<Vec<u8>>);
 
 fn invalid(what: impl Into<String>) -> StorageError {
     StorageError::InvalidSstable(what.into())
@@ -112,6 +125,11 @@ pub struct SstableWriter {
     urgency: Urgency,
     /// Hashes of every key, for a bloom filter sized once the count is known.
     key_hashes: Vec<(u64, u64)>,
+    /// The highest sequence added.
+    max_seq: u64,
+    /// Versions added, and how many of them are tombstones.
+    entries: u64,
+    tombstones: u64,
 }
 
 impl SstableWriter {
@@ -131,16 +149,31 @@ impl SstableWriter {
             max_key: Vec::new(),
             urgency,
             key_hashes: Vec::new(),
+            max_seq: 0,
+            entries: 0,
+            tombstones: 0,
         })
     }
 
-    /// Add an entry to the SSTable. Entries must arrive in key order.
-    pub async fn add(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> StorageResult<()> {
+    /// Add a version of a key to the SSTable. Entries must arrive in order
+    /// of key, and for one key newest (highest `seq`) first.
+    pub async fn add(
+        &mut self,
+        key: Vec<u8>,
+        seq: u64,
+        value: Option<Vec<u8>>,
+    ) -> StorageResult<()> {
         check_entry_size(key.len(), value.as_ref().map_or(0, Vec::len))?;
-        self.key_hashes.push(BloomFilter::hash_key(&key));
-        self.max_key.clone_from(&key);
+        // The filter is on keys: a key's older versions add nothing to it.
+        if self.key_hashes.is_empty() || key != self.max_key {
+            self.key_hashes.push(BloomFilter::hash_key(&key));
+            self.max_key.clone_from(&key);
+        }
 
-        let entry = Entry { key, value };
+        self.max_seq = self.max_seq.max(seq);
+        self.entries += 1;
+        self.tombstones += u64::from(value.is_none());
+        let entry = Entry { key, seq, value };
         if !self.block_builder.can_fit(&entry) {
             self.flush_block().await?;
         }
@@ -154,6 +187,10 @@ impl SstableWriter {
         let Some(first_key) = self.block_builder.first_key().map(<[u8]>::to_vec) else {
             return Ok(());
         };
+        let first_seq = self
+            .block_builder
+            .first_seq()
+            .expect("the block has an entry");
         let block = std::mem::take(&mut self.block_builder).build();
         let block_len =
             u32::try_from(block.len()).map_err(|_| invalid("block larger than 4 GiB"))?;
@@ -161,6 +198,7 @@ impl SstableWriter {
             block_offset: self.offset,
             block_len,
             first_key,
+            first_seq,
         });
         self.append(&block).await
     }
@@ -187,6 +225,15 @@ impl SstableWriter {
         self.out_offset += self.out.len() as u64;
         self.out.clear();
         Ok(())
+    }
+
+    /// What has been added so far.
+    pub fn contents(&self) -> crate::storage::lsm::manifest::TableContents {
+        crate::storage::lsm::manifest::TableContents {
+            entries: self.entries,
+            tombstones: self.tombstones,
+            max_seq: self.max_seq,
+        }
     }
 
     /// Finish writing the SSTable and make it durable.
@@ -232,6 +279,7 @@ impl SstableWriter {
         for entry in &self.index_entries {
             buf.extend_from_slice(&entry.block_offset.to_be_bytes());
             buf.extend_from_slice(&entry.block_len.to_be_bytes());
+            buf.extend_from_slice(&entry.first_seq.to_be_bytes());
             buf.extend_from_slice(&(entry.first_key.len() as u16).to_be_bytes());
             buf.extend_from_slice(&entry.first_key);
         }
@@ -261,6 +309,7 @@ impl SstableWriter {
         buf[32..36].copy_from_slice(&(self.index_entries.len() as u32).to_be_bytes());
         buf[36..44].copy_from_slice(&(self.key_hashes.len() as u64).to_be_bytes());
         buf[44..48].copy_from_slice(&bloom_crc.to_be_bytes());
+        buf[48..56].copy_from_slice(&self.max_seq.to_be_bytes());
         let crc = crc32fast::hash(&buf[..FOOTER_CRC_AT]);
         buf[FOOTER_CRC_AT..FOOTER_CRC_AT + 4].copy_from_slice(&crc.to_be_bytes());
         buf[FOOTER_SIZE - 8..FOOTER_SIZE - 4].copy_from_slice(&SSTABLE_MAGIC.to_be_bytes());
@@ -432,6 +481,7 @@ impl SstableReader {
             num_blocks: u32_at(buf, 32),
             num_entries: u64_at(buf, 36),
             bloom_crc: u32_at(buf, 44),
+            max_seq: u64_at(buf, 48),
             min_key: Vec::new(),
             max_key: Vec::new(),
         };
@@ -489,6 +539,7 @@ impl SstableReader {
         for _ in 0..num_blocks {
             let block_offset = u64_at(take(&mut pos, 8)?, 0);
             let block_len = u32_at(take(&mut pos, 4)?, 0);
+            let first_seq = u64_at(take(&mut pos, 8)?, 0);
             let key_len = u16::from_be_bytes(take(&mut pos, 2)?.try_into().expect("2 bytes"));
             let first_key = take(&mut pos, key_len as usize)?.to_vec();
             // Blocks are laid out back to back from the start of the file.
@@ -503,6 +554,7 @@ impl SstableReader {
                 block_offset,
                 block_len,
                 first_key,
+                first_seq,
             });
         }
         if expected_offset != metadata.index_offset {
@@ -578,8 +630,20 @@ impl SstableReader {
             .collect())
     }
 
-    /// Get a value by key. `Some(None)` is a tombstone.
+    /// Get the newest version of a key. `Some(None)` is a tombstone.
     pub async fn get(&self, key: &[u8]) -> StorageResult<Option<Option<Vec<u8>>>> {
+        self.get_at(key, u64::MAX).await
+    }
+
+    /// Get the newest version of a key with a sequence at most `at`.
+    /// `Some(None)` is a tombstone.
+    pub async fn get_at(&self, key: &[u8], at: u64) -> StorageResult<Option<Option<Vec<u8>>>> {
+        Ok(self.lookup_at(key, at).await?.map(|(_, value)| value))
+    }
+
+    /// The newest version of a key with a sequence at most `at`, with its
+    /// sequence. A value of `None` is a tombstone.
+    pub async fn lookup_at(&self, key: &[u8], at: u64) -> StorageResult<Option<Version>> {
         if self.index.is_empty() || !self.may_contain(key) {
             return Ok(None);
         }
@@ -591,22 +655,51 @@ impl SstableReader {
             }
         }
 
-        let block_idx = self.find_block(key);
+        let block_idx = self.find_block(key, at);
         let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
-        find_in_block(&block, key)
+        match find_in_block(&block, key, at)? {
+            Lookup::Found(seq, value) => Ok(Some((seq, value))),
+            Lookup::Absent => Ok(None),
+            Lookup::Beyond => self.get_in_next(block_idx, key, at).await,
+        }
+    }
+
+    /// The version of `key` at `at` when the block it was looked for in
+    /// ended first: the next block holds it if that block starts with the
+    /// key.
+    async fn get_in_next(
+        &self,
+        block_idx: usize,
+        key: &[u8],
+        at: u64,
+    ) -> StorageResult<Option<Version>> {
+        let next = block_idx + 1;
+        if self
+            .index
+            .get(next)
+            .is_none_or(|entry| entry.first_key.as_slice() != key)
+        {
+            return Ok(None);
+        }
+        let block = self.fetch_blocks(&[next]).await?.remove(0);
+        match find_in_block(&block, key, at)? {
+            Lookup::Found(seq, value) => Ok(Some((seq, value))),
+            Lookup::Absent | Lookup::Beyond => Ok(None),
+        }
     }
 
     /// Batched lookup for `sorted_keys` (must be sorted ascending).
     ///
     /// Filters by `[min_key, max_key]` and bloom filter, deduplicates block
     /// indices, issues one coalesced [`Self::fetch_blocks`] call, and probes
-    /// each candidate key in its block. Returns one `Option<Option<Vec<u8>>>`
-    /// per input key (`None` = absent, `Some(None)` = tombstone, `Some(Some(v))` = value).
+    /// each candidate key in its block. Returns one [`Version`] per input
+    /// key, if the table has one (its value `None` for a tombstone).
     pub async fn multi_get(
         &self,
         sorted_keys: &[&[u8]],
-    ) -> StorageResult<Vec<Option<Option<Vec<u8>>>>> {
-        let mut results: Vec<Option<Option<Vec<u8>>>> = vec![None; sorted_keys.len()];
+        at: u64,
+    ) -> StorageResult<Vec<Option<Version>>> {
+        let mut results: Vec<Option<Version>> = vec![None; sorted_keys.len()];
         if self.index.is_empty() || sorted_keys.is_empty() {
             return Ok(results);
         }
@@ -623,7 +716,7 @@ impl SstableReader {
                     continue;
                 }
             }
-            let block_idx = self.find_block(key);
+            let block_idx = self.find_block(key, at);
             if wanted_blocks.last().copied() != Some(block_idx) {
                 wanted_blocks.push(block_idx);
             }
@@ -636,51 +729,66 @@ impl SstableReader {
 
         let blocks = self.fetch_blocks(&wanted_blocks).await?;
         for (pos, key, block_pos) in candidates {
-            results[pos] = find_in_block(&blocks[block_pos], key)?;
+            results[pos] = match find_in_block(&blocks[block_pos], key, at)? {
+                Lookup::Found(seq, value) => Some((seq, value)),
+                Lookup::Absent => None,
+                // Rare: the version opens the next block.
+                Lookup::Beyond => self.get_in_next(wanted_blocks[block_pos], key, at).await?,
+            };
         }
         Ok(results)
     }
 
-    /// Find the block that might contain a key: the last one whose first key
-    /// is not after it.
-    fn find_block(&self, key: &[u8]) -> usize {
+    /// Find the block where the newest version of `key` with a sequence at
+    /// most `at` is, or would be: the last one whose first entry comes no
+    /// later. (Entries are in order of key, and newest first within a key.)
+    /// If that block ends before the version, the next block starts with it.
+    fn find_block(&self, key: &[u8], at: u64) -> usize {
         self.index
-            .partition_point(|entry| entry.first_key.as_slice() <= key)
+            .partition_point(|entry| match entry.first_key.as_slice().cmp(key) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => entry.first_seq >= at,
+                std::cmp::Ordering::Greater => false,
+            })
             .saturating_sub(1)
     }
 
-    /// The first entry after `key`: its key, and whether it is a tombstone.
-    /// Reads one block, or two when `key` is the last of its block.
-    pub async fn next_after(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, bool)>> {
-        self.first_beyond(key, false).await
+    /// The first key after `key` with a version a read at `at` sees: the
+    /// key, and whether that version is a tombstone. Reads one block, or
+    /// more when the block `key` falls in has nothing visible that far on.
+    pub async fn next_after(&self, key: &[u8], at: u64) -> StorageResult<Option<(Vec<u8>, bool)>> {
+        self.first_beyond(key, false, at).await
     }
 
-    /// The first entry at or after `key`: its key, and whether it is a
-    /// tombstone. Reads one block, or two when the block `key` falls in has
-    /// nothing that far on.
-    pub async fn first_from(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, bool)>> {
-        self.first_beyond(key, true).await
+    /// The first key at or after `key` with a version a read at `at` sees:
+    /// the key, and whether that version is a tombstone.
+    pub async fn first_from(&self, key: &[u8], at: u64) -> StorageResult<Option<(Vec<u8>, bool)>> {
+        self.first_beyond(key, true, at).await
     }
 
-    /// The first entry after `key`, or at it if `inclusive`.
+    /// The first key after `key`, or at it if `inclusive`, with a version
+    /// visible at `at`. Entries are in order of key and newest first, so the
+    /// first entry past the position with a sequence at most `at` is that
+    /// key's visible version, and no key before it has one.
     async fn first_beyond(
         &self,
         key: &[u8],
         inclusive: bool,
+        at: u64,
     ) -> StorageResult<Option<(Vec<u8>, bool)>> {
         let max_key = self.metadata.max_key.as_slice();
         if self.index.is_empty() || key > max_key || (key == max_key && !inclusive) {
             return Ok(None);
         }
-        let mut block_idx = self.find_block(key);
+        let mut block_idx = self.find_block(key, u64::MAX);
         while block_idx < self.index.len() {
             let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
             let reader = BlockReader::parse_verified(&block)?;
             let entries = reader.entries();
-            let at = entries.partition_point(|entry| {
+            let from = entries.partition_point(|entry| {
                 entry.key.as_slice() < key || (!inclusive && entry.key.as_slice() == key)
             });
-            if let Some(entry) = entries.get(at) {
+            if let Some(entry) = entries[from..].iter().find(|entry| entry.seq <= at) {
                 return Ok(Some((entry.key.clone(), entry.is_tombstone())));
             }
             block_idx += 1;
@@ -688,25 +796,56 @@ impl SstableReader {
         Ok(None)
     }
 
-    /// The last entry before `key`: its key, and whether it is a tombstone.
-    /// Reads one block.
-    pub async fn prev_before(&self, key: &[u8]) -> StorageResult<Option<(Vec<u8>, bool)>> {
+    /// The last key before `key` with a version a read at `at` sees: the
+    /// key, and whether that version is a tombstone. Reads one block, or
+    /// more when a key's versions run back into earlier blocks or keys
+    /// before `key` have nothing visible.
+    pub async fn prev_before(&self, key: &[u8], at: u64) -> StorageResult<Option<(Vec<u8>, bool)>> {
         if self.index.is_empty() || key <= self.metadata.min_key.as_slice() {
             return Ok(None);
         }
-        // The last block whose first key is before `key` holds the answer:
-        // that first key at least.
-        let block_idx = self
+        // The last block whose first key is before `key` holds the nearest
+        // entry before it: that first key at least.
+        let mut block_idx = self
             .index
             .partition_point(|entry| entry.first_key.as_slice() < key)
             .saturating_sub(1);
-        let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
-        let reader = BlockReader::parse_verified(&block)?;
-        let entries = reader.entries();
-        let at = entries.partition_point(|entry| entry.key.as_slice() < key);
-        Ok(at
-            .checked_sub(1)
-            .map(|i| (entries[i].key.clone(), entries[i].is_tombstone())))
+        // Walking back, the key whose versions are being passed and its
+        // newest visible version so far (versions get newer going back).
+        let mut group: Option<(Vec<u8>, Option<bool>)> = None;
+        let mut first_block = true;
+        loop {
+            let block = self.fetch_blocks(&[block_idx]).await?.remove(0);
+            let reader = BlockReader::parse_verified(&block)?;
+            let entries = reader.entries();
+            let end = if first_block {
+                entries.partition_point(|entry| entry.key.as_slice() < key)
+            } else {
+                entries.len()
+            };
+            first_block = false;
+            for entry in entries[..end].iter().rev() {
+                let visible = (entry.seq <= at).then(|| entry.is_tombstone());
+                match &mut group {
+                    Some((group_key, seen)) if *group_key == entry.key => {
+                        if visible.is_some() {
+                            *seen = visible;
+                        }
+                    }
+                    _ => {
+                        if let Some((found, Some(tombstone))) = group.take() {
+                            return Ok(Some((found, tombstone)));
+                        }
+                        group = Some((entry.key.clone(), visible));
+                    }
+                }
+            }
+            if block_idx == 0 {
+                break;
+            }
+            block_idx -= 1;
+        }
+        Ok(group.and_then(|(found, seen)| seen.map(|tombstone| (found, tombstone))))
     }
 
     /// Entries after `after` (from the start if `None`), in order, about
@@ -717,7 +856,7 @@ impl SstableReader {
         &self,
         after: Option<&[u8]>,
         max_bytes: usize,
-    ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+    ) -> StorageResult<(Vec<Versioned>, bool)> {
         self.scan_chunk(after, false, None, max_bytes).await
     }
 
@@ -730,7 +869,7 @@ impl SstableReader {
         inclusive_start: bool,
         end: Option<&[u8]>,
         max_bytes: usize,
-    ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+    ) -> StorageResult<(Vec<Versioned>, bool)> {
         if self.index.is_empty() {
             return Ok((Vec::new(), true));
         }
@@ -752,7 +891,7 @@ impl SstableReader {
         }
 
         let budget = max_bytes.max(1);
-        let mut block_idx = start.map_or(0, |key| self.find_block(key));
+        let mut block_idx = start.map_or(0, |key| self.find_block(key, u64::MAX));
         let mut entries = Vec::new();
         let mut bytes = 0usize;
 
@@ -762,7 +901,12 @@ impl SstableReader {
                     return Ok((entries, true));
                 }
             }
-            if bytes >= budget && !entries.is_empty() {
+            // A chunk ends between keys, never between versions of one key.
+            if bytes >= budget
+                && entries.last().is_some_and(|(last, _, _): &Versioned| {
+                    *last != self.index[block_idx].first_key
+                })
+            {
                 return Ok((entries, false));
             }
 
@@ -804,7 +948,7 @@ impl SstableReader {
                         }
                     }
                     bytes += entry.key.len() + entry.value.as_ref().map_or(0, Vec::len);
-                    entries.push((entry.key, entry.value));
+                    entries.push((entry.key, entry.seq, entry.value));
                 }
             }
         }
@@ -821,7 +965,7 @@ impl SstableReader {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         max_bytes: usize,
-    ) -> StorageResult<(Vec<(Vec<u8>, Option<Vec<u8>>)>, bool)> {
+    ) -> StorageResult<(Vec<Versioned>, bool)> {
         if self.index.is_empty() {
             return Ok((Vec::new(), true));
         }
@@ -842,10 +986,10 @@ impl SstableReader {
         }
 
         let budget = max_bytes.max(1);
-        let min_block = start.map_or(0, |s| self.find_block(s));
+        let min_block = start.map_or(0, |s| self.find_block(s, u64::MAX));
         let mut block_idx = match end {
             Some(e) => {
-                let idx = self.find_block(e);
+                let idx = self.find_block(e, u64::MAX);
                 if self.index[idx].first_key.as_slice() >= e {
                     if idx == 0 {
                         return Ok((Vec::new(), true));
@@ -865,7 +1009,14 @@ impl SstableReader {
         let mut bytes = 0usize;
 
         loop {
-            if bytes >= budget && !entries.is_empty() {
+            // A chunk ends between keys: the earliest key gathered must have
+            // no newer versions in the block before (which it would if the
+            // block after that one starts with it).
+            if bytes >= budget
+                && entries.last().is_some_and(|(earliest, _, _): &Versioned| {
+                    *earliest != self.index[block_idx + 1].first_key
+                })
+            {
                 entries.reverse();
                 return Ok((entries, false));
             }
@@ -910,7 +1061,7 @@ impl SstableReader {
                         }
                     }
                     bytes += entry.key.len() + entry.value.as_ref().map_or(0, Vec::len);
-                    entries.push((entry.key, entry.value));
+                    entries.push((entry.key, entry.seq, entry.value));
                 }
             }
 
@@ -923,7 +1074,7 @@ impl SstableReader {
     }
 
     /// Scan all entries in the SSTable
-    pub async fn scan(&self) -> StorageResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    pub async fn scan(&self) -> StorageResult<Vec<Versioned>> {
         self.scan_range_batched(None, None).await
     }
 
@@ -932,7 +1083,7 @@ impl SstableReader {
         &self,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-    ) -> StorageResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    ) -> StorageResult<Vec<Versioned>> {
         self.scan_range_batched(start, end).await
     }
 
@@ -945,7 +1096,7 @@ impl SstableReader {
         &self,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-    ) -> StorageResult<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    ) -> StorageResult<Vec<Versioned>> {
         if self.index.is_empty()
             || start.is_some_and(|s| self.metadata.max_key.as_slice() < s)
             || end.is_some_and(|e| self.metadata.min_key.as_slice() >= e)
@@ -957,7 +1108,7 @@ impl SstableReader {
                 return Ok(Vec::new());
             }
         }
-        let start_idx = start.map_or(0, |key| self.find_block(key));
+        let start_idx = start.map_or(0, |key| self.find_block(key, u64::MAX));
         let wanted: Vec<usize> = (start_idx..self.index.len())
             .take_while(|&i| end.is_none_or(|e| self.index[i].first_key.as_slice() < e))
             .collect();
@@ -976,7 +1127,7 @@ impl SstableReader {
                 if end.is_some_and(|e| entry.key.as_slice() >= e) {
                     break;
                 }
-                results.push((entry.key, entry.value));
+                results.push((entry.key, entry.seq, entry.value));
             }
         }
         Ok(results)

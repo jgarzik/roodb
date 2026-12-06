@@ -18,17 +18,23 @@ pub mod ddl;
 pub mod dml;
 pub mod edge_cases;
 pub mod errors;
+pub mod expressions;
 pub mod kill;
 pub mod lifecycle;
+pub mod lock_tables;
 pub mod locking;
 pub mod metadata_locks;
 pub mod prepared;
+pub mod processlist;
 pub mod protocol_tests;
 pub mod queries;
 pub mod raft_cluster;
 pub mod restart;
+pub mod snapshots;
 pub mod tds;
+pub mod transactions;
 pub mod types;
+pub mod user_locks;
 #[cfg(windows)]
 pub mod windows_installer;
 

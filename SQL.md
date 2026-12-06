@@ -218,7 +218,7 @@ each target table. Errors: 1146 (missing source), 1050 (target exists), 1049
 ### DROP TABLE, TRUNCATE
 
 ```
-DROP TABLE [IF EXISTS] name [, name ...]
+DROP [TEMPORARY] {TABLE | TABLES} [IF EXISTS] name [, name ...]
 TRUNCATE [TABLE] name
 ```
 
@@ -284,6 +284,8 @@ DROP [TEMPORARY] TABLE name
   or replicated, and are gone when the session disconnects (or resets its
   connection).
 - A session may hold at most 256 MiB of temporary-table rows.
+- A procedure body or a prepared statement creates the same session-owned
+  temporary table as a statement sent by the client.
 - Temporary tables are completely isolated per session: two sessions may
   create temporary tables with the same name simultaneously, a temporary
   table may shadow a permanent table of the same name for its session
@@ -299,6 +301,9 @@ DROP [TEMPORARY] TABLE name
   naming another session's temporary table succeeds and does nothing.
 - Dropping a temporary table inside a transaction discards the
   transaction's uncommitted changes to it.
+- As in MySQL, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX` and
+  `TRUNCATE TABLE` on a temporary table commit the open transaction first;
+  `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE` do not.
 - `CREATE [TEMPORARY] TABLE ... AS SELECT` copies rows from the query (with
   primary key, `UNIQUE`, secondary indexes, and `AUTO_INCREMENT` enforced).
 - `CREATE [TEMPORARY] TABLE ... LIKE existing_table` copies columns,
@@ -329,9 +334,15 @@ What actually runs:
 
 The body is a single statement (no `BEGIN ... END` block). `NEW.column` is
 replaced by the inserted value; `OLD` is not available. A trigger cannot
-change the row (`SET NEW.col = ...` makes the insert fail). If the trigger
-statement fails, the `INSERT` fails. Inside a transaction the trigger's
-changes commit or roll back with it. There is no `SHOW TRIGGERS` or
+change the row (`SET NEW.col = ...` makes the insert fail). A trigger's
+changes are part of the statement that fired it: if the trigger statement
+fails, the `INSERT` fails and nothing either of them did is kept. Under
+autocommit the statement and its triggers commit together; inside a
+transaction they commit or roll back with it. So a trigger may not start or
+end a transaction (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) or
+change the schema of anything lasting, which commits: `CREATE TRIGGER`
+refuses such a body with error 1422, as MySQL does (a temporary table and a
+savepoint are allowed). There is no `SHOW TRIGGERS` or
 `SHOW CREATE TRIGGER`; query `mysql.triggers`.
 
 ### Stored procedures
@@ -363,7 +374,7 @@ Statements supported inside a body:
 | `CASE ... WHEN ... THEN ... [ELSE ...] END CASE` | Both forms |
 | `WHILE cond DO ... END WHILE` | Stops with an error after 100,000 iterations |
 | `SELECT ... INTO var [, var ...]` | First row only |
-| `SELECT ...` / `SHOW ...` | The result set is sent to the client |
+| `SELECT ...` / `SHOW ...` | The result set is sent to the client, with the query's own columns (`*` expanded), before the `CALL`'s OK (the server offers `CLIENT_MULTI_RESULTS`; a client that does not take it gets none) |
 | `INSERT`, `UPDATE`, `DELETE` and other SQL | |
 | `CALL other_procedure(...)` | |
 | `DECLARE name CURSOR FOR select`, `OPEN`, `FETCH name INTO vars`, `CLOSE` | The cursor reads the whole result when opened |
@@ -375,18 +386,20 @@ Not supported: `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`, labels, `SIGNAL`,
 
 Limitations to be aware of:
 
-- Local variables and parameters are substituted into SQL statements **as
-  text**, wherever their name occurs, including inside string literals and
-  inside other identifiers. Give them names that occur nowhere else in the
-  body (for example a `p_` or `v_` prefix).
-- A handler's statement cannot assign to a local variable, so the usual
-  "set a `done` flag in a `NOT FOUND` handler" cursor loop does not
-  terminate; it ends with the iteration-limit error.
+- A local variable or parameter named in a statement as a value (an
+  unqualified name in an expression) is replaced by its value, as MySQL
+  resolves it: it hides a column of the same name. String literals, longer
+  names, qualified names, column lists, a key's column names (`PRIMARY KEY
+  (a)`, `CREATE INDEX i ON t (a)`; an expression key part is an
+  expression), `SET` targets and aliases keep the name.
+- A handler's statement runs in the routine: it can set a local variable
+  (the usual `done` flag of a cursor loop's `SQLSTATE '02000'` handler). A
+  condition a handler handled leaves no warning.
 
 ### Stored functions
 
 ```
-CREATE FUNCTION name (param type, ...) RETURNS type BEGIN statements END
+CREATE FUNCTION name (param type, ...) RETURNS type [characteristic ...] {BEGIN statements END | statement}
 DROP FUNCTION [IF EXISTS] name
 SHOW FUNCTION STATUS [LIKE 'pattern']
 SHOW CREATE FUNCTION name
@@ -397,10 +410,12 @@ any expression, and survive restarts. A function belongs to a database:
 `f()` is one of the current database, `db.f()` one of another. The accepted
 form is narrow:
 
-- parameter types and the return type must be a single word (`INT`,
-  `BIGINT`, `TEXT`; not `VARCHAR(20)`);
-- the body must be `BEGIN ... END`; characteristics such as `DETERMINISTIC`
-  are not accepted;
+- parameter and return types are MySQL's (`VARCHAR(20)`, `DECIMAL(5,2)`,
+  `INT UNSIGNED`, `CHAR(4) CHARSET latin1`), but a value is not converted
+  to the return type;
+- characteristics (`DETERMINISTIC`, `NO SQL`, `READS SQL DATA`,
+  `COMMENT '...'`, ...) are accepted and ignored;
+- the body is `BEGIN ... END` or a single statement (`RETURN expr`);
 - the body may contain `DECLARE var type`, `SET var = expr`,
   `SELECT expr INTO var` and `RETURN expr`. Control flow (`IF`, `WHILE`,
   `CASE`) is not executed. A function that reaches its end without a
@@ -444,10 +459,14 @@ but the join condition is **dropped**, giving a cross join; write the
 condition with `ON`.
 
 **Subqueries:** scalar subqueries, `[NOT] IN (select)` and
-`[NOT] EXISTS (select)`, correlated or not, in the select list and in
-`WHERE`; derived tables in `FROM`. A scalar subquery returning more than
-one row is an error. `ANY` / `ALL` / `SOME` comparisons and row
-constructors (`(a, b) IN (...)`, `(a, b) = (1, 2)`) are not supported.
+`[NOT] EXISTS (select)` in the select list and in `WHERE`; derived tables
+in `FROM`. Scalar and `EXISTS` subqueries may be correlated (refer to the
+outer query); an `IN` subquery may not (error 1146). A correlated subquery
+runs for each outer row, in the statement's transaction: it sees the
+transaction's own changes and the session's temporary tables. A scalar
+subquery returning more than one row is error 1242. `ANY` / `ALL` / `SOME`
+comparisons and row constructors (`(a, b) IN (...)`, `(a, b) = (1, 2)`)
+are not supported.
 
 **Set operations:** `UNION` and `UNION ALL` between top-level `SELECT`s,
 with an optional final `ORDER BY` (by column name or position) and `LIMIT`.
@@ -608,9 +627,69 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | `FLUSH ...` | Accepted, no effect |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary, as `root`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary, as `root`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
-| `LOCK TABLES ...`, `UNLOCK TABLES` | Accepted, no effect |
-| `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill their own connections, `root` any; an unknown `id` is error 1094, another user's 1095. Stopping happens between result rows and inside `SLEEP`. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
+| `LOCK TABLE[S] t [[AS] alias] {READ [LOCAL] \| [LOW_PRIORITY] WRITE} [, ...]` | As MySQL's (see [Table locks](#table-locks)) |
+| `UNLOCK TABLE[S]` | Gives up the session's table locks, committing the open transaction if it held any |
+| `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill their own connections, `root` any; an unknown `id` is error 1094, another user's 1095. Stopping happens between result rows, inside `SLEEP`, and while waiting for a row or metadata lock. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
 | `OPTIMIZE TABLE`, `REPAIR TABLE`, `HANDLER`, `XA` | Not supported |
+
+### Table locks
+
+`LOCK TABLES` behaves as in MySQL 8.0:
+
+- **What it does first.** It commits the open transaction and gives up
+  the table locks the session held. Then it locks every table named, or
+  none (a missing table is 1146, an alias given twice 1066; a temporary
+  table may be named, once - twice is 1137 - and needs no lock). In a read-only session
+  (`transaction_read_only`), `WRITE` is 1792.
+- **What others may do.** `READ` lets other sessions read the table, lock
+  it `READ` and read it `FOR SHARE`. Writers, `FOR UPDATE`, `LOCK TABLES
+  ... WRITE` and schema changes wait (up to `lock_wait_timeout`, then
+  1205). `WRITE` lets others read only the definition (`SHOW CREATE
+  TABLE`, `SHOW COLUMNS`).
+- **What the session may do.** A statement may use only the tables locked,
+  under the name each was locked as (its alias, if it has one); each lock
+  serves one use in a statement. A table used twice needs a second lock
+  under an alias: `LOCK TABLES t WRITE, t AS x READ` allows `INSERT INTO
+  t SELECT ... FROM t AS x`. Anything else is 1100 "Table 'x' was not
+  locked with LOCK TABLES". A table locked `READ` cannot be written or read
+  `FOR UPDATE`: 1099. All 1100 errors come before any 1099. `WITH` queries,
+  derived tables, temporary tables and `information_schema` need no lock.
+- **Views and triggers.** A view's lock brings a lock on each table it
+  reads (`WRITE` if the view is locked `WRITE`, for the tables its query
+  joins, through the views it joins; a table it reads only in a subquery,
+  and every table of a grouped or `DISTINCT` view, is locked `READ`), used
+  up by each use of the
+  view, and usable directly. A table locked `WRITE` brings locks on the
+  tables its triggers use: `WRITE` where a trigger writes them, `READ`
+  where it only reads them. Writing a table needs locks on the tables its
+  triggers for that statement use.
+- **Schema changes.** Under `WRITE` a table can be altered, truncated,
+  indexed, renamed (the lock moves to the new name) and dropped (its lock
+  goes; the name stays locked to others until `UNLOCK TABLES`). Dropping
+  the last locked table ends table locks, as `UNLOCK TABLES` would (the
+  tables a locked view reads count; the view itself does not). Under
+  `READ` these are 1099. `FLUSH TABLES` needs every locked table `WRITE`,
+  `FLUSH TABLE t` needs `t` locked `WRITE` (1099, or 1100 if not locked;
+  a temporary table too). Creating a table is 1100, `CREATE TABLE ...
+  SELECT` included (a temporary one may be). A trigger is created or
+  dropped only on a table locked `WRITE` (1100, 1099). Creating or
+  dropping views, routines or databases, and `FLUSH TABLES WITH READ
+  LOCK`, are 1192. Account statements and `FLUSH PRIVILEGES` are 1100 for
+  `user`. A stored function's body, as a procedure's, may not lock or
+  unlock tables (1314).
+- **How locks end.** `UNLOCK TABLES` gives them up and commits the open
+  transaction, but only if locks were held. Starting a transaction (`BEGIN`,
+  `START TRANSACTION`), another `LOCK TABLES`, `COM_RESET_CONNECTION` and
+  disconnecting also end them. `COMMIT` and `ROLLBACK` do not.
+- **Syntax.** `READ LOCAL` is `READ`. `LOW_PRIORITY WRITE` is `WRITE`, with
+  warning 1287. Neither statement can be prepared (1295) or be in a stored
+  routine (1314).
+- **Clusters.** On a secondary, `WRITE` is 1290. `READ` keeps nothing from
+  the primary's writes; instead the session reads one snapshot, taken at
+  `LOCK TABLES`, until `UNLOCK TABLES`. When a primary stops leading, the
+  sessions on it holding table locks or `GET_LOCK` locks are disconnected.
+- **Privileges.** `SELECT` on each table named (the `LOCK TABLES`
+  privilege is not separate).
 
 ## Expressions & Operators
 
@@ -707,6 +786,9 @@ not the MySQL function of the same name in the obvious way.
 `IF(c, a, b)`, `IFNULL(a, b)`, `NULLIF(a, b)`, `COALESCE(a, ...)`,
 `ISNULL(a)`, `GREATEST(a, ...)`, `LEAST(a, ...)`
 
+`IF`, `CASE`, `IFNULL` and `COALESCE` evaluate only the arguments they
+need: `COALESCE` stops at the first that is not `NULL`.
+
 ### String
 
 | Functions | |
@@ -784,7 +866,7 @@ last two check only the schema's `type`)
 | `FOUND_ROWS()` | Rows returned by the previous `SELECT` |
 | `SLEEP(n)` | Waits `n` seconds (fractions allowed) and returns `0`; returns `1` if interrupted first: `KILL QUERY`, `KILL`, the client disconnecting, or a TDS client's cancel or query timeout. `NULL` or negative is error 1210 |
 | `BENCHMARK(n, expr)` | Returns `0` |
-| `GET_LOCK`, `RELEASE_LOCK`, `IS_FREE_LOCK` | Always succeed; no lock is taken |
+| `GET_LOCK(name, timeout)`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `IS_FREE_LOCK`, `IS_USED_LOCK` | User-level locks, as MySQL's: exclusive, owned by the connection, kept across `COMMIT` and `ROLLBACK`, released by `RELEASE_LOCK` (once per `GET_LOCK` of the name), `RELEASE_ALL_LOCKS` (returns how many), `COM_RESET_CONNECTION` or disconnect. `GET_LOCK` waits for a name another connection holds (State `User lock`) up to `timeout` seconds (rounded; NULL is 0, negative for ever): 1 if taken, 0 at the timeout; 3058 if the wait would close a cycle of waits, 1317 if killed. Names ignore letter case; bytes (a hex literal) name a lock if they are UTF-8 text; empty, NULL or not text is 3057, over 64 characters 4163; a wrong number of arguments is 1582 (as for `SLEEP`). Locks of one node only |
 
 ### Aggregate
 
@@ -819,26 +901,95 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 
 | Statement | Description |
 |-----------|-------------|
-| `BEGIN`, `START TRANSACTION` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modifiers such as `READ ONLY` and `WITH CONSISTENT SNAPSHOT` are accepted and ignored |
-| `COMMIT` | Commit. Without an open transaction, no effect |
-| `ROLLBACK` | Discard the transaction's changes |
-| `SET autocommit = {0 \| 1 \| ON \| OFF}` | See below |
-| `SET [SESSION] TRANSACTION ISOLATION LEVEL level` | `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`; not inside a transaction. `SERIALIZABLE` is refused |
+| `BEGIN [WORK]`, `START TRANSACTION [mode [, mode] ...]` | Start a transaction. If one is open it is committed first. (Over the TDS endpoint transactions nest instead, as in T-SQL: see [TDS driver shims](#tds-driver-shims).) Modes: `READ ONLY`, `READ WRITE` (not both), `WITH CONSISTENT SNAPSHOT` (under `REPEATABLE READ` the transaction takes its snapshot at once rather than at its first read; at another level it is ignored, with warning 138, as in MySQL) |
+| `COMMIT [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Commit (without an open transaction, no effect). `AND CHAIN` opens a new transaction with the same isolation level and access mode; `RELEASE` closes the connection after the reply (not with `AND CHAIN`). Without either, `completion_type` decides: `NO_CHAIN` (0, the default), `CHAIN` (1) or `RELEASE` (2) |
+| `ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]` | Discard the transaction's changes; `AND CHAIN` and `RELEASE` as for `COMMIT` |
+| `SET [scope] autocommit = value` | See below |
+| `SET [scope] {transaction_isolation \| transaction_read_only \| completion_type} = value` | As MySQL's variables: see [SET](#set) |
+| `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit, or until a statement outside a transaction that uses a table has run (it is a transaction of its own); one refused before it used a table (1792, say), or that used none, leaves it, as in MySQL. A `SESSION` value set afterwards (by `SET SESSION TRANSACTION` or `SET SESSION transaction_isolation` / `transaction_read_only`) replaces it for that characteristic. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
 
-`BEGIN WORK`, `COMMIT WORK`, `ROLLBACK WORK`, `AND CHAIN`, savepoints
-(`SAVEPOINT`, `ROLLBACK TO`, `RELEASE SAVEPOINT`) and `XA` are not
-supported.
+The same statements run in procedure bodies, and as prepared statements
+but for `BEGIN`, `START TRANSACTION` and the savepoint statements, which
+cannot be prepared (1295), as in MySQL.
+
+A `READ ONLY` transaction (`START TRANSACTION READ ONLY`, or
+`transaction_read_only` set for the session or the next transaction)
+changes no table but the session's temporary ones, as in MySQL: `INSERT`,
+`UPDATE`, `DELETE`, `REPLACE` and `LOAD DATA` into a lasting table, even
+of no rows, and `SELECT ... FOR UPDATE` of one fail with error 1792
+(SQLSTATE 25006); `FOR SHARE` reads are allowed. So do `CREATE TEMPORARY
+TABLE` and `DROP TEMPORARY TABLE`. Any other schema change (to a temporary
+table too: `DROP TABLE`, `ALTER TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`),
+views, `CREATE TABLE ... SELECT` and the account statements (`CREATE`,
+`DROP`, `ALTER USER`, `SET PASSWORD`, `GRANT`, `REVOKE`) commit the open
+transaction first and are then refused if the session is read-only. The
+OK and EOF packets of a read-only transaction carry the
+`SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
+`XA` is not supported.
+
+| Savepoint statement | Effect |
+|---------------------|--------|
+| `SAVEPOINT name` | Remember where the transaction is. Outside a transaction it does nothing. Setting a name again moves it after the others. Names are not case-sensitive |
+| `ROLLBACK [WORK] TO [SAVEPOINT] name` | Undo the changes made since the savepoint (temporary tables' rows too); the savepoint stays, those set after it go. Row locks, metadata locks and the transaction's snapshot are kept, as in InnoDB. A name that is not set: error 1305 (42000) |
+| `RELEASE SAVEPOINT name` | Forget the savepoint and those set after it; the changes stay. 1305 if it is not set |
+
+`COMMIT`, `ROLLBACK` and implicit commits drop every savepoint. A
+procedure's savepoints are its caller's; a trigger's are its own: those it
+sets are gone when it ends, and it cannot roll back to one set outside it
+(as a stored function's in MySQL).
 
 ### How transactions behave
 
 - **Writes are buffered until `COMMIT`.** Other sessions never see
   uncommitted changes. `COMMIT` applies all of a transaction's changes
   atomically, or none.
-- **Every statement reads a fresh snapshot.** The reported isolation level
-  is `REPEATABLE-READ`, but inside a transaction each `SELECT` sees
-  everything committed before that statement started, so reads behave as
-  READ COMMITTED: a row read twice in one transaction can differ, and new
-  rows can appear. Setting another isolation level does not change this.
+- **A statement is atomic.** A statement that fails leaves nothing behind,
+  including what its triggers did. Inside a transaction the statements
+  before it keep their changes, and the transaction stays open (a deadlock
+  rolls back the whole transaction).
+- **Reads see a snapshot.** A statement reads the database as it was
+  when it began: what other sessions commit while it runs, however long,
+  does not show (rows changed or deleted meanwhile show as they were).
+  - Under `REPEATABLE READ` (the default) a transaction's plain reads all
+    see one snapshot, as with InnoDB: its first plain read of a table
+    (a temporary one too) takes it, or `START TRANSACTION WITH CONSISTENT
+    SNAPSHOT` does. Rows other sessions commit after it do not show, and a
+    row read twice reads the same. The transaction's own changes show over
+    the snapshot, so a row it has changed shows as it changed it, even if
+    another session committed a change to it after the snapshot. A
+    statement that reads no table (`SELECT 1`) takes no snapshot.
+  - Statements that change rows, and locking reads (`FOR UPDATE`, `FOR
+    SHARE`), work on rows as they are now and take no snapshot.
+  - Under `SERIALIZABLE`, inside a transaction (`BEGIN`, or autocommit
+    off; `READ ONLY` too) every plain read is a locking read `FOR SHARE`,
+    as in InnoDB: it reads the rows as they are now and locks them, and
+    the gaps around them, against other sessions' changes until the
+    transaction ends, in subqueries and views too (not in `UPDATE`,
+    `DELETE` or `INSERT ... SELECT`). Outside a transaction a read is as
+    under `REPEATABLE READ` and locks nothing. On a secondary, which
+    takes no locks, a `SERIALIZABLE` transaction reads one snapshot, as
+    under `REPEATABLE READ`.
+  - Under `READ COMMITTED` every statement takes a snapshot of its own: a
+    row read twice in one transaction can differ, and new rows can appear.
+  - Under `READ UNCOMMITTED` a plain read takes no snapshot: it reads the
+    rows as they are, with what other sessions have changed and not yet
+    committed (inserted, updated, deleted; also through indexes), and its
+    own changes over those. Another session's rollback takes its changes
+    away again. Changes and locking reads are as under `READ COMMITTED`.
+  - A table whose definition has changed since the transaction's snapshot
+    was taken (`ALTER TABLE`, `TRUNCATE`, `CREATE INDEX`, or a table
+    created since) cannot be read through it: error 1412, as in InnoDB.
+    A change of names or defaults only (`RENAME COLUMN`, `ALTER COLUMN
+    ... SET DEFAULT`, `RENAME INDEX`, index visibility, constraints) does
+    not count. `SHOW CREATE TABLE`, `SHOW INDEX`, `CHECK TABLE`, `ANALYZE
+    TABLE` and `EXPLAIN` show the definition as it is now.
+    The transaction stays open, and may still change the table. (A table
+    the transaction has already used cannot be changed meanwhile: the
+    schema change waits for the transaction to end.)
+  - On a secondary, a statement reading a table that the
+  primary drops or truncates meanwhile (or while the secondary installs a
+  snapshot of the primary) fails with error 1412 rather than read it
+  half gone.
 - **Writers lock rows and wait for each other.** `UPDATE` and `DELETE` take
   an exclusive lock on each row they examine; `INSERT` into a table with a
   primary key locks the new row's key. A statement that needs a row locked
@@ -859,8 +1010,9 @@ supported.
     inserts: a scan locks the whole table, so no row can be added until
     the transaction ends; a primary-key lookup that finds nothing locks
     the gap between the neighbouring rows, so the missing row (or any
-    other in that gap) cannot be inserted by someone else. (A recently
-    deleted row still counts as a neighbour.) Gap locks never
+    other in that gap) cannot be inserted by someone else. (A deleted
+    row is no neighbour: the gap reaches to the live rows around it.)
+    Gap locks never
     make another reader of the same gap wait; they only make inserts wait.
   - Under `READ COMMITTED` there are no gap locks, and a row that was
     examined but did not match the `WHERE` is unlocked again at once.
@@ -873,20 +1025,36 @@ supported.
     `SKIP LOCKED` it leaves locked rows out of the result. Rows are locked
     where the tables are read: rows that a `WHERE` on a non-key column
     rejects may be locked too. Outside a transaction the locks last only
-    until the statement returns.
-  - `LOCK TABLES` is a no-op.
+    until the statement returns. The same holds for a locking read in a
+    stored procedure's body.
+  - A `UNION` reads in the open transaction like any other query: it sees
+    the transaction's own uncommitted rows.
+  - Table locks (`LOCK TABLES`): see below.
 - **A duplicate key is reported by the statement.** An `INSERT` whose
   primary key already exists fails with error 1062 when it runs. If the
   existing row belongs to a transaction that has not finished, the insert
   waits to see whether it commits.
-- **Deadlock.** If transactions wait for each other in a cycle, the one
-  whose request would close the cycle fails with error 1213 (SQLSTATE
-  40001) and its whole transaction is rolled back. Retry it.
+- **Deadlock.** If sessions wait for each other in a cycle (through rows,
+  tables or `GET_LOCK` names), one wait is ended, chosen as MySQL chooses
+  among metadata lock waits: the lightest loses, a wait for a row or a
+  table's data being lighter than one for a user lock (`GET_LOCK`), which
+  is lighter than a schema change's; on a tie, the request that would
+  close the cycle. Its statement fails with error 1213 (SQLSTATE 40001)
+  and its whole transaction is rolled back (a `GET_LOCK` fails with 3058
+  instead, and nothing is rolled back); the others wait on. Retry it.
+  With `SET GLOBAL innodb_deadlock_detect = OFF` (`root` only; `ON` is the
+  default) a request for a row lock does not look for a cycle: the waits
+  in it end by the lock wait timeout. Cycles through tables and `GET_LOCK`
+  names are still found, as in MySQL.
 - **Lock wait timeout.** A statement that waits longer than
   `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION | GLOBAL]
   innodb_lock_wait_timeout = n`; the global form needs `root`) fails with
   error 1205. Only that statement
   fails; the transaction stays open.
+- **A lock wait can be interrupted.** `KILL QUERY`, `KILL`, the client
+  disconnecting, or a TDS client's cancel ends a statement waiting for a
+  row or metadata lock at once, with error 1317 (as for `KILL QUERY`, only
+  the statement is undone and the transaction stays open).
 - **Tables stay as they are under a transaction.** Every statement locks
   the tables and views it uses against change (a shared metadata lock),
   for its transaction, or for itself if it runs in none. A statement that
@@ -903,16 +1071,21 @@ supported.
 - **A schema change commits.** A statement that changes the schema
   (the above, and `CREATE`/`DROP` of a procedure or function) first commits
   the session's open transaction, as in MySQL, and is not itself part of a
-  transaction: it cannot be rolled back. Changes to a temporary table do
-  not commit the open transaction.
+  transaction: it cannot be rolled back. Among the statements on
+  temporary tables, `CREATE TEMPORARY TABLE`, `DROP TEMPORARY TABLE` and
+  changes to rows do not commit the open transaction; `ALTER TABLE`,
+  `CREATE INDEX`, `DROP INDEX` and `TRUNCATE TABLE` do. `CREATE TABLE ...
+  SELECT`, the account statements, `CHECK TABLE`, `ANALYZE TABLE` and
+  `FLUSH` commit the open transaction too, and then their own work, as
+  with autocommit (also in a procedure body).
 - **A conflict can still be found at `COMMIT`** when a transaction changes
   a row it did not lock at the time, which today means a row it inserted
-  itself (see the next point). The commit then fails with error 1213 and
+  itself. The commit then fails with error 1213 and
   the transaction is rolled back.
-- **A transaction's own writes are partly visible to it.** `SELECT` sees
-  rows the transaction has inserted or changed. `UPDATE` and `DELETE` see
-  the transaction's earlier changes to rows that already existed, but do
-  not find rows the same transaction inserted.
+- **A transaction sees its own writes.** Every statement sees the rows the
+  transaction's earlier statements inserted, changed or deleted. While a
+  statement runs it does not see its own changes: an `UPDATE` that moves a
+  row does not meet it again.
 - **In a cluster, only the primary writes.** On any other node a session
   is read-only: `SELECT` works (from that node's own state, which may be a
   little behind the primary), and every statement that writes or locks,
@@ -926,13 +1099,16 @@ supported.
   dropped. A statement still running when its client disconnects is
   stopped where `KILL QUERY` would stop it.
 - **DDL is not transactional.** `CREATE`, `DROP` and `ALTER` take effect
-  immediately, are not undone by `ROLLBACK`, and do not commit the open
-  transaction.
+  immediately and are not undone by `ROLLBACK` (see "A schema change
+  commits" above).
 - **`autocommit`.** By default each statement commits on its own. After
   `SET autocommit = 0` every statement runs in a transaction: the first
   statement opens one, it lasts until `COMMIT` or `ROLLBACK`, and the next
   statement opens another. `SET autocommit = 1` commits the open
-  transaction. `@@autocommit` reports the session's setting.
+  transaction. `@@autocommit` reports the session's setting,
+  `@@global.autocommit` what sessions start with. Values: `0`, `1`, `ON`,
+  `OFF` (any case) or an expression giving one; others are error 1231, a
+  fraction 1232. Not in a trigger (1445).
 
 ## Users and Privileges
 
@@ -953,9 +1129,12 @@ In practice, `root` is the only account that can be used. For a non-root
 session the server checks `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
 `CREATE TABLE`, `ALTER TABLE`, `RENAME TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `CREATE INDEX`,
 `DROP INDEX`, `CREATE DATABASE` and `DROP DATABASE` against `mysql.grants`,
-with the host pattern matched against the client address; other statements
+with the host pattern matched against the client address. `SELECT` is
+needed on every table a statement reads, in a subquery (in the select list,
+`WHERE`, `HAVING`, `ORDER BY`, a join condition, `SET`, `VALUES`) as much as
+in `FROM`; so also for a `SET` value given as a query. Other statements
 (views, procedures, functions, triggers, `GRANT` itself, `LOAD DATA`) are not
-checked.
+checked, nor are the statements of routine bodies.
 
 ## SHOW, DESCRIBE, EXPLAIN
 
@@ -971,9 +1150,10 @@ checked.
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
-| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | Accepted; populated by statements such as `LOAD DATA INFILE` and otherwise empty |
+| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | The warnings of the last statement that was not one of these (they leave them in place, as in MySQL); populated by statements such as `LOAD DATA INFILE` and otherwise empty. The OK or end-of-rows packet of each statement carries its warning count, as MySQL clients expect; these three report 0 of their own. They cannot be prepared (1295), as in MySQL |
 | `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
-| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS`, `SHOW [FULL] PROCESSLIST` | `VARIABLES` and `PROCESSLIST` are empty; `STATUS` reports live lock counts |
+| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` is empty; `STATUS` reports live lock counts |
+| `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. A user sees their own connections, `root` all. Also `information_schema.PROCESSLIST` |
 | `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
 
 Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
@@ -991,6 +1171,7 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
 - `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
 - `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
+- `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
 
 Creating tables in `information_schema` is refused (error 1044). Queries
 targeting `performance_schema.*` return an empty result set for client
@@ -1005,7 +1186,14 @@ SET @name = expr [, @name2 = expr2 ...]
 SELECT @name, @name := expr
 ```
 
-Per session; an unset variable is `NULL`.
+Per session; an unset variable is `NULL`. A name that needs quoting is
+quoted with backquotes, single quotes or double quotes (`` @`c d` ``,
+`@'c d'`, `@"c d"`), wherever a plain `@name` may stand; names ignore
+case, and `@a`, `` @`A` `` and `@'a'` are one variable. `SET` evaluates its
+expressions in order, each seeing the assignments before it, as a query
+does (subqueries read in the session's transaction); an expression that
+fails fails the statement with its error, and later assignments are not
+made.
 
 ### SET
 
@@ -1013,6 +1201,7 @@ Per session; an unset variable is `NULL`.
 |-----------|-----------|
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
+| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
 | `SET NAMES ...`, `SET CHARACTER SET ...` | Accepted, no effect |
 | Any other `SET ...` (including unknown variables, `SET GLOBAL ...`, `SET PASSWORD ...`) | Accepted, **no effect** |
@@ -1022,18 +1211,18 @@ Per session; an unset variable is `NULL`.
 A statement that contains `@@name` is answered with one row holding the
 value of each `@@` variable it mentions, and nothing else: the rest of the
 statement is not evaluated (`SELECT 1, @@version` returns one column). This
-also applies to `@@` inside a string literal. `@@global.` and `@@session.`
-prefixes are accepted.
+also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
+`@@local.` prefixes are accepted.
 
 | Variable | Value |
 |----------|-------|
 | `version` | `8.0.0-RooDB` |
 | `version_comment` | `RooDB` |
 | `sql_mode` | Session value; initially `ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES` |
-| `autocommit` | Session value |
+| `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL |
 | `innodb_lock_wait_timeout` | Session value, seconds; initially 50 |
+| `innodb_deadlock_detect` | Global only (`@@session.` is 1238, a session `SET` 1229); `1` unless set `OFF` |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
-| `transaction_isolation`, `tx_isolation` | `REPEATABLE-READ` (fixed) |
 | `max_allowed_packet` | `16777216` |
 | `character_set_client`, `character_set_connection`, `character_set_results` | `utf8mb4` |
 | `collation_connection` | `utf8mb4_general_ci` |
@@ -1063,8 +1252,13 @@ fixed compatibility values; setting them changes nothing.
   statements, resets session settings
 
 `SELECT`, `INSERT`, `UPDATE` and `DELETE` can be prepared with parameters,
-as can `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` without parameters (a `SET`
-with parameters is error 1295). Statements that the server handles outside
+as can `COMMIT`, `ROLLBACK` and `SET`, whose parameters go in as
+literals (a `SET` whose parameters do not match its placeholders is error
+1295). As in MySQL, some statements cannot be prepared at all, by either
+protocol (error 1295): `BEGIN` and `START TRANSACTION` in every form,
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, `LOCK TABLES`, `UNLOCK TABLES`, and the diagnostic statements `SHOW
+WARNINGS`, `SHOW ERRORS` and `SHOW COUNT(*) WARNINGS|ERRORS` (with or
+without `LIMIT`). Other statements that the server handles outside
 its planner (`SHOW`, `USE`, `CALL`, and the like) should be
 sent as plain queries. The plan is cached per statement and rebuilt when
 the schema changes.
@@ -1072,13 +1266,20 @@ the schema changes.
 ### SQL level
 
 ```
-PREPARE name FROM 'statement text'
+PREPARE name FROM {'statement text' | @var}
 EXECUTE name [USING @var, ...]
 {DEALLOCATE | DROP} PREPARE name
 ```
 
-Each `?` is replaced, in order, by the value of the corresponding user
-variable. The text must be a quoted literal (not a variable).
+The statement is a string literal, read as MySQL reads it (doubled
+quotes and backslash escapes undone), or the value of a user variable.
+Each `?` placeholder (not one inside a string or a comment) is replaced,
+in order, by the value of the corresponding user variable.
+
+A statement's name is one word, plain or backquoted, and ignores case.
+The `USING` list names only user variables (`@a`, `` @`a` ``, `@'a'`);
+anything else is error 1064. Executing or deallocating a name not
+prepared is error 1243.
 
 ## System Tables
 
@@ -1116,7 +1317,8 @@ by themselves is understood in addition:
 | `BEGIN TRAN[SACTION] [name]` | `BEGIN` |
 | `COMMIT [TRAN[SACTION] [name] \| WORK]` | `COMMIT` |
 | `ROLLBACK [TRAN[SACTION] \| WORK]` | `ROLLBACK` |
-| `SAVE TRAN[SACTION] name`, `ROLLBACK TRAN[SACTION] name` | Refused: savepoints are not supported |
+| `SAVE TRAN[SACTION] name` | `SAVEPOINT name`, as T-SQL has it: names are case-sensitive, a name may be set more than once (the latest is the one rolled back to), and outside a transaction it is error 628. Names may be `[bracketed]`; a variable (`@name`) is refused. The driver API's save request (`TM_SAVE_XACT`) does the same |
+| `ROLLBACK TRAN[SACTION] name` | Back to the latest savepoint of that name, which stays, the transaction staying open; error 6401 if there is none. If `name` is the one the outermost `BEGIN TRAN name` (or the driver's begin request) gave the transaction, the whole transaction is rolled back, as in SQL Server. With no transaction open it does nothing, as `ROLLBACK TRAN` does. The driver API's named rollback does the same |
 | `IF @@TRANCOUNT > 0 statement` | Runs the statement only inside a transaction |
 | Nested `BEGIN TRAN` | Adds a level (`@@TRANCOUNT` counts them). An inner `COMMIT` only closes its level; the outermost commits. `ROLLBACK` at any level undoes the whole transaction |
 | `SET IMPLICIT_TRANSACTIONS {ON \| OFF}` | `SET autocommit = 0` / `1` |
@@ -1173,7 +1375,7 @@ returns most often:
 | 1264, 1690 | 22003 | Numeric value out of range. 1690 is also reported for errors raised while a result is being returned, such as an unknown function |
 | 1292 | 22007 | Truncated incorrect value |
 | 1290 | HY000 | The node is a secondary of its cluster: it is read-only |
-| 1295 | HY000 | Statement cannot be prepared with parameters |
+| 1295 | HY000 | Statement cannot be prepared, or cannot be prepared with parameters |
 | 3101 | 40000 | The transaction was rolled back because its node stopped being the primary; start it again on the primary |
 | 3568 | HY000 | `FOR UPDATE OF` / `FOR SHARE OF` names a table the query does not have |
 | 3572 | HY000 | A row was locked and the statement said `NOWAIT` |
@@ -1203,12 +1405,10 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Transactions**
 
-- Reads are READ COMMITTED in effect (a snapshot per statement) although
-  `REPEATABLE-READ` is reported; `SERIALIZABLE` is refused.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
-  way) and by locking reads. `LOCK TABLES` and `GET_LOCK` lock nothing.
-- No savepoints, no `XA`, no `COMMIT WORK` / `AND CHAIN`.
+  way) and by locking reads.
+- No `XA`.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
 
@@ -1234,7 +1434,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
   never fire; trigger bodies are one statement; `BEFORE` triggers run after
   the insert and cannot modify the row.
 - Procedures lack `LOOP`, `REPEAT`, `LEAVE`, `SIGNAL` and condition
-  handlers other than `SQLSTATE`; variable substitution is textual.
+  handlers other than `SQLSTATE`.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
 - Views are read-only and are not validated when created.
@@ -1248,9 +1448,12 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Unknown `SET` statements succeed without effect; system variables other
   than `sql_mode` are fixed values, and a statement containing `@@` returns
   only those variables.
-- `SHOW VARIABLES` and `SHOW PROCESSLIST` are empty; `SHOW STATUS` reports
+- `SHOW VARIABLES` is empty; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
-  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`).
+  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`),
+  storage counters (`Roodb_snapshots`, `Roodb_history_length`,
+  `Roodb_tombstones`, `Roodb_tombstone_compactions`) and the open
+  connections (`Threads_connected`).
 - `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
   requires `--secure-file-priv` to be configured (default `NULL` refuses loads
   with error 1290).

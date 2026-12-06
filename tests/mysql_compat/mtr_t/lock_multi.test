@@ -1,0 +1,2767 @@
+#
+# LOCK TABLES ... READ / WRITE / READ LOCAL against other sessions, from
+# MySQL's lock_multi.test (its "Test coverage for LOCK TABLES" sections).
+# [RooDB-changed] connections to 127.0.0.1 with database test; no connect log;
+#   GET_LOCK('mysqltest_lock',100) without a space, as RooDB labels it (MTS).
+#
+
+--echo # Test coverage for LOCK TABLES ... READ/WRITE
+--echo #
+--echo # Of course this functionality is well-covered by tests all
+--echo # around the test suite. Still it is nice to have formal
+--echo # coverage for LOCK TABLES in one place.
+--echo # 
+
+--echo # We are going to check behavior for both InnoDB and MyISAM
+--echo # tables.
+CREATE TABLE t1 (i INT) ENGINE=MyISAM;
+CREATE TABLE t2 (i INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1);
+CREATE VIEW v1 AS SELECT * FROM t1;
+CREATE VIEW v2 AS SELECT * FROM t2;
+CREATE TABLE t3 (j INT);
+CREATE TABLE t4 (j INT);
+CREATE VIEW v3 AS SELECT * FROM t3 WHERE (SELECT COUNT(*) FROM t1);
+CREATE VIEW v4 AS SELECT * FROM t4 WHERE (SELECT COUNT(*) FROM t2);
+CREATE TABLE t5 (k INT);
+CREATE TABLE t6 (k INT);
+CREATE TRIGGER bi_t5 BEFORE INSERT ON t5 FOR EACH ROW SET @a:= (SELECT COUNT(*) FROM t1);
+CREATE TRIGGER bi_t6 BEFORE INSERT ON t6 FOR EACH ROW SET @a:= (SELECT COUNT(*) FROM t2);
+CREATE TABLE t7 (z INT);
+CREATE TABLE t8 (z INT);
+CREATE TRIGGER bi_t7 BEFORE INSERT ON t7 FOR EACH ROW INSERT INTO t1 VALUES (1);
+CREATE TRIGGER bi_t8 BEFORE INSERT ON t8 FOR EACH ROW INSERT INTO t2 VALUES (1);
+
+--echo #
+--echo # 1) LOCK TABLES READ explicitly locking table
+--echo #
+--echo # 1.a) Allows concurrent reads
+LOCK TABLE t1 READ, t2 READ;
+connect (con1,127.0.0.1,root,,test);
+SELECT * FROM t1;
+SELECT * FROM t2;
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 1.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;
+
+connect (con2,127.0.0.1,root,,test);
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2";
+--source include/wait_condition.inc
+--echo # LOCK TABLES should not be blocked.
+LOCK TABLES t1 READ, t2 READ;
+UNLOCK TABLES;
+
+connection default;
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+--echo #
+--echo # 1.c) Blocks concurrent modifications to table
+connection default;
+
+LOCK TABLE t1 READ, t2 READ;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 1.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 READ";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+--echo # 
+--echo # The below part of test also covers scenario in which bug #42147
+--echo # "Concurrent DML and LOCK TABLE ... READ for InnoDB table cause
+--echo # warnings in errlog" occurred.
+--echo #
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 READ";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 1.e) LOCK TABLES READ which explicitly locks table is not blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+LOCK TABLES t1 READ;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+LOCK TABLES t2 READ;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+--echo #
+--echo # 1.f) LOCK TABLES READ which explicitly locks table is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 1.g) LOCK TABLES READ which explicitly locks table is compatible
+--echo #      with itself.
+LOCK TABLES t1 READ, t2 READ;
+
+connection con1;
+LOCK TABLES t1 READ, t2 READ;
+UNLOCK TABLES;
+
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 1.h) LOCK TABLES READ which explicitly locks table is not compatible
+--echo #      with LOCK TABLE WRITE.
+LOCK TABLES t1 READ;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 READ;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 2) LOCK TABLES WRITE explicitly locking table
+--echo #
+--echo # 2.a) Doesn't allow concurrent reads
+connection default;
+LOCK TABLE t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t1;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t1";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+LOCK TABLE t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t2;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t2";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+--echo #
+--echo # 2.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t2";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 2.c) Blocks concurrent modifications to table
+connection default;
+LOCK TABLE t1 WRITE, t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 2.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 2.e) LOCK TABLES WRITE which explicitly locks table is blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo #
+--echo # 2.f) LOCK TABLES WRITE which explicitly locks table is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 2.g) LOCK TABLES WRITE which explicitly locks table is not compatible
+--echo #      with itself.
+LOCK TABLES t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 3) LOCK TABLES which locks table for read through view.
+--echo #    Case of main table in mergeable view.
+--echo #
+--echo # 3.a) Allows concurrent reads
+connection default;
+LOCK TABLE v1 READ, v2 READ;
+connection con1;
+SELECT * FROM t1;
+SELECT * FROM t2;
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 3.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2";
+--source include/wait_condition.inc
+--echo # LOCK TABLES should not be blocked.
+LOCK TABLES v1 READ, v2 READ;
+UNLOCK TABLES;
+
+connection default;
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+--echo #
+--echo # 3.c) Blocks concurrent modifications to table
+connection default;
+
+LOCK TABLE v1 READ, v2 READ;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 3.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 READ";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 READ";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 3.e) LOCK TABLES which locks table for read through view is not blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+LOCK TABLES v1 READ;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+LOCK TABLES v2 READ;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+--echo #
+--echo # 3.f) LOCK TABLES which locks table for read through view is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 3.g) LOCK TABLES READ which locks table for read through view is
+--echo #      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+
+connection con1;
+LOCK TABLES v1 READ, v2 READ;
+UNLOCK TABLES;
+
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 3.h) LOCK TABLES READ which locks table for read through view is
+--echo #      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES v1 READ;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES v2 READ;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v1 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v2 READ;
+
+connection default;
+--echo # Wait until LOCK TABLES READ is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 READ";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES READ
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES READ
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 4) LOCK TABLES which locks table for read through mergeable view.
+--echo #    Case of table not from the main join. Such table will be locked
+--echo #    for read even though view is locked for write.
+--echo # 4.a) Allows concurrent reads
+connection default;
+LOCK TABLES v3 WRITE, v4 WRITE;
+connection con1;
+SELECT * FROM t1;
+SELECT * FROM t2;
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 4.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2";
+--source include/wait_condition.inc
+--echo # LOCK TABLES should not be blocked.
+LOCK TABLES v3 WRITE, v4 WRITE;
+UNLOCK TABLES;
+
+connection default;
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+--echo #
+--echo # 4.c) Blocks concurrent modifications to table
+connection default;
+
+LOCK TABLES v3 WRITE, v4 WRITE;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 4.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v3 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v3 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v4 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v4 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 4.e) LOCK TABLES which locks table for read through view is not blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+LOCK TABLES v3 WRITE;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+LOCK TABLES v4 WRITE;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+--echo #
+--echo # 4.f) LOCK TABLES which locks table for read through view is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v3 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v3 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v4 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v4 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 4.g) LOCK TABLES which locks table for read through view is
+--echo #      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+
+connection con1;
+LOCK TABLES v3 WRITE, v4 WRITE;
+UNLOCK TABLES;
+
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 4.h) LOCK TABLES which locks table for read through view is
+--echo #      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES v3 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES v4 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v3 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v3 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v4 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v4 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 5) LOCK TABLES which locks tables for write through view
+--echo #
+--echo # 5.a) Doesn't allow concurrent reads
+connection default;
+LOCK TABLE v1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t1;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t1";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+LOCK TABLE v2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t2;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t2";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+--echo #
+--echo # 5.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES v1 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t2";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES v2 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 5.c) Blocks concurrent modifications to table
+connection default;
+LOCK TABLE v1 WRITE, v2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 5.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES v2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 5.e) LOCK TABLES which locks table for write through view is blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo #
+--echo # 5.f) LOCK TABLES which locks table for write through view is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES v2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES v2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 5.g) LOCK TABLES which locks table for write through view is not
+--echo #      compatible with LOCK TABLE WRITE.
+LOCK TABLES v1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES v2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 6) LOCK TABLES which locks table for read through trigger.
+--echo #
+--echo # 6.a) Allows concurrent reads
+connection default;
+LOCK TABLES t5 WRITE, t6 WRITE;
+connection con1;
+SELECT * FROM t1;
+SELECT * FROM t2;
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 6.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2";
+--source include/wait_condition.inc
+--echo # LOCK TABLES should not be blocked.
+LOCK TABLES v3 WRITE, t6 WRITE;
+UNLOCK TABLES;
+
+connection default;
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+--echo #
+--echo # 6.c) Blocks concurrent modifications to table
+connection default;
+
+LOCK TABLES t5 WRITE, t6 WRITE;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 6.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t5 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t5 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t6 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t6 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 6.e) LOCK TABLES which locks table for read through trigger is not
+--echo #      blocked by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+LOCK TABLES t5 WRITE;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+LOCK TABLES t6 WRITE;
+UNLOCK TABLES;
+
+connection default;
+COMMIT;
+
+--echo #
+--echo # 6.f) LOCK TABLES which locks table for read through trigger is
+--echo #      blocked by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t5 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t5 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t6 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t6 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 6.g) LOCK TABLES which locks table for read through trigger is
+--echo #      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+
+connection con1;
+LOCK TABLES t5 WRITE, t6 WRITE;
+UNLOCK TABLES;
+
+connection default;
+UNLOCK TABLES;
+
+--echo #
+--echo # 6.h) LOCK TABLES which locks table for read through trigger is
+--echo #      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES t5 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t6 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t1 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t5 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t5 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t2 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t6 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t6 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 7) LOCK TABLES which locks tables for write through trigger
+--echo #
+--echo # 7.a) Doesn't allow concurrent reads
+connection default;
+LOCK TABLE t7 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t1;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t1";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+LOCK TABLE t8 WRITE;
+
+connection con1;
+--echo # Sending:
+--send SELECT * FROM t2;
+
+connection default;
+--echo # Wait until SELECT gets blocked 
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "SELECT * FROM t2";
+--source include/wait_condition.inc
+--echo # Unblock SELECT
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+
+connection default;
+--echo #
+--echo # 7.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t1;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t1";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES t7 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t7 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Start read by sending SELECT:
+--send SELECT GET_LOCK('mysqltest_lock',100) FROM t2;
+
+connection con2;
+--echo # Wait until SELECT gets read lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "SELECT GET_LOCK('mysqltest_lock',100) FROM t2";
+--source include/wait_condition.inc
+--echo # Sending:
+--send LOCK TABLES t8 WRITE;
+
+connection default;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t8 WRITE";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+--echo # Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping SELECT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLE WRITE
+--reap
+UNLOCK TABLES;
+
+
+--echo #
+--echo # 7.c) Blocks concurrent modifications to table
+connection default;
+LOCK TABLE t7 WRITE, t8 WRITE;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t1 VALUES (1)";
+--source include/wait_condition.inc
+
+connection con2;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT gets blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERTs
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap INSERT
+--reap
+
+connection con2;
+--echo # Reap INSERT
+--reap
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 7.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t7 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t7 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+
+SELECT GET_LOCK('mysqltest_lock',100);
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));
+
+connection con2;
+--echo # Wait until INSERT gets SW MDL lock and starts waiting for user lock
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "User lock" and
+        info = "INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100))";
+--source include/wait_condition.inc
+
+--echo # Sending:
+--send LOCK TABLES t8 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due to INSERT
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t8 WRITE";
+--source include/wait_condition.inc
+
+--echo # Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con1;
+--echo # Reaping INSERT
+--reap
+SELECT RELEASE_LOCK('mysqltest_lock');
+
+connection con2;
+--echo # Reaping LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 7.e) LOCK TABLES which locks table for write through trigger is blocked
+--echo #      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t7 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t7 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+SELECT * FROM t2;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t8 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t8 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo #
+--echo # 7.f) LOCK TABLES which locks table for write through trigger is blocked
+--echo #      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t7 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t7 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t8 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t8 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+COMMIT;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+--echo # Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+
+--echo #
+--echo # 7.g) LOCK TABLES which locks table for write through trigger is not
+--echo #      compatible with LOCK TABLE WRITE.
+LOCK TABLES t7 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t1 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t1 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+
+connection default;
+LOCK TABLES t8 WRITE;
+
+connection con1;
+--echo # Sending:
+--send LOCK TABLES t2 WRITE;
+
+connection default;
+--echo # Wait until LOCK TABLES WRITE is blocked
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "LOCK TABLES t2 WRITE";
+--source include/wait_condition.inc
+--echo # Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+
+connection con1;
+--echo # Reap LOCK TABLES WRITE
+--reap
+UNLOCK TABLES;
+disconnect con1;
+disconnect con2;
+connection default;
+
+DROP VIEW v1, v2, v3, v4;
+DROP TABLES t1, t2, t3, t4, t5, t6, t7, t8;
+
+
+--echo #
+--echo # Test coverage for LOCK TABLES ... READ LOCAL
+--echo #
+# [RooDB-skip] concurrent_insert (MyISAM only; and a SET reading @@ is
+#   answered as a query, MTS)
+CREATE TABLE t1 (i INT) ENGINE=MyISAM;
+CREATE TABLE t2 (i INT) ENGINE=InnoDB;
+CREATE VIEW v1 AS SELECT * FROM t1;
+CREATE VIEW v2 AS (SELECT * FROM t1) UNION (SELECT * FROM t1);
+CREATE VIEW v3 AS SELECT * FROM t2;
+
+# [RooDB-skip] 1) to 3): MyISAM's concurrent inserts under READ LOCAL (no
+#   MyISAM: every table behaves as InnoDB's, as in 4) and 5) below)
+connect (con1,127.0.0.1,root,,test);
+connection default;
+
+--echo #
+--echo # 4) READ LOCAL locks are upgraded to simple READ locks
+--echo #    for InnoDB tables. So they block both concurrent inserts
+--echo #    and updates.
+--echo #
+connection default;
+LOCK TABLE t2 READ LOCAL;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT is blocked.
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+connection con1;
+--echo # Reaping INSERT.
+--reap
+
+connection default;
+LOCK TABLE t2 READ LOCAL;
+
+connection con1;
+--echo # Sending:
+--send UPDATE t2 SET i= 2;
+
+connection default;
+--echo # Wait until UPDATE is blocked.
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "UPDATE t2 SET i= 2";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+connection con1;
+--echo # Reaping UPDATE.
+--reap
+
+--echo #
+--echo # 5) For mergeable views on top of InnoDB tables READ LOCAL locks are
+--echo #    upgraded to simple READ locks as well.
+--echo #
+connection default;
+LOCK TABLE v3 READ LOCAL;
+
+connection con1;
+--echo # Sending:
+--send INSERT INTO t2 VALUES (1)
+
+connection default;
+--echo # Wait until INSERT is blocked.
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "INSERT INTO t2 VALUES (1)";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+connection con1;
+--echo # Reaping INSERT.
+--reap
+
+connection default;
+LOCK TABLE v3 READ LOCAL;
+
+connection con1;
+--echo # Sending:
+--send UPDATE t2 SET i= 2;
+
+connection default;
+--echo # Wait until UPDATE is blocked.
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "UPDATE t2 SET i= 2";
+--source include/wait_condition.inc
+UNLOCK TABLES;
+connection con1;
+--echo # Reaping UPDATE.
+--reap
+
+connection default;
+disconnect con1;
+DROP VIEW v1, v2, v3;
+DROP TABLES t1, t2;
+
+
+--echo #

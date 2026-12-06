@@ -1380,7 +1380,6 @@ pub(crate) async fn table_columns_have_null(
     col_ids: &[u32],
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<bool> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
     if col_ids.is_empty() {
         return Ok(false);
     }
@@ -1408,15 +1407,7 @@ pub(crate) async fn table_columns_have_null(
             return Ok(false);
         }
         for (_, value) in chunk {
-            let payload = if value.len() >= MVCC_HEADER_SIZE {
-                if is_mvcc_tombstone(&value) {
-                    continue;
-                }
-                &value[MVCC_HEADER_SIZE..]
-            } else {
-                &value[..]
-            };
-            let row = layout.decode(payload)?;
+            let row = layout.decode(&value)?;
             for &pos in &check_positions {
                 if row.get(pos).ok().is_none_or(|d| d.is_null()) {
                     return Ok(true);
@@ -1433,7 +1424,6 @@ pub async fn table_has_live_rows(
     table_id: super::encoding::TableId,
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<bool> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
     let mut scan = storage
         .open_scan(
             Some(table_key_prefix(table_id)),
@@ -1441,20 +1431,12 @@ pub async fn table_has_live_rows(
         )
         .await
         .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-    loop {
-        let chunk = scan
-            .next_chunk(4096)
-            .await
-            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-        if chunk.is_empty() {
-            return Ok(false);
-        }
-        for (_, value) in chunk {
-            if value.len() >= MVCC_HEADER_SIZE && !is_mvcc_tombstone(&value) {
-                return Ok(true);
-            }
-        }
-    }
+    // A scan gives live rows only.
+    let chunk = scan
+        .next_chunk(4096)
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    Ok(!chunk.is_empty())
 }
 
 /// Returns `true` if `ops` adds any secondary index to the table.
@@ -1487,8 +1469,6 @@ pub async fn compute_effective_auto_increment(
     requested: u64,
     storage: &dyn StorageEngine,
 ) -> ExecutorResult<Option<u64>> {
-    use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
-
     let Some(ai_idx) = def.columns.iter().position(|c| c.auto_increment) else {
         return Ok(None);
     };
@@ -1502,10 +1482,7 @@ pub async fn compute_effective_auto_increment(
         .map_err(|e| ExecutorError::Internal(e.to_string()))?;
     let mut max_val: u64 = 0;
     for (_, value) in stored {
-        if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-            continue;
-        }
-        let row = layout.decode(&value[MVCC_HEADER_SIZE..])?;
+        let row = layout.decode(&value)?;
         if let Ok(datum) = row.get(ai_idx) {
             match datum {
                 Datum::Int(v) if *v > 0 => max_val = max_val.max(*v as u64),
@@ -1678,7 +1655,7 @@ impl CreateTable {
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             // The table is one record: its definition, including any PK/UNIQUE indexes.
             let record = crate::catalog::store::TableRecord { def: table_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let mut change = crate::catalog::store::create_table(&record);
             if let Some(n) = self.auto_increment {
                 if record.def.columns.iter().any(|c| c.auto_increment) {
@@ -1817,7 +1794,7 @@ impl DropTable {
         };
 
         if let (Some(ref raft_node), Some(ref mvcc)) = (&self.raft_node, &self.mvcc) {
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let triggers = crate::catalog::store::scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
@@ -1932,7 +1909,7 @@ impl TruncateTable {
                 }
             });
             let record = crate::catalog::store::TableRecord { def: new_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::switch_table(old_id, &record));
             changeset.forget_table(old_id);
             for job_id in canceled_jobs {
@@ -2136,7 +2113,7 @@ impl AlterTable {
 
         if let Some(ref raft_node) = self.raft_node {
             let mut record = crate::catalog::store::TableRecord { def: new_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             if old_name == record.def.name {
                 let mut change = crate::catalog::store::replace_table(&record);
                 if let Some(next) = effective_auto_inc {
@@ -2358,7 +2335,7 @@ impl RenameTable {
             || !moved_triggers.is_empty()
         {
             if let Some(ref raft_node) = self.raft_node {
-                let mut changeset = ChangeSet::new(0);
+                let mut changeset = ChangeSet::new();
                 // Drop every original table name first so swap chains free keys
                 // before re-inserting under the final names in the same entry.
                 for (orig_name, id) in &table_drops {
@@ -2780,7 +2757,6 @@ impl CheckTable {
 
         use super::encoding::{index_key_end, index_key_prefix};
         use super::index_maint::{encode_index_key, encode_index_prefix, TableIndexes};
-        use crate::raft::{is_mvcc_tombstone, MVCC_HEADER_SIZE};
 
         let qualified = format!("{}.{}", table.database, table.table);
         let row_msg = |msg_type: &str, msg_text: String| {
@@ -2838,10 +2814,7 @@ impl CheckTable {
                 break;
             }
             for (row_key, value) in chunk {
-                if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-                    continue;
-                }
-                let row = match layout.decode(&value[MVCC_HEADER_SIZE..]) {
+                let row = match layout.decode(&value) {
                     Ok(r) => r,
                     Err(e) => {
                         errors.push(row_msg("error", format!("Corrupt row payload: {e}")));
@@ -2891,10 +2864,8 @@ impl CheckTable {
                     break;
                 }
                 for (idx_key, value) in chunk {
-                    if value.len() < MVCC_HEADER_SIZE || is_mvcc_tombstone(&value) {
-                        continue;
-                    }
-                    if value.len() != MVCC_HEADER_SIZE {
+                    // An index entry's value is empty.
+                    if !value.is_empty() {
                         bad_payload_count += 1;
                     }
                     if !expected.remove(&idx_key) {
@@ -3076,7 +3047,7 @@ impl CreateIndex {
         if let Some(ref raft_node) = self.raft_node {
             // The index is part of the table's record.
             let record = crate::catalog::store::TableRecord { def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::replace_table(&record));
             raft_node
                 .propose_changes(changeset)
@@ -3202,7 +3173,7 @@ impl DropIndex {
 
         if let Some(ref raft_node) = self.raft_node {
             let record = crate::catalog::store::TableRecord { def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::replace_table(&record));
             if dropped_id != super::encoding::ROWS {
                 changeset.forget_index(record.def.id, dropped_id);
@@ -3282,7 +3253,7 @@ impl CreateDatabase {
             // The database's row, under its name
             let row = Row::new(vec![Datum::String(self.name.clone())]);
             let change = crate::catalog::store::insert_row(SYSTEM_DATABASES, &row);
-            let changeset = ChangeSet::new_with_changes(0, vec![change]);
+            let changeset = ChangeSet::new_with_changes(vec![change]);
 
             raft_node
                 .propose_changes(changeset)
@@ -3386,7 +3357,7 @@ impl DropDatabase {
 
             // One change set: the database goes with everything in it, or
             // nothing goes.
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let triggers = scan_rows(mvcc.inner().as_ref(), SYSTEM_TRIGGERS)
                 .await
                 .map_err(internal)?;
@@ -3567,7 +3538,7 @@ impl CreateTableAs {
                 .validate_table(&table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             let record = crate::catalog::store::TableRecord { def: table_def };
-            let mut changeset = ChangeSet::new(0);
+            let mut changeset = ChangeSet::new();
             let mut change = crate::catalog::store::create_table(&record);
             if let Some(n) = self.auto_increment {
                 if record.def.columns.iter().any(|c| c.auto_increment) {
@@ -3676,9 +3647,8 @@ impl Executor for CreateTableAs {
                     {
                         return Err(ExecutorError::DuplicateKey(msg));
                     }
-                    ctx.add_change(RowChange::insert(key.clone(), value.clone()));
+                    ctx.add_change(RowChange::insert(key.clone(), value));
                     super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
-                    ctx.buffer_write(key, value);
                 }
                 self.rows_inserted += 1;
             }
@@ -3691,13 +3661,6 @@ impl Executor for CreateTableAs {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.source.close().await
-    }
-
-    fn take_changes(&mut self) -> Vec<RowChange> {
-        self.txn_context
-            .as_mut()
-            .map(|ctx| ctx.take_changes())
-            .unwrap_or_default()
     }
 }
 
@@ -3863,7 +3826,6 @@ mod tests {
         use crate::catalog::{IndexPartSpec, IndexSpec};
         use crate::executor::encoding::{encode_pk_key, TableId};
         use crate::executor::index_maint::{encode_index_key, TableIndexes};
-        use crate::raft::encode_mvcc_row;
         use crate::storage::{LsmEngine, StorageEngine};
         use crate::txn::{MvccStorage, TransactionManager};
 
@@ -3924,15 +3886,8 @@ mod tests {
         let ik1 = encode_index_key(td.id, idx, &row1, &rk1);
 
         // Write consistent row + index entry -> OK.
-        lsm.put(
-            &rk1,
-            &encode_mvcc_row(1, false, &layout.encode(&row1).unwrap()),
-        )
-        .await
-        .unwrap();
-        lsm.put(&ik1, &encode_mvcc_row(1, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&rk1, &layout.encode(&row1).unwrap()).await.unwrap();
+        lsm.put(&ik1, &[]).await.unwrap();
 
         let run_check = || async {
             let mut exec = CheckTable::new(
@@ -3957,7 +3912,7 @@ mod tests {
         assert_eq!(run_check().await, vec![("status".into(), "OK".into())]);
 
         // 1. Delete index entry -> Missing entry + Corrupt.
-        lsm.put(&ik1, &encode_mvcc_row(2, true, &[])).await.unwrap();
+        lsm.delete(&ik1).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()
@@ -3970,15 +3925,11 @@ mod tests {
         );
 
         // Restore index entry, then inject an orphan entry -> Orphan entry + Corrupt.
-        lsm.put(&ik1, &encode_mvcc_row(3, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&ik1, &[]).await.unwrap();
         let ghost_row = Row::new(vec![Datum::Int(999), Datum::Int(999)]);
         let ghost_rk = encode_pk_key(td.id, &[Datum::Int(999)]);
         let ghost_ik = encode_index_key(td.id, idx, &ghost_row, &ghost_rk);
-        lsm.put(&ghost_ik, &encode_mvcc_row(3, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&ghost_ik, &[]).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()
@@ -3991,21 +3942,12 @@ mod tests {
         );
 
         // Remove orphan, then inject two rows with same UNIQUE key value -> Duplicate + Corrupt.
-        lsm.put(&ghost_ik, &encode_mvcc_row(4, true, &[]))
-            .await
-            .unwrap();
+        lsm.delete(&ghost_ik).await.unwrap();
         let row2 = Row::new(vec![Datum::Int(2), Datum::Int(10)]);
         let rk2 = encode_pk_key(td.id, &[Datum::Int(2)]);
         let ik2 = encode_index_key(td.id, idx, &row2, &rk2);
-        lsm.put(
-            &rk2,
-            &encode_mvcc_row(4, false, &layout.encode(&row2).unwrap()),
-        )
-        .await
-        .unwrap();
-        lsm.put(&ik2, &encode_mvcc_row(4, false, &[]))
-            .await
-            .unwrap();
+        lsm.put(&rk2, &layout.encode(&row2).unwrap()).await.unwrap();
+        lsm.put(&ik2, &[]).await.unwrap();
         let res = run_check().await;
         assert!(
             res.iter()

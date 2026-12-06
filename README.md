@@ -23,7 +23,7 @@ that keeps the hardware busy instead of waiting on locks and syscalls.
 ## Features
 
 - **io_uring I/O** — direct I/O (no page cache) submitted in batches by reactor threads on Linux; a POSIX worker-pool backend everywhere, chosen at startup
-- **Lock-free memtable** — concurrent skip list for zero-contention writes
+- **Versioned storage** — every stored entry carries the sequence of the write that made it
 - **Unified memory budget** — block cache and memtables share a single adaptive pool
 - **LSM storage engine** — write-optimized with cascading compaction
 - **Raft consensus** — distributed replication via OpenRaft for high availability
