@@ -234,6 +234,10 @@ finds. Known already, from an audit of SQL.md against a running server:
   its own code.
 - A `CONTINUE HANDLER` whose action is a `BEGIN ... END` block does not
   parse (`Multiple statements not supported`).
+- Handlers take only `SQLSTATE 'xxxxx'`: not `SQLEXCEPTION`, `SQLWARNING`,
+  `NOT FOUND`, an error code or a named condition; a condition's SQLSTATE is
+  guessed from its message text; `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`,
+  labels, `SIGNAL` and `RESIGNAL` are missing (sp_trans BUG#14840).
 - `DROP FUNCTION` of a missing function says `PROCEDURE ... does not
   exist`; a function's value is not converted to its return type.
 - A procedure whose body is one schema statement without `BEGIN ... END`

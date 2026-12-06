@@ -1,0 +1,1358 @@
+# Test coverage for LOCK TABLES ... READ/WRITE
+#
+# Of course this functionality is well-covered by tests all
+# around the test suite. Still it is nice to have formal
+# coverage for LOCK TABLES in one place.
+# 
+# We are going to check behavior for both InnoDB and MyISAM
+# tables.
+CREATE TABLE t1 (i INT) ENGINE=MyISAM;
+CREATE TABLE t2 (i INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1);
+CREATE VIEW v1 AS SELECT * FROM t1;
+CREATE VIEW v2 AS SELECT * FROM t2;
+CREATE TABLE t3 (j INT);
+CREATE TABLE t4 (j INT);
+CREATE VIEW v3 AS SELECT * FROM t3 WHERE (SELECT COUNT(*) FROM t1);
+CREATE VIEW v4 AS SELECT * FROM t4 WHERE (SELECT COUNT(*) FROM t2);
+CREATE TABLE t5 (k INT);
+CREATE TABLE t6 (k INT);
+CREATE TRIGGER bi_t5 BEFORE INSERT ON t5 FOR EACH ROW SET @a:= (SELECT COUNT(*) FROM t1);
+CREATE TRIGGER bi_t6 BEFORE INSERT ON t6 FOR EACH ROW SET @a:= (SELECT COUNT(*) FROM t2);
+CREATE TABLE t7 (z INT);
+CREATE TABLE t8 (z INT);
+CREATE TRIGGER bi_t7 BEFORE INSERT ON t7 FOR EACH ROW INSERT INTO t1 VALUES (1);
+CREATE TRIGGER bi_t8 BEFORE INSERT ON t8 FOR EACH ROW INSERT INTO t2 VALUES (1);
+#
+# 1) LOCK TABLES READ explicitly locking table
+#
+# 1.a) Allows concurrent reads
+LOCK TABLE t1 READ, t2 READ;
+SELECT * FROM t1;
+i
+1
+SELECT * FROM t2;
+i
+1
+UNLOCK TABLES;
+#
+# 1.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# LOCK TABLES should not be blocked.
+LOCK TABLES t1 READ, t2 READ;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+#
+# 1.c) Blocks concurrent modifications to table
+LOCK TABLE t1 READ, t2 READ;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 1.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t1 READ;;
+# Wait until LOCK TABLES READ is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES READ
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# 
+# The below part of test also covers scenario in which bug #42147
+# "Concurrent DML and LOCK TABLE ... READ for InnoDB table cause
+# warnings in errlog" occurred.
+#
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t2 READ;;
+# Wait until LOCK TABLES READ is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES READ
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 1.e) LOCK TABLES READ which explicitly locks table is not blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+LOCK TABLES t1 READ;
+UNLOCK TABLES;
+COMMIT;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+LOCK TABLES t2 READ;
+UNLOCK TABLES;
+COMMIT;
+#
+# 1.f) LOCK TABLES READ which explicitly locks table is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES t1 READ;;
+# Wait until LOCK TABLES READ is blocked due concurrent transaction
+# Unblock LOCK TABLES READ
+COMMIT;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES t2 READ;;
+# Wait until LOCK TABLES READ is blocked due concurrent transaction
+# Unblock LOCK TABLES READ
+COMMIT;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 1.g) LOCK TABLES READ which explicitly locks table is compatible
+#      with itself.
+LOCK TABLES t1 READ, t2 READ;
+LOCK TABLES t1 READ, t2 READ;
+UNLOCK TABLES;
+UNLOCK TABLES;
+#
+# 1.h) LOCK TABLES READ which explicitly locks table is not compatible
+#      with LOCK TABLE WRITE.
+LOCK TABLES t1 READ;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t2 READ;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t1 WRITE;
+# Sending:
+LOCK TABLES t1 READ;;
+# Wait until LOCK TABLES READ is blocked
+# Unblock LOCK TABLES READ
+UNLOCK TABLES;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+LOCK TABLES t2 WRITE;
+# Sending:
+LOCK TABLES t2 READ;;
+# Wait until LOCK TABLES READ is blocked
+# Unblock LOCK TABLES READ
+UNLOCK TABLES;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+#
+# 2) LOCK TABLES WRITE explicitly locking table
+#
+# 2.a) Doesn't allow concurrent reads
+LOCK TABLE t1 WRITE;
+# Sending:
+SELECT * FROM t1;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+LOCK TABLE t2 WRITE;
+# Sending:
+SELECT * FROM t2;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+#
+# 2.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t1 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t2 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+#
+# 2.c) Blocks concurrent modifications to table
+LOCK TABLE t1 WRITE, t2 WRITE;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 2.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 2.e) LOCK TABLES WRITE which explicitly locks table is blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+#
+# 2.f) LOCK TABLES WRITE which explicitly locks table is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 2.g) LOCK TABLES WRITE which explicitly locks table is not compatible
+#      with itself.
+LOCK TABLES t1 WRITE;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t2 WRITE;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+#
+# 3) LOCK TABLES which locks table for read through view.
+#    Case of main table in mergeable view.
+#
+# 3.a) Allows concurrent reads
+LOCK TABLE v1 READ, v2 READ;
+SELECT * FROM t1;
+i
+1
+SELECT * FROM t2;
+i
+1
+UNLOCK TABLES;
+#
+# 3.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# LOCK TABLES should not be blocked.
+LOCK TABLES v1 READ, v2 READ;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+#
+# 3.c) Blocks concurrent modifications to table
+LOCK TABLE v1 READ, v2 READ;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 3.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v1 READ;;
+# Wait until LOCK TABLES READ is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES READ
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v2 READ;;
+# Wait until LOCK TABLES READ is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES READ
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 3.e) LOCK TABLES which locks table for read through view is not blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+LOCK TABLES v1 READ;
+UNLOCK TABLES;
+COMMIT;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+LOCK TABLES v2 READ;
+UNLOCK TABLES;
+COMMIT;
+#
+# 3.f) LOCK TABLES which locks table for read through view is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES v1 READ;;
+# Wait until LOCK TABLES READ is blocked due concurrent transaction
+# Unblock LOCK TABLES READ
+COMMIT;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES v2 READ;;
+# Wait until LOCK TABLES READ is blocked due concurrent transaction
+# Unblock LOCK TABLES READ
+COMMIT;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 3.g) LOCK TABLES READ which locks table for read through view is
+#      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+LOCK TABLES v1 READ, v2 READ;
+UNLOCK TABLES;
+UNLOCK TABLES;
+#
+# 3.h) LOCK TABLES READ which locks table for read through view is
+#      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES v1 READ;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES v2 READ;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t1 WRITE;
+# Sending:
+LOCK TABLES v1 READ;;
+# Wait until LOCK TABLES READ is blocked
+# Unblock LOCK TABLES READ
+UNLOCK TABLES;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+LOCK TABLES t2 WRITE;
+# Sending:
+LOCK TABLES v2 READ;;
+# Wait until LOCK TABLES READ is blocked
+# Unblock LOCK TABLES READ
+UNLOCK TABLES;
+# Reap LOCK TABLES READ
+UNLOCK TABLES;
+#
+# 4) LOCK TABLES which locks table for read through mergeable view.
+#    Case of table not from the main join. Such table will be locked
+#    for read even though view is locked for write.
+# 4.a) Allows concurrent reads
+LOCK TABLES v3 WRITE, v4 WRITE;
+SELECT * FROM t1;
+i
+1
+SELECT * FROM t2;
+i
+1
+UNLOCK TABLES;
+#
+# 4.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# LOCK TABLES should not be blocked.
+LOCK TABLES v3 WRITE, v4 WRITE;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+#
+# 4.c) Blocks concurrent modifications to table
+LOCK TABLES v3 WRITE, v4 WRITE;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 4.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v3 WRITE;;
+# Wait until LOCK TABLES is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v4 WRITE;;
+# Wait until LOCK TABLES is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 4.e) LOCK TABLES which locks table for read through view is not blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+LOCK TABLES v3 WRITE;
+UNLOCK TABLES;
+COMMIT;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+LOCK TABLES v4 WRITE;
+UNLOCK TABLES;
+COMMIT;
+#
+# 4.f) LOCK TABLES which locks table for read through view is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES v3 WRITE;;
+# Wait until LOCK TABLES is blocked due concurrent transaction
+# Unblock LOCK TABLES
+COMMIT;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES v4 WRITE;;
+# Wait until LOCK TABLES is blocked due concurrent transaction
+# Unblock LOCK TABLES
+COMMIT;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 4.g) LOCK TABLES which locks table for read through view is
+#      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+LOCK TABLES v3 WRITE, v4 WRITE;
+UNLOCK TABLES;
+UNLOCK TABLES;
+#
+# 4.h) LOCK TABLES which locks table for read through view is
+#      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES v3 WRITE;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES v4 WRITE;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t1 WRITE;
+# Sending:
+LOCK TABLES v3 WRITE;;
+# Wait until LOCK TABLES is blocked
+# Unblock LOCK TABLES
+UNLOCK TABLES;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+LOCK TABLES t2 WRITE;
+# Sending:
+LOCK TABLES v4 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES
+UNLOCK TABLES;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+#
+# 5) LOCK TABLES which locks tables for write through view
+#
+# 5.a) Doesn't allow concurrent reads
+LOCK TABLE v1 WRITE;
+# Sending:
+SELECT * FROM t1;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+LOCK TABLE v2 WRITE;
+# Sending:
+SELECT * FROM t2;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+#
+# 5.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v1 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v2 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+#
+# 5.c) Blocks concurrent modifications to table
+LOCK TABLE v1 WRITE, v2 WRITE;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 5.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES v2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 5.e) LOCK TABLES which locks table for write through view is blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+# Sending:
+LOCK TABLES v1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+# Sending:
+LOCK TABLES v2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+#
+# 5.f) LOCK TABLES which locks table for write through view is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES v1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES v2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 5.g) LOCK TABLES which locks table for write through view is not
+#      compatible with LOCK TABLE WRITE.
+LOCK TABLES v1 WRITE;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES v2 WRITE;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+#
+# 6) LOCK TABLES which locks table for read through trigger.
+#
+# 6.a) Allows concurrent reads
+LOCK TABLES t5 WRITE, t6 WRITE;
+SELECT * FROM t1;
+i
+1
+SELECT * FROM t2;
+i
+1
+UNLOCK TABLES;
+#
+# 6.b) Is allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1, t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# LOCK TABLES should not be blocked.
+LOCK TABLES v3 WRITE, t6 WRITE;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+#
+# 6.c) Blocks concurrent modifications to table
+LOCK TABLES t5 WRITE, t6 WRITE;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 6.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t5 WRITE;;
+# Wait until LOCK TABLES is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t6 WRITE;;
+# Wait until LOCK TABLES is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 6.e) LOCK TABLES which locks table for read through trigger is not
+#      blocked by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+LOCK TABLES t5 WRITE;
+UNLOCK TABLES;
+COMMIT;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+LOCK TABLES t6 WRITE;
+UNLOCK TABLES;
+COMMIT;
+#
+# 6.f) LOCK TABLES which locks table for read through trigger is
+#      blocked by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES t5 WRITE;;
+# Wait until LOCK TABLES is blocked due concurrent transaction
+# Unblock LOCK TABLES
+COMMIT;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES t6 WRITE;;
+# Wait until LOCK TABLES is blocked due concurrent transaction
+# Unblock LOCK TABLES
+COMMIT;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 6.g) LOCK TABLES which locks table for read through trigger is
+#      compatible with explicit LOCK TABLES READ on the same table.
+LOCK TABLES t1 READ, t2 READ;
+LOCK TABLES t5 WRITE, t6 WRITE;
+UNLOCK TABLES;
+UNLOCK TABLES;
+#
+# 6.h) LOCK TABLES which locks table for read through trigger is
+#      not compatible with explicit LOCK TABLES WRITE on the same table.
+LOCK TABLES t5 WRITE;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t6 WRITE;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t1 WRITE;
+# Sending:
+LOCK TABLES t5 WRITE;;
+# Wait until LOCK TABLES is blocked
+# Unblock LOCK TABLES
+UNLOCK TABLES;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+LOCK TABLES t2 WRITE;
+# Sending:
+LOCK TABLES t6 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES
+UNLOCK TABLES;
+# Reap LOCK TABLES
+UNLOCK TABLES;
+#
+# 7) LOCK TABLES which locks tables for write through trigger
+#
+# 7.a) Doesn't allow concurrent reads
+LOCK TABLE t7 WRITE;
+# Sending:
+SELECT * FROM t1;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+LOCK TABLE t8 WRITE;
+# Sending:
+SELECT * FROM t2;;
+# Wait until SELECT gets blocked 
+# Unblock SELECT
+UNLOCK TABLES;
+# Reaping SELECT
+i
+1
+#
+# 7.b) Is not allowed concurrently to reads
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t1;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t7 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Start read by sending SELECT:
+SELECT GET_LOCK('mysqltest_lock',100) FROM t2;;
+# Wait until SELECT gets read lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t8 WRITE;;
+UNLOCK TABLES;
+# Unblock SELECT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping SELECT
+GET_LOCK('mysqltest_lock',100)
+1
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLE WRITE
+UNLOCK TABLES;
+#
+# 7.c) Blocks concurrent modifications to table
+LOCK TABLE t7 WRITE, t8 WRITE;
+# Sending:
+INSERT INTO t1 VALUES (1);
+# Wait until INSERT gets blocked
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT gets blocked
+# Unblock INSERTs
+UNLOCK TABLES;
+# Reap INSERT
+# Reap INSERT
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 7.d) Is blocked by concurrent table modifications
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t1 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t7 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+SELECT GET_LOCK('mysqltest_lock',100);
+GET_LOCK('mysqltest_lock',100)
+1
+# Sending:
+INSERT INTO t2 VALUES (GET_LOCK('mysqltest_lock',100));;
+# Wait until INSERT gets SW MDL lock and starts waiting for user lock
+# Sending:
+LOCK TABLES t8 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due to INSERT
+# Unblock INSERT.
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping INSERT
+SELECT RELEASE_LOCK('mysqltest_lock');
+RELEASE_LOCK('mysqltest_lock')
+1
+# Reaping LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 7.e) LOCK TABLES which locks table for write through trigger is blocked
+#      by concurrent transactions which read table.
+BEGIN;
+SELECT * FROM t1;
+i
+1
+# Sending:
+LOCK TABLES t7 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+SELECT * FROM t2;
+i
+1
+# Sending:
+LOCK TABLES t8 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+#
+# 7.f) LOCK TABLES which locks table for write through trigger is blocked
+#      by concurrent transactions which modify table.
+BEGIN;
+INSERT INTO t1 VALUES (1);
+# Sending:
+LOCK TABLES t7 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+BEGIN;
+INSERT INTO t2 VALUES (1);
+# Sending:
+LOCK TABLES t8 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked due concurrent transaction
+# Unblock LOCK TABLES WRITE
+COMMIT;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+# Revert effects from INSERTs
+DELETE FROM t1 LIMIT 1;
+DELETE FROM t2 LIMIT 1;
+#
+# 7.g) LOCK TABLES which locks table for write through trigger is not
+#      compatible with LOCK TABLE WRITE.
+LOCK TABLES t7 WRITE;
+# Sending:
+LOCK TABLES t1 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+LOCK TABLES t8 WRITE;
+# Sending:
+LOCK TABLES t2 WRITE;;
+# Wait until LOCK TABLES WRITE is blocked
+# Unblock LOCK TABLES WRITE
+UNLOCK TABLES;
+# Reap LOCK TABLES WRITE
+UNLOCK TABLES;
+DROP VIEW v1, v2, v3, v4;
+DROP TABLES t1, t2, t3, t4, t5, t6, t7, t8;
+#
+# Test coverage for LOCK TABLES ... READ LOCAL
+#
+CREATE TABLE t1 (i INT) ENGINE=MyISAM;
+CREATE TABLE t2 (i INT) ENGINE=InnoDB;
+CREATE VIEW v1 AS SELECT * FROM t1;
+CREATE VIEW v2 AS (SELECT * FROM t1) UNION (SELECT * FROM t1);
+CREATE VIEW v3 AS SELECT * FROM t2;
+#
+# 4) READ LOCAL locks are upgraded to simple READ locks
+#    for InnoDB tables. So they block both concurrent inserts
+#    and updates.
+#
+LOCK TABLE t2 READ LOCAL;
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT is blocked.
+UNLOCK TABLES;
+# Reaping INSERT.
+LOCK TABLE t2 READ LOCAL;
+# Sending:
+UPDATE t2 SET i= 2;;
+# Wait until UPDATE is blocked.
+UNLOCK TABLES;
+# Reaping UPDATE.
+#
+# 5) For mergeable views on top of InnoDB tables READ LOCAL locks are
+#    upgraded to simple READ locks as well.
+#
+LOCK TABLE v3 READ LOCAL;
+# Sending:
+INSERT INTO t2 VALUES (1);
+# Wait until INSERT is blocked.
+UNLOCK TABLES;
+# Reaping INSERT.
+LOCK TABLE v3 READ LOCAL;
+# Sending:
+UPDATE t2 SET i= 2;;
+# Wait until UPDATE is blocked.
+UNLOCK TABLES;
+# Reaping UPDATE.
+DROP VIEW v1, v2, v3;
+DROP TABLES t1, t2;
+#
