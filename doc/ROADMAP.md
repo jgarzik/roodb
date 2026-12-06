@@ -198,6 +198,10 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
+- A temporary table used twice in one query (`FROM tt a, tt b`, or in a
+  subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
+- `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
+  with a result row: a note that it does not repair; recreate and analyze).
 - The `mysql.time_zone*` tables do not exist, nor `LOCK TABLES`' rule for
   system tables (1428: one locked `WRITE` means all, and only those).
 - Most native functions do not check their argument count (MySQL's 1582);
@@ -221,6 +225,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
   `SELECT ... INTO`; anything else (`SET SESSION TRANSACTION`, DML) is
   skipped.
+  `LOCK TABLES` of a view or a table with triggers does not lock the
+  tables of the stored functions they call (MySQL's prelocking).
 
 **Session and metadata**
 - `SHOW WARNINGS` is always empty; `SHOW VARIABLES` is empty.

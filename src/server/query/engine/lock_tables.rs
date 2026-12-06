@@ -412,6 +412,20 @@ impl QueryEngine {
                 ));
             }
             let temporary = self.temp.is_temp_table(&table);
+            // A temporary table is opened once per statement (MySQL 1137),
+            // named as the statement first called it.
+            if temporary {
+                if let Some(first) = locks
+                    .iter()
+                    .find(|lock| lock.temporary && lock.table == table)
+                {
+                    return Err(QueryError::new(
+                        1137,
+                        "HY000",
+                        format!("Can't reopen table: '{}'", first.alias),
+                    ));
+                }
+            }
             let mut covers = Vec::new();
             if !temporary {
                 let catalog = self.catalog.read();

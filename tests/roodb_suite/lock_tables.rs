@@ -129,6 +129,17 @@ async fn others_wait_as_the_lock_says() {
 async fn a_session_uses_what_it_locked_as_it_locked_it() {
     let (_server, mut a, _b) = start().await;
     ok(&mut a, "CREATE TEMPORARY TABLE tt (id INT)").await;
+    // A temporary table cannot be locked twice (1137), named as first.
+    for (sql, name) in [
+        ("LOCK TABLES tt WRITE, tt AS x READ", "tt"),
+        ("LOCK TABLES tt AS x READ, tt AS y READ", "x"),
+    ] {
+        assert_eq!(
+            error(&mut a, sql).await,
+            (1137, format!("Can't reopen table: '{name}'")),
+            "{sql}"
+        );
+    }
     ok(&mut a, "LOCK TABLES l1 READ, l2 WRITE").await;
     let rows: Vec<(i32, i32)> = a.query("SELECT * FROM l1").await.unwrap();
     assert_eq!(rows, [(1, 1)]);

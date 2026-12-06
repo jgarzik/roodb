@@ -635,7 +635,7 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 - **What it does first.** It commits the open transaction and gives up
   the table locks the session held. Then it locks every table named, or
   none (a missing table is 1146, an alias given twice 1066; a temporary
-  table may be named and needs no lock). In a read-only session
+  table may be named, once - twice is 1137 - and needs no lock). In a read-only session
   (`transaction_read_only`), `WRITE` is 1792.
 - **What others may do.** `READ` lets other sessions read the table, lock
   it `READ` and read it `FOR SHARE`. Writers, `FOR UPDATE`, `LOCK TABLES
