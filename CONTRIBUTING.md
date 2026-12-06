@@ -13,7 +13,17 @@ cargo fmt --check
 cargo test --release
 ```
 
-A change is ready when all four pass with no warnings. CI
+A change is ready when all four pass with no warnings.
+
+While iterating, test with the `fast` profile instead of `--release`:
+`cargo test --profile fast ...`. It is release with the same optimisation
+and runtime behaviour (no debug assertions, no overflow checks), but without
+the single-codegen-unit LTO link, so a rebuild after an edit takes seconds
+instead of minutes. Its build lives in `target/fast`. Run the full
+`cargo test --release` before calling a change ready: release is what ships
+and what CI runs.
+
+CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check` and
 `cargo clippy --all-targets -- -D warnings` (test code included) on Linux, then builds and runs
 `cargo test --release` on Linux, macOS and Windows. Linux uses io_uring by
@@ -157,6 +167,7 @@ helpers (certificates, server processes).
 cargo test --release --test suite                    # all of it
 cargo test --release --test suite roodb_suite::ddl   # one category
 cargo test --release test_name                       # one test, any binary
+cargo test --profile fast --test suite roodb_suite::ddl  # same, quick rebuilds
 ```
 
 - `ddl/`, `dml/`, `queries/`, `types/`, `errors/`, `edge_cases/`, `prepared/`,
@@ -191,7 +202,8 @@ cargo test --release test_name                       # one test, any binary
 The `roodb` binary starts as a single-node Raft cluster, and further nodes
 join it with `--join` (see [admin.md](admin.md#deployment-modes)).
 
-Always use `--release` for the Raft cluster tests: they are timing sensitive.
+Always use an optimised build (`--release`, or `--profile fast`) for the
+Raft cluster tests: they are timing sensitive.
 
 The I/O backend used by tests follows `ROODB_IO_BACKEND`. To exercise the
 fallback backend on Linux:

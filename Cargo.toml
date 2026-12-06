@@ -114,6 +114,16 @@ path = "src/lib.rs"
 lto = true
 codegen-units = 1
 
+# For the edit-build-test loop: release optimisation and behaviour (no
+# debug assertions, no overflow checks) without the slow single-unit LTO
+# link. `cargo test --profile fast`; release remains what ships and what
+# CI runs.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [[bin]]
 name = "roodb"
 path = "src/main.rs"
