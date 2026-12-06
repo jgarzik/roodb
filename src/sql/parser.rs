@@ -410,6 +410,13 @@ impl Parser {
             apply_owned(&mut cur, Cow::Owned(s));
         }
 
+        // After DECLARE normalization, which writes `SET name = ...`.
+        if contains_ascii_ci(&cur, "TRANSACTION") {
+            if let Cow::Owned(s) = Self::quote_set_transaction_name(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
         cur
     }
 
@@ -1021,6 +1028,69 @@ impl Parser {
             last = end;
         }
         out.push_str(&sql[last..]);
+        Cow::Owned(out)
+    }
+
+    /// `SET transaction = ...` (or `:=`) at a statement's start (or right
+    /// after the keyword that opens a block: `BEGIN`, `THEN`, `ELSE`, `DO`,
+    /// `LOOP`, `REPEAT`) assigns a variable named `transaction`, as MySQL
+    /// reads it (a routine's local, else an unknown system variable), not
+    /// `SET TRANSACTION`: the name is quoted so sqlparser reads it so.
+    /// Strings and comments are only text.
+    fn quote_set_transaction_name(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let significant: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let word = |i: usize| match significant.get(i).map(|t| &t.token) {
+            Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+            _ => None,
+        };
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let mut out = String::new();
+        let mut copied = 0;
+        for k in 0..significant.len() {
+            let at_start = k == 0
+                || matches!(significant[k - 1].token, Token::SemiColon)
+                || matches!(
+                    word(k - 1).as_deref(),
+                    Some("BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT")
+                );
+            if !at_start
+                || word(k).as_deref() != Some("SET")
+                || word(k + 1).as_deref() != Some("TRANSACTION")
+                || !matches!(
+                    significant.get(k + 2).map(|t| &t.token),
+                    Some(Token::Eq | Token::Assignment)
+                )
+            {
+                continue;
+            }
+            let span = significant[k + 1].span;
+            let (Some(start), Some(end)) = (
+                offset(span.start.line, span.start.column),
+                offset(span.end.line, span.end.column),
+            ) else {
+                return Cow::Borrowed(sql);
+            };
+            if start < copied || end < start {
+                return Cow::Borrowed(sql);
+            }
+            out.push_str(&sql[copied..start]);
+            out.push('`');
+            out.push_str(&sql[start..end]);
+            out.push('`');
+            copied = end;
+        }
+        if copied == 0 {
+            return Cow::Borrowed(sql);
+        }
+        out.push_str(&sql[copied..]);
         Cow::Owned(out)
     }
 
@@ -1922,6 +1992,27 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_transaction_name_is_quoted_only_when_assigned() {
+        let q = |sql| Parser::quote_set_transaction_name(sql).into_owned();
+        assert_eq!(q("SET transaction = 1"), "SET `transaction` = 1");
+        assert_eq!(
+            q("BEGIN SET x = 0; SET Transaction := 2; IF 1 THEN SET transaction = 3; END IF; END"),
+            "BEGIN SET x = 0; SET `Transaction` := 2; IF 1 THEN SET `transaction` = 3; END IF; END"
+        );
+        // SET TRANSACTION itself, strings and comments stay.
+        for sql in [
+            "SET TRANSACTION READ ONLY",
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION transaction = 1",
+            "SELECT 'SET transaction = 1'",
+            "SELECT 1 /* ; SET transaction = 1 */",
+            "SET @a = 1, transaction = 2",
+        ] {
+            assert_eq!(q(sql), sql);
+        }
+    }
 
     #[test]
     fn colon_equals_in_a_set_list_is_equals() {

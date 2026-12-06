@@ -587,7 +587,7 @@ fn key_part_lists(
 
 /// For `sql`, the byte offset of a tokenizer location (1-based line, and
 /// column in characters).
-fn byte_offsets(sql: &str) -> impl Fn(u64, u64) -> Option<usize> + '_ {
+pub fn byte_offsets(sql: &str) -> impl Fn(u64, u64) -> Option<usize> + '_ {
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();

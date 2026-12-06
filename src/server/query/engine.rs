@@ -8548,14 +8548,6 @@ impl QueryEngine {
         use std::sync::LazyLock;
         static RE_FETCH: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"(?i)^FETCH\s+(\w+)\s+INTO\s+(.+)$").unwrap());
-        // `SET [scope] TRANSACTION ...`, alone or after the keyword that
-        // opens a block (`BEGIN`, `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`).
-        static RE_SET_TRANSACTION: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(
-                r"(?is)^(|.*\b(?:BEGIN|THEN|ELSE|DO|LOOP|REPEAT)\s+)(SET\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?TRANSACTION\b.*)$",
-            )
-            .unwrap()
-        });
         // Pre-process: split multi-variable DECLARE into individual ones
         let body = crate::sql::Parser::split_multi_var_declare(body);
         let mut result = String::with_capacity(body.len());
@@ -8601,18 +8593,6 @@ impl QueryEngine {
                     }
                     result.push_str(&format!("SET {} = NULL;", var_name));
                 }
-            } else if let Some(caps) = RE_SET_TRANSACTION.captures(trimmed) {
-                // SET [GLOBAL | SESSION | LOCAL] TRANSACTION ...: the parser
-                // loses its scope, so it travels as its text in a sentinel
-                // SET that execute_procedure_stmt runs through txn_stmt.
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(&format!(
-                    "{}SET @__roodb_txn__ = '{}';",
-                    &caps[1],
-                    caps[2].replace('\'', "''")
-                ));
             } else if upper.starts_with("FETCH ") {
                 // Normalize FETCH cursor INTO var1, var2, ... to sentinel SET
                 // that execute_procedure_stmt detects at runtime.
@@ -8638,8 +8618,7 @@ impl QueryEngine {
                 if !result.is_empty() {
                     result.push(' ');
                 }
-                result.push_str(trimmed);
-                result.push(';');
+                result.push_str(&set_transaction_rewrite(&format!("{trimmed};")));
             }
         }
         result
@@ -9203,9 +9182,14 @@ impl QueryEngine {
             let name = stripped.trim_start_matches('@').trim().to_lowercase();
             self.session.set_user_variable(&name, val);
         } else {
-            // Local variable
-            let name = trimmed.to_lowercase();
-            ctx.locals.insert(name, val);
+            // Local variable; a name in backticks is the name
+            // (`SET transaction = ...` arrives so, see
+            // Parser::quote_set_transaction_name).
+            let name = match trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                Some(quoted) => quoted.replace("``", "`"),
+                None => trimmed.to_string(),
+            };
+            ctx.locals.insert(name.to_lowercase(), val);
         }
     }
 
@@ -10485,6 +10469,85 @@ mod tests {
             );
         }
     }
+
+    /// Only a SET TRANSACTION statement travels in the carrier, as one
+    /// literal; its words in a string or a comment are text.
+    #[test]
+    fn set_transaction_rewrite_takes_only_the_statement() {
+        assert_eq!(
+            set_transaction_rewrite("BEGIN IF 1 THEN set session transaction read only;"),
+            "BEGIN IF 1 THEN SET @__roodb_txn__ = 'set session transaction read only';"
+        );
+        assert_eq!(
+            set_transaction_rewrite("SET TRANSACTION ISOLATION LEVEL 'x\\'';"),
+            "SET @__roodb_txn__ = 'SET TRANSACTION ISOLATION LEVEL ''x\\\\''''';"
+        );
+        for stmt in [
+            "INSERT INTO t1 VALUES (LENGTH('then set transaction read only'));",
+            "INSERT INTO t1 /* then set transaction read only */ VALUES (1);",
+            "SET transaction = 1;",
+            "SELECT 1, 'unterminated;",
+        ] {
+            assert_eq!(set_transaction_rewrite(stmt), stmt);
+        }
+    }
+}
+
+/// A routine body statement's text (ending in `;`), with a `SET [GLOBAL |
+/// SESSION | LOCAL] TRANSACTION {ISOLATION | READ} ...` statement in it (as
+/// the statement, or right after the keyword that opens a block: `BEGIN`,
+/// `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`) rewritten: the parser loses its
+/// scope, so it travels as its text in a carrier `SET @__roodb_txn__ =
+/// '...'` that execute_procedure_stmt runs through txn_stmt. Read by
+/// MySQL's tokens, so strings and comments are only text; `SET transaction
+/// = ...` assigns a local (see `Parser::quote_set_transaction_name`).
+/// Anything else is returned as it is.
+fn set_transaction_rewrite(stmt: &str) -> String {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, stmt).tokenize_with_location() else {
+        return stmt.to_string();
+    };
+    let significant: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let word = |i: usize| match significant.get(i).map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    let offset = crate::executor::procedure::byte_offsets(stmt);
+    for (k, set) in significant.iter().enumerate() {
+        if word(k).as_deref() != Some("SET") {
+            continue;
+        }
+        let at_start = k == 0
+            || matches!(
+                word(k - 1).as_deref(),
+                Some("BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT")
+            );
+        if !at_start {
+            continue;
+        }
+        let scoped = matches!(word(k + 1).as_deref(), Some("GLOBAL" | "SESSION" | "LOCAL"));
+        let name = if scoped { k + 2 } else { k + 1 };
+        if word(name).as_deref() != Some("TRANSACTION") {
+            continue;
+        }
+        if matches!(word(name + 1).as_deref(), Some("ISOLATION" | "READ")) {
+            let at = set.span.start;
+            let Some(start) = offset(at.line, at.column) else {
+                return stmt.to_string();
+            };
+            let text = stmt[start..].trim_end().trim_end_matches(';').trim_end();
+            return format!(
+                "{}SET @__roodb_txn__ = {};",
+                &stmt[..start],
+                crate::executor::procedure::mysql_string_literal(text)
+            );
+        }
+    }
+    stmt.to_string()
 }
 
 /// What `PREPARE name FROM ...` names as its statement.

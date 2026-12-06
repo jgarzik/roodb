@@ -699,3 +699,63 @@ async fn test_procedure_colon_equals_assigns_and_stays_in_strings() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Only a statement that is SET TRANSACTION is one: words in a string
+/// literal are text, and `SET transaction = 1` assigns a local named
+/// `transaction`, as in MySQL.
+#[tokio::test]
+async fn test_procedure_set_transaction_only_as_a_statement() {
+    let server = TestServer::start("proc_set_txn_text").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE pst_db",
+        "USE pst_db",
+        "CREATE TABLE pst (n INT, s VARCHAR(60))",
+        "CREATE PROCEDURE pst_text() BEGIN \
+         INSERT INTO pst /* then set transaction read write */ VALUES (LENGTH('then set transaction read only'), \
+         'begin set transaction isolation level serializable'); \
+         END",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    conn.query_drop("CALL pst_text()").await.unwrap();
+    let row: (i64, String) = conn
+        .query_first("SELECT n, s FROM pst")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            30,
+            "begin set transaction isolation level serializable".to_string()
+        )
+    );
+    for sql in [
+        "CREATE PROCEDURE pst_local() BEGIN \
+         DECLARE transaction INT DEFAULT 0; \
+         SET transaction = 1; \
+         SET @t = transaction; \
+         END",
+        "CREATE PROCEDURE pst_real() BEGIN \
+         IF 1 THEN SET SESSION TRANSACTION READ ONLY; END IF; \
+         END",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    conn.query_drop("CALL pst_local()").await.unwrap();
+    let t: Option<i64> = conn.query_first("SELECT @t").await.unwrap();
+    assert_eq!(t, Some(1));
+    conn.query_drop("CALL pst_real()").await.unwrap();
+    let ro: Option<i64> = conn
+        .query_first("SELECT @@transaction_read_only")
+        .await
+        .unwrap();
+    assert_eq!(ro, Some(1));
+    drop(conn);
+    server.shutdown().await;
+}
