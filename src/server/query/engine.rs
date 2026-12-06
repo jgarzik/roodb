@@ -8177,6 +8177,14 @@ impl QueryEngine {
         use std::sync::LazyLock;
         static RE_FETCH: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r"(?i)^FETCH\s+(\w+)\s+INTO\s+(.+)$").unwrap());
+        // `SET [scope] TRANSACTION ...`, alone or after the keyword that
+        // opens a block (`BEGIN`, `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`).
+        static RE_SET_TRANSACTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?is)^(|.*\b(?:BEGIN|THEN|ELSE|DO|LOOP|REPEAT)\s+)(SET\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?TRANSACTION\b.*)$",
+            )
+            .unwrap()
+        });
         // Pre-process: split multi-variable DECLARE into individual ones
         let body = crate::sql::Parser::split_multi_var_declare(body);
         let mut result = String::with_capacity(body.len());
@@ -8222,6 +8230,18 @@ impl QueryEngine {
                     }
                     result.push_str(&format!("SET {} = NULL;", var_name));
                 }
+            } else if let Some(caps) = RE_SET_TRANSACTION.captures(trimmed) {
+                // SET [GLOBAL | SESSION | LOCAL] TRANSACTION ...: the parser
+                // loses its scope, so it travels as its text in a sentinel
+                // SET that execute_procedure_stmt runs through txn_stmt.
+                if !result.is_empty() {
+                    result.push(' ');
+                }
+                result.push_str(&format!(
+                    "{}SET @__roodb_txn__ = '{}';",
+                    &caps[1],
+                    caps[2].replace('\'', "''")
+                ));
             } else if upper.starts_with("FETCH ") {
                 // Normalize FETCH cursor INTO var1, var2, ... to sentinel SET
                 // that execute_procedure_stmt detects at runtime.
@@ -8489,6 +8509,22 @@ impl QueryEngine {
                         variable, values, ..
                     } => {
                         let var_name_full = variable.to_string();
+                        // SET ... TRANSACTION, carried as its text (see
+                        // normalize_declare_stmts): run as a client's is.
+                        if var_name_full == "@__roodb_txn__" {
+                            let text = match values.first() {
+                                Some(expr) => eval_sp_expr(expr, ctx, &user_vars)?,
+                                None => return Ok(ProcControlFlow::Continue),
+                            }
+                            .to_display_string();
+                            let stmt = match crate::sql::txn_stmt::parse(&text) {
+                                Some(Ok(stmt)) => stmt,
+                                Some(Err(e)) => return Err(e.message()),
+                                None => return Err(format!("Unsupported: {text}")),
+                            };
+                            self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+                            return Ok(ProcControlFlow::Continue);
+                        }
                         // Detect FETCH sentinel: SET @__roodb_fetch__ = 'cursor INTO var1,var2'
                         if var_name_full == "@@__roodb_fetch__"
                             || var_name_full == "@__roodb_fetch__"

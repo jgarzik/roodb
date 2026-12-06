@@ -242,6 +242,34 @@ async fn prepared_and_procedure_bodies() {
     c.query_drop("CALL tp_txn()").await.unwrap();
     assert_eq!(ids(&mut c, "tp").await, [1, 4]);
     c.query_drop("DROP PROCEDURE tp_txn").await.unwrap();
+
+    // SET SESSION TRANSACTION in a procedure sets the session's value, from
+    // a one-statement body and a BEGIN ... END one.
+    for (create, run, drop) in [
+        (
+            "CREATE PROCEDURE tp_ro() SET SESSION TRANSACTION READ ONLY",
+            "CALL tp_ro()",
+            "DROP PROCEDURE tp_ro",
+        ),
+        (
+            "CREATE PROCEDURE tp_ro() BEGIN SET SESSION TRANSACTION READ ONLY, \
+             ISOLATION LEVEL SERIALIZABLE; END",
+            "CALL tp_ro()",
+            "DROP PROCEDURE tp_ro",
+        ),
+    ] {
+        c.query_drop(create).await.unwrap();
+        c.query_drop(run).await.unwrap();
+        assert_eq!(
+            one(&mut c, "SELECT @@transaction_read_only").await,
+            "1",
+            "{create}"
+        );
+        c.query_drop("SET SESSION TRANSACTION READ WRITE, ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .unwrap();
+        c.query_drop(drop).await.unwrap();
+    }
     c.query_drop("DROP TABLE tp").await.unwrap();
 }
 

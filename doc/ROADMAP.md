@@ -182,6 +182,9 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Local variables are substituted as text, inside string literals too.
 - `CONTINUE HANDLER` cannot set a local variable.
 - `IF` in a function body returns NULL.
+- A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
+  `SELECT ... INTO`; anything else (`SET SESSION TRANSACTION`, DML) is
+  skipped.
 
 **Session and metadata**
 - `SHOW WARNINGS` is always empty; `SHOW VARIABLES` is empty.
