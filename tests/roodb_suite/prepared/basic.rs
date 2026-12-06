@@ -496,3 +496,40 @@ async fn test_prepare_composite_and_dynamic_key_spans() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// SQL `PREPARE ... FROM` reads its string (or user variable) as MySQL
+/// does, and `EXECUTE ... USING` binds each value to a `?` placeholder in
+/// order: not to a `?` inside a string literal, nor one inside a value
+/// already bound, and a value with a backslash and quotes stays one
+/// literal.
+#[tokio::test]
+async fn test_sql_execute_using_binds_placeholders_only() {
+    let server = TestServer::start("sql_execute_using").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "PREPARE s FROM 'SELECT ''?'' AS q, ? AS a, ? AS b'",
+        "SET @a = 'why?', @b = 'x\\\\'''",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let row: (String, String, String) = conn
+        .query_first("EXECUTE s USING @a, @b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row,
+        ("?".to_string(), "why?".to_string(), "x\\'".to_string())
+    );
+    // The statement's text may be a user variable's value.
+    conn.query_drop("SET @q = 'SELECT CONCAT(?, ''!'')'")
+        .await
+        .unwrap();
+    conn.query_drop("PREPARE s2 FROM @q").await.unwrap();
+    let got: Option<String> = conn.query_first("EXECUTE s2 USING @a").await.unwrap();
+    assert_eq!(got.as_deref(), Some("why?!"));
+    drop(conn);
+    server.shutdown().await;
+}

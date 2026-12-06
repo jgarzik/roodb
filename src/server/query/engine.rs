@@ -6099,15 +6099,25 @@ impl QueryEngine {
             let rest = trimmed[8..].trim();
             if let Some(from_pos) = rest.to_uppercase().find(" FROM ") {
                 let stmt_name = rest[..from_pos].trim().to_string();
-                let sql_text = rest[from_pos + 6..].trim();
-                // Strip surrounding quotes
-                let sql_text = if (sql_text.starts_with('\'') && sql_text.ends_with('\''))
-                    || (sql_text.starts_with('"') && sql_text.ends_with('"'))
-                {
-                    &sql_text[1..sql_text.len() - 1]
-                } else {
-                    sql_text
+                let source = rest[from_pos + 6..].trim().trim_end_matches(';').trim();
+                // A string literal, read as MySQL reads it, or a user
+                // variable holding the text.
+                let sql_text = match prepare_source(source) {
+                    Some(PrepareSource::Text(text)) => text,
+                    Some(PrepareSource::Variable(name)) => {
+                        let value = self.session.user_variables().read().get(&name).cloned();
+                        match value {
+                            Some(Datum::String(text)) => text,
+                            Some(Datum::Bytes(bytes)) => {
+                                String::from_utf8_lossy(&bytes).into_owned()
+                            }
+                            Some(Datum::Null) | None => "NULL".to_string(),
+                            Some(other) => other.to_display_string(),
+                        }
+                    }
+                    None => source.to_string(),
                 };
+                let sql_text = sql_text.as_str();
                 if let Err(e) = super::prepared::refuse_unpreparable(sql_text) {
                     self.send_error_from_protocol_error(&e).await?;
                     return Ok(Some(()));
@@ -6124,32 +6134,22 @@ impl QueryEngine {
             let parts: Vec<&str> = rest.splitn(2, |c: char| c.is_whitespace()).collect();
             let stmt_name = parts[0].trim_end_matches(';').to_string();
             if let Some(sql_text) = self.session.sql_prepared_stmts.get(&stmt_name).cloned() {
-                // Substitute ? placeholders with USING variable values
-                let mut final_sql = sql_text.clone();
+                // Bind the USING variables' values to the ? placeholders.
+                let mut values = Vec::new();
                 if let Some(using_part) = rest.to_uppercase().find("USING ") {
                     let vars_str = &rest[using_part + 6..];
-                    let var_names: Vec<&str> = vars_str
-                        .split(',')
-                        .map(|s| s.trim().trim_end_matches(';'))
-                        .collect();
-                    for var_name in var_names {
-                        let var_key = var_name.trim_start_matches('@').to_lowercase();
-                        let val = self.session.user_variables().read().get(&var_key).cloned();
-                        let replacement = match val {
-                            Some(ref d) => d.to_sql_literal(),
-                            None => "NULL".to_string(),
-                        };
-                        // Replace first ? with the value
-                        if let Some(pos) = final_sql.find('?') {
-                            final_sql = format!(
-                                "{}{}{}",
-                                &final_sql[..pos],
-                                replacement,
-                                &final_sql[pos + 1..]
-                            );
-                        }
+                    let user_vars = self.session.user_variables();
+                    let user_vars = user_vars.read();
+                    for var_name in vars_str.split(',') {
+                        let var_key = var_name
+                            .trim()
+                            .trim_end_matches(';')
+                            .trim_start_matches('@')
+                            .to_lowercase();
+                        values.push(user_vars.get(&var_key).cloned());
                     }
                 }
+                let final_sql = crate::executor::procedure::bind_placeholders(&sql_text, &values);
                 return self.handle_query(&final_sql).await.map(|_| Some(()));
             } else {
                 self.send_error(
@@ -10376,5 +10376,38 @@ mod tests {
                 recorded[0].message
             );
         }
+    }
+}
+
+/// What `PREPARE name FROM ...` names as its statement.
+enum PrepareSource {
+    /// A string literal's value.
+    Text(String),
+    /// A user variable (lower-cased, without its `@`).
+    Variable(String),
+}
+
+/// `source` read as one string literal (its value, escapes undone, as
+/// MySQL reads it) or one user variable; `None` for anything else.
+fn prepare_source(source: &str) -> Option<PrepareSource> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, source).tokenize().ok()?;
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)));
+    let first = significant.next()?;
+    if significant.next().is_some() {
+        return None;
+    }
+    match first {
+        Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) => {
+            Some(PrepareSource::Text(text))
+        }
+        Token::Word(word) if word.quote_style.is_none() && word.value.starts_with('@') => {
+            let name = word.value.trim_start_matches('@');
+            (!name.is_empty()).then(|| PrepareSource::Variable(name.to_lowercase()))
+        }
+        _ => None,
     }
 }

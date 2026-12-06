@@ -487,15 +487,7 @@ pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
                 return sql.to_string();
             };
             // Byte offset of a 1-based (line, column-in-characters) location.
-            let line_starts: Vec<usize> = std::iter::once(0)
-                .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
-                .collect();
-            let offset = |line: u64, column: u64| -> Option<usize> {
-                let start = *line_starts.get((line as usize).checked_sub(1)?)?;
-                let rest = &sql[start..];
-                let skip = (column as usize).checked_sub(1)?;
-                Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
-            };
+            let offset = byte_offsets(sql);
             let significant = |i: usize| !matches!(tokens[i].token, Token::Whitespace(_));
             let mut out = String::with_capacity(sql.len());
             let mut copied = 0;
@@ -539,6 +531,62 @@ pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
             out
         }
     }
+}
+
+/// For `sql`, the byte offset of a tokenizer location (1-based line, and
+/// column in characters).
+fn byte_offsets(sql: &str) -> impl Fn(u64, u64) -> Option<usize> + '_ {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    move |line: u64, column: u64| -> Option<usize> {
+        let start = *line_starts.get((line as usize).checked_sub(1)?)?;
+        let rest = &sql[start..];
+        let skip = (column as usize).checked_sub(1)?;
+        Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
+    }
+}
+
+/// `sql` (a statement prepared with `PREPARE ... FROM`) with its `?`
+/// placeholders, in order, replaced by the literals of `values` (`None`:
+/// `NULL`). A `?` inside a string or a comment is not a placeholder; text
+/// sqlparser cannot tokenize is returned as it is, to fail as it would.
+pub fn bind_placeholders(sql: &str, values: &[Option<Datum>]) -> String {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+        return sql.to_string();
+    };
+    let offset = byte_offsets(sql);
+    let mut values = values.iter();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in &tokens {
+        if !matches!(&token.token, Token::Placeholder(p) if p == "?") {
+            continue;
+        }
+        let Some(value) = values.next() else {
+            break;
+        };
+        let (Some(start), Some(end)) = (
+            offset(token.span.start.line, token.span.start.column),
+            offset(token.span.end.line, token.span.end.column),
+        ) else {
+            return sql.to_string();
+        };
+        if start < copied || end < start {
+            return sql.to_string();
+        }
+        out.push_str(&sql[copied..start]);
+        out.push_str(
+            &value
+                .as_ref()
+                .map_or_else(|| "NULL".to_string(), Datum::to_sql_literal),
+        );
+        copied = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// The expression a value's SQL literal reads as: all of the literal, or

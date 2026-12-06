@@ -1247,13 +1247,15 @@ the schema changes.
 ### SQL level
 
 ```
-PREPARE name FROM 'statement text'
+PREPARE name FROM {'statement text' | @var}
 EXECUTE name [USING @var, ...]
 {DEALLOCATE | DROP} PREPARE name
 ```
 
-Each `?` is replaced, in order, by the value of the corresponding user
-variable. The text must be a quoted literal (not a variable).
+The statement is a string literal, read as MySQL reads it (doubled
+quotes and backslash escapes undone), or the value of a user variable.
+Each `?` placeholder (not one inside a string or a comment) is replaced,
+in order, by the value of the corresponding user variable.
 
 ## System Tables
 
