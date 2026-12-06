@@ -792,10 +792,19 @@ impl QueryEngine {
         let Some(locked) = self.session.locked_tables.as_mut() else {
             return;
         };
+        let dropped_some = locked.locks.iter().any(|lock| gone.contains(&lock.table));
         locked.locks.retain(|lock| !gone.contains(&lock.table));
         // With its last table gone, table-locks mode ends, as in MySQL (the
-        // schema change has committed already).
-        if locked.locks.is_empty() {
+        // schema change has committed already). A view's lock is not a
+        // table's: MySQL's list holds the view's tables, not the view.
+        let only_views = {
+            let catalog = self.catalog.read();
+            locked
+                .locks
+                .iter()
+                .all(|lock| !lock.temporary && catalog.view_exists(&lock.table))
+        };
+        if dropped_some && only_views {
             self.release_table_locks();
             return;
         }

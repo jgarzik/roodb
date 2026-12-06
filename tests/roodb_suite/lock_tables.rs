@@ -338,14 +338,23 @@ async fn views_and_triggers_bring_their_tables() {
     ok(&mut a, "UNLOCK TABLES").await;
 
     // A table a locked view brings can be dropped; the view is then
-    // invalid (1356), not unlocked, and table locks go on.
+    // invalid (1356), not unlocked. With a second view still holding a
+    // table, table locks go on.
     ok(&mut a, "CREATE TABLE lgone (id INT)").await;
     ok(&mut a, "CREATE VIEW lvg AS SELECT * FROM lgone").await;
-    ok(&mut a, "LOCK TABLES lvg WRITE").await;
+    ok(&mut a, "LOCK TABLES lvg WRITE, lv READ").await;
     ok(&mut a, "DROP TABLE lgone").await;
     assert_eq!(error(&mut a, "SELECT * FROM lvg").await.0, 1356);
     assert_eq!(error(&mut a, "SELECT * FROM l3").await, not_locked("l3"));
     ok(&mut a, "UNLOCK TABLES").await;
+    // Locked with the view, the table is the last locked table: dropping
+    // it ends table locks, as in MySQL (whose list holds a view's tables,
+    // not the view).
+    ok(&mut a, "CREATE TABLE lgone (id INT)").await;
+    ok(&mut a, "LOCK TABLES lgone WRITE, lvg WRITE").await;
+    ok(&mut a, "DROP TABLE lgone").await;
+    ok(&mut a, "SELECT * FROM l3").await;
+    assert_eq!(error(&mut a, "SELECT * FROM lvg").await.0, 1356);
     ok(&mut a, "DROP VIEW lvg").await;
 }
 

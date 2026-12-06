@@ -659,7 +659,8 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 - **Schema changes.** Under `WRITE` a table can be altered, truncated,
   indexed, renamed (the lock moves to the new name) and dropped (its lock
   goes; the name stays locked to others until `UNLOCK TABLES`). Dropping
-  the last locked table ends table locks, as `UNLOCK TABLES` would. Under
+  the last locked table ends table locks, as `UNLOCK TABLES` would (the
+  tables a locked view reads count; the view itself does not). Under
   `READ` these are 1099. Creating a table is 1100. Creating or dropping
   views, routines or databases is 1192. Account statements are 1100 for
   `user`.
