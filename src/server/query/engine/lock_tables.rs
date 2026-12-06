@@ -636,6 +636,9 @@ impl QueryEngine {
                 });
                 match lock {
                     Some(j) => taken[j] = true,
+                    // Dropped under the lock: the view is invalid, which
+                    // the statement reports (1356), as in MySQL.
+                    None if !self.catalog.read().table_exists(covered) => {}
                     None => return Err(not_locked(&covered.table)),
                 }
             }

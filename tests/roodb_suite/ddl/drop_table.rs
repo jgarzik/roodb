@@ -296,3 +296,45 @@ async fn test_system_tables_protected_with_3554_while_mysql_user_tables_work() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A view whose table or column is gone is invalid (1356), named as the
+/// view the statement used, also through another view.
+#[tokio::test]
+async fn a_view_over_a_dropped_table_is_invalid() {
+    let server = TestServer::start("view_invalid").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE TABLE vi_t (a INT, b INT)",
+        "CREATE VIEW vi_v AS SELECT a, b FROM vi_t",
+        "CREATE VIEW vi_w AS SELECT * FROM vi_v",
+        "ALTER TABLE vi_t DROP COLUMN b",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
+    let invalid = |view: &str| {
+        format!(
+            "View 'test.{view}' references invalid table(s) or column(s) or function(s) or \
+             definer/invoker of view lack rights to use them"
+        )
+    };
+    for round in 0..2 {
+        for (sql, view) in [
+            ("SELECT * FROM vi_v", "vi_v"),
+            ("SELECT * FROM vi_w", "vi_w"),
+            ("SELECT 1 FROM vi_w WHERE 0", "vi_w"),
+        ] {
+            match conn.query_drop(sql).await.unwrap_err() {
+                mysql_async::Error::Server(e) => {
+                    assert_eq!((e.code, e.message), (1356, invalid(view)), "{sql}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        if round == 0 {
+            conn.query_drop("DROP TABLE vi_t").await.unwrap();
+        }
+    }
+    conn.query_drop("DROP VIEW vi_w, vi_v").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

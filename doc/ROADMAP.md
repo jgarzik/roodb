@@ -193,6 +193,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
+- The `mysql.time_zone*` tables do not exist, nor `LOCK TABLES`' rule for
+  system tables (1428: one locked `WRITE` means all, and only those).
 - Most native functions do not check their argument count (MySQL's 1582);
   only the user-lock functions and `SLEEP` are in the resolver's arity
   table.

@@ -2794,9 +2794,30 @@ impl<'a> Resolver<'a> {
                         SqlError::Parse(format!("Invalid view '{}': {}", table_name, e))
                     })?;
                     if let sp::Statement::Query(query) = view_stmt {
-                        let mut inner_select = within.resolve_select_body(query.body.as_ref())?;
+                        // A table or column the view's query names that is
+                        // gone makes the view invalid (MySQL 1356), named
+                        // as the outermost view the statement used.
+                        let invalid = |e: SqlError| match e {
+                            SqlError::TableNotFound(_)
+                            | SqlError::ColumnNotFound(_)
+                            | SqlError::Mysql { code: 1356, .. } => SqlError::mysql(
+                                1356,
+                                "HY000",
+                                format!(
+                                    "View '{table_name}' references invalid table(s) or \
+                                     column(s) or function(s) or definer/invoker of view lack \
+                                     rights to use them"
+                                ),
+                            ),
+                            other => other,
+                        };
+                        let mut inner_select = within
+                            .resolve_select_body(query.body.as_ref())
+                            .map_err(invalid)?;
                         // Apply ORDER BY and LIMIT/OFFSET from the view's query
-                        within.resolve_query_order_limit(&mut inner_select, &query)?;
+                        within
+                            .resolve_query_order_limit(&mut inner_select, &query)
+                            .map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
                         let columns: Vec<(String, DataType, bool)> = inner_select
                             .columns
