@@ -346,6 +346,9 @@ impl Parser<'_> {
     fn start_modes(&mut self) -> Result<TxnStmt, SyntaxError> {
         let mut consistent_snapshot = false;
         let mut access = None;
+        // READ ONLY and READ WRITE together: found, as in MySQL, once the
+        // whole statement is read, so the error is at its end.
+        let mut conflict = false;
         if self.at == self.toks.len() || matches!(self.toks[self.at].0, Tok::Semicolon) {
             return Ok(TxnStmt::Start {
                 consistent_snapshot,
@@ -358,18 +361,20 @@ impl Parser<'_> {
                 self.expect("SNAPSHOT")?;
                 consistent_snapshot = true;
             } else if self.peek_is("READ") {
-                let before = self.at;
                 self.at += 1;
                 let mode = self.access()?;
-                if access.is_some_and(|a| a != mode) {
-                    self.at = before;
-                    return Err(self.error());
-                }
+                conflict |= access.is_some_and(|a| a != mode);
                 access = Some(mode);
             } else {
                 return Err(self.error());
             }
             if !self.eat_comma() {
+                if conflict {
+                    self.end()?;
+                    return Err(SyntaxError {
+                        near: String::new(),
+                    });
+                }
                 return Ok(TxnStmt::Start {
                     consistent_snapshot,
                     access,
@@ -882,10 +887,15 @@ mod tests {
                 access: Some(Access::ReadOnly)
             }
         );
+        // Conflicting modes are found once the statement is read, as in
+        // MySQL: the error is at its end.
+        assert_eq!(near("START TRANSACTION READ ONLY, READ WRITE"), "");
         assert_eq!(
-            near("START TRANSACTION READ ONLY, READ WRITE"),
-            "READ WRITE"
+            near("START TRANSACTION READ ONLY, READ WRITE, WITH CONSISTENT SNAPSHOT"),
+            ""
         );
+        // A syntax error after them is reported where it is.
+        assert_eq!(near("START TRANSACTION READ ONLY, READ WRITE, x"), "x");
         assert_eq!(near("START TRANSACTION READ"), "");
         assert_eq!(near("BEGIN WORK x"), "x");
         // T-SQL's BEGIN TRAN reaches here translated; anything else after
