@@ -243,6 +243,19 @@ finds. Known already, from an audit of SQL.md against a running server:
   `SHOW WARNINGS` / `SHOW ERRORS` do not list it (after a refused
   `COM_STMT_PREPARE` they list the statement before's warnings); MySQL
   lists the error (`Error 1295 ...` after a refused prepare).
+- `SHOW COUNT(*) ERRORS` sent as text has no handler; `SHOW WARNINGS
+  LIMIT n` ignores the limit; `SHOW COUNT(*) WARNINGS` returns its count as
+  a VARCHAR column (MySQL: BIGINT `@@session.warning_count`).
+- In a procedure, `ORDER BY a` / `GROUP BY a` where `a` is a local becomes
+  `ORDER BY 5`, read as a column position ("Unknown column '5'"); MySQL
+  uses the local's value as a constant.
+- Procedure bodies are still split and rewritten as text in places:
+  `normalize_declare_stmts` splits on every `;` (inside string literals
+  too) and rejoins with `"; "`; both FETCH regexes (engine.rs, parser.rs)
+  ignore quotes, and the engine one escapes its carrier by doubling quotes
+  only. Read the body with the tokenizer instead.
+- In a procedure, `SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`
+  fails to parse at `CREATE PROCEDURE`.
 - `SET @`c d` = 9` (a backquoted user variable whose name needs the
   quotes) fails: `Unsupported: Value: Placeholder("@c d")`; MySQL assigns.
 - A procedure argument that is a subquery expression
