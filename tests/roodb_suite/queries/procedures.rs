@@ -653,3 +653,49 @@ async fn test_procedure_local_named_as_key_column() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// `:=` in a body is what it is at top level: an assignment in a SELECT
+/// list, text in a string literal, as in MySQL.
+#[tokio::test]
+async fn test_procedure_colon_equals_assigns_and_stays_in_strings() {
+    let server = TestServer::start("proc_colon_equals").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE pce_db",
+        "USE pce_db",
+        "CREATE TABLE pce_t (x INT)",
+        "INSERT INTO pce_t VALUES (1), (2), (3)",
+        "CREATE TABLE pce_u (n INT, s VARCHAR(20))",
+        "CREATE PROCEDURE pce_p() BEGIN \
+         DECLARE k INT DEFAULT 0; \
+         SET k := 7; \
+         SET @n = 0; \
+         SELECT @n := @n + 1 FROM pce_t; \
+         INSERT INTO pce_u VALUES (LENGTH('a:=b'), 'x:=y'); \
+         SET @k = k; \
+         END",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // At top level, := in a SELECT list assigns.
+    conn.query_drop("SET @n = 0").await.unwrap();
+    let top: Vec<i64> = conn.query("SELECT @n := @n + 1 FROM pce_t").await.unwrap();
+    assert_eq!(top, [1, 2, 3]);
+    let n: Option<i64> = conn.query_first("SELECT @n").await.unwrap();
+    assert_eq!(n, Some(3));
+
+    let rows: Vec<i64> = conn.query("CALL pce_p()").await.unwrap();
+    assert_eq!(rows, [1, 2, 3]);
+    let row: (Option<i64>, Option<i64>) = conn.query_first("SELECT @n, @k").await.unwrap().unwrap();
+    assert_eq!(row, (Some(3), Some(7)));
+    let stored: (i64, String) = conn
+        .query_first("SELECT n, s FROM pce_u")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, (4, "x:=y".to_string()));
+    drop(conn);
+    server.shutdown().await;
+}

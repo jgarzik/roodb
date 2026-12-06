@@ -8524,9 +8524,10 @@ impl QueryEngine {
         // Pre-process: convert MySQL DECLARE variable statements to SET.
         // DECLARE var_name TYPE [DEFAULT expr]; → SET var_name = expr;
         // DECLARE var_name CURSOR FOR query; → kept as-is (sqlparser handles this)
-        // Normalize := to = for SET statements (MySQL supports both)
-        let inner = inner.replace(":=", "=");
-        let processed = Self::normalize_declare_stmts(&inner);
+        // `:=` is left as written: the parser reads it as `=` where it
+        // assigns in a SET list, and elsewhere it is the assignment
+        // operator (`SELECT @n := @n + 1`) or a string's text.
+        let processed = Self::normalize_declare_stmts(inner);
 
         // Wrap in BEGIN...END and CREATE PROCEDURE for parsing
         let wrapper = format!("CREATE PROCEDURE __body__() BEGIN {} END", processed);
