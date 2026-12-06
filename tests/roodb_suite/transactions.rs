@@ -924,19 +924,21 @@ async fn savepoints_undo_part_of_a_transaction() {
     c.query_drop("ROLLBACK TO r").await.unwrap();
     c.query_drop("COMMIT").await.unwrap();
 
-    // Prepared, and in a procedure body, whose savepoints are the
-    // caller's. (Creating the procedure commits: it comes first.)
+    // Around prepared statements (savepoint statements themselves cannot
+    // be prepared, 1295, as in MySQL), and in a procedure body, whose
+    // savepoints are the caller's. (Creating the procedure commits: it
+    // comes first.)
     c.query_drop(
         "CREATE PROCEDURE sp_proc() BEGIN SAVEPOINT proc_sp; INSERT INTO sp1 VALUES (50); END",
     )
     .await
     .unwrap();
     c.query_drop("BEGIN").await.unwrap();
-    c.exec_drop("SAVEPOINT e", ()).await.unwrap();
+    c.query_drop("SAVEPOINT e").await.unwrap();
     c.exec_drop("INSERT INTO sp1 VALUES (40)", ())
         .await
         .unwrap();
-    c.exec_drop("ROLLBACK TO SAVEPOINT e", ()).await.unwrap();
+    c.query_drop("ROLLBACK TO SAVEPOINT e").await.unwrap();
     c.query_drop("CALL sp_proc()").await.unwrap();
     c.query_drop("ROLLBACK TO proc_sp").await.unwrap();
     c.query_drop("COMMIT").await.unwrap();

@@ -908,8 +908,8 @@ supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
 | `SET [GLOBAL \| SESSION \| LOCAL] TRANSACTION characteristic [, characteristic]` | `ISOLATION LEVEL {READ UNCOMMITTED \| READ COMMITTED \| REPEATABLE READ \| SERIALIZABLE}`, `READ ONLY`, `READ WRITE` (each at most once). Without a scope, for the next transaction only: refused inside one (1568), and kept until a transaction ends by `COMMIT`, `ROLLBACK` or an implicit commit, or until a statement outside a transaction that uses a table has run (it is a transaction of its own); one refused before it used a table (1792, say), or that used none, leaves it, as in MySQL. A `SESSION` value set afterwards (by `SET SESSION TRANSACTION` or `SET SESSION transaction_isolation` / `transaction_read_only`) replaces it for that characteristic. `SESSION` for this session's next transactions, allowed inside one; `GLOBAL` (`root` only) for sessions that start later |
 
 The same statements run in procedure bodies, and as prepared statements
-but for `BEGIN` and `START TRANSACTION`, which cannot be prepared (1295),
-as in MySQL.
+but for `BEGIN`, `START TRANSACTION` and the savepoint statements, which
+cannot be prepared (1295), as in MySQL.
 
 A `READ ONLY` transaction (`START TRANSACTION READ ONLY`, or
 `transaction_read_only` set for the session or the next transaction)
@@ -1252,7 +1252,7 @@ as can `COMMIT`, `ROLLBACK` and `SET`, whose parameters go in as
 literals (a `SET` whose parameters do not match its placeholders is error
 1295). As in MySQL, some statements cannot be prepared at all, by either
 protocol (error 1295): `BEGIN` and `START TRANSACTION` in every form,
-`LOCK TABLES`, `UNLOCK TABLES`, and the diagnostic statements `SHOW
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, `LOCK TABLES`, `UNLOCK TABLES`, and the diagnostic statements `SHOW
 WARNINGS`, `SHOW ERRORS` and `SHOW COUNT(*) WARNINGS|ERRORS` (with or
 without `LIMIT`). Other statements that the server handles outside
 its planner (`SHOW`, `USE`, `CALL`, and the like) should be

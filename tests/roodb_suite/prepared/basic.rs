@@ -610,6 +610,9 @@ async fn test_diagnostic_and_start_transaction_cannot_be_prepared() {
         "START TRANSACTION",
         "START TRANSACTION READ ONLY",
         "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+        "SAVEPOINT a",
+        "ROLLBACK TO SAVEPOINT a",
+        "RELEASE SAVEPOINT a",
     ] {
         match conn.prep(sql).await {
             Err(mysql_async::Error::Server(e)) => {

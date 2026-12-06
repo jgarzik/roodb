@@ -75,7 +75,10 @@ pub(crate) fn refuse_unpreparable(sql: &str) -> ProtocolResult<()> {
             parse(sql),
             Some(Ok(TxnStmt::LockTables(_)
                 | TxnStmt::UnlockTables
-                | TxnStmt::Start { .. }))
+                | TxnStmt::Start { .. }
+                | TxnStmt::Savepoint(_)
+                | TxnStmt::RollbackToSavepoint(_)
+                | TxnStmt::ReleaseSavepoint(_)))
         );
     if refused {
         return Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
