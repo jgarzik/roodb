@@ -1,13 +1,15 @@
 # Test: Database operations
 SHOW DATABASES;
 Database
-default
+information_schema
+mysql
 test
 CREATE DATABASE mydb1;
 SHOW DATABASES;
 Database
-default
+information_schema
 mydb1
+mysql
 test
 CREATE DATABASE IF NOT EXISTS mydb1;
 USE mydb1;
@@ -21,6 +23,7 @@ test
 DROP DATABASE mydb1;
 SHOW DATABASES;
 Database
-default
+information_schema
+mysql
 test
 DROP DATABASE IF EXISTS mydb1;

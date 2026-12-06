@@ -96,7 +96,7 @@ REPLACE INTO t9 (a, b) VALUES (3, 'three');
 SELECT * FROM t9 ORDER BY a;
 a	b
 1	one
-2	two
+2	TWO
 3	three
 DROP TABLE t9;
 # Cleanup
