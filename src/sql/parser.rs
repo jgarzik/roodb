@@ -1009,8 +1009,11 @@ impl Parser {
         let bytes = sql.as_bytes();
         let word_at = |i: usize, word: &str| {
             let end = i + word.len();
-            end <= bytes.len()
-                && sql[i..end].eq_ignore_ascii_case(word)
+            // Bytes, not str: `i` may fall inside a character that is not
+            // ASCII, and an ASCII word never matches there.
+            bytes
+                .get(i..end)
+                .is_some_and(|b| b.eq_ignore_ascii_case(word.as_bytes()))
                 && (i == 0 || !is_word_byte(bytes[i - 1]))
                 && (end == bytes.len() || !is_word_byte(bytes[end]))
         };
@@ -1771,6 +1774,29 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_in_values_is_the_keyword_only() {
+        let r = |sql| Parser::replace_default_in_values(sql).into_owned();
+        assert_eq!(
+            r("INSERT INTO t VALUES (DEFAULT, 'default', `default`, \"DEFAULT\")"),
+            "INSERT INTO t VALUES (__ROODB_DEFAULT__, 'default', `default`, \"DEFAULT\")"
+        );
+        assert_eq!(
+            r("INSERT INTO t VALUES ('a;b', default)"),
+            "INSERT INTO t VALUES ('a;b', __ROODB_DEFAULT__)"
+        );
+        assert_eq!(r("SELECT 1; SELECT DEFAULT"), "SELECT 1; SELECT DEFAULT");
+        // Text that is not ASCII, outside quotes as well as in them.
+        assert_eq!(
+            r("INSERT INTO té (ç) VALUES (DEFAULT, 'é') -- ü"),
+            "INSERT INTO té (ç) VALUES (__ROODB_DEFAULT__, 'é') -- ü"
+        );
+        assert_eq!(
+            r("INSERT INTO t VALUES (éDEFAULT, DEFAULTé)"),
+            "INSERT INTO t VALUES (éDEFAULT, DEFAULTé)"
+        );
+    }
 
     #[test]
     fn bang_replacement_keeps_text_intact() {
