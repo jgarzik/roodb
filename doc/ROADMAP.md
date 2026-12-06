@@ -10,7 +10,6 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| TXN | Transaction semantics |
 | MTD | Multi-table DELETE and UPDATE |
 | COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
@@ -20,13 +19,6 @@ multi-core machines.
 | OPT | Deep CPU and adaptive performance |
 
 ---
-
-## TXN — Transaction semantics
-
-The plan, in order. Stages end with a review, a push and CI.
-
-**Stage 4: locking**
-- Close: MySQL test extracts, docs, benchmarks against the phase's start.
 
 ## MTD — Multi-table DELETE and UPDATE
 
