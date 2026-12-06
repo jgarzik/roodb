@@ -172,6 +172,53 @@ async fn an_autocommit_statement_uses_up_set_transaction() {
     c.query_drop("COMMIT").await.unwrap();
 }
 
+/// A session value set after `SET TRANSACTION` replaces what that gave the
+/// next transaction, characteristic by characteristic, as in MySQL
+/// (probed on 8.0.46).
+#[tokio::test]
+async fn a_session_value_replaces_set_transaction() {
+    let server = TestServer::start("txn_session_over_next").await;
+    let mut c = server.connect().await;
+    let mut other = server.connect().await;
+    fresh(&mut c, "tsn").await;
+    c.query_drop("SET TRANSACTION READ ONLY").await.unwrap();
+    c.query_drop("SET SESSION TRANSACTION READ WRITE")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO tsn VALUES (1)").await.unwrap();
+    // Another characteristic leaves it.
+    c.query_drop("SET TRANSACTION READ ONLY").await.unwrap();
+    c.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .unwrap();
+    let e = c
+        .query_drop("INSERT INTO tsn VALUES (2)")
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&e), 1792);
+    c.query_drop("SET SESSION transaction_read_only = OFF")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO tsn VALUES (3)").await.unwrap();
+
+    // The level: REPEATABLE READ, not the READ COMMITTED given before it.
+    c.query_drop("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .unwrap();
+    c.query_drop("SET @@session.transaction_isolation = 'REPEATABLE-READ'")
+        .await
+        .unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    assert_eq!(ids(&mut c, "tsn").await, [1, 3]);
+    other
+        .query_drop("INSERT INTO tsn VALUES (4)")
+        .await
+        .unwrap();
+    assert_eq!(ids(&mut c, "tsn").await, [1, 3]);
+    c.query_drop("COMMIT").await.unwrap();
+    assert_eq!(ids(&mut c, "tsn").await, [1, 3, 4]);
+}
+
 /// Transaction statements work as prepared statements and in procedure
 /// bodies.
 #[tokio::test]

@@ -3536,6 +3536,16 @@ impl QueryEngine {
                 next.access = characteristics.access.or(next.access);
             }
             TxnScope::Session => {
+                // A session value replaces what SET TRANSACTION gave the
+                // next transaction for the same characteristic, as in
+                // MySQL (which keeps one value for both).
+                let next = &mut self.session.next_transaction;
+                if characteristics.isolation.is_some() {
+                    next.isolation = None;
+                }
+                if characteristics.access.is_some() {
+                    next.access = None;
+                }
                 if let Some(level) = characteristics.isolation {
                     self.session.set_isolation_level(level);
                 }
