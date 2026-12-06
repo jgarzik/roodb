@@ -95,6 +95,23 @@ async fn user_locks_in_one_connection() {
         .unwrap_err();
     assert_eq!(error_code(&e), 4163);
 
+    // A wrong number of arguments is refused before anything is taken.
+    for sql in [
+        "SELECT GET_LOCK('arity')",
+        "SELECT GET_LOCK('arity', 0, 1)",
+        "SELECT RELEASE_LOCK()",
+        "SELECT RELEASE_LOCK('arity', 1)",
+        "SELECT RELEASE_ALL_LOCKS('arity')",
+        "SELECT IS_USED_LOCK()",
+        "SELECT IS_FREE_LOCK('arity', 'v')",
+        "SELECT SLEEP()",
+        "SELECT SLEEP(0, 1)",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(error_code(&e), 1582, "{sql}");
+    }
+    assert_eq!(int(&mut c, "SELECT IS_FREE_LOCK('arity')").await, Some(1));
+
     // Locks outlive the transaction; RELEASE_ALL_LOCKS counts each taking.
     c.query_drop("BEGIN").await.unwrap();
     assert_eq!(int(&mut c, "SELECT GET_LOCK('t', NULL)").await, Some(1));

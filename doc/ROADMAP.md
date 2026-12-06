@@ -170,6 +170,10 @@ finds. Known already, from an audit of SQL.md against a running server:
   insert; `INSERT ... SELECT` fires nothing.
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
+- `KILL` takes a literal ID only: `KILL @id` is a syntax error.
+- Most native functions do not check their argument count (MySQL's 1582);
+  only the user-lock functions and `SLEEP` are in the resolver's arity
+  table.
 - A table named twice in one `FROM` under one name (`FROM t, t`) is
   accepted (MySQL: 1066); holding table locks it is 1100.
 - A write prepared in a `READ ONLY` transaction is refused (1792) when it
@@ -177,8 +181,9 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 
 **Stored routines**
-- Every error a procedure body raises is reported as 1105
-  (`Procedure execution error: ...`), not with its own code.
+- Every error a procedure or trigger body raises is reported as 1105
+  (`Procedure execution error: ...`, `Invalid operation: ...`), not with
+  its own code.
 - Local variables are substituted as text, inside string literals too.
 - `CONTINUE HANDLER` cannot set a local variable.
 - `IF` in a function body returns NULL.
@@ -190,6 +195,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `SHOW WARNINGS` is always empty; `SHOW VARIABLES` is empty.
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
+- A stored function call is labelled in capitals (`F1()` for `f1()`).
 - `SET` of an unknown variable is accepted silently.
 
 **Protocol and interruption**

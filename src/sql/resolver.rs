@@ -3265,6 +3265,7 @@ impl<'a> Resolver<'a> {
                     sp::FunctionArguments::None => Vec::new(),
                     _ => return Err(SqlError::Unsupported("Function arguments".to_string())),
                 };
+                check_native_arity(&name, args.len())?;
                 let result_type = infer_function_result_type(&name, &args)?;
                 // Extract SEPARATOR clause for GROUP_CONCAT
                 let separator = if let sp::FunctionArguments::List(list) = &func.args {
@@ -5705,6 +5706,31 @@ fn infer_unary_result_type(op: UnaryOp, expr: &ResolvedExpr) -> SqlResult<DataTy
             }
         }
         UnaryOp::BitwiseNot => Ok(DataType::BigInt),
+    }
+}
+
+/// The number of arguments a native function takes, as MySQL's grammar
+/// fixes it: (least, most). Functions not listed are not checked yet.
+fn native_arity(upper: &str) -> Option<(usize, usize)> {
+    Some(match upper {
+        "GET_LOCK" => (2, 2),
+        "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "SLEEP" => (1, 1),
+        "RELEASE_ALL_LOCKS" => (0, 0),
+        _ => return None,
+    })
+}
+
+/// MySQL's 1582 for a native function given the wrong number of arguments,
+/// found before the statement runs (so nothing it would do is done).
+fn check_native_arity(name: &str, given: usize) -> SqlResult<()> {
+    let upper = name.to_uppercase();
+    match native_arity(&upper) {
+        Some((least, most)) if given < least || given > most => Err(SqlError::mysql(
+            1582,
+            "42000",
+            format!("Incorrect parameter count in the call to native function '{upper}'"),
+        )),
+        _ => Ok(()),
     }
 }
 
