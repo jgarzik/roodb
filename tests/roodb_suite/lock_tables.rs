@@ -180,6 +180,7 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
         ("FLUSH TABLES l2, l1", read_locked("l1")),
         ("FLUSH TABLE l3", not_locked("l3")),
         ("FLUSH TABLE tt", not_locked("tt")),
+        ("FLUSH PRIVILEGES", not_locked("user")),
     ] {
         assert_eq!(error(&mut a, sql).await, expected, "{sql}");
     }

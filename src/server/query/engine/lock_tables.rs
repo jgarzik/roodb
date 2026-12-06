@@ -599,9 +599,13 @@ impl QueryEngine {
                     sp::ObjectType::View | sp::ObjectType::Schema | sp::ObjectType::Database,
                 ..
             } => return Err(locked_or_active()),
-            // They change the account tables (MySQL's `mysql.user`), which
-            // are not locked.
-            S::CreateUser(_)
+            // They change, or read again, the account tables (MySQL's
+            // `mysql.user`), which are not locked.
+            S::Flush {
+                object_type: sp::FlushType::Privileges,
+                ..
+            }
+            | S::CreateUser(_)
             | S::AlterUser(_)
             | S::CreateRole(_)
             | S::Grant(_)
