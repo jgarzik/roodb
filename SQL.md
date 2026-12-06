@@ -1414,9 +1414,10 @@ unknown function, duplicate view or procedure) are reported as 1105.
   only those variables.
 - `SHOW VARIABLES` is empty; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
-  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`)
-  and storage counters (`Roodb_snapshots`, `Roodb_history_length`,
-  `Roodb_tombstones`, `Roodb_tombstone_compactions`).
+  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`),
+  storage counters (`Roodb_snapshots`, `Roodb_history_length`,
+  `Roodb_tombstones`, `Roodb_tombstone_compactions`) and the open
+  connections (`Threads_connected`).
 - `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
   requires `--secure-file-priv` to be configured (default `NULL` refuses loads
   with error 1290).

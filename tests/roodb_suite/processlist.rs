@@ -255,3 +255,31 @@ async fn a_user_sees_only_their_own_connections() {
         .await
         .unwrap();
 }
+
+/// `SHOW GLOBAL STATUS LIKE 'Threads_connected'`: the open connections, as
+/// MySQL's test suite counts sessions with it.
+#[tokio::test]
+async fn threads_connected_counts_open_connections() {
+    use crate::test_utils::process::ServerProcess;
+
+    async fn threads(conn: &mut Conn) -> u64 {
+        let row: Option<(String, String)> = conn
+            .query_first("SHOW GLOBAL STATUS LIKE 'Threads_connected'")
+            .await
+            .unwrap();
+        row.expect("Threads_connected").1.parse().unwrap()
+    }
+    let mut server = ServerProcess::init(&[]);
+    server.start();
+    let mut a = Conn::new(server.opts()).await.unwrap();
+    assert_eq!(threads(&mut a).await, 1);
+    let b = Conn::new(server.opts()).await.unwrap();
+    assert_eq!(threads(&mut a).await, 2);
+    b.disconnect().await.unwrap();
+    // The server notices the disconnect on its own time.
+    let ceiling = std::time::Instant::now() + Duration::from_secs(30);
+    while threads(&mut a).await != 1 {
+        assert!(std::time::Instant::now() < ceiling, "still counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

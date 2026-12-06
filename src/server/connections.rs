@@ -152,6 +152,11 @@ impl Connections {
         }
     }
 
+    /// How many connections are open (MySQL's `Threads_connected`).
+    pub fn count(&self) -> usize {
+        self.open.lock().len()
+    }
+
     /// The connection with this ID, if it is open.
     pub fn get(&self, id: u64) -> Option<ConnectionEntry> {
         let id = u32::try_from(id).ok()?;

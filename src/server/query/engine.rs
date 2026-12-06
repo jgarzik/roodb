@@ -6486,7 +6486,7 @@ impl QueryEngine {
             // is not there, and not counted.)
             let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
             let storage = self.mvcc.inner().status();
-            let status: [(&str, u64); 9] = [
+            let status: [(&str, u64); 10] = [
                 ("Innodb_row_lock_current_waits", waiting as u64),
                 ("Roodb_row_locks", record_locks as u64),
                 ("Roodb_gap_locks", gap_locks as u64),
@@ -6496,6 +6496,7 @@ impl QueryEngine {
                 ("Roodb_history_length", storage.history),
                 ("Roodb_tombstones", storage.tombstones),
                 ("Roodb_tombstone_compactions", storage.tombstone_compactions),
+                ("Threads_connected", self.connections.count() as u64),
             ];
             // The pattern, if any, is the quoted text after LIKE.
             let pattern = sql_upper.split_once(" LIKE ").map(|(_, p)| {
