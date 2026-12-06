@@ -615,3 +615,84 @@ async fn where_lock_tables_cannot_be() {
     ok(&mut a, "CALL lread2()").await;
     ok(&mut a, "UNLOCK TABLES").await;
 }
+
+/// Holding table locks, as MySQL 8.0.46 has it: CREATE TABLE ... SELECT
+/// makes a table that is not locked (1100); a trigger is created or
+/// dropped only on a table locked WRITE (1099); FLUSH TABLES WITH READ
+/// LOCK and CREATE FUNCTION are 1192; a function body may not lock tables
+/// (1314); the lock of a table renamed by ALTER TABLE ... ADD INDEX, RENAME
+/// follows it.
+#[tokio::test]
+async fn what_a_locked_session_may_create_rename_and_flush() {
+    let (_server, mut a, _b) = start().await;
+    for sql in [
+        "CREATE TABLE cr_t1 (a INT)",
+        "CREATE TABLE cr_u (a INT)",
+        "CREATE TABLE cr_t3 (a INT)",
+    ] {
+        ok(&mut a, sql).await;
+    }
+    ok(&mut a, "LOCK TABLES cr_t1 READ").await;
+    assert_eq!(
+        error(&mut a, "CREATE TABLE cr_t2 SELECT * FROM cr_t1").await,
+        not_locked("cr_t2")
+    );
+    let locked_or_active = (
+        1192,
+        "Can't execute the given command because you have active locked tables or an \
+         active transaction"
+            .to_string(),
+    );
+    assert_eq!(
+        error(&mut a, "CREATE FUNCTION cr_f() RETURNS INT RETURN 1").await,
+        locked_or_active
+    );
+    assert_eq!(
+        error(
+            &mut a,
+            "CREATE TRIGGER cr_tr BEFORE INSERT ON cr_t1 FOR EACH ROW INSERT INTO cr_u VALUES (1)"
+        )
+        .await,
+        read_locked("cr_t1")
+    );
+    assert_eq!(
+        error(&mut a, "FLUSH TABLES WITH READ LOCK").await,
+        locked_or_active
+    );
+    ok(&mut a, "UNLOCK TABLES").await;
+
+    ok(&mut a, "LOCK TABLES cr_t1 WRITE").await;
+    ok(
+        &mut a,
+        "CREATE TRIGGER cr_tr BEFORE INSERT ON cr_t1 FOR EACH ROW INSERT INTO cr_u VALUES (1)",
+    )
+    .await;
+    ok(&mut a, "DROP TRIGGER cr_tr").await;
+    ok(&mut a, "UNLOCK TABLES").await;
+    ok(
+        &mut a,
+        "CREATE TRIGGER cr_tr2 BEFORE INSERT ON cr_t1 FOR EACH ROW INSERT INTO cr_u VALUES (1)",
+    )
+    .await;
+    ok(&mut a, "LOCK TABLES cr_t1 READ, cr_u WRITE").await;
+    assert_eq!(
+        error(&mut a, "DROP TRIGGER cr_tr2").await,
+        read_locked("cr_t1")
+    );
+    ok(&mut a, "UNLOCK TABLES").await;
+    ok(&mut a, "DROP TRIGGER cr_tr2").await;
+
+    ok(&mut a, "LOCK TABLES cr_t3 WRITE").await;
+    ok(&mut a, "ALTER TABLE cr_t3 ADD INDEX i(a), RENAME TO cr_tt").await;
+    ok(&mut a, "SELECT * FROM cr_tt").await;
+    ok(&mut a, "UNLOCK TABLES").await;
+
+    assert_eq!(
+        error(
+            &mut a,
+            "CREATE FUNCTION cr_g() RETURNS INT BEGIN LOCK TABLES cr_t1 READ; RETURN 1; END"
+        )
+        .await,
+        (1314, "LOCK is not allowed in stored procedures".to_string())
+    );
+}

@@ -2317,6 +2317,7 @@ impl QueryEngine {
                 } if !self.temp.is_temp_table(table) => {
                     self.online_create_index(table, spec, *algorithm, *lock)
                         .await?;
+                    self.after_locked_schema_change(plan).await;
                     return self.send_ok().await;
                 }
                 PhysicalPlan::AlterTable {
@@ -2352,6 +2353,8 @@ impl QueryEngine {
                     if crate::executor::ddl::alter_ops_add_index(ops) {
                         self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                             .await?;
+                        // A RENAME among the operations moves the table's lock.
+                        self.after_locked_schema_change(plan).await;
                         return self.send_ok().await;
                     }
                 }
@@ -7519,6 +7522,13 @@ impl QueryEngine {
                 )
                 .await;
         }
+        // Holding table locks, a trigger is created only on a table locked
+        // WRITE (1100, 1099), as in MySQL.
+        if let Some(locked) = &self.session.locked_tables {
+            if let Err(e) = self.locked_for_change(locked, &def.table_name) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
+        }
         // Nor on a temporary table: the trigger would be stored for everyone
         // and outlive the table.
         if self.temp.is_temp_table(&def.table_name) {
@@ -7618,6 +7628,13 @@ impl QueryEngine {
                 }
                 _ => None,
             });
+        // Holding table locks, a trigger is dropped only from a table locked
+        // WRITE (1100, 1099), as in MySQL.
+        if let (Some(locked), Some(table)) = (&self.session.locked_tables, &on_table) {
+            if let Err(e) = self.locked_for_change(locked, table) {
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
+        }
         let locks = on_table
             .map(|table| self.object_change(&table))
             .unwrap_or_default();
@@ -8231,6 +8248,16 @@ impl QueryEngine {
         };
 
         let (database, func_name) = self.routine_name(caps.get(1).unwrap().as_str())?;
+        // As for procedures: holding table locks, no routine may be created
+        // (1192), and a body may not lock or unlock tables (1314).
+        if self.session.locked_tables.is_some() {
+            let e = lock_tables::locked_or_active();
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+        if let Some(what) = routine_body_locks(caps.get(4).map_or("", |m| m.as_str())) {
+            let e = lock_tables::not_in_routine(what);
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         if !self.begin_schema_change(Vec::new()).await? {
             return Ok(());
         }
@@ -10497,4 +10524,27 @@ fn prepare_source(source: &str) -> Option<PrepareSource> {
         }
         _ => None,
     }
+}
+
+/// Whether a routine body's text locks or unlocks tables, outside its
+/// strings and comments: `LOCK` or `UNLOCK`, for error 1314.
+fn routine_body_locks(body: &str) -> Option<&'static str> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let tokens = Tokenizer::new(&dialect, body).tokenize().ok()?;
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+            Token::Whitespace(_) => None,
+            _ => Some(String::new()),
+        })
+        .collect();
+    words
+        .windows(2)
+        .find_map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
+            ("LOCK", "TABLE" | "TABLES") => Some("LOCK"),
+            ("UNLOCK", "TABLE" | "TABLES") => Some("UNLOCK"),
+            _ => None,
+        })
 }

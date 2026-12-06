@@ -669,9 +669,13 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
   tables a locked view reads count; the view itself does not). Under
   `READ` these are 1099. `FLUSH TABLES` needs every locked table `WRITE`,
   `FLUSH TABLE t` needs `t` locked `WRITE` (1099, or 1100 if not locked;
-  a temporary table too). Creating a table is 1100. Creating or dropping
-  views, routines or databases is 1192. Account statements and `FLUSH
-  PRIVILEGES` are 1100 for `user`.
+  a temporary table too). Creating a table is 1100, `CREATE TABLE ...
+  SELECT` included (a temporary one may be). A trigger is created or
+  dropped only on a table locked `WRITE` (1100, 1099). Creating or
+  dropping views, routines or databases, and `FLUSH TABLES WITH READ
+  LOCK`, are 1192. Account statements and `FLUSH PRIVILEGES` are 1100 for
+  `user`. A stored function's body, as a procedure's, may not lock or
+  unlock tables (1314).
 - **How locks end.** `UNLOCK TABLES` gives them up and commits the open
   transaction, but only if locks were held. Starting a transaction (`BEGIN`,
   `START TRANSACTION`), another `LOCK TABLES`, `COM_RESET_CONNECTION` and

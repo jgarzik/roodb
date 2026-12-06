@@ -604,6 +604,9 @@ impl QueryEngine {
                 object_type:
                     sp::ObjectType::View | sp::ObjectType::Schema | sp::ObjectType::Database,
                 ..
+            }
+            | S::Flush {
+                read_lock: true, ..
             } => return Err(locked_or_active()),
             // They change, or read again, the account tables (MySQL's
             // `mysql.user`), which are not locked.
@@ -650,6 +653,13 @@ impl QueryEngine {
                 }
             }
             return Ok(());
+        }
+        match stmt {
+            // CREATE TABLE ... SELECT makes a table that is not locked.
+            S::CreateTable(create) if create.query.is_some() && !create.temporary => {
+                return Err(not_locked(&last_part(&create.name)));
+            }
+            _ => {}
         }
         let uses = match stmt {
             S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Set(_) => uses_of(stmt),
@@ -783,24 +793,7 @@ impl QueryEngine {
         let Some(locked) = &self.session.locked_tables else {
             return Ok(());
         };
-        let changed = |name: &TableName| -> Result<(), QueryError> {
-            if self.temp.is_temp_table(name) {
-                return Ok(());
-            }
-            let mut locks = locked
-                .locks
-                .iter()
-                .filter(|lock| !lock.temporary && lock.table == *name);
-            match locks
-                .clone()
-                .find(|lock| lock.write)
-                .or_else(|| locks.next())
-            {
-                None => Err(not_locked(&name.table)),
-                Some(lock) if !lock.write => Err(read_locked(&name.table)),
-                Some(_) => Ok(()),
-            }
-        };
+        let changed = |name: &TableName| self.locked_for_change(locked, name);
         match plan {
             PhysicalPlan::CreateTable { name, .. } => {
                 if self.temp.is_temp_table(name) {
@@ -824,6 +817,31 @@ impl QueryEngine {
                 Err(locked_or_active())
             }
             _ => Ok(()),
+        }
+    }
+
+    /// A permanent table a statement changes must be locked `WRITE` (1100
+    /// if not locked, 1099 if locked `READ`); a temporary one need not be.
+    pub(super) fn locked_for_change(
+        &self,
+        locked: &LockedTables,
+        name: &TableName,
+    ) -> Result<(), QueryError> {
+        if self.temp.is_temp_table(name) {
+            return Ok(());
+        }
+        let mut locks = locked
+            .locks
+            .iter()
+            .filter(|lock| !lock.temporary && lock.table == *name);
+        match locks
+            .clone()
+            .find(|lock| lock.write)
+            .or_else(|| locks.next())
+        {
+            None => Err(not_locked(&name.table)),
+            Some(lock) if !lock.write => Err(read_locked(&name.table)),
+            Some(_) => Ok(()),
         }
     }
 
