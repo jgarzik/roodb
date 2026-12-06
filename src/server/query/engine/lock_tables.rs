@@ -502,7 +502,7 @@ impl QueryEngine {
             locked
                 .locks
                 .iter()
-                .any(|lock| lock.write && lock.table == *table)
+                .any(|lock| lock.write && !lock.temporary && lock.table == *table)
         })
     }
 
@@ -583,7 +583,11 @@ impl QueryEngine {
                 continue;
             }
             let known_as = u.known_as();
-            let fits = |lock: &TableLock| lock.table == table && lock.alias == known_as;
+            // A temporary table's lock holds no metadata lock: it never
+            // stands for the permanent table of its name, which a dropped
+            // temporary table uncovers.
+            let fits =
+                |lock: &TableLock| !lock.temporary && lock.table == table && lock.alias == known_as;
             // A named lock before one brought by another; for a write, a
             // WRITE lock if there is one.
             let found = (0..locked.locks.len())
@@ -599,7 +603,10 @@ impl QueryEngine {
             // Using a view uses a lock of each table it reads.
             for covered in &locked.locks[i].covers {
                 let lock = (0..locked.locks.len()).find(|&j| {
-                    !taken[j] && locked.locks[j].implicit && locked.locks[j].table == *covered
+                    !taken[j]
+                        && locked.locks[j].implicit
+                        && !locked.locks[j].temporary
+                        && locked.locks[j].table == *covered
                 });
                 match lock {
                     Some(j) => taken[j] = true,
@@ -614,7 +621,11 @@ impl QueryEngine {
         for (i, _) in &written {
             let table = &locked.locks[*i].table;
             for (name, _) in self.trigger_tables(table, Some(&events)) {
-                if !locked.locks.iter().any(|lock| lock.table == name) {
+                if !locked
+                    .locks
+                    .iter()
+                    .any(|lock| !lock.temporary && lock.table == name)
+                {
                     return Err(not_locked(&name.table));
                 }
             }
@@ -640,14 +651,18 @@ impl QueryEngine {
         let mut locks = locked
             .locks
             .iter()
-            .filter(|lock| lock.table == *table && lock.alias == table.table);
+            .filter(|lock| !lock.temporary && lock.table == *table && lock.alias == table.table);
         let found = locks
             .clone()
             .find(|lock| lock.write)
             .or_else(|| locks.next());
         if found.is_some() {
             for (name, _) in self.trigger_tables(table, Some(&[TriggerEvent::Insert])) {
-                if !locked.locks.iter().any(|lock| lock.table == name) {
+                if !locked
+                    .locks
+                    .iter()
+                    .any(|lock| !lock.temporary && lock.table == name)
+                {
                     return Err(not_locked(&name.table));
                 }
             }
@@ -671,7 +686,10 @@ impl QueryEngine {
             if self.temp.is_temp_table(name) {
                 return Ok(());
             }
-            let mut locks = locked.locks.iter().filter(|lock| lock.table == *name);
+            let mut locks = locked
+                .locks
+                .iter()
+                .filter(|lock| !lock.temporary && lock.table == *name);
             match locks
                 .clone()
                 .find(|lock| lock.write)

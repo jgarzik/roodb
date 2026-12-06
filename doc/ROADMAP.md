@@ -65,6 +65,8 @@ Only `root` can log in, and `root` bypasses every check.
     (now the name `root`).
   - Seeing other users' connections in `SHOW PROCESSLIST`: `PROCESS`
     (now the name `root`).
+  - `LOCK TABLES`: the `LOCK TABLES` privilege besides `SELECT` on each
+    table (now `SELECT` alone).
   - A connection's owner is its account (`user@host`), not its user name,
     for `KILL` and the process list.
 - Enforcement at one choke point for planned statements, and in every

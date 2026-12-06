@@ -241,6 +241,18 @@ async fn a_session_uses_what_it_locked_as_it_locked_it() {
     );
     ok(&mut a, "UNLOCK TABLE").await;
     ok(&mut a, "SELECT * FROM l3").await;
+
+    // A temporary table's lock is no lock on the permanent table of that
+    // name, once the temporary table is gone.
+    ok(&mut a, "CREATE TEMPORARY TABLE l3 (id INT, v INT)").await;
+    ok(&mut a, "LOCK TABLES l3 WRITE").await;
+    ok(&mut a, "DROP TEMPORARY TABLE l3").await;
+    assert_eq!(error(&mut a, "SELECT * FROM l3").await, not_locked("l3"));
+    assert_eq!(
+        error(&mut a, "CREATE INDEX iv ON l3 (v)").await,
+        not_locked("l3")
+    );
+    ok(&mut a, "UNLOCK TABLES").await;
 }
 
 /// A view's lock brings locks on the tables it reads, each usable once
