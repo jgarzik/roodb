@@ -386,13 +386,14 @@ Not supported: `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`, labels, `SIGNAL`,
 
 Limitations to be aware of:
 
-- Local variables and parameters are substituted into SQL statements **as
-  text**, wherever their name occurs, including inside string literals and
-  inside other identifiers. Give them names that occur nowhere else in the
-  body (for example a `p_` or `v_` prefix).
-- A handler's statement cannot assign to a local variable, so the usual
-  "set a `done` flag in a `NOT FOUND` handler" cursor loop does not
-  terminate; it ends with the iteration-limit error.
+- A local variable or parameter named in a statement as a value (an
+  unqualified name in an expression) is replaced by its value, as MySQL
+  resolves it: it hides a column of the same name. String literals, longer
+  names, qualified names, column lists, `SET` targets and aliases keep the
+  name.
+- A handler's statement runs in the routine: it can set a local variable
+  (the usual `done` flag of a cursor loop's `SQLSTATE '02000'` handler). A
+  condition a handler handled leaves no warning.
 
 ### Stored functions
 
@@ -1407,7 +1408,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
   never fire; trigger bodies are one statement; `BEFORE` triggers run after
   the insert and cannot modify the row.
 - Procedures lack `LOOP`, `REPEAT`, `LEAVE`, `SIGNAL` and condition
-  handlers other than `SQLSTATE`; variable substitution is textual.
+  handlers other than `SQLSTATE`.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
 - Views are read-only and are not validated when created.

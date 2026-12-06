@@ -8660,16 +8660,18 @@ impl QueryEngine {
                             handlers.iter().find(|(_, state, _)| *state == sqlstate);
 
                         if let Some((handler_type, _, handler_sql)) = matching_handler {
-                            // Record the error as a session warning
-                            self.session.add_warning(
-                                "Error",
-                                Self::sqlstate_to_error_code(&sqlstate),
-                                err_msg.clone(),
-                            );
+                            // A handled condition is cleared, as in MySQL: it
+                            // leaves no warning.
 
-                            // Execute the handler SQL
+                            // The handler's action runs in the routine's own
+                            // context: it sets the routine's variables.
                             if !handler_sql.is_empty() {
-                                let _ = self.handle_query(handler_sql).await;
+                                let action = Self::parse_body_to_stmts(handler_sql)?;
+                                if let ProcControlFlow::Return =
+                                    self.execute_procedure_body(&action, ctx).await?
+                                {
+                                    return Ok(ProcControlFlow::Return);
+                                }
                             }
 
                             if handler_type == "CONTINUE" {
@@ -8707,17 +8709,6 @@ impl QueryEngine {
             "22001".to_string()
         } else {
             "HY000".to_string() // general error
-        }
-    }
-
-    /// Map SQLSTATE to MySQL error code
-    fn sqlstate_to_error_code(sqlstate: &str) -> u16 {
-        match sqlstate {
-            "22003" => 1690, // ER_DATA_OUT_OF_RANGE (in procedure context)
-            "23000" => 1062, // ER_DUP_ENTRY
-            "22012" => 1365, // ER_DIVISION_BY_ZERO
-            "22001" => 1265, // WARN_DATA_TRUNCATED
-            _ => 1105,       // ER_UNKNOWN_ERROR
         }
     }
 
@@ -9116,14 +9107,7 @@ impl QueryEngine {
         sql: &str,
         ctx: &crate::executor::procedure::ProcedureContext,
     ) -> String {
-        let mut result = sql.to_string();
-        // Sort by name length descending to avoid partial matches
-        let mut vars: Vec<(&String, &Datum)> = ctx.locals.iter().collect();
-        vars.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        for (name, val) in vars {
-            result = result.replace(name, &val.to_sql_literal());
-        }
-        result
+        substitute_locals(sql, &ctx.locals)
     }
 
     /// Execute a FETCH sentinel produced by normalization.
@@ -10191,6 +10175,27 @@ mod tests {
     use std::any::Any;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    #[test]
+    fn locals_replace_only_values() {
+        let locals = std::collections::HashMap::from([
+            ("v".to_string(), Datum::Int(60)),
+            ("s".to_string(), Datum::String("it's".to_string())),
+        ]);
+        // Parsed: only expression identifiers change.
+        assert_eq!(
+            substitute_locals(
+                "INSERT INTO t (id, v) VALUES ('level3 v', v + `V`), (t.v, s)",
+                &locals
+            ),
+            "INSERT INTO t (id, v) VALUES ('level3 v', 60 + 60), (t.v, 'it''s')"
+        );
+        // Not parsed: bare words, the rest of the text kept byte for byte.
+        assert_eq!(
+            substitute_locals("FROB v, 'v\\\\', t.v, v(1),\n  vv, v", &locals),
+            "FROB 60, 'v\\\\', t.v, v(1),\n  vv, 60"
+        );
+    }
+
     struct RecordingSink {
         errors: Arc<Mutex<Vec<QueryError>>>,
         rows: usize,
@@ -10391,6 +10396,110 @@ mod tests {
                 "wrong SQLSTATE for message: {}",
                 recorded[0].message
             );
+        }
+    }
+}
+
+/// `sql` with each local variable it names as a value replaced by the
+/// variable's value: an unqualified identifier in an expression, as MySQL
+/// resolves a routine's names (a local hides a column of the same name).
+/// Not a string's text, a longer name, a qualified name, a column list, a
+/// `SET` target or an alias. Text sqlparser cannot read is substituted by
+/// tokens: a bare word that is neither qualified, qualifying nor called.
+fn substitute_locals(sql: &str, locals: &std::collections::HashMap<String, Datum>) -> String {
+    use sqlparser::ast::{Expr, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    if locals.is_empty() {
+        return sql.to_string();
+    }
+    let value_of = |ident: &sqlparser::ast::Ident| -> Option<&Datum> {
+        if matches!(ident.quote_style, Some('\'') | Some('"')) {
+            return None;
+        }
+        locals.get(&ident.value.to_lowercase())
+    };
+    match crate::sql::Parser::parse_one(sql) {
+        Ok(mut stmt) => {
+            struct Replace<'a, F: Fn(&sqlparser::ast::Ident) -> Option<&'a Datum>>(F);
+            impl<'a, F: Fn(&sqlparser::ast::Ident) -> Option<&'a Datum>> VisitorMut for Replace<'a, F> {
+                type Break = ();
+                fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+                    if let Expr::Identifier(ident) = expr {
+                        if let Some(value) = (self.0)(ident) {
+                            let literal = value.to_sql_literal();
+                            if let Ok(parsed) =
+                                sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
+                                    .try_with_sql(&literal)
+                                    .and_then(|mut p| p.parse_expr())
+                            {
+                                *expr = parsed;
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+            let _ = stmt.visit(&mut Replace(value_of));
+            stmt.to_string()
+        }
+        Err(_) => {
+            use sqlparser::tokenizer::{Token, Tokenizer};
+            let dialect = sqlparser::dialect::MySqlDialect {};
+            let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+                return sql.to_string();
+            };
+            // Byte offset of a 1-based (line, column-in-characters) location.
+            let line_starts: Vec<usize> = std::iter::once(0)
+                .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            let offset = |line: u64, column: u64| -> Option<usize> {
+                let start = *line_starts.get((line as usize).checked_sub(1)?)?;
+                let rest = &sql[start..];
+                let skip = (column as usize).checked_sub(1)?;
+                Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
+            };
+            let significant = |i: usize| !matches!(tokens[i].token, Token::Whitespace(_));
+            let mut out = String::with_capacity(sql.len());
+            let mut copied = 0;
+            for (i, token) in tokens.iter().enumerate() {
+                let Token::Word(word) = &token.token else {
+                    continue;
+                };
+                let prev = (0..i)
+                    .rev()
+                    .find(|&j| significant(j))
+                    .map(|j| &tokens[j].token);
+                let next = (i + 1..tokens.len())
+                    .find(|&j| significant(j))
+                    .map(|j| &tokens[j].token);
+                if matches!(prev, Some(Token::Period))
+                    || matches!(next, Some(Token::Period | Token::LParen))
+                {
+                    continue;
+                }
+                let Some(value) = value_of(&sqlparser::ast::Ident {
+                    value: word.value.clone(),
+                    quote_style: word.quote_style,
+                    span: sqlparser::tokenizer::Span::empty(),
+                }) else {
+                    continue;
+                };
+                let (Some(start), Some(end)) = (
+                    offset(token.span.start.line, token.span.start.column),
+                    offset(token.span.end.line, token.span.end.column),
+                ) else {
+                    return sql.to_string();
+                };
+                if start < copied || end < start {
+                    return sql.to_string();
+                }
+                out.push_str(&sql[copied..start]);
+                out.push_str(&value.to_sql_literal());
+                copied = end;
+            }
+            out.push_str(&sql[copied..]);
+            out
         }
     }
 }

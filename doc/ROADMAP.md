@@ -232,11 +232,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Every error a procedure or trigger body raises is reported as 1105
   (`Procedure execution error: ...`, `Invalid operation: ...`), not with
   its own code.
-- Local variables are substituted as text, anywhere they occur: inside
-  string literals and inside other names (a local `n` turns table `tn` into
-  `t3`).
-- `CONTINUE HANDLER` cannot set a local variable, and one whose action is a
-  `BEGIN ... END` block does not parse (`Multiple statements not supported`).
+- A `CONTINUE HANDLER` whose action is a `BEGIN ... END` block does not
+  parse (`Multiple statements not supported`).
 - `DROP FUNCTION` of a missing function says `PROCEDURE ... does not
   exist`; a function's value is not converted to its return type.
 - A procedure whose body is one schema statement without `BEGIN ... END`

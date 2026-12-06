@@ -472,3 +472,81 @@ async fn test_procedure_select_star_columns() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A local variable is replaced by its value only where the statement
+/// names it as a value: not inside a string, not in a longer name, not as
+/// a column of a column list or SET target, not after a qualifier, as in
+/// MySQL (sp_nested: `INSERT INTO t1 VALUES ('level3', v)` kept 'level3').
+#[tokio::test]
+async fn test_procedure_locals_replace_only_values() {
+    let server = TestServer::start("proc_locals_values").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE plv_db",
+        "USE plv_db",
+        "CREATE TABLE plv (id VARCHAR(20), v INT, value INT)",
+        "CREATE PROCEDURE plv_p(v INT) BEGIN \
+         INSERT INTO plv (id, v, value) VALUES ('level3', v, v + 1); \
+         UPDATE plv SET value = value + v WHERE plv.v = v; \
+         SELECT 'v: v' INTO @s; \
+         END",
+        "CALL plv_p(60)",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let row: (String, i64, i64) = conn
+        .query_first("SELECT id, v, value FROM plv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, ("level3".to_string(), 60, 121));
+    let s: Option<String> = conn.query_first("SELECT @s").await.unwrap();
+    assert_eq!(s.as_deref(), Some("v: v"));
+    drop(conn);
+    server.shutdown().await;
+}
+
+/// A cursor read to its end raises NOT FOUND (02000), which a CONTINUE
+/// HANDLER for it catches, its action setting the routine's variable, and
+/// the loop ends; the handled condition leaves no warning, as in MySQL
+/// (sp_cursor.test).
+#[tokio::test]
+async fn test_procedure_cursor_not_found_handler_ends_the_loop() {
+    let server = TestServer::start("proc_cursor_not_found").await;
+    let mut conn = server.connect().await;
+    for sql in [
+        "CREATE DATABASE pcn_db",
+        "USE pcn_db",
+        "CREATE TABLE pcn (id INT PRIMARY KEY, val VARCHAR(50))",
+        "INSERT INTO pcn VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')",
+        "CREATE PROCEDURE pcn_p() BEGIN \
+         DECLARE done INT DEFAULT 0; \
+         DECLARE v_id INT; \
+         DECLARE v_val VARCHAR(50); \
+         DECLARE total INT DEFAULT 0; \
+         DECLARE cur CURSOR FOR SELECT id, val FROM pcn ORDER BY id; \
+         DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1; \
+         OPEN cur; \
+         WHILE done = 0 DO \
+           FETCH cur INTO v_id, v_val; \
+           IF done = 0 THEN SET total = total + v_id; END IF; \
+         END WHILE; \
+         CLOSE cur; \
+         SET @cursor_total = total; \
+         END",
+        "CALL pcn_p()",
+    ] {
+        conn.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A condition a handler handled leaves no warning.
+    let warnings: Vec<(String, u16, String)> = conn.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(warnings, []);
+    let total: Option<i64> = conn.query_first("SELECT @cursor_total").await.unwrap();
+    assert_eq!(total, Some(6));
+    drop(conn);
+    server.shutdown().await;
+}
