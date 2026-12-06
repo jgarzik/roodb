@@ -270,7 +270,24 @@ async fn prepared_and_procedure_bodies() {
             .unwrap();
         c.query_drop(drop).await.unwrap();
     }
-    c.query_drop("DROP TABLE tp").await.unwrap();
+
+    // The variable that carries SET TRANSACTION through a body is only a
+    // variable to anything else: no other statement gets past a body's
+    // rules by it.
+    c.query_drop("CREATE PROCEDURE tp_forged() SET @__roodb_txn__ = 'LOCK TABLES tp READ'")
+        .await
+        .unwrap();
+    c.query_drop("CALL tp_forged()").await.unwrap();
+    assert_eq!(
+        one(&mut c, "SELECT @__roodb_txn__").await,
+        "LOCK TABLES tp READ"
+    );
+    fresh(&mut c, "tp_other").await;
+    c.query_drop("INSERT INTO tp_other VALUES (1)")
+        .await
+        .unwrap();
+    c.query_drop("DROP PROCEDURE tp_forged").await.unwrap();
+    c.query_drop("DROP TABLE tp, tp_other").await.unwrap();
 }
 
 /// A trigger may not end or start a transaction, nor change the schema

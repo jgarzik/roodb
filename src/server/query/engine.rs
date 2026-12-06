@@ -489,6 +489,13 @@ fn commits_implicitly(stmt: &sqlparser::ast::Statement) -> bool {
 
 /// MySQL's error 1422: a trigger (or what it calls) may not end or start a
 /// transaction, explicitly or by a statement that commits implicitly.
+/// A `SET [scope] TRANSACTION` statement's text: what a body's carrier of
+/// it (`@__roodb_txn__`, see `normalize_declare_stmts`) may run.
+static RE_SET_TRANSACTION_TEXT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)^\s*SET\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?TRANSACTION\b").unwrap()
+    });
+
 const COMMIT_IN_TRIGGER: &str =
     "Explicit or implicit commit is not allowed in stored function or trigger.";
 
@@ -8511,19 +8518,27 @@ impl QueryEngine {
                         let var_name_full = variable.to_string();
                         // SET ... TRANSACTION, carried as its text (see
                         // normalize_declare_stmts): run as a client's is.
+                        // A body can name the carrier itself, so only that
+                        // statement is run from it; any other value is a
+                        // plain assignment to a variable of that name.
                         if var_name_full == "@__roodb_txn__" {
-                            let text = match values.first() {
-                                Some(expr) => eval_sp_expr(expr, ctx, &user_vars)?,
-                                None => return Ok(ProcControlFlow::Continue),
+                            if let Some(expr) = values.first() {
+                                let text = eval_sp_expr(expr, ctx, &user_vars)?.to_display_string();
+                                match crate::sql::txn_stmt::parse(&text) {
+                                    Some(Ok(
+                                        stmt @ crate::sql::txn_stmt::TxnStmt::SetTransaction {
+                                            ..
+                                        },
+                                    )) => {
+                                        self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+                                        return Ok(ProcControlFlow::Continue);
+                                    }
+                                    Some(Err(e)) if RE_SET_TRANSACTION_TEXT.is_match(&text) => {
+                                        return Err(e.message());
+                                    }
+                                    _ => {}
+                                }
                             }
-                            .to_display_string();
-                            let stmt = match crate::sql::txn_stmt::parse(&text) {
-                                Some(Ok(stmt)) => stmt,
-                                Some(Err(e)) => return Err(e.message()),
-                                None => return Err(format!("Unsupported: {text}")),
-                            };
-                            self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
-                            return Ok(ProcControlFlow::Continue);
                         }
                         // Detect FETCH sentinel: SET @__roodb_fetch__ = 'cursor INTO var1,var2'
                         if var_name_full == "@@__roodb_fetch__"
