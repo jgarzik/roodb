@@ -880,6 +880,11 @@ impl QueryEngine {
             .prepared_stmts
             .get(statement_id)
             .is_some_and(|ps| is_diagnostic(&ps.sql));
+        // Each statement starts with no warnings, except the diagnostic
+        // ones that show the last statement's, as from text.
+        if !diagnostic {
+            self.session.clear_warnings();
+        }
         if let Some(ps) = self.prepared_stmts.get(statement_id) {
             let stage = stage_of(&ps.sql);
             self.registration

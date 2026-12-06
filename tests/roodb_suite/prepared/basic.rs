@@ -533,3 +533,51 @@ async fn test_sql_execute_using_binds_placeholders_only() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// A prepared statement starts with no warnings, as a text one does: its
+/// reply counts only its own, not those an earlier statement left.
+#[tokio::test]
+async fn test_prepared_execute_clears_earlier_warnings() {
+    let server = TestServer::start("prep_warnings").await;
+    let mut conn = server.connect().await;
+    conn.query_drop("CREATE TABLE prep_warn_t (id INT)")
+        .await
+        .unwrap();
+    // Deprecated LOW_PRIORITY: warning 1287.
+    conn.query_drop("LOCK TABLES prep_warn_t LOW_PRIORITY WRITE")
+        .await
+        .unwrap();
+    assert_eq!(conn.get_warnings(), 1, "LOCK TABLES LOW_PRIORITY warns");
+    conn.query_drop("UNLOCK TABLES").await.unwrap();
+    assert_eq!(conn.get_warnings(), 0);
+
+    conn.query_drop("LOCK TABLES prep_warn_t LOW_PRIORITY WRITE")
+        .await
+        .unwrap();
+    assert_eq!(conn.get_warnings(), 1);
+    let shown: Vec<(String, u32, String)> = conn.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(shown.len(), 1, "SHOW WARNINGS: {shown:?}");
+    assert_eq!(shown[0].1, 1287);
+
+    // A prepared statement starts with none.
+    let one: Vec<i64> = conn.exec("SELECT 1", ()).await.unwrap();
+    assert_eq!(one, vec![1]);
+    assert_eq!(
+        conn.get_warnings(),
+        0,
+        "prepared SELECT reports old warnings"
+    );
+    let one: Vec<i64> = conn.exec("SELECT 1", ()).await.unwrap();
+    assert_eq!(one, vec![1]);
+    assert_eq!(conn.get_warnings(), 0);
+    let shown: Vec<(String, u32, String)> = conn.query("SHOW WARNINGS").await.unwrap();
+    assert!(
+        shown.is_empty(),
+        "warnings left after prepared SELECT: {shown:?}"
+    );
+
+    conn.query_drop("UNLOCK TABLES").await.unwrap();
+    conn.query_drop("DROP TABLE prep_warn_t").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}
