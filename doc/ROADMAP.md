@@ -237,6 +237,10 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
   offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
   gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
+- `SHOW WARNINGS` / `SHOW ERRORS` cannot be prepared (`Unsupported:
+  Statement type: ShowVariable`), nor can any statement that raises a
+  warning (`LOAD DATA`, `LOCK TABLES`, `START TRANSACTION WITH CONSISTENT
+  SNAPSHOT`), so a prepared statement's own warning count is untested.
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
