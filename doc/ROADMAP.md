@@ -168,6 +168,11 @@ Run the MySQL test suite shipped with Debian and Ubuntu and fix what it
 finds. Known already, from an audit of SQL.md against a running server:
 
 **Wrong results**
+- `FOR UPDATE` / `FOR SHARE` count only on the outermost query: one in a
+  subquery or derived table locks no rows (InnoDB locks that block's
+  rows), and the outer query's clause is applied to every scan of the
+  statement by table name. The clause belongs on the scans of its own
+  query block, set when the plan is built.
 - `JOIN ... USING` and `NATURAL JOIN` return a cross join.
 - `UNION DISTINCT` drops its right-hand side.
 - `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a

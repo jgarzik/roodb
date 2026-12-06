@@ -90,11 +90,42 @@ fn last_part(name: &sp::ObjectName) -> String {
 fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
     struct Collect {
         uses: Vec<Use>,
+        /// The query block each use is in.
+        blocks_of: Vec<usize>,
+        /// The query blocks being visited, innermost last.
+        open: Vec<usize>,
+        next_block: usize,
         ctes: Vec<String>,
     }
     impl Visitor for Collect {
         type Break = ();
+        fn post_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
+            let block = self.open.pop().unwrap_or(0);
+            // FOR UPDATE writes the tables of its own query block (or
+            // those after OF), not those of a subquery inside it.
+            for lock in &query.locks {
+                if lock.lock_type != sp::LockType::Update {
+                    continue;
+                }
+                let of = lock.of.as_ref().map(last_part);
+                for (u, b) in self.uses.iter_mut().zip(&self.blocks_of) {
+                    let named = match &of {
+                        None => true,
+                        Some(key) => match &u.alias {
+                            Some(alias) => alias == key,
+                            None => last_part(&u.name) == *key,
+                        },
+                    };
+                    if *b == block && named {
+                        u.write = true;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
+            self.next_block += 1;
+            self.open.push(self.next_block);
             if let Some(with) = &query.with {
                 self.ctes.extend(
                     with.cte_tables
@@ -111,16 +142,20 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
                     alias: alias.as_ref().map(|a| a.name.value.clone()),
                     write: false,
                 });
+                self.blocks_of.push(self.open.last().copied().unwrap_or(0));
             }
             ControlFlow::Continue(())
         }
     }
     let mut collect = Collect {
         uses: Vec::new(),
+        blocks_of: Vec::new(),
+        open: Vec::new(),
+        next_block: 0,
         ctes: Vec::new(),
     };
     let _ = stmt.visit(&mut collect);
-    let Collect { mut uses, ctes } = collect;
+    let Collect { mut uses, ctes, .. } = collect;
     uses.retain(|u| !(u.name.0.len() == 1 && ctes.iter().any(|c| *c == last_part(&u.name))));
 
     // Whether `u` is the table `key` names (an alias, or a table's name
@@ -198,22 +233,6 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
                     let key = last_part(target);
                     if let Some(u) = uses.iter_mut().find(|u| !u.write && named(u, &key)) {
                         u.write = true;
-                    }
-                }
-            }
-        }
-        sp::Statement::Query(query) => {
-            for lock in &query.locks {
-                if lock.lock_type != sp::LockType::Update {
-                    continue;
-                }
-                match &lock.of {
-                    None => uses.iter_mut().for_each(|u| u.write = true),
-                    Some(of) => {
-                        let key = last_part(of);
-                        uses.iter_mut()
-                            .filter(|u| named(u, &key))
-                            .for_each(|u| u.write = true);
                     }
                 }
             }
