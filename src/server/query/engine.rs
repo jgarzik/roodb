@@ -6991,64 +6991,73 @@ impl QueryEngine {
             .map(|_| trimmed[4..].trim())?;
         let mut items = Vec::new();
         for assignment in Self::split_set_assignments(rest) {
-            let Some(assignment) = assignment.trim().strip_prefix('@') else {
+            let assignment = assignment.trim();
+            let Some(name) = assignment.strip_prefix('@') else {
                 continue;
             };
-            if assignment.starts_with('@') {
+            if name.starts_with('@') {
                 continue;
             }
-            // The first `=` ends the name; a `:` before it makes it `:=`.
-            let Some(eq) = assignment.find('=') else {
+            // The name, plain or quoted, then `=` or `:=`.
+            let name_end = 1 + Self::quoted_prefix_len(name).unwrap_or_else(|| {
+                name.find(|c: char| c == '=' || c == ':' || c.is_whitespace())
+                    .unwrap_or(name.len())
+            });
+            let after = assignment[name_end..].trim_start();
+            let Some(value) = after.strip_prefix(":=").or_else(|| after.strip_prefix('=')) else {
                 continue;
             };
-            let name = assignment[..eq].trim_end_matches(':').trim();
-            let value = assignment[eq + 1..].trim();
-            items.push(format!("@{name} := {value}"));
+            items.push(format!("{} := {}", &assignment[..name_end], value.trim()));
         }
         (!items.is_empty()).then(|| format!("SELECT {}", items.join(", ")))
     }
 
+    /// The length of the quoted text `s` starts with (`'...'`, `"..."` or
+    /// `` `...` ``, a doubled quote and, in a string, a backslash escape
+    /// within it); `None` if `s` does not start with a quote or the quote
+    /// is not closed.
+    fn quoted_prefix_len(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let quote = *bytes.first().filter(|b| matches!(b, b'\'' | b'"' | b'`'))?;
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && quote != b'`' {
+                i += 2;
+            } else if b == quote {
+                if bytes.get(i + 1) == Some(&quote) {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
     /// Split a SET assignment list at top-level commas, respecting
-    /// parentheses and string literals.
+    /// parentheses, strings and quoted names.
     fn split_set_assignments(s: &str) -> Vec<&str> {
         let mut parts = Vec::new();
         let mut depth = 0u32;
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
         let mut start = 0;
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            let b = bytes[i];
-            if in_single_quote {
-                if b == b'\'' {
-                    // Check for escaped quote ''
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single_quote = false;
+            match bytes[i] {
+                b'\'' | b'"' | b'`' => {
+                    i += Self::quoted_prefix_len(&s[i..]).unwrap_or(bytes.len() - i);
+                    continue;
                 }
-            } else if in_double_quote {
-                if b == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
-                    }
-                    in_double_quote = false;
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
                 }
-            } else {
-                match b {
-                    b'\'' => in_single_quote = true,
-                    b'"' => in_double_quote = true,
-                    b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        parts.push(&s[start..i]);
-                        start = i + 1;
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
             i += 1;
         }
@@ -9178,8 +9187,9 @@ impl QueryEngine {
     ) {
         let trimmed = var_name.trim();
         if let Some(stripped) = trimmed.strip_prefix('@') {
-            // User variable
-            let name = stripped.trim_start_matches('@').trim().to_lowercase();
+            // User variable: `@a`, `@`a b``, `@'a b'`, `@"a b"`.
+            let name = crate::sql::parser::user_variable_ref(trimmed)
+                .unwrap_or_else(|| stripped.trim_start_matches('@').trim().to_lowercase());
             self.session.set_user_variable(&name, val);
         } else {
             // Local variable; a name in backticks is the name
@@ -9275,8 +9285,12 @@ impl QueryEngine {
 
         // Find "INTO var" pattern — could be "SELECT expr INTO var" or
         // "SELECT expr INTO var FROM ..."
-        // Use case-insensitive search for INTO followed by a variable name
-        let into_re = regex::Regex::new(r"(?i)\bINTO\s+(@?\w+(?:\s*,\s*@?\w+)*)")
+        // Use case-insensitive search for INTO followed by a variable name:
+        // a local, `@name`, or `@` and a quoted name.
+        const VAR: &str =
+            r#"(?:@`(?:[^`]|``)*`|@'(?:[^'\\]|\\.|'')*'|@"(?:[^"\\]|\\.|"")*"|@?\w+)"#;
+        let var_re = regex::Regex::new(VAR).map_err(|e| e.to_string())?;
+        let into_re = regex::Regex::new(&format!(r"(?i)\bINTO\s+({VAR}(?:\s*,\s*{VAR})*)"))
             .map_err(|e| e.to_string())?;
 
         let caps = match into_re.captures(sql) {
@@ -9286,7 +9300,7 @@ impl QueryEngine {
 
         // Extract variable names
         let var_list = caps.get(1).unwrap().as_str();
-        let var_names: Vec<&str> = var_list.split(',').map(|s| s.trim()).collect();
+        let var_names: Vec<&str> = var_re.find_iter(var_list).map(|m| m.as_str()).collect();
 
         // Remove the "INTO var1, var2, ..." from the SQL
         let into_full = caps.get(0).unwrap();
@@ -10567,19 +10581,12 @@ fn prepare_source(source: &str) -> Option<PrepareSource> {
     let mut significant = tokens
         .into_iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)));
-    let first = significant.next()?;
-    if significant.next().is_some() {
-        return None;
-    }
-    match first {
-        Token::SingleQuotedString(text) | Token::DoubleQuotedString(text) => {
+    match (significant.next()?, significant.next()) {
+        (Token::SingleQuotedString(text) | Token::DoubleQuotedString(text), None) => {
             Some(PrepareSource::Text(text))
         }
-        Token::Word(word) if word.quote_style.is_none() && word.value.starts_with('@') => {
-            let name = word.value.trim_start_matches('@');
-            (!name.is_empty()).then(|| PrepareSource::Variable(name.to_lowercase()))
-        }
-        _ => None,
+        // `@name`, `@`name``, `@'name'`, `@"name"`.
+        _ => crate::sql::parser::user_variable_ref(source).map(PrepareSource::Variable),
     }
 }
 

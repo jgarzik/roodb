@@ -10,8 +10,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sqlparser::ast::{self as sp, Expr, Statement, Value};
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 
 use crate::executor::exec_expr::CompiledPlan;
 use crate::sql::privileges::RequiredPrivilege;
@@ -131,8 +129,7 @@ impl PreparedStatementManager {
     /// Parse `sql`, count placeholders, store, and return the metadata.
     pub fn prepare(&mut self, sql: &str) -> ProtocolResult<&PreparedStatement> {
         refuse_unpreparable(sql)?;
-        let dialect = MySqlDialect {};
-        let mut ast = SqlParser::parse_sql(&dialect, sql)
+        let mut ast = crate::sql::parser::parse_statements(sql)
             .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string())))?;
         if ast.len() != 1 {
             return Err(ProtocolError::Sql(crate::sql::SqlError::Parse(
@@ -278,16 +275,14 @@ mod tests {
 
     #[test]
     fn test_count_placeholders() {
-        let dialect = MySqlDialect {};
         let stmts =
-            SqlParser::parse_sql(&dialect, "SELECT * FROM t WHERE a = ? AND b = ?").unwrap();
+            crate::sql::parser::parse_statements("SELECT * FROM t WHERE a = ? AND b = ?").unwrap();
         assert_eq!(count_placeholders(&stmts[0]), 2);
     }
 
     #[test]
     fn test_count_placeholders_none() {
-        let dialect = MySqlDialect {};
-        let stmts = SqlParser::parse_sql(&dialect, "SELECT 1").unwrap();
+        let stmts = crate::sql::parser::parse_statements("SELECT 1").unwrap();
         assert_eq!(count_placeholders(&stmts[0]), 0);
     }
 

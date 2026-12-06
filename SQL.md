@@ -1186,7 +1186,10 @@ SET @name = expr [, @name2 = expr2 ...]
 SELECT @name, @name := expr
 ```
 
-Per session; an unset variable is `NULL`. `SET` evaluates its
+Per session; an unset variable is `NULL`. A name that needs quoting is
+quoted with backquotes, single quotes or double quotes (`` @`c d` ``,
+`@'c d'`, `@"c d"`), wherever a plain `@name` may stand; names ignore
+case, and `@a`, `` @`A` `` and `@'a'` are one variable. `SET` evaluates its
 expressions in order, each seeing the assignments before it, as a query
 does (subqueries read in the session's transaction); an expression that
 fails fails the statement with its error, and later assignments are not

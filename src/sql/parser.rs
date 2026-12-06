@@ -5,7 +5,9 @@ use std::sync::LazyLock;
 
 use sqlparser::ast::Statement;
 use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser as SqlParser;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser as SqlParser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 
 use crate::sql::error::{SqlError, SqlResult};
 
@@ -49,13 +51,111 @@ pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
 pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
 pub const UPDATE_ORDER_DESC_SENTINEL: &str = "__roodb_upd_ord_desc__";
 
+/// `sql`'s statements, read by sqlparser's MySQL dialect with a user
+/// variable named by a quoted name read as MySQL reads it (see
+/// [`join_quoted_user_variables`]).
+pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()?;
+    join_quoted_user_variables(&mut tokens);
+    SqlParser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+}
+
+/// Make each user variable named by a quoted name, `@` right before a
+/// backquoted name or a string (`@`c d``, `@'c d'`, `@"c d"`), one word
+/// as a plain `@name` is: `@` and the name backquoted (`@`c d``), so it
+/// parses wherever a plain `@name` does and prints back as it reads.
+/// [`user_variable_key`] reads the name. Not `@` after an account's
+/// user name (`'u'@'h'`, `u @'h'`): a string, a quoted name or a word
+/// that is not a keyword, which no user variable follows.
+pub fn join_quoted_user_variables(tokens: &mut Vec<TokenWithSpan>) {
+    fn names_account_user(token: &Token) -> bool {
+        match token {
+            Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) => true,
+            Token::Word(w) => w.quote_style.is_some() || w.keyword == Keyword::NoKeyword,
+            _ => false,
+        }
+    }
+    let mut prev: Option<usize> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].token == Token::AtSign
+            && !prev.is_some_and(|p| names_account_user(&tokens[p].token))
+        {
+            let name = match tokens.get(i + 1).map(|t| &t.token) {
+                Some(Token::Word(w)) if w.quote_style == Some('`') => Some(w.value.clone()),
+                Some(Token::SingleQuotedString(s)) | Some(Token::DoubleQuotedString(s)) => {
+                    Some(s.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                let span = tokens[i].span.union(&tokens[i + 1].span);
+                tokens[i] = TokenWithSpan {
+                    token: Token::Word(Word {
+                        value: format!("@`{}`", name.replace('`', "``")),
+                        quote_style: None,
+                        keyword: Keyword::NoKeyword,
+                    }),
+                    span,
+                };
+                tokens.remove(i + 1);
+            }
+        }
+        if !matches!(tokens[i].token, Token::Whitespace(_)) {
+            prev = Some(i);
+        }
+        i += 1;
+    }
+}
+
+/// A user variable's name as RooDB keys it, from the text after its `@`
+/// as [`parse_statements`] leaves it: a plain name, or a backquoted one
+/// with its quotes taken off and a doubled backquote read as one.
+/// Lower-cased: MySQL's user variable names ignore letter case.
+pub fn user_variable_key(text: &str) -> String {
+    match text.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+        Some(inner) => inner.replace("``", "`").to_lowercase(),
+        None => text.to_lowercase(),
+    }
+}
+
+/// `text`, one user variable as written in SQL (`@a`, `@`c d``, `@'c d'`,
+/// `@"c d"`), as [`user_variable_key`] keys it; `None` if `text` is not
+/// one user variable.
+pub fn user_variable_ref(text: &str) -> Option<String> {
+    let dialect = MySqlDialect {};
+    let mut tokens = Tokenizer::new(&dialect, text)
+        .with_unescape(true)
+        .tokenize_with_location()
+        .ok()?;
+    join_quoted_user_variables(&mut tokens);
+    let mut significant = tokens
+        .into_iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    let first = significant.next()?;
+    if significant.next().is_some() {
+        return None;
+    }
+    match first.token {
+        Token::Word(w) if w.quote_style.is_none() => {
+            let name = w.value.strip_prefix('@')?;
+            (!name.is_empty() && !name.starts_with('@')).then(|| user_variable_key(name))
+        }
+        _ => None,
+    }
+}
+
 /// SQL parser
 pub struct Parser;
 
 impl Parser {
     /// Parse a single SQL statement
     pub fn parse_one(sql: &str) -> SqlResult<Statement> {
-        let dialect = MySqlDialect {};
         // Normalize MySQL-specific syntax that sqlparser doesn't handle
         let normalized = Self::normalize_mysql_syntax(sql);
         // Reject CREATE FULLTEXT/SPATIAL INDEX explicitly with MySQL error 1235.
@@ -76,7 +176,7 @@ impl Parser {
                 ));
             }
         }
-        let mut ast = SqlParser::parse_sql(&dialect, &normalized)?;
+        let mut ast = parse_statements(&normalized)?;
 
         // Fix DIV associativity: sqlparser's MySQL dialect makes DIV right-associative
         // (parses `A DIV B / C` as `A DIV (B / C)` instead of `(A DIV B) / C`).
@@ -1123,6 +1223,9 @@ impl Parser {
             let b = bytes[i];
             match b {
                 b'\'' | b'"' | b'`' => {
+                    // `@` right before a quoted name: one user variable,
+                    // the word `@` already is.
+                    let user_variable = i > 0 && bytes[i - 1] == b'@' && last == Tok::Word;
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == b'\\' && b != b'`' {
@@ -1139,6 +1242,9 @@ impl Parser {
                         i += 1;
                     }
                     i += 1;
+                    if user_variable {
+                        continue;
+                    }
                     // A quoted name is a name.
                     let tok = if b == b'`' { Tok::Word } else { Tok::Other };
                     push(tok, &mut last, &mut before);
@@ -2043,6 +2149,51 @@ mod tests {
             "SET @a = 1; SELECT 1, @b := 2"
         );
         assert_eq!(r("SET @é := 1"), "SET @é = 1");
+        assert_eq!(
+            r("SET @`c d` := 1, @'e f' := 2, @\"g\" := 3"),
+            "SET @`c d` = 1, @'e f' = 2, @\"g\" = 3"
+        );
+        assert_eq!(r("SET @a = 'x' := 1"), "SET @a = 'x' := 1");
+    }
+
+    #[test]
+    fn quoted_user_variables_are_one_word() {
+        use super::{parse_statements, user_variable_key, user_variable_ref};
+        let sql = |s: &str| parse_statements(s).unwrap()[0].to_string();
+        assert_eq!(sql("SELECT @`c d`"), "SELECT @`c d`");
+        assert_eq!(sql("SELECT @'c d', @\"e\""), "SELECT @`c d`, @`e`");
+        assert_eq!(sql("SELECT @'a`b' := 1"), "SELECT @`a``b` := 1");
+        assert_eq!(
+            sql("SELECT x FROM t WHERE y = @'it''s'"),
+            "SELECT x FROM t WHERE y = @`it's`"
+        );
+        // An account's `@` stays a separate token.
+        let joined = |s: &str| {
+            let dialect = MySqlDialect {};
+            let mut tokens = Tokenizer::new(&dialect, s)
+                .tokenize_with_location()
+                .unwrap();
+            super::join_quoted_user_variables(&mut tokens);
+            tokens
+                .into_iter()
+                .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+                .map(|t| t.token.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(joined("TO 'u'@'h'"), ["TO", "'u'", "@", "'h'"]);
+        assert_eq!(joined("TO u @'h'"), ["TO", "u", "@", "'h'"]);
+        assert_eq!(joined("TO `u`@`h`"), ["TO", "`u`", "@", "`h`"]);
+        assert_eq!(joined("SET @'u' = 1"), ["SET", "@`u`", "=", "1"]);
+
+        assert_eq!(user_variable_key("A"), "a");
+        assert_eq!(user_variable_key("`C``D`"), "c`d");
+        assert_eq!(user_variable_ref("@Ab").as_deref(), Some("ab"));
+        assert_eq!(user_variable_ref(" @`C D` ").as_deref(), Some("c d"));
+        assert_eq!(user_variable_ref("@'x''y'").as_deref(), Some("x'y"));
+        assert_eq!(user_variable_ref("@\"Q\"").as_deref(), Some("q"));
+        assert_eq!(user_variable_ref("@@x"), None);
+        assert_eq!(user_variable_ref("@a b"), None);
+        assert_eq!(user_variable_ref("x"), None);
     }
 
     #[test]

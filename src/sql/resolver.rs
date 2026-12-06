@@ -3085,7 +3085,7 @@ impl<'a> Resolver<'a> {
                 if ident.value.starts_with('@') && !ident.value.starts_with("@@") =>
             {
                 Ok(ResolvedExpr::UserVariable {
-                    name: ident.value[1..].to_lowercase(),
+                    name: crate::sql::parser::user_variable_key(&ident.value[1..]),
                 })
             }
             sp::Expr::Identifier(ident) => self.resolve_column(None, &ident.value, scope),

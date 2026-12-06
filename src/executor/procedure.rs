@@ -96,11 +96,12 @@ pub fn eval_sp_expr(
             let name = ident.value.to_lowercase();
             // User variables (@var): strip leading @ for lookup (session
             // store keys are stored without the prefix)
-            if let Some(var_name) = name.strip_prefix('@') {
+            if let Some(var_name) = ident.value.strip_prefix('@') {
                 if !var_name.starts_with('@') {
                     // Single @: user variable
+                    let key = crate::sql::parser::user_variable_key(var_name);
                     let vars = user_vars.read();
-                    return Ok(vars.get(var_name).cloned().unwrap_or(Datum::Null));
+                    return Ok(vars.get(&key).cloned().unwrap_or(Datum::Null));
                 }
             }
             // Check locals first, then user variables by bare name
@@ -436,7 +437,7 @@ fn extract_user_var_name(expr: &sqlparser::ast::Expr) -> Option<String> {
     // an identifier in SET context
     if let sqlparser::ast::Expr::Identifier(ident) = expr {
         if let Some(stripped) = ident.value.strip_prefix('@') {
-            return Some(stripped.to_lowercase());
+            return Some(crate::sql::parser::user_variable_key(stripped));
         }
     }
     None
@@ -523,7 +524,8 @@ pub fn substitute_locals(sql: &str, locals: &HashMap<String, Datum>) -> String {
                 let next = (i + 1..tokens.len())
                     .find(|&j| significant(j))
                     .map(|j| &tokens[j].token);
-                if matches!(prev, Some(Token::Period))
+                // Not a name after `.` or `@` (a user variable's: `@`x``).
+                if matches!(prev, Some(Token::Period | Token::AtSign))
                     || matches!(next, Some(Token::Period | Token::LParen))
                 {
                     continue;

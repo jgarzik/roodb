@@ -254,10 +254,12 @@ finds. Known already, from an audit of SQL.md against a running server:
   too) and rejoins with `"; "`; both FETCH regexes (engine.rs, parser.rs)
   ignore quotes, and the engine one escapes its carrier by doubling quotes
   only. Read the body with the tokenizer instead.
-- In a procedure, `SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`
-  fails to parse at `CREATE PROCEDURE`.
-- `SET @`c d` = 9` (a backquoted user variable whose name needs the
-  quotes) fails: `Unsupported: Value: Placeholder("@c d")`; MySQL assigns.
+- `SELECT ... INTO @a, @b` with more than one variable fails to parse
+  (1064 at the comma), both as a statement and in a `CREATE PROCEDURE`
+  body (`SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`, `SELECT 6, 7
+  INTO @'j 1', @`j 2``); MySQL accepts both.
+- An account name that is a keyword followed by a space and a quoted host
+  (`... user @'h'`) is read as a user variable `@'h'`.
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
