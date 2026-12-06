@@ -653,7 +653,10 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
   `FOR UPDATE`: 1099. All 1100 errors come before any 1099. `WITH` queries,
   derived tables, temporary tables and `information_schema` need no lock.
 - **Views and triggers.** A view's lock brings a lock on each table it
-  reads (`WRITE` if the view is locked `WRITE`), used up by each use of the
+  reads (`WRITE` if the view is locked `WRITE`, for the tables its query
+  joins, through the views it joins; a table it reads only in a subquery,
+  and every table of a grouped or `DISTINCT` view, is locked `READ`), used
+  up by each use of the
   view, and usable directly. A table locked `WRITE` brings locks on the
   tables its triggers use: `WRITE` where a trigger writes them, `READ`
   where it only reads them. Writing a table needs locks on the tables its

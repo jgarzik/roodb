@@ -350,6 +350,31 @@ async fn views_and_triggers_bring_their_tables() {
     assert!(blocked(&mut b, "SELECT * FROM l2").await);
     ok(&mut a, "UNLOCK TABLES").await;
 
+    // Locked WRITE, a view writes the tables it joins, its own and those
+    // of the views it joins; a table it reads in a subquery is locked
+    // READ (MySQL's prelocking): others may read it.
+    for sql in [
+        "CREATE VIEW lsub AS SELECT * FROM l3 WHERE (SELECT COUNT(*) FROM l2)",
+        "CREATE VIEW lnest AS SELECT lsub.* FROM lsub JOIN lread USING (id)",
+    ] {
+        ok(&mut a, sql).await;
+    }
+    for view in ["lsub", "lnest"] {
+        ok(&mut a, &format!("LOCK TABLES {view} WRITE")).await;
+        ok(&mut a, "INSERT INTO l3 VALUES (8, 8)").await;
+        ok(&mut a, "DELETE FROM l3 WHERE id = 8").await;
+        ok(&mut a, "SELECT * FROM l2").await;
+        assert_eq!(
+            error(&mut a, "INSERT INTO l2 VALUES (9, 9)").await,
+            read_locked("l2"),
+            "{view}"
+        );
+        ok(&mut b, "SELECT * FROM l2").await;
+        assert!(blocked(&mut b, "SELECT * FROM l3").await, "{view}");
+        ok(&mut a, "UNLOCK TABLES").await;
+    }
+    ok(&mut a, "DROP VIEW lnest, lsub").await;
+
     // The trigger's tables come with l1's WRITE lock.
     ok(&mut a, "LOCK TABLES l1 WRITE").await;
     ok(&mut a, "INSERT INTO l1 VALUES (2, 2)").await;

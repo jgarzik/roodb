@@ -427,6 +427,9 @@ impl QueryEngine {
                 }
             }
             let mut covers = Vec::new();
+            // A view locked WRITE writes only what its query joins; the
+            // tables it reads elsewhere are locked READ, as in MySQL.
+            let mut main: Vec<TableName> = Vec::new();
             if !temporary {
                 let catalog = self.catalog.read();
                 if let Some(view) = catalog.get_view(&table) {
@@ -452,6 +455,9 @@ impl QueryEngine {
                         .into_iter()
                         .filter(|name| *name != table)
                         .collect();
+                    if spec.write {
+                        view_main_tables(&catalog, &view.query_sql, &table.database, 0, &mut main);
+                    }
                 } else if !catalog.table_exists(&table) {
                     return Err(QueryError::new(
                         codes::ER_NO_SUCH_TABLE,
@@ -464,7 +470,7 @@ impl QueryEngine {
                 implicit.push(TableLock {
                     table: covered.clone(),
                     alias: covered.table.clone(),
-                    write: spec.write,
+                    write: spec.write && main.contains(covered),
                     implicit: true,
                     covers: Vec::new(),
                     temporary: false,
@@ -901,5 +907,77 @@ impl QueryEngine {
         {
             warn!(error = ?e, "Could not move a table lock to a renamed table");
         }
+    }
+}
+
+/// The tables (and views) the query of a view joins at its top level,
+/// through the views it joins in turn, into `main`: what a view locked
+/// `WRITE` writes, as MySQL's merged view. Tables in its subqueries, and
+/// all of a view that cannot be merged (grouped, distinct, a set
+/// operation), are only read.
+fn view_main_tables(
+    catalog: &crate::catalog::Catalog,
+    query_sql: &str,
+    database: &str,
+    depth: usize,
+    main: &mut Vec<TableName>,
+) {
+    const MAX_VIEW_DEPTH: usize = 64;
+    if depth > MAX_VIEW_DEPTH {
+        return;
+    }
+    let Ok(sp::Statement::Query(query)) = crate::sql::Parser::parse_one(query_sql) else {
+        return;
+    };
+    let sp::SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    let grouped = !matches!(&select.group_by, sp::GroupByExpr::Expressions(e, _) if e.is_empty());
+    if grouped || select.distinct.is_some() || select.having.is_some() {
+        return;
+    }
+    fn factor(
+        catalog: &crate::catalog::Catalog,
+        factor: &sp::TableFactor,
+        database: &str,
+        depth: usize,
+        main: &mut Vec<TableName>,
+    ) {
+        match factor {
+            sp::TableFactor::Table { name, .. } => {
+                let Ok(table) = crate::sql::Resolver::new(catalog)
+                    .for_session(None, Some(database.to_string()))
+                    .canonical(name)
+                else {
+                    return;
+                };
+                if main.contains(&table) {
+                    return;
+                }
+                main.push(table.clone());
+                if let Some(view) = catalog.get_view(&table) {
+                    view_main_tables(catalog, &view.query_sql, &table.database, depth + 1, main);
+                }
+            }
+            sp::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => joined(catalog, table_with_joins, database, depth, main),
+            _ => {}
+        }
+    }
+    fn joined(
+        catalog: &crate::catalog::Catalog,
+        from: &sp::TableWithJoins,
+        database: &str,
+        depth: usize,
+        main: &mut Vec<TableName>,
+    ) {
+        factor(catalog, &from.relation, database, depth, main);
+        for join in &from.joins {
+            factor(catalog, &join.relation, database, depth, main);
+        }
+    }
+    for from in &select.from {
+        joined(catalog, from, database, depth, main);
     }
 }
