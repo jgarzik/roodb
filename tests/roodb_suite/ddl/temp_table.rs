@@ -1012,3 +1012,68 @@ async fn test_temporary_table_ddl_commits_as_in_mysql() {
         "the temporary table's row outlived the rollback"
     );
 }
+
+/// CREATE TEMPORARY TABLE in a procedure body or a prepared statement makes
+/// a temporary table of the session, as from a client: each session that
+/// runs it gets its own, seen by nobody else and listed nowhere.
+#[tokio::test]
+async fn test_temporary_table_from_a_routine_or_prepared_statement() {
+    let server = TestServer::start("temp_table_routine").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+
+    a.query_drop(
+        "CREATE PROCEDURE tt_make() BEGIN \
+         CREATE TEMPORARY TABLE tt_proc (v INT); \
+         INSERT INTO tt_proc VALUES (CONNECTION_ID()); END",
+    )
+    .await
+    .unwrap();
+    a.query_drop("CALL tt_make()").await.unwrap();
+    // The other session makes its own under the same name.
+    b.query_drop("CALL tt_make()").await.unwrap();
+    for c in [&mut a, &mut b] {
+        let id: u64 = c
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows: Vec<u64> = c.query("SELECT v FROM tt_proc").await.unwrap();
+        assert_eq!(rows, vec![id]);
+    }
+    let listed: Option<String> = a
+        .query_first(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME = 'tt_proc'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed, None);
+    a.query_drop("DROP TEMPORARY TABLE tt_proc").await.unwrap();
+    // Gone for its session; the other's is still there.
+    assert!(a.query_drop("SELECT * FROM tt_proc").await.is_err());
+    let rows: Vec<u64> = b.query("SELECT v FROM tt_proc").await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // A prepared statement.
+    a.query_drop("PREPARE tt_ps FROM 'CREATE TEMPORARY TABLE tt_prep (v INT)'")
+        .await
+        .unwrap();
+    a.query_drop("EXECUTE tt_ps").await.unwrap();
+    a.query_drop("INSERT INTO tt_prep VALUES (1)")
+        .await
+        .unwrap();
+    assert!(b.query_drop("SELECT * FROM tt_prep").await.is_err());
+    a.query_drop("DROP TEMPORARY TABLE tt_prep").await.unwrap();
+    // Through the binary protocol (COM_STMT_PREPARE, COM_STMT_EXECUTE).
+    a.exec_drop("CREATE TEMPORARY TABLE tt_bin (v INT)", ())
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO tt_bin VALUES (1)").await.unwrap();
+    assert!(b.query_drop("SELECT * FROM tt_bin").await.is_err());
+    a.query_drop("DROP TEMPORARY TABLE tt_bin").await.unwrap();
+
+    a.query_drop("DROP PROCEDURE tt_make").await.unwrap();
+    drop(a);
+    drop(b);
+    server.shutdown().await;
+}

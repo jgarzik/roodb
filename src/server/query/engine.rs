@@ -418,6 +418,57 @@ fn characteristics_locked() -> QueryError {
 }
 
 /// MySQL's error 1792.
+/// The MySQL error (code, SQLSTATE, message) a resolver or planner error is
+/// reported as.
+fn sql_query_error(e: &crate::sql::SqlError) -> QueryError {
+    use crate::sql::SqlError;
+
+    let (code, state) = match e {
+        SqlError::Parse(_) => (codes::ER_SYNTAX_ERROR, states::SYNTAX_ERROR),
+        SqlError::TableNotFound(_) => (codes::ER_NO_SUCH_TABLE, states::NO_SUCH_TABLE),
+        SqlError::NoDatabaseSelected => (1046, "3D000"),
+        SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
+        SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
+        SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::InvalidOperation(msg) => {
+            if msg.contains("cannot be NULL") {
+                (codes::ER_BAD_NULL_ERROR, "23000")
+            } else if msg.contains("already exists") {
+                if msg.contains("Table") || msg.contains("table") {
+                    (1050, "42S01") // ER_TABLE_EXISTS_ERROR
+                } else {
+                    (codes::ER_DUP_ENTRY, "23000")
+                }
+            } else if msg.contains("columns but") && msg.contains("values") {
+                (codes::ER_WRONG_VALUE_COUNT_ON_ROW, "21S01")
+            } else if msg.contains("Incorrect arguments") {
+                (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
+            } else if msg.contains("can't have a default value") {
+                (codes::ER_BLOB_CANT_HAVE_DEFAULT, states::SYNTAX_ERROR)
+            } else if msg.contains("Incorrect column specifier") {
+                (codes::ER_WRONG_FIELD_SPEC, states::SYNTAX_ERROR)
+            } else if msg.contains("Column length too big") {
+                (codes::ER_TOO_BIG_FIELDLENGTH, states::SYNTAX_ERROR)
+            } else if msg.contains("Display width out of range") {
+                (codes::ER_TOO_BIG_DISPLAYWIDTH, states::SYNTAX_ERROR)
+            } else if msg.contains("Too big scale") {
+                (codes::ER_TOO_BIG_SCALE, states::SYNTAX_ERROR)
+            } else {
+                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR)
+            }
+        }
+        SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::NotSupportedYet(_) => (1235, "42000"),
+        SqlError::Mysql { code, state, .. } => (*code, *state),
+        SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
+        SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
+        SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
+    };
+
+    QueryError::new(code, state, e.to_string())
+}
+
 fn read_only_transaction_error() -> QueryError {
     QueryError::new(
         1792,
@@ -815,6 +866,24 @@ impl QueryEngine {
         if let Err(e) = self.check_locked_tables(&ps.parsed_stmt) {
             return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
+        // CREATE TEMPORARY TABLE: the session's own table, as from text
+        // (a schema statement has no parameters).
+        let temp_create = match &ps.parsed_stmt {
+            sqlparser::ast::Statement::CreateTable(create) if create.temporary => {
+                Some(ps.sql.clone())
+            }
+            _ => None,
+        };
+        if let Some(sql) = temp_create {
+            if let Some(()) = self.try_handle_create_temporary_table(&sql).await? {
+                return Ok(());
+            }
+        }
+        let Some(ps) = self.prepared_stmts.get(statement_id) else {
+            return Err(ProtocolError::Internal(
+                "prepared statement vanished".to_string(),
+            ));
+        };
         self.read_lock = match read_lock_of(&ps.parsed_stmt) {
             Ok(read_lock) => read_lock,
             Err(message) => return self.send_error(3568, "HY000", &message).await,
@@ -5569,10 +5638,32 @@ impl QueryEngine {
         );
     }
 
-    /// Handle CREATE TEMPORARY TABLE. The table is known to the catalog but
-    /// not to the system tables, and its rows are kept in this session's
-    /// memory: nothing about it is logged or replicated.
+    /// Handle CREATE TEMPORARY TABLE from a client: [`create_temporary_table`]
+    /// (Self::create_temporary_table), and its reply.
     async fn try_handle_create_temporary_table(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        match self.create_temporary_table(sql).await? {
+            None => Ok(None),
+            Some(Ok(0)) => self.send_ok().await.map(|_| Some(())),
+            Some(Ok(affected)) => self
+                .send_row_count(OkCommand::Insert, affected, 0)
+                .await
+                .map(|_| Some(())),
+            Some(Err(e)) => self
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await
+                .map(|_| Some(())),
+        }
+    }
+
+    /// CREATE TEMPORARY TABLE, from a client, a routine body or a prepared
+    /// statement: None if `sql` is not one. The table is known to the
+    /// catalog but not to the system tables, and its rows are kept in this
+    /// session's memory: nothing about it is logged or replicated. Gives
+    /// the rows `... AS SELECT` stored, or the statement's error.
+    async fn create_temporary_table(
+        &mut self,
+        sql: &str,
+    ) -> ProtocolResult<Option<Result<u64, QueryError>>> {
         let trimmed = sql.trim();
         if trimmed.len() < 23
             || !trimmed.as_bytes()[..23].eq_ignore_ascii_case(b"CREATE TEMPORARY TABLE ")
@@ -5592,10 +5683,11 @@ impl QueryEngine {
         let stmt = match crate::sql::Parser::parse_one(&rewritten) {
             Ok(s) => s,
             Err(e) => {
-                return self
-                    .send_error(1064, "42000", &format!("Parse error: {}", e))
-                    .await
-                    .map(|_| Some(()));
+                return Ok(Some(Err(QueryError::new(
+                    1064,
+                    "42000",
+                    format!("Parse error: {}", e),
+                ))));
             }
         };
 
@@ -5603,10 +5695,7 @@ impl QueryEngine {
         // (MySQL 1792).
         if self.statement_read_only() {
             let e = read_only_transaction_error();
-            return self
-                .send_error(e.code, &e.sqlstate, &e.message)
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(e)));
         }
 
         // Resolve, type-check, and gather MDL/privilege requirements (drop catalog guard before await)
@@ -5624,16 +5713,17 @@ impl QueryEngine {
         let (resolved, plan_use, required_privileges) = match resolved_res {
             Ok(r) => r,
             Err(e) => {
-                return self.send_sql_error(&e).await.map(|_| Some(()));
+                return Ok(Some(Err(sql_query_error(&e))));
             }
         };
 
         if !required_privileges.is_empty() {
             if let Err(e) = self.check_authorization(&required_privileges).await {
-                return self
-                    .send_error(codes::ER_ACCESS_DENIED, states::GENERAL_ERROR, &e)
-                    .await
-                    .map(|_| Some(()));
+                return Ok(Some(Err(QueryError::new(
+                    codes::ER_ACCESS_DENIED,
+                    states::GENERAL_ERROR,
+                    &e,
+                ))));
             }
         }
 
@@ -5674,37 +5764,28 @@ impl QueryEngine {
                     Some(*source),
                 ),
                 _ => {
-                    return self
-                        .send_error(
-                            1064,
-                            "42000",
-                            "Unexpected resolved statement for TEMPORARY TABLE",
-                        )
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        "Unexpected resolved statement for TEMPORARY TABLE",
+                    ))));
                 }
             };
 
         if crate::catalog::system_tables::is_system_table(&name) {
-            return self
-                .send_error(
-                    codes::ER_NO_SYSTEM_TABLE_ACCESS,
-                    states::GENERAL_ERROR,
-                    &format!("Access to system table '{}' is rejected.", name),
-                )
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                codes::ER_NO_SYSTEM_TABLE_ACCESS,
+                states::GENERAL_ERROR,
+                format!("Access to system table '{}' is rejected.", name),
+            ))));
         }
 
         if !self.catalog.read().database_exists(&name.database) {
-            return self
-                .send_error(
-                    codes::ER_BAD_DB_ERROR,
-                    states::SYNTAX_ERROR,
-                    &format!("Unknown database '{}'", name.database),
-                )
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                codes::ER_BAD_DB_ERROR,
+                states::SYNTAX_ERROR,
+                format!("Unknown database '{}'", name.database),
+            ))));
         }
 
         // Duplicate check is scoped strictly to this session's temporary tables:
@@ -5712,12 +5793,13 @@ impl QueryEngine {
         // session's temporary table name.
         if self.temp.is_temp_table(&name) {
             if if_not_exists {
-                return self.send_ok().await.map(|_| Some(()));
+                return Ok(Some(Ok(0)));
             }
-            return self
-                .send_error(1050, "42S01", &format!("Table '{}' already exists", name))
-                .await
-                .map(|_| Some(()));
+            return Ok(Some(Err(QueryError::new(
+                1050,
+                "42S01",
+                format!("Table '{}' already exists", name),
+            ))));
         }
 
         // Build TableDef with is_temporary flag
@@ -5753,10 +5835,11 @@ impl QueryEngine {
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
                 Err(e) => {
-                    return self
-                        .send_error(1064, "42000", &format!("Planning error: {e}"))
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        format!("Planning error: {e}"),
+                    ))));
                 }
             };
             let optimized = Optimizer::new().optimize(logical);
@@ -5768,10 +5851,11 @@ impl QueryEngine {
             let physical = match physical_res {
                 Ok(p) => p,
                 Err(e) => {
-                    return self
-                        .send_error(1064, "42000", &format!("Planning error: {e}"))
-                        .await
-                        .map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(
+                        1064,
+                        "42000",
+                        format!("Planning error: {e}"),
+                    ))));
                 }
             };
 
@@ -5818,7 +5902,7 @@ impl QueryEngine {
                 Ok(rows) => rows,
                 Err(err) => {
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
         } else {
@@ -5849,7 +5933,7 @@ impl QueryEngine {
                     self.temp.remove_table(&name);
                     self.txn_manager.auto_increment().forget(table_id);
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await.map(|_| Some(()));
+                    return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
         }
@@ -5859,13 +5943,7 @@ impl QueryEngine {
                 .set(table_id, next_auto_inc);
         }
 
-        if affected > 0 {
-            self.send_row_count(OkCommand::Insert, affected, 0)
-                .await
-                .map(|_| Some(()))
-        } else {
-            self.send_ok().await.map(|_| Some(()))
-        }
+        Ok(Some(Ok(affected)))
     }
 
     /// Handle SQL-level PREPARE/EXECUTE/DEALLOCATE for text protocol prepared statements.
@@ -9154,6 +9232,14 @@ impl QueryEngine {
                 return Ok(0);
             }
         }
+        // CREATE TEMPORARY TABLE: the session's own table, as from a client.
+        if let Some(outcome) = self
+            .create_temporary_table(sql)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return outcome.map_err(|e| e.message);
+        }
 
         // Parse, plan, and acquire MDL, re-planning if a concurrent schema
         // change landed between planning and locking (while holding the newly
@@ -9411,52 +9497,8 @@ impl QueryEngine {
 
     /// Send error from SQL error
     async fn send_sql_error(&mut self, e: &crate::sql::SqlError) -> ProtocolResult<()> {
-        use crate::sql::SqlError;
-
-        let (code, state) = match e {
-            SqlError::Parse(_) => (codes::ER_SYNTAX_ERROR, states::SYNTAX_ERROR),
-            SqlError::TableNotFound(_) => (codes::ER_NO_SUCH_TABLE, states::NO_SUCH_TABLE),
-            SqlError::NoDatabaseSelected => (1046, "3D000"),
-            SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
-            SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
-            SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::InvalidOperation(msg) => {
-                if msg.contains("cannot be NULL") {
-                    (codes::ER_BAD_NULL_ERROR, "23000")
-                } else if msg.contains("already exists") {
-                    if msg.contains("Table") || msg.contains("table") {
-                        (1050, "42S01") // ER_TABLE_EXISTS_ERROR
-                    } else {
-                        (codes::ER_DUP_ENTRY, "23000")
-                    }
-                } else if msg.contains("columns but") && msg.contains("values") {
-                    (codes::ER_WRONG_VALUE_COUNT_ON_ROW, "21S01")
-                } else if msg.contains("Incorrect arguments") {
-                    (codes::ER_WRONG_ARGUMENTS, states::GENERAL_ERROR)
-                } else if msg.contains("can't have a default value") {
-                    (codes::ER_BLOB_CANT_HAVE_DEFAULT, states::SYNTAX_ERROR)
-                } else if msg.contains("Incorrect column specifier") {
-                    (codes::ER_WRONG_FIELD_SPEC, states::SYNTAX_ERROR)
-                } else if msg.contains("Column length too big") {
-                    (codes::ER_TOO_BIG_FIELDLENGTH, states::SYNTAX_ERROR)
-                } else if msg.contains("Display width out of range") {
-                    (codes::ER_TOO_BIG_DISPLAYWIDTH, states::SYNTAX_ERROR)
-                } else if msg.contains("Too big scale") {
-                    (codes::ER_TOO_BIG_SCALE, states::SYNTAX_ERROR)
-                } else {
-                    (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR)
-                }
-            }
-            SqlError::Unsupported(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
-            SqlError::NotSupportedYet(_) => (1235, "42000"),
-            SqlError::Mysql { code, state, .. } => (*code, *state),
-            SqlError::TableDefinitionChanged => (1412, states::GENERAL_ERROR),
-            SqlError::EmptyQuery => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
-            SqlError::CommentOnly => (codes::ER_EMPTY_QUERY, states::GENERAL_ERROR),
-        };
-
-        self.send_error(code, state, &e.to_string()).await
+        let e = sql_query_error(e);
+        self.send_error(e.code, &e.sqlstate, &e.message).await
     }
 
     /// Send error from planner error

@@ -284,6 +284,8 @@ DROP [TEMPORARY] TABLE name
   or replicated, and are gone when the session disconnects (or resets its
   connection).
 - A session may hold at most 256 MiB of temporary-table rows.
+- A procedure body or a prepared statement creates the same session-owned
+  temporary table as a statement sent by the client.
 - Temporary tables are completely isolated per session: two sessions may
   create temporary tables with the same name simultaneously, a temporary
   table may shadow a permanent table of the same name for its session
