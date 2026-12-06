@@ -1054,3 +1054,169 @@ async fn statements_that_commit_implicitly() {
     drop(conn);
     server.shutdown().await;
 }
+
+/// Wait until connection `id` shows `state` in the process list.
+async fn until_state(observer: &mut Conn, id: u64, state: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let shown: Option<Option<String>> = observer
+            .query_first(format!(
+                "SELECT state FROM information_schema.processlist WHERE id = {id}"
+            ))
+            .await
+            .unwrap();
+        if shown.flatten().as_deref() == Some(state) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connection {id} never showed {state:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Row 1's value in `ft`, as `conn` reads it.
+async fn v1(conn: &mut Conn) -> i64 {
+    conn.query_first("SELECT v FROM ft WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Wait until `n` row lock requests are waiting.
+async fn until_row_waits(observer: &mut Conn, n: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let row: Option<(String, String)> = observer
+            .query_first("SHOW STATUS LIKE 'Innodb_row_lock_current_waits'")
+            .await
+            .unwrap();
+        if row.unwrap().1.parse::<u64>().unwrap() >= n {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "no row lock wait");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The phase's features in one story, two sessions and an observer: a
+/// REPEATABLE READ snapshot with savepoints, a chained transaction, a user
+/// lock that outlives commits and table locks, LOCK TABLES committing the
+/// transaction (its savepoint gone) and blocking a writer, SERIALIZABLE
+/// reads blocking a writer, and READ UNCOMMITTED seeing a change that a
+/// savepoint rollback then takes back.
+#[tokio::test]
+async fn transaction_features_work_together() {
+    let server = TestServer::start("txn_features_together").await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+    let mut watch = server.connect().await;
+    let b_id: u64 = b
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    let a_id: u64 = a
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    a.query_drop("CREATE TABLE ft (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.query_drop("INSERT INTO ft VALUES (1, 1), (2, 2)")
+        .await
+        .unwrap();
+
+    // A user lock, then a snapshot.
+    let got: Option<i64> = a
+        .query_first("SELECT GET_LOCK('ft_gate', 0)")
+        .await
+        .unwrap();
+    assert_eq!(got, Some(1));
+    a.query_drop("BEGIN").await.unwrap();
+    assert_eq!(v1(&mut a).await, 1);
+    b.query_drop("UPDATE ft SET v = 10 WHERE id = 1")
+        .await
+        .unwrap();
+
+    // Own changes over the snapshot; a savepoint takes them back.
+    a.query_drop("SAVEPOINT s1").await.unwrap();
+    a.query_drop("INSERT INTO ft VALUES (3, 3)").await.unwrap();
+    assert_eq!(ids(&mut a, "ft").await, [1, 2, 3]);
+    assert_eq!(v1(&mut a).await, 1, "the snapshot holds");
+    a.query_drop("ROLLBACK TO SAVEPOINT s1").await.unwrap();
+    assert_eq!(ids(&mut a, "ft").await, [1, 2]);
+
+    // A chained transaction reads a new snapshot.
+    a.query_drop("COMMIT AND CHAIN").await.unwrap();
+    assert_eq!(v1(&mut a).await, 10);
+
+    // LOCK TABLES commits it: the savepoint is gone. The user lock stays.
+    a.query_drop("SAVEPOINT s2").await.unwrap();
+    a.query_drop("LOCK TABLES ft READ").await.unwrap();
+    let err = a.query_drop("ROLLBACK TO SAVEPOINT s2").await.unwrap_err();
+    assert_eq!(error_code(&err), 1305);
+    let holder: Option<u64> = b
+        .query_first("SELECT IS_USED_LOCK('ft_gate')")
+        .await
+        .unwrap();
+    assert_eq!(holder, Some(a_id));
+
+    // A writer waits for the table lock, and goes on once it is given up.
+    let writer = tokio::spawn(async move {
+        b.query_drop("UPDATE ft SET v = 20 WHERE id = 2")
+            .await
+            .unwrap();
+        b
+    });
+    until_state(&mut watch, b_id, "Waiting for table metadata lock").await;
+    a.query_drop("UNLOCK TABLES").await.unwrap();
+    let mut b = writer.await.unwrap();
+
+    // SERIALIZABLE: a plain read locks the row; a writer waits for COMMIT.
+    a.query_drop("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .unwrap();
+    a.query_drop("BEGIN").await.unwrap();
+    assert_eq!(v1(&mut a).await, 10);
+    let writer = tokio::spawn(async move {
+        b.query_drop("UPDATE ft SET v = 30 WHERE id = 1")
+            .await
+            .unwrap();
+        b
+    });
+    until_row_waits(&mut watch, 1).await;
+    a.query_drop("COMMIT").await.unwrap();
+    let mut b = writer.await.unwrap();
+
+    // READ UNCOMMITTED sees B's change before B commits it, and not after
+    // B takes it back to a savepoint.
+    b.query_drop("BEGIN").await.unwrap();
+    b.query_drop("SAVEPOINT before").await.unwrap();
+    b.query_drop("UPDATE ft SET v = 40 WHERE id = 1")
+        .await
+        .unwrap();
+    a.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
+        .await
+        .unwrap();
+    assert_eq!(v1(&mut a).await, 40);
+    b.query_drop("ROLLBACK TO SAVEPOINT before").await.unwrap();
+    assert_eq!(v1(&mut a).await, 30);
+    b.query_drop("COMMIT").await.unwrap();
+
+    // The user lock outlived it all; releasing it is the holder's.
+    let released: Option<i64> = a
+        .query_first("SELECT RELEASE_LOCK('ft_gate')")
+        .await
+        .unwrap();
+    assert_eq!(released, Some(1));
+    let rows: Vec<(i64, i64)> = watch
+        .query("SELECT id, v FROM ft ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, [(1, 30), (2, 20)]);
+    drop((a, b, watch));
+    server.shutdown().await;
+}

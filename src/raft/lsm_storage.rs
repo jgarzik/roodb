@@ -1812,15 +1812,21 @@ mod tests {
     use crate::storage::{LsmConfig, LsmEngine};
 
     async fn test_state_machine() -> (LsmRaftStorage, tempfile::TempDir) {
+        test_state_machine_with(|config| config).await
+    }
+
+    async fn test_state_machine_with(
+        configure: impl FnOnce(LsmConfig) -> LsmConfig,
+    ) -> (LsmRaftStorage, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
         let storage: Arc<dyn StorageEngine> = Arc::new(
             LsmEngine::open(
                 io,
-                LsmConfig {
+                configure(LsmConfig {
                     dir: dir.path().to_path_buf(),
                     ..Default::default()
-                },
+                }),
             )
             .await
             .unwrap(),
@@ -1836,6 +1842,103 @@ mod tests {
                 .with_id(id)
                 .column(ColumnDef::new("a", DataType::Int)),
         }
+    }
+
+    /// Two replicas applying one log decide every changeset alike, however
+    /// differently their storage flushes and compacts: a row's version is
+    /// the sequence it was written at, never rewritten, and a delete reads
+    /// the same whether its tombstone is in memory, in a file or compacted
+    /// away. One replica here flushes after every entry and compacts
+    /// eagerly, tombstones included; the other never flushes. Versions come
+    /// from the first, as a leader's executor reads them, a third of them
+    /// stale on purpose.
+    #[tokio::test]
+    async fn replicas_with_different_flush_and_compaction_decide_alike() {
+        let (busy, _busy_dir) = test_state_machine_with(|config| LsmConfig {
+            l0_compaction_trigger: 2,
+            tombstone_compaction_trigger: 1,
+            ..config
+        })
+        .await;
+        let (calm, _calm_dir) = test_state_machine().await;
+        let id = TableId(5100);
+        let create = ChangeSet::new_with_changes(vec![create_table(&sample_record("t_det", id))]);
+        let mut seq = 1;
+        for sm in [&busy, &calm] {
+            let plan = sm.plan_changeset(&create).await.unwrap().unwrap();
+            sm.storage.write_batch_at(seq, plan.writes).await.unwrap();
+        }
+
+        // xorshift: the same steps on every run.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut stale: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let (mut accepted, mut refused) = (0, 0);
+        for step in 0..600u64 {
+            seq += 1;
+            let row = next(12);
+            let key = encode_row_key(id, row);
+            let value = step.to_le_bytes().to_vec();
+            let current = busy.storage.get_versioned(&key).await.unwrap();
+            // What a session read: now, or a while ago.
+            let version = match (current.as_ref(), next(3)) {
+                (Some(_), 0) => stale.get(&row).copied().unwrap_or(1),
+                (Some((_, v)), _) => *v,
+                (None, _) => stale.get(&row).copied().unwrap_or(0),
+            };
+            if let Some((_, v)) = current.as_ref() {
+                stale.insert(row, *v);
+            }
+            let change = match (current.is_some(), next(3)) {
+                (false, _) | (true, 0) => RowChange::insert(key, value),
+                (true, 1) => RowChange::update_with_version(key, value, version),
+                (true, _) => RowChange::delete_with_version(key, version),
+            };
+            let cs = ChangeSet::new_with_changes(vec![change]);
+            let mut decisions = Vec::new();
+            for sm in [&busy, &calm] {
+                let decision = sm.plan_changeset(&cs).await.unwrap();
+                if let Ok(plan) = &decision {
+                    sm.storage
+                        .write_batch_at(seq, plan.writes.clone())
+                        .await
+                        .unwrap();
+                }
+                decisions.push(decision.map(|plan| plan.writes.len()));
+            }
+            busy.storage.flush().await.unwrap();
+            assert_eq!(decisions[0], decisions[1], "step {step}");
+            match decisions[0] {
+                Ok(_) => accepted += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        // Both kinds of outcome were exercised, and the busy replica's
+        // tombstones were compacted away (flush compacts when due).
+        assert!(accepted > 100 && refused > 50, "{accepted} / {refused}");
+        assert!(busy.storage.status().tombstone_compactions > 0);
+        assert_eq!(calm.storage.status().tombstone_compactions, 0);
+
+        let (start, end) = table_range(id);
+        for row in 0..12 {
+            let key = encode_row_key(id, row);
+            assert_eq!(
+                busy.storage.get_versioned(&key).await.unwrap(),
+                calm.storage.get_versioned(&key).await.unwrap(),
+                "row {row}"
+            );
+        }
+        assert_eq!(
+            busy.storage.scan(Some(&start), Some(&end)).await.unwrap(),
+            calm.storage.scan(Some(&start), Some(&end)).await.unwrap()
+        );
+        busy.storage.close().await.unwrap();
+        calm.storage.close().await.unwrap();
     }
 
     #[tokio::test]
