@@ -154,6 +154,21 @@ async fn test_same_index_name_allowed_on_different_tables() {
     server.shutdown().await;
 }
 
+/// How many `mysql.schema_jobs` rows are for `table`. The suite's tests
+/// share one server, so another test's online DDL may have a job running:
+/// count only this table's (a job's payload names its table).
+async fn jobs_for(conn: &mut mysql_async::Conn, table: &str) -> usize {
+    let payloads: Vec<Vec<u8>> = conn
+        .query("SELECT payload FROM mysql.schema_jobs")
+        .await
+        .unwrap();
+    let quoted = format!("\"{table}\"");
+    payloads
+        .iter()
+        .filter(|p| String::from_utf8_lossy(p).contains(&quoted))
+        .count()
+}
+
 fn server_error_code(err: mysql_async::Error) -> u16 {
     match err {
         mysql_async::Error::Server(se) => se.code,
@@ -925,11 +940,7 @@ async fn test_online_index_backfill_concurrent_dml_and_duplicate_rollback() {
         check.iter().any(|(_, _, t, m)| t == "status" && m == "OK"),
         "CHECK TABLE failed after concurrent online backfill: {check:?}"
     );
-    let jobs_left: i64 = conn
-        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
-        .await
-        .unwrap()
-        .unwrap();
+    let jobs_left = jobs_for(&mut conn, "ol_t").await;
     assert_eq!(
         jobs_left, 0,
         "completed job must be removed from mysql.schema_jobs"
@@ -963,11 +974,7 @@ async fn test_online_index_backfill_concurrent_dml_and_duplicate_rollback() {
         !idx_names.iter().any(|n| n == "uq_grp_dup"),
         "failed UNIQUE index must be rolled back: {idx_names:?}"
     );
-    let jobs_after_err: i64 = conn
-        .query_first("SELECT COUNT(*) FROM mysql.schema_jobs")
-        .await
-        .unwrap()
-        .unwrap();
+    let jobs_after_err = jobs_for(&mut conn, "ol_t").await;
     assert_eq!(jobs_after_err, 0);
 
     // CHECK TABLE still OK (no orphan keys left from rolled-back index).
