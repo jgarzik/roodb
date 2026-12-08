@@ -17,9 +17,10 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::key::{Binary, CanonicalKey, KeyDomain};
+use super::key::{CanonicalKey, KeyDomain};
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Hash join executor
 ///
@@ -36,6 +37,8 @@ pub struct HashJoin {
     left_keys: Vec<usize>,
     /// Column indices in right input that form the equi-join key
     right_keys: Vec<usize>,
+    /// Per-key-part comparison collation
+    key_collations: Vec<CollationId>,
     /// Per-key-part flag: true when either join key column is Float/Double (or
     /// yields a runtime `Datum::Float`) so both build and probe keys use
     /// `KeyDomain::Float` (matching `Datum::sql_eq`).
@@ -122,6 +125,7 @@ impl HashJoin {
             join_type,
             left_keys,
             right_keys,
+            key_collations: vec![CollationId::DEFAULT; key_len],
             float_keys: vec![false; key_len],
             has_float_keys: false,
             condition,
@@ -151,12 +155,23 @@ impl HashJoin {
         self
     }
 
+    /// Configure per-key-part comparison collations for equi-join hashing.
+    pub fn with_key_collations(mut self, key_collations: Vec<CollationId>) -> Self {
+        self.key_collations = key_collations;
+        self
+    }
+
     /// Populate (or rebuild) `self.hash_table` from `self.right_rows` using
     /// the current `self.float_keys` domain configuration.
     fn rebuild_hash_table(&mut self) {
         self.hash_table.clear();
         for (idx, row) in self.right_rows.iter().enumerate() {
-            let key = Self::extract_key(row, &self.right_keys, &self.float_keys);
+            let key = Self::extract_key(
+                row,
+                &self.right_keys,
+                &self.float_keys,
+                &self.key_collations,
+            );
             // SQL: NULL keys never match, so skip indexing them
             if !Self::key_has_null(&key) {
                 self.hash_table.entry(key).or_default().push(idx);
@@ -176,8 +191,13 @@ impl HashJoin {
             .enumerate()
         {
             if self.float_keys.get(pos).copied().unwrap_or(false) {
+                let col = self
+                    .key_collations
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(CollationId::DEFAULT);
                 match (left_row.get(lk), right_row.get(rk)) {
-                    (Ok(l), Ok(r)) if !l.is_null() && !r.is_null() && l.sql_eq(r) => {}
+                    (Ok(l), Ok(r)) if !l.is_null() && !r.is_null() && l.sql_eq(r, col) => {}
                     _ => return false,
                 }
             }
@@ -186,17 +206,26 @@ impl HashJoin {
     }
 
     /// Extract canonical equi-join key from a row using the given column indices
-    fn extract_key(row: &Row, key_indices: &[usize], float_keys: &[bool]) -> Vec<CanonicalKey> {
+    fn extract_key(
+        row: &Row,
+        key_indices: &[usize],
+        float_keys: &[bool],
+        key_collations: &[CollationId],
+    ) -> Vec<CanonicalKey> {
         key_indices
             .iter()
             .enumerate()
             .map(|(pos, &idx)| {
                 let d = row.get(idx).unwrap_or(&Datum::Null);
+                let col = key_collations
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(CollationId::DEFAULT);
                 if float_keys.get(pos).copied().unwrap_or(false) {
                     CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
-                        .unwrap_or_else(|| CanonicalKey::from_datum(d, &Binary))
+                        .unwrap_or_else(|| CanonicalKey::from_datum(d, col))
                 } else {
-                    CanonicalKey::from_datum(d, &Binary)
+                    CanonicalKey::from_datum(d, col)
                 }
             })
             .collect()
@@ -246,7 +275,8 @@ impl HashJoin {
             }
         }
         if let Some(ref lr) = self.current_left {
-            let key = Self::extract_key(lr, &self.left_keys, &self.float_keys);
+            let key =
+                Self::extract_key(lr, &self.left_keys, &self.float_keys, &self.key_collations);
             self.current_matches = if Self::key_has_null(&key) {
                 Vec::new()
             } else {
@@ -598,6 +628,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -608,6 +639,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             })),
             result_type: DataType::Boolean,
         };

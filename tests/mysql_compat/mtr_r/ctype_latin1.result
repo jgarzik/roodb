@@ -61,7 +61,7 @@ LENGTH(NULL)
 NULL
 SELECT 'a' = 'A';
 'a' = 'A'
-0
+1
 SELECT 'a' < 'b';
 'a' < 'b'
 1
@@ -70,7 +70,7 @@ SELECT 'z' > 'a';
 1
 SELECT 'abc' = 'ABC';
 'abc' = 'ABC'
-0
+1
 SELECT 'abc' < 'abd';
 'abc' < 'abd'
 1
@@ -79,7 +79,7 @@ SELECT 'hello' LIKE 'hello';
 1
 SELECT 'hello' LIKE 'HELLO';
 'hello' LIKE 'HELLO'
-0
+1
 SELECT 'hello' LIKE 'h%';
 'hello' LIKE 'h%'
 1

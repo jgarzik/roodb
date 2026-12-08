@@ -19,6 +19,7 @@ use super::error::ExecutorResult;
 use super::key::{self, KeyPart};
 use super::row::Row;
 use super::rowcodec::TableLayout;
+use crate::collation::CollationId;
 
 /// Byte length of the `[b't'][table_id: 8B][index_id: 4B]` header prefix.
 pub const INDEX_KEY_PREFIX_LEN: usize = 13;
@@ -31,6 +32,7 @@ pub struct MaintainedPart {
     pub col_name: String,
     pub descending: bool,
     pub prefix_len: Option<usize>,
+    pub collation: CollationId,
 }
 
 /// Pre-resolved metadata for one maintained secondary index (`Public` or
@@ -99,6 +101,7 @@ impl TableIndexes {
                 col_name,
                 descending: part.descending,
                 prefix_len: part.prefix_len.map(|n| n as usize),
+                collation: def.index_part_collation(part),
             });
         }
         if parts.is_empty() {
@@ -162,7 +165,7 @@ pub fn encode_index_prefix(
         let kp = KeyPart {
             descending: part.descending,
             prefix: part.prefix_len,
-            collation: &key::Binary,
+            collation: part.collation,
         };
         key::encode_part(&mut buf, datum, &kp);
     }

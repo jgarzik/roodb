@@ -131,6 +131,8 @@ pub struct ResolvedColumn {
     pub default_value: Option<String>,
     /// True if this column references the outer query in a correlated subquery
     pub is_outer_ref: bool,
+    /// Column collation (`CollationId::Binary` for Blob/Geometry; table/column collation for strings).
+    pub collation: crate::collation::CollationId,
 }
 
 /// Resolved expression with type information
@@ -229,12 +231,200 @@ pub enum ResolvedExpr {
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         result_type: DataType,
     },
+    /// Explicit collation override (`expr COLLATE col`), charset introducer
+    /// (`_latin1'abc'`), or `CONVERT(expr USING charset)`.
+    Collate {
+        expr: Box<ResolvedExpr>,
+        collation: crate::collation::CollationId,
+        coercibility: crate::collation::Coercibility,
+    },
 }
 
 impl ResolvedExpr {
+    /// Strip outer `Collate` wrappers (for structural analysis such as checking
+    /// whether an expression wraps a column or literal).
+    pub fn unwrap_collate(&self) -> &ResolvedExpr {
+        let mut cur = self;
+        while let ResolvedExpr::Collate { expr, .. } = cur {
+            cur = expr;
+        }
+        cur
+    }
+
+    /// Derive the MySQL `(CollationId, Coercibility)` attribute of this expression.
+    pub fn collation_attr(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> crate::collation::CollationAttr {
+        use crate::collation::{derive_collation_many, Coercibility, CollationAttr, CollationId};
+        match self {
+            ResolvedExpr::Collate {
+                collation,
+                coercibility,
+                ..
+            } => CollationAttr::new(*collation, *coercibility),
+            ResolvedExpr::Column(col) => match col.data_type {
+                DataType::Varchar(_) | DataType::Text => CollationAttr::implicit(col.collation),
+                DataType::Blob | DataType::Geometry => CollationAttr::implicit(CollationId::Binary),
+                DataType::Json => CollationAttr::implicit(CollationId::Utf8mb4Bin),
+                _ => CollationAttr::numeric(connection_collation),
+            },
+            ResolvedExpr::Literal(lit) => match lit {
+                Literal::Null => CollationAttr::ignorable(),
+                Literal::String(_) => CollationAttr::coercible(connection_collation),
+                Literal::Blob(_) => CollationAttr::coercible(CollationId::Binary),
+                Literal::Placeholder(_) => CollationAttr::coercible(connection_collation),
+                _ => CollationAttr::numeric(connection_collation),
+            },
+            ResolvedExpr::UserVariable { .. } => CollationAttr::implicit(connection_collation),
+            ResolvedExpr::Cast { target_type, .. } => match target_type {
+                DataType::Blob | DataType::Geometry => CollationAttr::implicit(CollationId::Binary),
+                DataType::Varchar(_) | DataType::Text => {
+                    CollationAttr::implicit(connection_collation)
+                }
+                DataType::Json => CollationAttr::implicit(CollationId::Utf8mb4Bin),
+                _ => CollationAttr::numeric(connection_collation),
+            },
+            ResolvedExpr::Function {
+                name,
+                args,
+                result_type,
+                ..
+            } => {
+                let upper = name.to_ascii_uppercase();
+                match upper.as_str() {
+                    "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
+                    | "SCHEMA" | "VERSION" | "CHARSET" | "COLLATION" => {
+                        CollationAttr::sysconst(CollationId::Utf8mb3GeneralCi)
+                    }
+                    "WEIGHT_STRING" | "UNHEX" | "AES_ENCRYPT" | "AES_DECRYPT" | "COMPRESS"
+                    | "RANDOM_BYTES" | "FROM_BASE64" => {
+                        CollationAttr::implicit(CollationId::Binary)
+                    }
+                    _ if matches!(result_type, DataType::Blob | DataType::Geometry) => {
+                        CollationAttr::implicit(CollationId::Binary)
+                    }
+                    _ if matches!(result_type, DataType::Varchar(_) | DataType::Text) => {
+                        if args.is_empty() {
+                            CollationAttr::coercible(connection_collation)
+                        } else {
+                            let arg_attrs: Vec<CollationAttr> = args
+                                .iter()
+                                .map(|a| a.collation_attr(connection_collation))
+                                .collect();
+                            derive_collation_many(&arg_attrs, &upper, false).unwrap_or_else(|_| {
+                                CollationAttr::new(connection_collation, Coercibility::None)
+                            })
+                        }
+                    }
+                    _ => CollationAttr::numeric(connection_collation),
+                }
+            }
+            ResolvedExpr::Case {
+                results,
+                else_result,
+                result_type,
+                ..
+            } => {
+                if matches!(result_type, DataType::Blob | DataType::Geometry) {
+                    return CollationAttr::implicit(CollationId::Binary);
+                }
+                if matches!(result_type, DataType::Varchar(_) | DataType::Text) {
+                    let mut attrs: Vec<CollationAttr> = results
+                        .iter()
+                        .map(|r| r.collation_attr(connection_collation))
+                        .collect();
+                    if let Some(el) = else_result {
+                        attrs.push(el.collation_attr(connection_collation));
+                    }
+                    return derive_collation_many(&attrs, "CASE", false).unwrap_or_else(|_| {
+                        CollationAttr::new(connection_collation, Coercibility::None)
+                    });
+                }
+                CollationAttr::numeric(connection_collation)
+            }
+            ResolvedExpr::ScalarSubquery { query, result_type } => {
+                if let Some(first) = query.columns.first() {
+                    match first {
+                        ResolvedSelectItem::Expr { expr, .. } => {
+                            return expr.collation_attr(connection_collation);
+                        }
+                        ResolvedSelectItem::Columns(cols) => {
+                            if let Some(col) = cols.first() {
+                                return ResolvedExpr::Column(col.clone())
+                                    .collation_attr(connection_collation);
+                            }
+                        }
+                    }
+                }
+                match result_type {
+                    DataType::Blob | DataType::Geometry => {
+                        CollationAttr::implicit(CollationId::Binary)
+                    }
+                    DataType::Varchar(_) | DataType::Text => {
+                        CollationAttr::implicit(connection_collation)
+                    }
+                    _ => CollationAttr::numeric(connection_collation),
+                }
+            }
+            ResolvedExpr::WindowFunction {
+                args, result_type, ..
+            } => {
+                if matches!(result_type, DataType::Varchar(_) | DataType::Text) {
+                    if let Some(first) = args.first() {
+                        return first.collation_attr(connection_collation);
+                    }
+                    return CollationAttr::implicit(connection_collation);
+                }
+                if matches!(result_type, DataType::Blob | DataType::Geometry) {
+                    return CollationAttr::implicit(CollationId::Binary);
+                }
+                CollationAttr::numeric(connection_collation)
+            }
+            ResolvedExpr::BinaryOp { .. }
+            | ResolvedExpr::UnaryOp { .. }
+            | ResolvedExpr::IsNull { .. }
+            | ResolvedExpr::InList { .. }
+            | ResolvedExpr::Between { .. }
+            | ResolvedExpr::BooleanTest { .. }
+            | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::ExistsSubquery { .. } => CollationAttr::numeric(connection_collation),
+        }
+    }
+
+    /// Effective [`crate::collation::CollationId`] of this expression (e.g. for
+    /// `ORDER BY`, `GROUP BY`, `DISTINCT`, `MIN`/`MAX`).
+    pub fn expr_collation(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> crate::collation::CollationId {
+        let attr = self.collation_attr(connection_collation);
+        if attr.coercibility == crate::collation::Coercibility::Ignorable {
+            connection_collation
+        } else {
+            attr.collation
+        }
+    }
+
+    /// Derive the comparison collation for two operands (returning a MySQL
+    /// 1267 `CollationError` on illegal mix).
+    pub fn comparison_collation(
+        left: &ResolvedExpr,
+        right: &ResolvedExpr,
+        op: &str,
+        connection_collation: crate::collation::CollationId,
+    ) -> Result<crate::collation::CollationId, crate::collation::CollationError> {
+        crate::collation::derive_comparison_collation(
+            left.collation_attr(connection_collation),
+            right.collation_attr(connection_collation),
+            op,
+        )
+    }
+
     /// Get the data type of this expression
     pub fn data_type(&self) -> DataType {
         match self {
+            ResolvedExpr::Collate { expr, .. } => expr.data_type(),
             ResolvedExpr::Column(col) => col.data_type.clone(),
             ResolvedExpr::Literal(lit) => match lit {
                 Literal::Null => DataType::Int, // NULL is polymorphic, default to Int
@@ -305,6 +495,7 @@ impl ResolvedExpr {
             ResolvedExpr::InSubquery { .. } => true,     // IN subquery can return NULL
             ResolvedExpr::ExistsSubquery { .. } => false,
             ResolvedExpr::WindowFunction { .. } => true,
+            ResolvedExpr::Collate { expr, .. } => expr.is_nullable(),
         }
     }
 }
@@ -375,7 +566,7 @@ pub struct ResolvedTableRef {
     /// in `inner_query`, which is what is read.
     pub table: Option<TableName>,
     pub alias: Option<String>,
-    pub columns: Vec<(String, DataType, bool)>, // (name, type, nullable)
+    pub columns: Vec<(String, DataType, bool, crate::collation::CollationId)>, // (name, type, nullable, collation)
     /// Set for derived tables (subquery in FROM) and view expansions
     pub inner_query: Option<Box<ResolvedSelect>>,
     /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
@@ -483,6 +674,7 @@ pub enum AlterTableOp {
         inline_primary_key: bool,
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
+        collation: Option<crate::collation::CollationId>,
     },
     ChangeColumn {
         old_name: String,
@@ -494,6 +686,7 @@ pub enum AlterTableOp {
         inline_primary_key: bool,
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
+        collation: Option<crate::collation::CollationId>,
     },
     RenameColumn {
         old_name: String,
@@ -540,6 +733,10 @@ pub enum AlterTableOp {
         new_name: TableName,
     },
     AutoIncrement(u64),
+    /// `ALTER TABLE t [DEFAULT] CHARACTER SET ... [COLLATE ...]` (metadata-only).
+    DefaultCollation(crate::collation::CollationId),
+    /// `ALTER TABLE t CONVERT TO CHARACTER SET ... [COLLATE ...]` (re-collates all string columns).
+    ConvertToCollation(crate::collation::CollationId),
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +749,7 @@ pub enum ResolvedStatement {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
     },
     /// ALTER TABLE
     AlterTable {
@@ -591,7 +789,16 @@ pub enum ResolvedStatement {
         lock: AlterLock,
     },
     /// CREATE DATABASE
-    CreateDatabase { name: String, if_not_exists: bool },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+    },
+    /// ALTER DATABASE
+    AlterDatabase {
+        name: String,
+        collation: crate::collation::CollationId,
+    },
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
     /// INSERT (or REPLACE) with resolved columns
@@ -652,6 +859,7 @@ pub enum ResolvedStatement {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
         source: Box<ResolvedStatement>,
     },
 
@@ -858,6 +1066,7 @@ pub enum LogicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
     },
 
     /// CREATE TABLE ... SELECT
@@ -868,6 +1077,7 @@ pub enum LogicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
         source: Box<LogicalPlan>,
     },
 
@@ -914,7 +1124,17 @@ pub enum LogicalPlan {
     },
 
     /// CREATE DATABASE
-    CreateDatabase { name: String, if_not_exists: bool },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+    },
+
+    /// ALTER DATABASE
+    AlterDatabase {
+        name: String,
+        collation: crate::collation::CollationId,
+    },
 
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
@@ -1013,6 +1233,7 @@ impl LogicalPlan {
                     name: alias.clone(),
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
+                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 })
                 .collect(),
 
@@ -1039,15 +1260,29 @@ impl LogicalPlan {
                         name: format!("group_{}", i),
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
+                        collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                     })
                     .collect();
                 let offset = cols.len();
                 for (i, (agg, alias)) in aggregates.iter().enumerate() {
+                    let collation =
+                        if matches!(agg.result_type, DataType::Blob | DataType::Geometry) {
+                            crate::collation::CollationId::Binary
+                        } else if let Some(first_arg) = agg.args.first() {
+                            if matches!(agg.result_type, DataType::Varchar(_) | DataType::Text) {
+                                first_arg.expr_collation(crate::collation::CollationId::DEFAULT)
+                            } else {
+                                crate::collation::CollationId::DEFAULT
+                            }
+                        } else {
+                            crate::collation::CollationId::DEFAULT
+                        };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true, // Aggregates can be NULL for empty groups
+                        collation,
                     });
                 }
                 cols
@@ -1077,6 +1312,7 @@ impl LogicalPlan {
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::DropIndex { .. }
             | LogicalPlan::CreateDatabase { .. }
+            | LogicalPlan::AlterDatabase { .. }
             | LogicalPlan::DropDatabase { .. }
             | LogicalPlan::CreateView { .. }
             | LogicalPlan::DropView { .. } => vec![],
@@ -1117,6 +1353,7 @@ impl LogicalPlan {
                 | LogicalPlan::CreateIndex { .. }
                 | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::CreateDatabase { .. }
+                | LogicalPlan::AlterDatabase { .. }
                 | LogicalPlan::DropDatabase { .. }
         )
     }

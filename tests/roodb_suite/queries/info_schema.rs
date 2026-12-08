@@ -52,7 +52,7 @@ async fn test_information_schema_schemata_tables_columns_statistics() {
     assert_eq!(
         dbs,
         vec![
-            ("information_schema".to_string(), "utf8mb4".to_string()),
+            ("information_schema".to_string(), "utf8mb3".to_string()),
             ("is_test_db".to_string(), "utf8mb4".to_string()),
         ]
     );
@@ -161,17 +161,6 @@ async fn test_information_schema_schemata_tables_columns_statistics() {
         stats,
         vec![
             (
-                "PRIMARY".to_string(),
-                0,
-                1,
-                "id".to_string(),
-                "A".to_string(),
-                Some(3),
-                None,
-                "YES".to_string(),
-                String::new(),
-            ),
-            (
                 "idx_cat_note".to_string(),
                 1,
                 1,
@@ -192,6 +181,17 @@ async fn test_information_schema_schemata_tables_columns_statistics() {
                 Some(8),
                 "NO".to_string(),
                 "cat note idx".to_string(),
+            ),
+            (
+                "PRIMARY".to_string(),
+                0,
+                1,
+                "id".to_string(),
+                "A".to_string(),
+                Some(3),
+                None,
+                "YES".to_string(),
+                String::new(),
             ),
             (
                 "uq_sku".to_string(),
@@ -339,6 +339,15 @@ async fn test_information_schema_table_constraints_and_key_column_usage() {
         kcu,
         vec![
             (
+                "fk_child_parent".to_string(),
+                "pid".to_string(),
+                1,
+                Some(1),
+                Some("is_cons_db".to_string()),
+                Some("is_parent".to_string()),
+                Some("pid".to_string()),
+            ),
+            (
                 "PRIMARY".to_string(),
                 "cid".to_string(),
                 1,
@@ -355,15 +364,6 @@ async fn test_information_schema_table_constraints_and_key_column_usage() {
                 None,
                 None,
                 None
-            ),
-            (
-                "fk_child_parent".to_string(),
-                "pid".to_string(),
-                1,
-                Some(1),
-                Some("is_cons_db".to_string()),
-                Some("is_parent".to_string()),
-                Some("pid".to_string()),
             ),
         ]
     );

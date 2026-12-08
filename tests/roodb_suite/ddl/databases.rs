@@ -497,7 +497,6 @@ async fn qualified_db_table_in_check_describe_show_and_ddl() {
     for q in [
         "SHOW COLUMNS FROM dbs_q1.t1",
         "SHOW COLUMNS IN `dbs_q1`.`t1`",
-        "SHOW FULL FIELDS FROM t1 FROM dbs_q1",
         "SHOW COLUMNS IN `t1` IN `dbs_q1`",
     ] {
         let cols: Vec<(String, String, String, String, Option<String>, String)> =
@@ -505,6 +504,24 @@ async fn qualified_db_table_in_check_describe_show_and_ddl() {
         assert_eq!(cols.len(), 2, "{q}");
         assert_eq!(cols[0].0, "id", "{q}");
     }
+    type FullColRow = (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+    );
+    let full_cols: Vec<FullColRow> = conn
+        .query("SHOW FULL FIELDS FROM t1 FROM dbs_q1")
+        .await
+        .unwrap();
+    assert_eq!(full_cols.len(), 2);
+    assert_eq!(full_cols[0].0, "id");
+    assert_eq!(full_cols[0].2, None); // INT column has NULL collation
     let is_cols: Vec<(String, String, String, String, Option<String>, String)> = conn
         .query("SHOW COLUMNS FROM SCHEMATA FROM information_schema")
         .await

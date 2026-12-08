@@ -900,7 +900,8 @@ impl QueryEngine {
         let cached = match &ps.cached_plan {
             Some(cp)
                 if cp.schema_version == self.catalog.read().schema_version()
-                    && cp.temp_version == self.temp.schema_version() =>
+                    && cp.temp_version == self.temp.schema_version()
+                    && cp.collation_connection == self.session.collation_connection =>
             {
                 Some((
                     Arc::clone(&cp.compiled),
@@ -1039,7 +1040,8 @@ impl QueryEngine {
             let schema_version = catalog_guard.schema_version();
 
             let resolver = Resolver::new_with_placeholders(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let resolved = resolver
                 .resolve(parsed_stmt.clone())
                 .map_err(PlanError::Sql)?;
@@ -1053,12 +1055,18 @@ impl QueryEngine {
 
             let logical = LogicalPlanBuilder::build(resolved).map_err(PlanError::Planner)?;
 
-            let optimized = Optimizer::new().optimize(logical);
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
 
             let physical =
                 PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                     .map_err(PlanError::Planner)?;
-            let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
+            let compiled = Arc::new(
+                crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+                    physical,
+                    self.session.collation_connection,
+                ),
+            );
 
             Ok((
                 compiled,
@@ -1085,6 +1093,7 @@ impl QueryEngine {
                 temp_version,
                 used: Arc::clone(&plan_use.used),
                 uses_temp: plan_use.uses_temp,
+                collation_connection: self.session.collation_connection,
             });
         }
 
@@ -1665,7 +1674,8 @@ impl QueryEngine {
             let catalog_guard = self.catalog.read();
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -1679,7 +1689,8 @@ impl QueryEngine {
             let logical = LogicalPlanBuilder::build(resolved).map_err(PlanError::Planner)?;
 
             // Optimize
-            let optimized = Optimizer::new().optimize(logical);
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
 
             // Build physical plan
             let physical =
@@ -1741,7 +1752,10 @@ impl QueryEngine {
     /// Execute a plan, reporting an execution failure to the client as a
     /// statement error. The session stays usable.
     async fn run_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
-        let compiled = crate::executor::exec_expr::CompiledPlan::compile(plan);
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
         self.run_compiled_plan(
             &compiled,
             crate::executor::exec_expr::empty_params(),
@@ -2026,6 +2040,12 @@ impl QueryEngine {
             ResolvedStatement::CreateDatabase { name, .. } => {
                 vec![RequiredPrivilege::new(
                     Privilege::Create,
+                    PrivilegeObject::Database(name.clone()),
+                )]
+            }
+            ResolvedStatement::AlterDatabase { name, .. } => {
+                vec![RequiredPrivilege::new(
+                    Privilege::Alter,
                     PrivilegeObject::Database(name.clone()),
                 )]
             }
@@ -2326,7 +2346,13 @@ impl QueryEngine {
                         self.lock_schema_change(&[(table.clone(), crate::txn::MdlMode::Exclusive)])
                             .await?;
                     }
-                    if crate::executor::ddl::alter_ops_add_index(ops) {
+                    let needs_online_sec_rebuild = {
+                        let catalog = self.catalog.read();
+                        catalog.get_table(table).is_some_and(|def| {
+                            crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                        })
+                    };
+                    if crate::executor::ddl::alter_ops_add_index(ops) || needs_online_sec_rebuild {
                         self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                             .await?;
                         // A RENAME among the operations moves the table's lock.
@@ -2388,7 +2414,8 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list());
+            .with_processes(self.process_list())
+            .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor, start)
@@ -2419,7 +2446,8 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list());
+            .with_processes(self.process_list())
+            .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -2587,6 +2615,9 @@ impl QueryEngine {
             kind: SchemaJobKind::AddIndexes {
                 table_id: def.id,
                 index_ids: new_index_ids,
+                replace_index_ids: Vec::new(),
+                column_collations: Vec::new(),
+                table_default_collation: None,
             },
             state: SchemaJobState::Running,
             cursor: None,
@@ -2753,6 +2784,9 @@ impl QueryEngine {
         };
 
         let old_ids: std::collections::HashSet<_> = old_def.indexes.iter().map(|i| i.id).collect();
+        let recollated_ids =
+            crate::executor::ddl::recollated_secondary_index_ids(&old_def, &new_def)
+                .unwrap_or_default();
         let mut new_index_ids = Vec::new();
         let job = if populated {
             let job_id = self
@@ -2766,6 +2800,63 @@ impl QueryEngine {
                     new_index_ids.push(idx.id);
                 }
             }
+            let mut column_collations = Vec::new();
+            let mut table_default_collation = None;
+            if !recollated_ids.is_empty() {
+                for new_col in &new_def.columns {
+                    if let Some(old_col) = old_def.get_column_by_id(new_col.id) {
+                        if old_col.effective_collation() != new_col.effective_collation() {
+                            column_collations.push((new_col.id, new_col.collation));
+                        }
+                    }
+                }
+                if new_def.default_collation != old_def.default_collation {
+                    table_default_collation = Some(new_def.default_collation);
+                }
+                let mut replacements = Vec::with_capacity(recollated_ids.len());
+                for &old_idx_id in &recollated_ids {
+                    if let Some(existing) = new_def.get_index_by_id(old_idx_id).cloned() {
+                        let new_parts: Vec<crate::catalog::IndexPart> = existing
+                            .parts
+                            .iter()
+                            .map(|p| {
+                                let new_col = new_def.index_part_collation(p);
+                                crate::catalog::IndexPart {
+                                    column_id: p.column_id,
+                                    descending: p.descending,
+                                    prefix_len: p.prefix_len,
+                                    collation: Some(new_col),
+                                }
+                            })
+                            .collect();
+                        let new_id = new_def.allocate_index_id();
+                        new_index_ids.push(new_id);
+                        replacements.push(crate::catalog::IndexDef {
+                            id: new_id,
+                            name: existing.name,
+                            parts: new_parts,
+                            unique: existing.unique,
+                            visible: existing.visible,
+                            comment: existing.comment,
+                            state: IndexState::WriteOnly { job_id },
+                        });
+                    }
+                }
+                for idx in &mut new_def.indexes {
+                    if recollated_ids.contains(&idx.id) {
+                        for p in &mut idx.parts {
+                            p.collation = Some(old_def.index_part_collation(p));
+                        }
+                    }
+                }
+                new_def.indexes.extend(replacements);
+                for col in &mut new_def.columns {
+                    if let Some(old_col) = old_def.get_column_by_id(col.id) {
+                        col.collation = old_col.collation;
+                    }
+                }
+                new_def.default_collation = old_def.default_collation;
+            }
             if new_index_ids.is_empty() {
                 None
             } else {
@@ -2775,6 +2866,9 @@ impl QueryEngine {
                     kind: SchemaJobKind::AddIndexes {
                         table_id: new_def.id,
                         index_ids: new_index_ids,
+                        replace_index_ids: recollated_ids,
+                        column_collations,
+                        table_default_collation,
                     },
                     state: SchemaJobState::Running,
                     cursor: None,
@@ -2865,7 +2959,11 @@ impl QueryEngine {
                     self.alter_table_rebuild(table, ops, *algorithm, *lock, true)
                         .await?;
                     Ok(true)
-                } else if crate::executor::ddl::alter_ops_add_index(ops) {
+                } else if crate::executor::ddl::alter_ops_add_index(ops)
+                    || self.catalog.read().get_table(table).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                    })
+                {
                     self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                         .await?;
                     Ok(true)
@@ -3188,7 +3286,7 @@ impl QueryEngine {
                 Datum::Null,
                 Datum::Null,
                 Datum::Null,
-                Datum::String("utf8mb4_bin".to_string()),
+                Datum::String(def.default_collation.sql_name().to_string()),
                 Datum::Null,
                 Datum::String(String::new()),
                 Datum::String(String::new()),
@@ -3226,108 +3324,126 @@ impl QueryEngine {
                 name: "Name".to_string(),
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: false,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 1,
                 name: "Engine".to_string(),
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 2,
                 name: "Version".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 3,
                 name: "Row_format".to_string(),
                 data_type: crate::catalog::DataType::Varchar(10),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 4,
                 name: "Rows".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 5,
                 name: "Avg_row_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 6,
                 name: "Data_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 7,
                 name: "Max_data_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 8,
                 name: "Index_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 9,
                 name: "Data_free".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 10,
                 name: "Auto_increment".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 11,
                 name: "Create_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 12,
                 name: "Update_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 13,
                 name: "Check_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 14,
                 name: "Collation".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 15,
                 name: "Checksum".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 16,
                 name: "Create_options".to_string(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 17,
                 name: "Comment".to_string(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
         ];
         self.send_collected_result_set(&columns, rows).await
@@ -3468,6 +3584,244 @@ impl QueryEngine {
                 }
             }
             return self.send_ok().await.map(Some);
+        }
+
+        // SET NAMES <charset> [COLLATE <collation>] / SET NAMES DEFAULT
+        if let Some(after_names) = strip_prefix_ci_ws(sql_trimmed, "SET NAMES") {
+            let rest = after_names.trim().trim_end_matches(';').trim();
+            if rest.eq_ignore_ascii_case("DEFAULT") {
+                self.session.collation_connection = crate::collation::CollationId::DEFAULT;
+                self.session.character_set_client = crate::collation::CharsetId::Utf8mb4;
+                self.session.character_set_results = Some(crate::collation::CharsetId::Utf8mb4);
+                return self.send_ok().await.map(Some);
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(&raw_cs) = tokens.first() {
+                let cs_name = raw_cs.trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                let cs = match crate::collation::CharsetId::from_name(cs_name) {
+                    Some(cs) => cs,
+                    None => {
+                        return self
+                            .send_error(
+                                1115,
+                                "42000",
+                                &format!("Unknown character set: '{cs_name}'"),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                };
+                let col = if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("COLLATE") {
+                    if tokens.len() < 3 {
+                        return self
+                            .send_error(
+                                codes::ER_PARSE_ERROR,
+                                states::SYNTAX_ERROR,
+                                "You have an error in your SQL syntax near 'COLLATE'",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    let col_name = tokens[2].trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                    if col_name.eq_ignore_ascii_case("DEFAULT") {
+                        cs.default_collation()
+                    } else {
+                        match crate::collation::CollationId::from_name(col_name) {
+                            Some(c) if c.charset() == cs => c,
+                            Some(c) => {
+                                return self
+                                    .send_error(
+                                        1253,
+                                        "42000",
+                                        &format!(
+                                            "COLLATION '{}' is not valid for CHARACTER SET '{}'",
+                                            c.sql_name(),
+                                            cs.sql_name()
+                                        ),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                            None => {
+                                return self
+                                    .send_error(
+                                        1273,
+                                        "HY000",
+                                        &format!("Unknown collation: '{col_name}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    }
+                } else {
+                    cs.default_collation()
+                };
+                self.session.collation_connection = col;
+                self.session.character_set_client = cs;
+                self.session.character_set_results = Some(cs);
+                return self.send_ok().await.map(Some);
+            }
+        }
+
+        // SET CHARACTER SET <cs> / SET CHARSET <cs>
+        if let Some(after_cs) = strip_prefix_ci_ws(sql_trimmed, "SET CHARACTER SET")
+            .or_else(|| strip_prefix_ci_ws(sql_trimmed, "SET CHARSET"))
+        {
+            let cs_name = after_cs
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            let cs = if cs_name.eq_ignore_ascii_case("DEFAULT") {
+                crate::collation::CharsetId::Utf8mb4
+            } else {
+                match crate::collation::CharsetId::from_name(cs_name) {
+                    Some(cs) => cs,
+                    None => {
+                        return self
+                            .send_error(
+                                1115,
+                                "42000",
+                                &format!("Unknown character set: '{cs_name}'"),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
+            };
+            let db_col = self
+                .session
+                .database
+                .as_deref()
+                .map(|db| self.catalog.read().database_collation(db))
+                .unwrap_or(crate::collation::CollationId::DEFAULT);
+            self.session.character_set_client = cs;
+            self.session.character_set_results = Some(cs);
+            self.session.collation_connection = db_col;
+            return self.send_ok().await.map(Some);
+        }
+
+        // SET [SESSION|GLOBAL|@@] collation_connection / character_set_{client,connection,results} = val
+        if let Some((is_global, var_name, raw_val)) = parse_set_charset_var(sql_trimmed) {
+            if is_global && self.session.user != "root" {
+                return self
+                    .send_error(
+                        1227,
+                        "42000",
+                        "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation",
+                    )
+                    .await
+                    .map(Some);
+            }
+            let val = raw_val
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            match var_name {
+                "collation_connection" => {
+                    let col = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CollationId::DEFAULT
+                    } else {
+                        match crate::collation::CollationId::from_name(val) {
+                            Some(c) => c,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1273,
+                                        "HY000",
+                                        &format!("Unknown collation: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    if !is_global {
+                        self.session.collation_connection = col;
+                    }
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_connection" => {
+                    let cs = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CharsetId::Utf8mb4
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => cs,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    if !is_global {
+                        self.session.collation_connection = cs.default_collation();
+                    }
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_client" => {
+                    let cs = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CharsetId::Utf8mb4
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => cs,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    if !is_global {
+                        self.session.character_set_client = cs;
+                    }
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_results" => {
+                    if val.eq_ignore_ascii_case("NULL") {
+                        if !is_global {
+                            self.session.character_set_results = None;
+                        }
+                    } else if val.eq_ignore_ascii_case("DEFAULT") {
+                        if !is_global {
+                            self.session.character_set_results =
+                                Some(crate::collation::CharsetId::Utf8mb4);
+                        }
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => {
+                                if !is_global {
+                                    self.session.character_set_results = Some(cs);
+                                }
+                            }
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    }
+                    return self.send_ok().await.map(Some);
+                }
+                _ => {}
+            }
         }
 
         // Catch-all: silently accept any other SET statement (SET NAMES, SET charset, etc.)
@@ -4006,7 +4360,10 @@ impl QueryEngine {
                     }
                     let old_name = table.clone();
                     let needs_rebuild =
-                        crate::executor::ddl::alter_ops_need_rebuild(&old_def, &ops, algorithm);
+                        crate::executor::ddl::alter_ops_need_rebuild(&old_def, &ops, algorithm)
+                            || crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
+                                &old_def, &ops,
+                            );
                     if needs_rebuild {
                         let new_table_id = crate::executor::encoding::local_table_id();
                         let mut new_def = old_def.clone();
@@ -4938,7 +5295,8 @@ impl QueryEngine {
                     }
                 }
             }
-            PhysicalPlan::CreateDatabase { name, .. } => {
+            PhysicalPlan::CreateDatabase { name, .. }
+            | PhysicalPlan::AlterDatabase { name, .. } => {
                 names.push((database_lock(name), Exclusive));
             }
             PhysicalPlan::DropDatabase { name, .. } => {
@@ -5574,7 +5932,8 @@ impl QueryEngine {
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(ProtocolError::Sql)?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
-            let optimized = Optimizer::new().optimize(logical);
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
             let plan =
                 PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                     .map_err(ProtocolError::Planner)?;
@@ -5583,7 +5942,7 @@ impl QueryEngine {
         self.lock_used_now(&plan_use, None, TableUse::reading(read_lock.as_ref()))
             .await?;
 
-        let columns = plan.output_columns();
+        let columns = plan.output_columns_with_collation(self.session.collation_connection);
         let mvcc = self.mvcc.clone();
 
         // A locking read FOR UPDATE of a lasting table, in a read-only
@@ -5620,7 +5979,8 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list());
+        .with_processes(self.process_list())
+        .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
@@ -5651,7 +6011,9 @@ impl QueryEngine {
                             Ok(l) => l,
                             Err(_) => continue,
                         };
-                        let optimized = Optimizer::new().optimize(logical);
+                        let optimized =
+                            Optimizer::with_collation(self.session.collation_connection)
+                                .optimize(logical);
                         match PhysicalPlanner::plan_with_temp(
                             optimized,
                             &catalog_guard,
@@ -5692,7 +6054,7 @@ impl QueryEngine {
             };
 
             // Validate column count matches first SELECT
-            let part_cols = plan.output_columns();
+            let part_cols = plan.output_columns_with_collation(self.session.collation_connection);
             if part_cols.len() != columns.len() {
                 self.abandon_statement(start).await;
                 return self
@@ -5713,7 +6075,8 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list());
+            .with_processes(self.process_list())
+            .with_collation(self.session.collation_connection);
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
@@ -5725,13 +6088,15 @@ impl QueryEngine {
             .as_bytes()
             .windows(9)
             .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
+        let union_collations: Vec<crate::collation::CollationId> =
+            columns.iter().map(|c| c.collation).collect();
         if !is_all {
             // UNION DISTINCT: remove duplicate rows using canonical keys
             let mut seen = std::collections::HashSet::new();
             all_rows.retain(|row| {
-                let key = crate::executor::key::CanonicalKey::from_row(
+                let key = crate::executor::key::CanonicalKey::from_row_collated(
                     row.values(),
-                    &crate::executor::key::Binary,
+                    &union_collations,
                 );
                 seen.insert(key)
             });
@@ -5760,7 +6125,11 @@ impl QueryEngine {
                             if let Some(idx) = col_idx {
                                 let va = a.get_opt(idx).unwrap_or(&Datum::Null);
                                 let vb = b.get_opt(idx).unwrap_or(&Datum::Null);
-                                let ord = va.partial_cmp(vb).unwrap_or(std::cmp::Ordering::Equal);
+                                let col = union_collations
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(crate::collation::CollationId::DEFAULT);
+                                let ord = va.cmp_collated(vb, col);
                                 let ord = if ob_expr.options.asc == Some(false) {
                                     ord.reverse()
                                 } else {
@@ -5911,49 +6280,61 @@ impl QueryEngine {
         }
 
         // Extract table name, columns, constraints, indexes, and optional AS SELECT source
-        let (name, columns, constraints, indexes, auto_increment, if_not_exists, source_opt) =
-            match resolved {
-                crate::planner::logical::ResolvedStatement::CreateTable {
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                } => (
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    None,
-                ),
-                crate::planner::logical::ResolvedStatement::CreateTableAs {
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    source,
-                } => (
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    Some(*source),
-                ),
-                _ => {
-                    return Ok(Some(Err(QueryError::new(
-                        1064,
-                        "42000",
-                        "Unexpected resolved statement for TEMPORARY TABLE",
-                    ))));
-                }
-            };
+        let (
+            name,
+            columns,
+            constraints,
+            indexes,
+            auto_increment,
+            if_not_exists,
+            default_collation,
+            source_opt,
+        ) = match resolved {
+            crate::planner::logical::ResolvedStatement::CreateTable {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                None,
+            ),
+            crate::planner::logical::ResolvedStatement::CreateTableAs {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                source,
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                Some(*source),
+            ),
+            _ => {
+                return Ok(Some(Err(QueryError::new(
+                    1064,
+                    "42000",
+                    "Unexpected resolved statement for TEMPORARY TABLE",
+                ))));
+            }
+        };
 
         if crate::catalog::system_tables::is_system_table(&name) {
             return Ok(Some(Err(QueryError::new(
@@ -5989,7 +6370,9 @@ impl QueryEngine {
         // Its ID is this process's own: a temporary table's definition and rows
         // live exclusively in `self.temp` and never enter the shared catalog or Raft log.
         let table_id = crate::executor::encoding::local_table_id();
-        let mut table_def = crate::catalog::TableDef::new(&name).with_id(table_id);
+        let mut table_def = crate::catalog::TableDef::new(&name)
+            .default_collation(default_collation)
+            .with_id(table_id);
         table_def.is_temporary = true;
         for col in &columns {
             table_def = table_def.column(col.clone());
@@ -6025,7 +6408,8 @@ impl QueryEngine {
                     ))));
                 }
             };
-            let optimized = Optimizer::new().optimize(logical);
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
             let physical_res = {
                 let temp_map = self.temp.table_defs_snapshot();
                 let catalog = self.catalog.read();
@@ -6042,7 +6426,10 @@ impl QueryEngine {
                 }
             };
 
-            let compiled = crate::executor::exec_expr::CompiledPlan::compile(physical);
+            let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+                physical,
+                self.session.collation_connection,
+            );
             // The source query reads in the session's transaction; the rows
             // it gives go to the session's own storage, not through Raft.
             let (txn_ctx, implicit_txn_id) = self.begin_statement(false, None)?;
@@ -6058,7 +6445,8 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list());
+            .with_processes(self.process_list())
+            .with_collation(self.session.collation_connection);
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
                 let mut exec = engine
@@ -6344,6 +6732,7 @@ impl QueryEngine {
                     name: (*name).to_string(),
                     data_type: data_type.clone(),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             )
             .collect();
@@ -6372,6 +6761,7 @@ impl QueryEngine {
                 name: (*name).to_string(),
                 data_type: DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::DEFAULT,
             })
             .collect();
 
@@ -6404,6 +6794,63 @@ impl QueryEngine {
         }
         let sql_upper = sql_trimmed.to_uppercase();
 
+        // SHOW CREATE DATABASE / SCHEMA [IF NOT EXISTS] db
+        if sql_upper.starts_with("SHOW CREATE DATABASE ")
+            || sql_upper.starts_with("SHOW CREATE SCHEMA ")
+        {
+            let after_kw = if sql_upper.starts_with("SHOW CREATE DATABASE ") {
+                &sql_trimmed["SHOW CREATE DATABASE ".len()..]
+            } else {
+                &sql_trimmed["SHOW CREATE SCHEMA ".len()..]
+            }
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+            let (if_not_exists, raw_db) =
+                if let Some(rest) = strip_prefix_ci_ws(after_kw, "IF NOT EXISTS") {
+                    (true, rest.trim())
+                } else {
+                    (false, after_kw)
+                };
+            let db_name = raw_db
+                .trim_matches('`')
+                .trim_matches('"')
+                .trim_matches('\'');
+            let col_opt = if crate::catalog::info_schema::is_info_schema_db(db_name) {
+                Some((
+                    crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+                    crate::collation::CollationId::Utf8mb3GeneralCi,
+                ))
+            } else {
+                let catalog = self.catalog.read();
+                if catalog.database_exists(db_name) {
+                    Some((db_name.to_string(), catalog.database_collation(db_name)))
+                } else {
+                    None
+                }
+            };
+            return match col_opt {
+                Some((db, col)) => {
+                    let ine = if if_not_exists {
+                        " /*!32312 IF NOT EXISTS*/"
+                    } else {
+                        ""
+                    };
+                    let ddl = format!(
+                        "CREATE DATABASE{ine} `{db}` /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */ /*!80016 DEFAULT ENCRYPTION='N' */",
+                        col.charset().sql_name(),
+                        col.sql_name()
+                    );
+                    self.send_custom_result_set(&["Database", "Create Database"], &[vec![db, ddl]])
+                        .await
+                        .map(Some)
+                }
+                None => self
+                    .send_error(1049, "42000", &format!("Unknown database '{db_name}'"))
+                    .await
+                    .map(Some),
+            };
+        }
         // SHOW DATABASES
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
             let databases = {
@@ -6504,7 +6951,9 @@ impl QueryEngine {
             }
         }
         // DESCRIBE / DESC / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
-        else if let Some((raw_table, trailing)) = parse_describe_target(sql_trimmed, &sql_upper) {
+        else if let Some((raw_table, trailing, full)) =
+            parse_describe_target(sql_trimmed, &sql_upper)
+        {
             // Optional trailing `{FROM | IN} db` (for SHOW COLUMNS FROM t FROM db)
             let trailing_upper = trailing.to_uppercase();
             let db_override = if let Some(after_kw) = trailing_upper
@@ -6529,24 +6978,47 @@ impl QueryEngine {
                 _ => self.table_name_parts(&parts)?,
             };
 
-            let result = if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
-                crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
-                    .map(|vt| describe_table(&vt.to_table_def()))
-            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
-                Some(describe_table(&temp_def))
-            } else {
-                let catalog = self.catalog.read();
-                catalog.get_table(&table_name).map(describe_table)
-            };
+            let table_def_opt =
+                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                    crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                        .map(|vt| vt.to_table_def())
+                } else if let Some(temp_def) = self.temp.get_table(&table_name) {
+                    Some(temp_def)
+                } else {
+                    let catalog = self.catalog.read();
+                    catalog.get_table(&table_name).cloned()
+                };
 
-            match result {
-                Some(rows) => self
-                    .send_custom_result_set(
+            match table_def_opt {
+                Some(td) if full => {
+                    let rows = describe_table_full(&td);
+                    use crate::catalog::DataType;
+                    self.send_typed_result_set(
+                        &[
+                            ("Field", DataType::Varchar(64)),
+                            ("Type", DataType::Text),
+                            ("Collation", DataType::Varchar(64)),
+                            ("Null", DataType::Varchar(3)),
+                            ("Key", DataType::Varchar(3)),
+                            ("Default", DataType::Text),
+                            ("Extra", DataType::Varchar(256)),
+                            ("Privileges", DataType::Varchar(154)),
+                            ("Comment", DataType::Text),
+                        ],
+                        rows,
+                    )
+                    .await
+                    .map(Some)
+                }
+                Some(td) => {
+                    let rows = describe_table(&td);
+                    self.send_custom_result_set(
                         &["Field", "Type", "Null", "Key", "Default", "Extra"],
                         &rows,
                     )
                     .await
-                    .map(Some),
+                    .map(Some)
+                }
                 None => self
                     .send_error(
                         codes::ER_NO_SUCH_TABLE,
@@ -6590,17 +7062,39 @@ impl QueryEngine {
                 .await
                 .map(Some)
         }
-        // SHOW COLLATION
+        // SHOW COLLATION [LIKE 'pattern' | WHERE ...]
         else if sql_upper.starts_with("SHOW COLLATION") {
-            let rows: Vec<Vec<String>> = vec![vec![
-                "utf8mb4_general_ci".to_string(),
-                "utf8mb4".to_string(),
-                "45".to_string(),
-                "Yes".to_string(),
-                "Yes".to_string(),
-                "1".to_string(),
-                "PAD SPACE".to_string(),
-            ]];
+            let like_pat = extract_show_like_pattern(sql_trimmed);
+            let where_charset = extract_show_where_eq(sql_trimmed, "Charset");
+            let rows: Vec<Vec<String>> = crate::collation::CollationId::ALL
+                .iter()
+                .filter(|col| {
+                    let name = col.sql_name();
+                    let cs = col.charset().sql_name();
+                    let like_ok = like_pat.as_deref().is_none_or(|p| {
+                        crate::collation::CollationId::DEFAULT.like_match(name, p, '\\')
+                    });
+                    let cs_ok = where_charset
+                        .as_deref()
+                        .is_none_or(|want| cs.eq_ignore_ascii_case(want));
+                    like_ok && cs_ok
+                })
+                .map(|col| {
+                    vec![
+                        col.sql_name().to_string(),
+                        col.charset().sql_name().to_string(),
+                        col.id().to_string(),
+                        if col.is_default_for_charset() {
+                            "Yes".to_string()
+                        } else {
+                            String::new()
+                        },
+                        "Yes".to_string(),
+                        col.sortlen().to_string(),
+                        col.pad_attribute().to_string(),
+                    ]
+                })
+                .collect();
             self.send_custom_result_set(
                 &[
                     "Collation",
@@ -6616,16 +7110,27 @@ impl QueryEngine {
             .await
             .map(Some)
         }
-        // SHOW CHARACTER SET
+        // SHOW CHARACTER SET [LIKE 'pattern']
         else if sql_upper.starts_with("SHOW CHARACTER SET")
             || sql_upper.starts_with("SHOW CHARSET")
         {
-            let rows: Vec<Vec<String>> = vec![vec![
-                "utf8mb4".to_string(),
-                "UTF-8 Unicode".to_string(),
-                "utf8mb4_general_ci".to_string(),
-                "4".to_string(),
-            ]];
+            let like_pat = extract_show_like_pattern(sql_trimmed);
+            let rows: Vec<Vec<String>> = crate::collation::CharsetId::ALL
+                .iter()
+                .filter(|cs| {
+                    like_pat.as_deref().is_none_or(|p| {
+                        crate::collation::CollationId::DEFAULT.like_match(cs.sql_name(), p, '\\')
+                    })
+                })
+                .map(|cs| {
+                    vec![
+                        cs.sql_name().to_string(),
+                        cs.description().to_string(),
+                        cs.default_collation().sql_name().to_string(),
+                        cs.max_len().to_string(),
+                    ]
+                })
+                .collect();
             self.send_custom_result_set(
                 &["Charset", "Description", "Default collation", "Maxlen"],
                 &rows,
@@ -6664,12 +7169,70 @@ impl QueryEngine {
         {
             self.execute_show_table_status(sql_trimmed).await.map(Some)
         }
-        // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST - return empty for compatibility
+        // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST
         else if sql_upper.starts_with("SHOW VARIABLES")
             || sql_upper.starts_with("SHOW SESSION VARIABLES")
             || sql_upper.starts_with("SHOW GLOBAL VARIABLES")
         {
-            let rows: Vec<Vec<String>> = Vec::new();
+            let rows: Vec<Vec<String>> = if let Some(pat) = extract_show_like_pattern(sql_trimmed) {
+                let db_col = self
+                    .session
+                    .database
+                    .as_deref()
+                    .map(|db| self.catalog.read().database_collation(db))
+                    .unwrap_or(crate::collation::CollationId::DEFAULT);
+                let vars = [
+                    (
+                        "character_set_client",
+                        self.session.character_set_client.sql_name().to_string(),
+                    ),
+                    (
+                        "character_set_connection",
+                        self.session
+                            .collation_connection
+                            .charset()
+                            .sql_name()
+                            .to_string(),
+                    ),
+                    (
+                        "character_set_database",
+                        db_col.charset().sql_name().to_string(),
+                    ),
+                    (
+                        "character_set_results",
+                        self.session
+                            .character_set_results
+                            .map(|cs| cs.sql_name().to_string())
+                            .unwrap_or_default(),
+                    ),
+                    (
+                        "character_set_server",
+                        crate::collation::CollationId::DEFAULT
+                            .charset()
+                            .sql_name()
+                            .to_string(),
+                    ),
+                    (
+                        "collation_connection",
+                        self.session.collation_connection.sql_name().to_string(),
+                    ),
+                    ("collation_database", db_col.sql_name().to_string()),
+                    (
+                        "collation_server",
+                        crate::collation::CollationId::DEFAULT
+                            .sql_name()
+                            .to_string(),
+                    ),
+                ];
+                vars.into_iter()
+                    .filter(|(k, _)| {
+                        crate::collation::CollationId::DEFAULT.like_match(k, &pat, '\\')
+                    })
+                    .map(|(k, v)| vec![k.to_string(), v])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.send_custom_result_set(&["Variable_name", "Value"], &rows)
                 .await
                 .map(Some)
@@ -7112,27 +7675,43 @@ impl QueryEngine {
 
         // DATABASE() is handled by the eval pipeline — no special intercept needed.
 
-        // Simple pattern matching for SELECT @@variable queries
+        // Only intercept pure `SELECT @@var [AS alias] [, @@var [AS alias] ...]`
+        // queries (no FROM clause, no mixed expressions, never SET/INSERT/etc.).
         if !sql.contains("@@") {
             return Ok(None);
         }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let after_select = match trimmed.get(..6) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("SELECT") => {
+                let rest = &trimmed[6..];
+                if !rest.starts_with(char::is_whitespace) {
+                    return Ok(None);
+                }
+                rest.trim()
+            }
+            _ => return Ok(None),
+        };
 
-        // Extract variable names from the query
+        // Each comma-separated projection item must be a standalone @@[scope.]var [AS alias]
         lazy_static::lazy_static! {
-            static ref VAR_RE: Regex =
-                Regex::new(r"(?i)@@(global\.|session\.|local\.)?(\w+)").unwrap();
+            static ref SYSVAR_ITEM_RE: Regex = Regex::new(
+                r#"(?i)^@@(global\.|session\.|local\.)?(\w+)(?:\s+(?:as\s+)?(?:`[^`]+`|"[^"]+"|'[^']+'|\w+))?$"#
+            )
+            .unwrap();
         }
 
-        // (scope as written, name); GLOBAL or not.
-        let vars: Vec<(&str, &str)> = VAR_RE
-            .captures_iter(sql)
-            .map(|c| {
-                (
-                    c.get(1).map_or("", |m| m.as_str()),
-                    c.get(2).unwrap().as_str(),
-                )
-            })
-            .collect();
+        // (scope as written, name)
+        let mut vars: Vec<(&str, &str)> = Vec::new();
+        for item in after_select.split(',') {
+            let item = item.trim();
+            let Some(c) = SYSVAR_ITEM_RE.captures(item) else {
+                return Ok(None);
+            };
+            vars.push((
+                c.get(1).map_or("", |m| m.as_str()),
+                c.get(2).unwrap().as_str(),
+            ));
+        }
         let defaults = self.txn_manager.defaults();
         // Removed in MySQL 8.0.
         if let Some((_, gone)) = vars.iter().find(|(_, v)| {
@@ -7167,10 +7746,68 @@ impl QueryEngine {
                 "net_write_timeout" => Datum::String("60".to_string()),
                 "net_read_timeout" => Datum::String("30".to_string()),
                 "socket" => Datum::String("/tmp/roodb.sock".to_string()),
-                "character_set_client" => Datum::String("utf8mb4".to_string()),
-                "character_set_connection" => Datum::String("utf8mb4".to_string()),
-                "character_set_results" => Datum::String("utf8mb4".to_string()),
-                "collation_connection" => Datum::String("utf8mb4_general_ci".to_string()),
+                "character_set_client" => {
+                    let cs = if global {
+                        crate::collation::CharsetId::Utf8mb4
+                    } else {
+                        self.session.character_set_client
+                    };
+                    Datum::String(cs.sql_name().to_string())
+                }
+                "character_set_connection" => {
+                    let col = if global {
+                        crate::collation::CollationId::DEFAULT
+                    } else {
+                        self.session.collation_connection
+                    };
+                    Datum::String(col.charset().sql_name().to_string())
+                }
+                "character_set_results" => {
+                    if global {
+                        Datum::String(crate::collation::CharsetId::Utf8mb4.sql_name().to_string())
+                    } else {
+                        self.session
+                            .character_set_results
+                            .map_or(Datum::Null, |cs| Datum::String(cs.sql_name().to_string()))
+                    }
+                }
+                "collation_connection" => {
+                    let col = if global {
+                        crate::collation::CollationId::DEFAULT
+                    } else {
+                        self.session.collation_connection
+                    };
+                    Datum::String(col.sql_name().to_string())
+                }
+                "collation_database" => {
+                    let db_col = self
+                        .session
+                        .database
+                        .as_deref()
+                        .map(|db| self.catalog.read().database_collation(db))
+                        .unwrap_or(crate::collation::CollationId::DEFAULT);
+                    Datum::String(db_col.sql_name().to_string())
+                }
+                "character_set_database" => {
+                    let db_col = self
+                        .session
+                        .database
+                        .as_deref()
+                        .map(|db| self.catalog.read().database_collation(db))
+                        .unwrap_or(crate::collation::CollationId::DEFAULT);
+                    Datum::String(db_col.charset().sql_name().to_string())
+                }
+                "collation_server" => Datum::String(
+                    crate::collation::CollationId::DEFAULT
+                        .sql_name()
+                        .to_string(),
+                ),
+                "character_set_server" => Datum::String(
+                    crate::collation::CollationId::DEFAULT
+                        .charset()
+                        .sql_name()
+                        .to_string(),
+                ),
                 "sql_mode" => Datum::String(self.session.sql_mode_string()),
                 "time_zone" => Datum::String("SYSTEM".to_string()),
                 "system_time_zone" => Datum::String("UTC".to_string()),
@@ -7247,6 +7884,7 @@ impl QueryEngine {
                 name: name.clone(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::DEFAULT,
             })
             .collect();
         self.send_collected_result_set(&columns, vec![crate::executor::row::Row::new(datums)])
@@ -8118,7 +8756,8 @@ impl QueryEngine {
             let indexes = TableIndexes::from_table_def(&table_def);
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
             for (col_name, raw_expr) in &stmt.set_clauses {
                 let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
@@ -9356,7 +9995,8 @@ impl QueryEngine {
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-            let optimized = Optimizer::new().optimize(logical);
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
             let plan =
                 PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                     .map_err(|e| e.to_string())?;
@@ -9375,7 +10015,7 @@ impl QueryEngine {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let columns = plan.output_columns();
+        let columns = plan.output_columns_with_collation(self.session.collation_connection);
         let result = self.run_select_buffered(plan, txn_context).await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
@@ -9406,7 +10046,8 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list());
+        .with_processes(self.process_list())
+        .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
@@ -9502,7 +10143,8 @@ impl QueryEngine {
                 let plan_use = PlanUse::of(&resolver, &catalog_guard);
                 crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
                 let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-                let optimized = Optimizer::new().optimize(logical);
+                let optimized =
+                    Optimizer::with_collation(self.session.collation_connection).optimize(logical);
                 let plan =
                     PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                         .map_err(|e| e.to_string())?;
@@ -9623,7 +10265,8 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list());
+        .with_processes(self.process_list())
+        .with_collation(self.session.collation_connection);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
@@ -9907,6 +10550,167 @@ fn executor_error_code_and_state(
     }
 }
 
+/// Generate `SHOW FULL COLUMNS` rows from a `TableDef` (9 columns, preserving SQL NULLs).
+fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::row::Row> {
+    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::DataType;
+
+    let pk_col_ids: std::collections::HashSet<u32> = td
+        .primary_index()
+        .map(|idx| idx.parts.iter().map(|p| p.column_id).collect())
+        .unwrap_or_default();
+
+    let uni_col_ids: std::collections::HashSet<u32> = td
+        .indexes
+        .iter()
+        .filter(|idx| !idx.is_primary() && idx.unique && idx.is_public())
+        .flat_map(|idx| idx.parts.iter().map(|p| p.column_id))
+        .collect();
+
+    td.columns
+        .iter()
+        .map(|col| {
+            let type_str = data_type_to_string(&col.data_type);
+            let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+                Datum::String(col.effective_collation().sql_name().to_string())
+            } else {
+                Datum::Null
+            };
+            let null_str = if col.nullable { "YES" } else { "NO" };
+            let key = if pk_col_ids.contains(&col.id) {
+                "PRI"
+            } else if uni_col_ids.contains(&col.id) {
+                "UNI"
+            } else {
+                ""
+            };
+            let default = col
+                .default
+                .as_ref()
+                .map_or(Datum::Null, |d| Datum::String(d.clone()));
+            let extra = if col.auto_increment {
+                "auto_increment"
+            } else {
+                ""
+            };
+            crate::executor::row::Row::new(vec![
+                Datum::String(col.name.clone()),
+                Datum::String(type_str),
+                collation,
+                Datum::String(null_str.to_string()),
+                Datum::String(key.to_string()),
+                default,
+                Datum::String(extra.to_string()),
+                Datum::String("select,insert,update,references".to_string()),
+                Datum::String(String::new()),
+            ])
+        })
+        .collect()
+}
+
+/// Strip a case-insensitive ASCII keyword prefix followed by whitespace (or end of string).
+fn strip_prefix_ci_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let s = s.trim_start();
+    if s.get(..kw.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw))
+    {
+        let rest = &s[kw.len()..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+/// Parse `SET [SESSION|GLOBAL|@@[SESSION.|GLOBAL.]] <var> = <val>` for charset/collation vars.
+/// Returns `(is_global, var_name, raw_value)`.
+fn parse_set_charset_var(sql_trimmed: &str) -> Option<(bool, &'static str, &str)> {
+    let rest = strip_prefix_ci_ws(sql_trimmed, "SET")?;
+    let mut is_global = false;
+    let rest = if let Some(r) = strip_prefix_ci_ws(rest, "SESSION") {
+        r
+    } else if let Some(r) = strip_prefix_ci_ws(rest, "GLOBAL") {
+        is_global = true;
+        r
+    } else {
+        rest
+    };
+    let rest = rest.strip_prefix("@@").unwrap_or(rest);
+    let rest = if rest
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("SESSION."))
+    {
+        &rest[8..]
+    } else if rest
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("GLOBAL."))
+    {
+        is_global = true;
+        &rest[7..]
+    } else if rest
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("LOCAL."))
+    {
+        &rest[6..]
+    } else {
+        rest
+    };
+    let (lhs, rhs) = rest.split_once('=')?;
+    // Ignore multi-assignment SET statements with commas (let existing handler or parser handle them)
+    if rhs.contains(',') {
+        return None;
+    }
+    let var = match lhs.trim().to_ascii_lowercase().as_str() {
+        "collation_connection" => "collation_connection",
+        "character_set_connection" => "character_set_connection",
+        "character_set_client" => "character_set_client",
+        "character_set_results" => "character_set_results",
+        _ => return None,
+    };
+    Some((is_global, var, rhs))
+}
+
+/// Extract a trailing `LIKE 'pattern'` literal from a SHOW command.
+fn extract_show_like_pattern(sql_trimmed: &str) -> Option<String> {
+    let upper = sql_trimmed.to_ascii_uppercase();
+    let idx = upper.find(" LIKE ")?;
+    let after = sql_trimmed[idx + " LIKE ".len()..]
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if after.len() >= 2
+        && ((after.starts_with('\'') && after.ends_with('\''))
+            || (after.starts_with('"') && after.ends_with('"')))
+    {
+        Some(after[1..after.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract a simple `WHERE <col> = 'val'` filter from a SHOW command.
+fn extract_show_where_eq(sql_trimmed: &str, col_name: &str) -> Option<String> {
+    let upper = sql_trimmed.to_ascii_uppercase();
+    let idx = upper.find(" WHERE ")?;
+    let after = sql_trimmed[idx + " WHERE ".len()..]
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let (lhs, rhs) = after.split_once('=')?;
+    if !lhs.trim().eq_ignore_ascii_case(col_name) {
+        return None;
+    }
+    let val = rhs.trim();
+    if val.len() >= 2
+        && ((val.starts_with('\'') && val.ends_with('\''))
+            || (val.starts_with('"') && val.ends_with('"')))
+    {
+        Some(val[1..val.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
     use crate::catalog::system_tables::data_type_to_string;
@@ -10050,7 +10854,8 @@ fn expr_privileges(
         E::UnaryOp { expr, .. }
         | E::IsNull { expr, .. }
         | E::BooleanTest { expr, .. }
-        | E::Cast { expr, .. } => expr_privileges(expr, required),
+        | E::Cast { expr, .. }
+        | E::Collate { expr, .. } => expr_privileges(expr, required),
         E::Function { args, .. } => {
             for arg in args {
                 expr_privileges(arg, required);
@@ -10154,7 +10959,10 @@ fn extract_object_token(input: &str) -> (&str, &str) {
 /// Match `DESCRIBE`/`DESC` table forms (passing `DESC SELECT ...` and
 /// `DESCRIBE FORMAT=...` through to `EXPLAIN`) and
 /// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]`.
-fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&'a str, &'a str)> {
+fn parse_describe_target<'a>(
+    sql_trimmed: &'a str,
+    sql_upper: &str,
+) -> Option<(&'a str, &'a str, bool)> {
     // Strip leading `DESCRIBE ` / `DESC `
     if let Some(prefix_len) = if sql_upper.starts_with("DESCRIBE ") {
         Some("DESCRIBE ".len())
@@ -10189,7 +10997,7 @@ fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&
         if tok.is_empty() {
             return None;
         }
-        return Some((tok, trailing));
+        return Some((tok, trailing, false));
     }
 
     // Match `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} <target> [<trailing>]`
@@ -10206,16 +11014,19 @@ fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&
         }
     };
     rest = strip_kw(rest, "SHOW")?;
-    if let Some(after_full) = strip_kw(rest, "FULL") {
+    let full = if let Some(after_full) = strip_kw(rest, "FULL") {
         rest = after_full;
-    }
+        true
+    } else {
+        false
+    };
     rest = strip_kw(rest, "COLUMNS").or_else(|| strip_kw(rest, "FIELDS"))?;
     rest = strip_kw(rest, "FROM").or_else(|| strip_kw(rest, "IN"))?;
     let (tok, trailing) = extract_object_token(rest);
     if tok.is_empty() {
         return None;
     }
-    Some((tok, trailing))
+    Some((tok, trailing, full))
 }
 
 /// The parts of a name as written in a statement's text: `t`, `db.t`,
@@ -10410,6 +11221,7 @@ mod tests {
             name: "c".to_string(),
             data_type: DataType::Int,
             nullable: false,
+            collation: crate::collation::CollationId::Binary,
         }];
 
         let cases: Vec<(ExecutorError, u16, &str)> = vec![

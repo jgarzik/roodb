@@ -35,6 +35,8 @@ pub enum InfoSchemaTable {
     Routines,
     Triggers,
     Plugins,
+    CharacterSets,
+    Collations,
     /// The open connections (from the server, not the catalog).
     Processlist,
 }
@@ -55,6 +57,8 @@ impl InfoSchemaTable {
             "ROUTINES" => Some(Self::Routines),
             "TRIGGERS" => Some(Self::Triggers),
             "PLUGINS" => Some(Self::Plugins),
+            "CHARACTER_SETS" => Some(Self::CharacterSets),
+            "COLLATIONS" => Some(Self::Collations),
             "PROCESSLIST" => Some(Self::Processlist),
             _ => None,
         }
@@ -75,6 +79,8 @@ impl InfoSchemaTable {
             Self::Routines => "ROUTINES",
             Self::Triggers => "TRIGGERS",
             Self::Plugins => "PLUGINS",
+            Self::CharacterSets => "CHARACTER_SETS",
+            Self::Collations => "COLLATIONS",
             Self::Processlist => "PROCESSLIST",
         }
     }
@@ -94,6 +100,8 @@ impl InfoSchemaTable {
             Self::Routines,
             Self::Triggers,
             Self::Plugins,
+            Self::CharacterSets,
+            Self::Collations,
             Self::Processlist,
         ]
     }
@@ -318,6 +326,21 @@ impl InfoSchemaTable {
                 s("PLUGIN_LICENSE", 80, true),
                 s("LOAD_OPTION", 64, false),
             ],
+            Self::CharacterSets => vec![
+                s("CHARACTER_SET_NAME", 64, false),
+                s("DEFAULT_COLLATE_NAME", 64, false),
+                s("DESCRIPTION", 2048, false),
+                i("MAXLEN", false),
+            ],
+            Self::Collations => vec![
+                s("COLLATION_NAME", 64, false),
+                s("CHARACTER_SET_NAME", 64, false),
+                i("ID", false),
+                s("IS_DEFAULT", 3, false),
+                s("IS_COMPILED", 3, false),
+                i("SORTLEN", false),
+                s("PAD_ATTRIBUTE", 9, false),
+            ],
         }
     }
 
@@ -349,6 +372,8 @@ impl InfoSchemaTable {
             Self::Views => materialize_views(catalog),
             Self::Routines => materialize_routines(catalog),
             Self::Triggers => materialize_triggers(catalog),
+            Self::CharacterSets => materialize_character_sets(),
+            Self::Collations => materialize_collations(),
             Self::Plugins | Self::Processlist => Vec::new(),
         }
     }
@@ -373,6 +398,41 @@ fn sorted_tables(catalog: &Catalog) -> Vec<&TableDef> {
     defs
 }
 
+fn materialize_character_sets() -> Vec<Row> {
+    crate::collation::CharsetId::ALL
+        .iter()
+        .map(|&cs| {
+            Row::new(vec![
+                s(cs.sql_name()),
+                s(cs.default_collation().sql_name()),
+                s(cs.description()),
+                Datum::Int(i64::from(cs.max_len())),
+            ])
+        })
+        .collect()
+}
+
+fn materialize_collations() -> Vec<Row> {
+    crate::collation::CollationId::ALL
+        .iter()
+        .map(|&col| {
+            Row::new(vec![
+                s(col.sql_name()),
+                s(col.charset().sql_name()),
+                Datum::Int(i64::from(col.id())),
+                s(if col.is_default_for_charset() {
+                    "Yes"
+                } else {
+                    ""
+                }),
+                s("Yes"),
+                Datum::Int(i64::from(col.sortlen())),
+                s(col.pad_attribute()),
+            ])
+        })
+        .collect()
+}
+
 fn materialize_schemata(catalog: &Catalog) -> Vec<Row> {
     let mut dbs = catalog.list_databases();
     if !dbs.iter().any(|d| is_info_schema_db(d)) {
@@ -382,11 +442,16 @@ fn materialize_schemata(catalog: &Catalog) -> Vec<Row> {
     dbs.dedup();
     dbs.into_iter()
         .map(|db| {
+            let col = if is_info_schema_db(&db) {
+                crate::collation::CollationId::Utf8mb3GeneralCi
+            } else {
+                catalog.database_collation(&db)
+            };
             Row::new(vec![
                 s("def"),
                 s(db),
-                s("utf8mb4"),
-                s("utf8mb4_bin"),
+                s(col.charset().sql_name()),
+                s(col.sql_name()),
                 Datum::Null,
                 s("NO"),
             ])
@@ -446,7 +511,7 @@ fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
             Datum::Null,
             Datum::Null,
             Datum::Null,
-            s("utf8mb4_bin"),
+            s(def.default_collation.sql_name()),
             Datum::Null,
             s(""),
             s(""),
@@ -500,7 +565,10 @@ struct ColumnTypeMeta {
     collation: Option<&'static str>,
 }
 
-fn column_type_metadata(dt: &DataType) -> ColumnTypeMeta {
+fn column_type_metadata(
+    dt: &DataType,
+    col_collation: crate::collation::CollationId,
+) -> ColumnTypeMeta {
     let (
         data_type,
         column_type,
@@ -591,26 +659,32 @@ fn column_type_metadata(dt: &DataType) -> ColumnTypeMeta {
             None,
             None,
         ),
-        DataType::Varchar(n) => (
-            "varchar",
-            format!("varchar({n})"),
-            Some(*n as i64),
-            Some((*n as i64) * 4),
-            None,
-            None,
-            Some("utf8mb4"),
-            Some("utf8mb4_bin"),
-        ),
-        DataType::Text => (
-            "text",
-            "text".to_string(),
-            Some(65535),
-            Some(65535),
-            None,
-            None,
-            Some("utf8mb4"),
-            Some("utf8mb4_bin"),
-        ),
+        DataType::Varchar(n) => {
+            let cs = col_collation.charset();
+            (
+                "varchar",
+                format!("varchar({n})"),
+                Some(*n as i64),
+                Some((*n as i64) * i64::from(cs.max_len())),
+                None,
+                None,
+                Some(cs.sql_name()),
+                Some(col_collation.sql_name()),
+            )
+        }
+        DataType::Text => {
+            let cs = col_collation.charset();
+            (
+                "text",
+                "text".to_string(),
+                Some(65535),
+                Some(65535),
+                None,
+                None,
+                Some(cs.sql_name()),
+                Some(col_collation.sql_name()),
+            )
+        }
         DataType::Blob => (
             "blob",
             "blob".to_string(),
@@ -723,7 +797,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
     // Columns of virtual information_schema tables
     for &vt in InfoSchemaTable::all() {
         for (pos, (cname, dt, nullable)) in vt.columns().into_iter().enumerate() {
-            let meta = column_type_metadata(&dt);
+            let meta = column_type_metadata(&dt, crate::collation::CollationId::Utf8mb3GeneralCi);
             rows.push(Row::new(vec![
                 s("def"),
                 s(INFO_SCHEMA_DB),
@@ -754,7 +828,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
     // Columns of all permanent tables
     for def in sorted_tables(catalog) {
         for (pos, col) in def.columns.iter().enumerate() {
-            let meta = column_type_metadata(&col.data_type);
+            let meta = column_type_metadata(&col.data_type, col.effective_collation());
             let key_flag = column_key_flag(def, col);
             let extra = if col.auto_increment {
                 "auto_increment"

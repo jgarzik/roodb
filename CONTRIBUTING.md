@@ -101,6 +101,7 @@ src/
 ├── main.rs        # roodb server binary: flags, signals; runs server::startup
 ├── bin/roodb_init.rs  # roodb_init: first-time initialisation of a data directory
 ├── catalog/       # Schema catalog (tables, columns, system tables)
+├── collation/     # Character sets, UCA 9.0.0 & simple collations, sort keys, coercibility
 ├── config.rs      # Settings from flags, environment and the TOML config file
 ├── executor/      # Volcano-style query executor
 ├── init/          # Initialisation logic used by roodb_init

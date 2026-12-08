@@ -453,6 +453,7 @@ impl CostEstimator {
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::DropIndex { .. }
             | PhysicalPlan::CreateDatabase { .. }
+            | PhysicalPlan::AlterDatabase { .. }
             | PhysicalPlan::DropDatabase { .. }
             | PhysicalPlan::CreateUser { .. }
             | PhysicalPlan::DropUser { .. }

@@ -10,6 +10,7 @@ select * from t1 where t1="ABCD";
 t1
 select * from t1 where t1 like "a_\%";
 t1
+AB%
 select * from t1 order by t1;
 t1
 AB%

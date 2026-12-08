@@ -422,6 +422,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(42))),

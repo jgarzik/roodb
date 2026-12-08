@@ -229,6 +229,13 @@ pub struct Session {
 
     /// Active SQL modes (e.g., NO_UNSIGNED_SUBTRACTION, STRICT_TRANS_TABLES)
     sql_modes: HashSet<String>,
+
+    /// Connection collation (`@@SESSION.collation_connection`)
+    pub collation_connection: crate::collation::CollationId,
+    /// Client character set (`@@SESSION.character_set_client`)
+    pub character_set_client: crate::collation::CharsetId,
+    /// Results character set (`@@SESSION.character_set_results`; `None` when set to `NULL`)
+    pub character_set_results: Option<crate::collation::CharsetId>,
 }
 
 impl Session {
@@ -266,6 +273,10 @@ impl Session {
             sql_prepared_stmts: std::collections::HashMap::new(),
             // SQL modes — MySQL 8.0 defaults
             sql_modes: default_sql_modes(),
+            // Character set / collation session defaults — MySQL 8.0 utf8mb4_0900_ai_ci
+            collation_connection: crate::collation::CollationId::DEFAULT,
+            character_set_client: crate::collation::CharsetId::Utf8mb4,
+            character_set_results: Some(crate::collation::CharsetId::Utf8mb4),
             // Temporary tables
         }
     }

@@ -35,9 +35,14 @@ b	A	a	a
 b	A	b	A
 select t1.*,t2.* from t1,t1 as t2 where t1.A=t2.B order by t1.a, t2.a;
 a	b	a	b
-A	B	b	A
+A	B	a	a
 a	a	a	a
+A	B	b	A
+a	a	b	A
+b	A	A	B
+C	c	C	c
 select * from t1 where a='a';
 a	b
+A	B
 a	a
 drop table t1;

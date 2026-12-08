@@ -49,6 +49,8 @@ pub struct Resolver<'a> {
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
     used: std::cell::RefCell<Vec<TableName>>,
+    /// Session connection collation (defaults to `CollationId::DEFAULT`).
+    connection_collation: crate::collation::CollationId,
 }
 
 impl<'a> Resolver<'a> {
@@ -65,6 +67,7 @@ impl<'a> Resolver<'a> {
             used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
     }
 
@@ -81,7 +84,14 @@ impl<'a> Resolver<'a> {
             used_temp: RefCell::new(None),
             database: None,
             used: Default::default(),
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
+    }
+
+    /// Override the session connection collation used for string literals and coercibility.
+    pub fn with_connection_collation(mut self, collation: crate::collation::CollationId) -> Self {
+        self.connection_collation = collation;
+        self
     }
 
     /// Resolve on behalf of a session with its optional temporary tables
@@ -367,15 +377,45 @@ impl<'a> Resolver<'a> {
                 self.resolve_revoke(&revoke.privileges, objects, &revoke.grantees)
             }
 
-            // CREATE DATABASE / SCHEMA
+            // CREATE DATABASE / SCHEMA (and normalized ALTER DATABASE / SCHEMA)
             sp::Statement::CreateDatabase {
                 db_name,
                 if_not_exists,
+                default_charset,
+                default_collation,
                 ..
-            } => Ok(ResolvedStatement::CreateDatabase {
-                name: database_name(&db_name),
-                if_not_exists,
-            }),
+            } => {
+                use crate::collation::CollationId;
+                let raw_name = database_name(&db_name);
+                if let Some(target) = raw_name.strip_prefix(crate::sql::parser::ALTER_DB_SENTINEL) {
+                    let target_name = if target.is_empty() {
+                        self.database.clone().ok_or(SqlError::NoDatabaseSelected)?
+                    } else {
+                        target.to_string()
+                    };
+                    let inherited = self.catalog.database_collation(&target_name);
+                    let collation = CollationId::resolve_spec(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        inherited,
+                    )?;
+                    Ok(ResolvedStatement::AlterDatabase {
+                        name: target_name,
+                        collation,
+                    })
+                } else {
+                    let collation = CollationId::resolve_spec(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        crate::catalog::DEFAULT_SCHEMA_COLLATION,
+                    )?;
+                    Ok(ResolvedStatement::CreateDatabase {
+                        name: raw_name,
+                        if_not_exists,
+                        collation,
+                    })
+                }
+            }
 
             // ANALYZE TABLE
             sp::Statement::Analyze(analyze) => {
@@ -528,8 +568,12 @@ impl<'a> Resolver<'a> {
                 indexes,
                 auto_increment: None,
                 if_not_exists,
+                default_collation: src_def.default_collation,
             });
         }
+
+        let db_collation = self.catalog.database_collation(&name.database);
+        let table_collation = extract_create_table_collation(&create.table_options, db_collation)?;
 
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
@@ -544,7 +588,7 @@ impl<'a> Resolver<'a> {
             std::collections::HashMap::new();
 
         for col in &create.columns {
-            let col_def = convert_column_def(col)?;
+            let col_def = convert_column_def_with_default(col, table_collation)?;
             let lower = col_def.name.to_ascii_lowercase();
             if !seen_cols.insert(lower.clone()) {
                 return Err(SqlError::mysql(
@@ -689,6 +733,7 @@ impl<'a> Resolver<'a> {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation: table_collation,
                 source: Box::new(resolved),
             });
         }
@@ -702,16 +747,24 @@ impl<'a> Resolver<'a> {
             indexes,
             auto_increment,
             if_not_exists,
+            default_collation: table_collation,
         })
     }
 
     /// Resolve ALTER TABLE into a typed list of operations, ALGORITHM, and LOCK.
     fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
-        use crate::sql::parser::{ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX};
+        use crate::sql::parser::{
+            ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL,
+            ALTER_TBL_CONVERT_SENTINEL,
+        };
 
         let table = self.canonical(&alter.name)?;
         reject_info_schema_write(&table)?;
+        let mut effective_table_collation = self
+            .table(&table)
+            .map(|t| t.default_collation)
+            .unwrap_or_else(|| self.catalog.database_collation(&table.database));
         let mut ops = Vec::new();
         let mut algorithm = AlterAlgorithm::Default;
         let mut lock = AlterLock::Default;
@@ -723,7 +776,8 @@ impl<'a> Resolver<'a> {
                     column_position,
                     ..
                 } => {
-                    let mut col = convert_column_def(column_def)?;
+                    let mut col =
+                        convert_column_def_with_default(column_def, effective_table_collation)?;
                     let inline_primary_key = column_def
                         .options
                         .iter()
@@ -797,6 +851,12 @@ impl<'a> Resolver<'a> {
                 } => {
                     let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let collation = resolve_alter_column_collation(
+                        &new_type,
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                        effective_table_collation,
+                    )?;
                     ops.push(AlterTableOp::ModifyColumn {
                         name: col_name.value.clone(),
                         data_type: new_type,
@@ -808,6 +868,7 @@ impl<'a> Resolver<'a> {
                         place: column_position
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
+                        collation,
                     });
                 }
                 sp::AlterTableOperation::ChangeColumn {
@@ -819,6 +880,12 @@ impl<'a> Resolver<'a> {
                 } => {
                     let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let collation = resolve_alter_column_collation(
+                        &new_type,
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                        effective_table_collation,
+                    )?;
                     ops.push(AlterTableOp::ChangeColumn {
                         old_name: old_name.value.clone(),
                         new_name: new_name.value.clone(),
@@ -831,6 +898,7 @@ impl<'a> Resolver<'a> {
                         place: column_position
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
+                        collation,
                     });
                 }
                 sp::AlterTableOperation::RenameColumn {
@@ -853,7 +921,36 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
-                    if let Some(idx_name) = column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX) {
+                    if column_name.value == ALTER_TBL_CHARSET_SENTINEL
+                        || column_name.value == ALTER_TBL_CONVERT_SENTINEL
+                    {
+                        let raw = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => match value {
+                                sp::Expr::Value(v) => match &v.value {
+                                    sp::Value::SingleQuotedString(s) => s.clone(),
+                                    _ => value.to_string(),
+                                },
+                                _ => value.to_string(),
+                            },
+                            _ => String::new(),
+                        };
+                        let (cs_part, col_part) = raw.split_once('|').unwrap_or((raw.as_str(), ""));
+                        let cs_opt = (!cs_part.is_empty()).then_some(cs_part);
+                        let col_opt = (!col_part.is_empty()).then_some(col_part);
+                        let resolved = crate::collation::CollationId::resolve_spec(
+                            cs_opt,
+                            col_opt,
+                            effective_table_collation,
+                        )?;
+                        effective_table_collation = resolved;
+                        if column_name.value == ALTER_TBL_CONVERT_SENTINEL {
+                            ops.push(AlterTableOp::ConvertToCollation(resolved));
+                        } else {
+                            ops.push(AlterTableOp::DefaultCollation(resolved));
+                        }
+                    } else if let Some(idx_name) =
+                        column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX)
+                    {
                         let visible = match op {
                             sp::AlterColumnOperation::SetDefault { value } => {
                                 !value.to_string().to_uppercase().contains("INVISIBLE")
@@ -1141,6 +1238,7 @@ impl<'a> Resolver<'a> {
                         nullable: col_def.nullable || col_def.auto_increment,
                         default_value: col_def.default.clone(),
                         is_outer_ref: false,
+                        collation: col_def.effective_collation(),
                     })
                     .collect();
 
@@ -1228,6 +1326,7 @@ impl<'a> Resolver<'a> {
                 nullable: col_def.nullable || col_def.auto_increment,
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
+                collation: col_def.effective_collation(),
             });
         }
 
@@ -1368,6 +1467,7 @@ impl<'a> Resolver<'a> {
                     idx,
                     col_def.data_type.clone(),
                     col_def.nullable || col_def.auto_increment,
+                    col_def.effective_collation(),
                 ),
             );
         }
@@ -1416,6 +1516,7 @@ impl<'a> Resolver<'a> {
                             target_idx,
                             col_def.data_type.clone(),
                             col_def.nullable || col_def.auto_increment,
+                            col_def.effective_collation(),
                         ),
                     );
                 }
@@ -1481,6 +1582,7 @@ impl<'a> Resolver<'a> {
                 nullable: col_def.nullable || col_def.auto_increment,
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
+                collation: col_def.effective_collation(),
             });
         }
 
@@ -1622,7 +1724,14 @@ impl<'a> Resolver<'a> {
                     let joined_cols: Vec<_> = joined_def
                         .columns
                         .iter()
-                        .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                        .map(|c| {
+                            (
+                                c.name.clone(),
+                                c.data_type.clone(),
+                                c.nullable,
+                                c.effective_collation(),
+                            )
+                        })
                         .collect();
                     for (target_col, joined_col) in &pairs {
                         let tc = table_def
@@ -1645,6 +1754,7 @@ impl<'a> Resolver<'a> {
                             nullable: tc.nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: tc.effective_collation(),
                         });
                         let subquery_col = ResolvedExpr::Column(ResolvedColumn {
                             table: joined_table_name.table.clone(),
@@ -1654,6 +1764,7 @@ impl<'a> Resolver<'a> {
                             nullable: jc.nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: jc.effective_collation(),
                         });
                         let subquery = ResolvedSelect {
                             distinct: false,
@@ -1742,6 +1853,7 @@ impl<'a> Resolver<'a> {
                 nullable: col_def.nullable,
                 default_value: None,
                 is_outer_ref: false,
+                collation: col_def.effective_collation(),
             };
             let value = self.resolve_expr(&assign.value, &assign_scope)?;
 
@@ -1850,7 +1962,14 @@ impl<'a> Resolver<'a> {
                     let joined_cols: Vec<_> = joined_def
                         .columns
                         .iter()
-                        .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                        .map(|c| {
+                            (
+                                c.name.clone(),
+                                c.data_type.clone(),
+                                c.nullable,
+                                c.effective_collation(),
+                            )
+                        })
                         .collect();
 
                     for (target_col, joined_col) in &pairs {
@@ -1875,6 +1994,7 @@ impl<'a> Resolver<'a> {
                             nullable: target_col_def.nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: target_col_def.effective_collation(),
                         });
                         let subquery_col = ResolvedExpr::Column(ResolvedColumn {
                             table: joined_table_name.table.clone(),
@@ -1884,6 +2004,7 @@ impl<'a> Resolver<'a> {
                             nullable: joined_col_def.nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: joined_col_def.effective_collation(),
                         });
 
                         let subquery = ResolvedSelect {
@@ -2709,11 +2830,23 @@ impl<'a> Resolver<'a> {
                                         ResolvedExpr::Column(c) => c.name.clone(),
                                         _ => format!("col_{}", i),
                                     });
-                                    vec![(col_name, expr.data_type(), true)]
+                                    vec![(
+                                        col_name,
+                                        expr.data_type(),
+                                        true,
+                                        expr.expr_collation(self.connection_collation),
+                                    )]
                                 }
                                 ResolvedSelectItem::Columns(cols) => cols
                                     .iter()
-                                    .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                                    .map(|c| {
+                                        (
+                                            c.name.clone(),
+                                            c.data_type.clone(),
+                                            c.nullable,
+                                            c.collation,
+                                        )
+                                    })
                                     .collect(),
                             })
                             .collect();
@@ -2740,7 +2873,13 @@ impl<'a> Resolver<'a> {
                             name: table_name.table.clone(),
                             table: Some(table_name),
                             alias: alias_name,
-                            columns: info_tbl.columns(),
+                            columns: info_tbl
+                                .columns()
+                                .into_iter()
+                                .map(|(n, dt, nul)| {
+                                    (n, dt, nul, crate::collation::CollationId::Utf8mb3GeneralCi)
+                                })
+                                .collect(),
                             inner_query: None,
                             index_hints: Vec::new(),
                         });
@@ -2758,7 +2897,14 @@ impl<'a> Resolver<'a> {
                         columns: table_def
                             .columns
                             .iter()
-                            .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                            .map(|c| {
+                                (
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    c.nullable,
+                                    c.effective_collation(),
+                                )
+                            })
                             .collect(),
                         inner_query: None,
                         index_hints: resolved_hints,
@@ -2791,6 +2937,7 @@ impl<'a> Resolver<'a> {
                         temp_tables: None,
                         used_temp: RefCell::new(None),
                         used: Default::default(),
+                        connection_collation: self.connection_collation,
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -2826,20 +2973,27 @@ impl<'a> Resolver<'a> {
                             .resolve_query_order_limit(&mut inner_select, &query)
                             .map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
-                        let columns: Vec<(String, DataType, bool)> = inner_select
+                        let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> = inner_select
                             .columns
                             .iter()
                             .enumerate()
                             .flat_map(|(idx, item)| match item {
                                 ResolvedSelectItem::Columns(cols) => cols
                                     .iter()
-                                    .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                                    .map(|c| {
+                                        (c.name.clone(), c.data_type.clone(), c.nullable, c.collation)
+                                    })
                                     .collect::<Vec<_>>(),
                                 ResolvedSelectItem::Expr { expr, alias: a } => {
                                     let name = a.clone().unwrap_or_else(|| {
                                         crate::planner::logical::builder::LogicalPlanBuilder::expr_name(expr, idx)
                                     });
-                                    vec![(name, expr.data_type(), expr.is_nullable())]
+                                    vec![(
+                                        name,
+                                        expr.data_type(),
+                                        expr.is_nullable(),
+                                        expr.expr_collation(within.connection_collation),
+                                    )]
                                 }
                             })
                             .collect();
@@ -2874,25 +3028,33 @@ impl<'a> Resolver<'a> {
                 // Apply ORDER BY and LIMIT/OFFSET from the subquery
                 self.resolve_query_order_limit(&mut inner_select, subquery)?;
                 // Derive columns from the inner query's SELECT list
-                let columns: Vec<(String, DataType, bool)> = inner_select
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(idx, item)| match item {
-                        ResolvedSelectItem::Columns(cols) => cols
-                            .iter()
-                            .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
-                            .collect::<Vec<_>>(),
-                        ResolvedSelectItem::Expr { expr, alias } => {
-                            let name = alias.clone().unwrap_or_else(|| {
-                                crate::planner::logical::builder::LogicalPlanBuilder::expr_name(
-                                    expr, idx,
-                                )
-                            });
-                            vec![(name, expr.data_type(), expr.is_nullable())]
-                        }
-                    })
-                    .collect();
+                let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> =
+                    inner_select
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(idx, item)| match item {
+                            ResolvedSelectItem::Columns(cols) => cols
+                                .iter()
+                                .map(|c| {
+                                    (c.name.clone(), c.data_type.clone(), c.nullable, c.collation)
+                                })
+                                .collect::<Vec<_>>(),
+                            ResolvedSelectItem::Expr { expr, alias } => {
+                                let name = alias.clone().unwrap_or_else(|| {
+                                    crate::planner::logical::builder::LogicalPlanBuilder::expr_name(
+                                        expr, idx,
+                                    )
+                                });
+                                vec![(
+                                    name,
+                                    expr.data_type(),
+                                    expr.is_nullable(),
+                                    expr.expr_collation(self.connection_collation),
+                                )]
+                            }
+                        })
+                        .collect();
                 Ok(ResolvedTableRef {
                     name: alias_name.clone(),
                     table: None,
@@ -2929,7 +3091,7 @@ impl<'a> Resolver<'a> {
                         .tables
                         .get(table_alias)
                         .ok_or_else(|| SqlError::TableNotFound(table_alias.clone()))?;
-                    for (local_idx, (name, data_type, nullable)) in
+                    for (local_idx, (name, data_type, nullable, collation)) in
                         table_info.columns.iter().enumerate()
                     {
                         let global_idx = table_info.column_offset + local_idx;
@@ -2941,6 +3103,7 @@ impl<'a> Resolver<'a> {
                             nullable: *nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: *collation,
                         });
                     }
                 }
@@ -2960,7 +3123,7 @@ impl<'a> Resolver<'a> {
                     .columns
                     .iter()
                     .enumerate()
-                    .map(|(local_idx, (name, data_type, nullable))| {
+                    .map(|(local_idx, (name, data_type, nullable, collation))| {
                         let global_idx = table_info.column_offset + local_idx;
                         ResolvedColumn {
                             table: table.clone(),
@@ -2970,6 +3133,7 @@ impl<'a> Resolver<'a> {
                             nullable: *nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: *collation,
                         }
                     })
                     .collect();
@@ -3159,6 +3323,33 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let binary_op = convert_binary_op(op)?;
+                if matches!(
+                    binary_op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                        | BinaryOp::Spaceship
+                ) {
+                    let op_label = match binary_op {
+                        BinaryOp::Eq => "=",
+                        BinaryOp::NotEq => "<>",
+                        BinaryOp::Lt => "<",
+                        BinaryOp::LtEq => "<=",
+                        BinaryOp::Gt => ">",
+                        BinaryOp::GtEq => ">=",
+                        BinaryOp::Spaceship => "<=>",
+                        _ => "=",
+                    };
+                    let _ = ResolvedExpr::comparison_collation(
+                        &resolved_left,
+                        &resolved_right,
+                        op_label,
+                        self.connection_collation,
+                    )?;
+                }
                 let result_type =
                     infer_binary_result_type(binary_op, &resolved_left, &resolved_right)?;
                 Ok(ResolvedExpr::BinaryOp {
@@ -3225,7 +3416,7 @@ impl<'a> Resolver<'a> {
                                 ));
                             }
                         };
-                        let (display_name, col_idx, data_type, nullable) = odku_new
+                        let (display_name, col_idx, data_type, nullable, collation) = odku_new
                             .values_cols
                             .get(&col_name.to_lowercase())
                             .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
@@ -3237,6 +3428,7 @@ impl<'a> Resolver<'a> {
                             nullable: *nullable,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: *collation,
                         }));
                     }
                 }
@@ -3356,6 +3548,47 @@ impl<'a> Resolver<'a> {
                     });
                 }
 
+                // Validate collation compatibility across string-combining/comparing functions
+                if matches!(
+                    name.as_str(),
+                    "CONCAT"
+                        | "CONCAT_WS"
+                        | "COALESCE"
+                        | "IFNULL"
+                        | "IF"
+                        | "NULLIF"
+                        | "GREATEST"
+                        | "LEAST"
+                        | "STRCMP"
+                        | "FIELD"
+                        | "FIND_IN_SET"
+                        | "LOCATE"
+                        | "POSITION"
+                        | "INSTR"
+                        | "REPLACE"
+                ) {
+                    let check_args: &[ResolvedExpr] = match name.as_str() {
+                        "IF" if args.len() >= 3 => &args[1..3],
+                        "LOCATE" | "POSITION" if args.len() >= 2 => &args[..2],
+                        _ => &args,
+                    };
+                    let for_cmp = matches!(
+                        name.as_str(),
+                        "NULLIF"
+                            | "STRCMP"
+                            | "FIELD"
+                            | "FIND_IN_SET"
+                            | "LOCATE"
+                            | "POSITION"
+                            | "INSTR"
+                    );
+                    let attrs: Vec<_> = check_args
+                        .iter()
+                        .map(|a| a.collation_attr(self.connection_collation))
+                        .collect();
+                    crate::collation::derive_collation_many(&attrs, &name, for_cmp)?;
+                }
+
                 Ok(ResolvedExpr::Function {
                     name,
                     args,
@@ -3442,9 +3675,13 @@ impl<'a> Resolver<'a> {
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
                 let mut resolved_list = Vec::new();
+                let mut attrs = vec![resolved_expr.collation_attr(self.connection_collation)];
                 for item in list {
-                    resolved_list.push(self.resolve_expr(item, scope)?);
+                    let r = self.resolve_expr(item, scope)?;
+                    attrs.push(r.collation_attr(self.connection_collation));
+                    resolved_list.push(r);
                 }
+                let _ = crate::collation::derive_collation_many(&attrs, "in", true)?;
                 Ok(ResolvedExpr::InList {
                     expr: Box::new(resolved_expr),
                     list: resolved_list,
@@ -3456,12 +3693,23 @@ impl<'a> Resolver<'a> {
                 negated,
                 low,
                 high,
-            } => Ok(ResolvedExpr::Between {
-                expr: Box::new(self.resolve_expr(expr, scope)?),
-                low: Box::new(self.resolve_expr(low, scope)?),
-                high: Box::new(self.resolve_expr(high, scope)?),
-                negated: *negated,
-            }),
+            } => {
+                let resolved_expr = self.resolve_expr(expr, scope)?;
+                let resolved_low = self.resolve_expr(low, scope)?;
+                let resolved_high = self.resolve_expr(high, scope)?;
+                let attrs = [
+                    resolved_expr.collation_attr(self.connection_collation),
+                    resolved_low.collation_attr(self.connection_collation),
+                    resolved_high.collation_attr(self.connection_collation),
+                ];
+                let _ = crate::collation::derive_collation_many(&attrs, "between", true)?;
+                Ok(ResolvedExpr::Between {
+                    expr: Box::new(resolved_expr),
+                    low: Box::new(resolved_low),
+                    high: Box::new(resolved_high),
+                    negated: *negated,
+                })
+            }
             // IS TRUE / IS FALSE / IS UNKNOWN predicates
             sp::Expr::IsTrue(e) => self.resolve_boolean_test(e, scope, BooleanTestType::IsTrue),
             sp::Expr::IsNotTrue(e) => {
@@ -3503,6 +3751,24 @@ impl<'a> Resolver<'a> {
                     .transpose()?
                     .map(Box::new);
 
+                // Validate collation compatibility across CASE operand/conditions and result branches
+                if let Some(ref op_expr) = resolved_operand {
+                    let mut cmp_attrs = Vec::with_capacity(resolved_conditions.len() + 1);
+                    cmp_attrs.push(op_expr.collation_attr(self.connection_collation));
+                    for c in &resolved_conditions {
+                        cmp_attrs.push(c.collation_attr(self.connection_collation));
+                    }
+                    crate::collation::derive_collation_many(&cmp_attrs, "CASE", true)?;
+                }
+                let mut res_attrs: Vec<_> = resolved_results
+                    .iter()
+                    .map(|r| r.collation_attr(self.connection_collation))
+                    .collect();
+                if let Some(ref er) = resolved_else {
+                    res_attrs.push(er.collation_attr(self.connection_collation));
+                }
+                crate::collation::derive_collation_many(&res_attrs, "CASE", false)?;
+
                 // Infer result type from all result branches
                 let result_type = infer_case_result_type(&resolved_results, &resolved_else);
 
@@ -3535,6 +3801,12 @@ impl<'a> Resolver<'a> {
             } => {
                 let resolved_left = self.resolve_expr(expr, scope)?;
                 let resolved_right = self.resolve_expr(pattern, scope)?;
+                let _ = ResolvedExpr::comparison_collation(
+                    &resolved_left,
+                    &resolved_right,
+                    "like",
+                    self.connection_collation,
+                )?;
                 let op = if *negated {
                     BinaryOp::NotLike
                 } else {
@@ -3558,11 +3830,42 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedExpr::Literal(Literal::String(s)))
             }
 
-            // Prefixed: _charset 'string' — treat as string literal (was IntroducedString)
-            sp::Expr::Prefixed { value, .. } => self.resolve_expr(value, scope),
+            // Prefixed: _charset 'string' (charset introducer)
+            sp::Expr::Prefixed { prefix, value } => {
+                let cs_name = prefix.value.trim_start_matches('_');
+                let cs = crate::collation::CharsetId::from_name(cs_name).ok_or_else(|| {
+                    SqlError::from(crate::collation::CollationError::UnknownCharset(
+                        cs_name.to_string(),
+                    ))
+                })?;
+                let inner = self.resolve_expr(value, scope)?;
+                Ok(ResolvedExpr::Collate {
+                    expr: Box::new(inner),
+                    collation: cs.default_collation(),
+                    coercibility: crate::collation::Coercibility::Coercible,
+                })
+            }
 
-            // Collate: expr COLLATE collation — ignore collation, return expr
-            sp::Expr::Collate { expr, .. } => self.resolve_expr(expr, scope),
+            // Collate: expr COLLATE collation
+            sp::Expr::Collate { expr, collation } => {
+                let col_name = collation
+                    .0
+                    .last()
+                    .map(|p| p.to_string().trim_matches('`').to_string())
+                    .unwrap_or_default();
+                let col_id =
+                    crate::collation::CollationId::from_name(&col_name).ok_or_else(|| {
+                        SqlError::from(crate::collation::CollationError::UnknownCollation(
+                            col_name.clone(),
+                        ))
+                    })?;
+                let inner = self.resolve_expr(expr, scope)?;
+                Ok(ResolvedExpr::Collate {
+                    expr: Box::new(inner),
+                    collation: col_id,
+                    coercibility: crate::collation::Coercibility::Explicit,
+                })
+            }
 
             // Subquery: (SELECT ...) — resolve as scalar subquery
             // Pass outer scope for correlated subquery support
@@ -3717,9 +4020,12 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            // CONVERT(expr, type) — resolve as CAST
+            // CONVERT(expr, type) / CONVERT(expr USING charset)
             sp::Expr::Convert {
-                expr, data_type, ..
+                expr,
+                data_type,
+                charset,
+                ..
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
                 if let Some(dt) = data_type {
@@ -3728,8 +4034,21 @@ impl<'a> Resolver<'a> {
                         expr: Box::new(resolved_expr),
                         target_type,
                     })
+                } else if let Some(cs_obj) = charset {
+                    let cs_name = cs_obj
+                        .0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default();
+                    let cs = crate::collation::CharsetId::from_name(&cs_name).ok_or_else(|| {
+                        SqlError::from(crate::collation::CollationError::UnknownCharset(cs_name))
+                    })?;
+                    Ok(ResolvedExpr::Collate {
+                        expr: Box::new(resolved_expr),
+                        collation: cs.default_collation(),
+                        coercibility: crate::collation::Coercibility::Implicit,
+                    })
                 } else {
-                    // CONVERT with charset only — pass through as string
                     Ok(resolved_expr)
                 }
             }
@@ -3805,7 +4124,7 @@ impl<'a> Resolver<'a> {
             let table_key = table_name.to_lowercase();
             if let Some(ref odku_new) = scope.odku_new {
                 if odku_new.row_alias.as_deref() == Some(table_key.as_str()) {
-                    let (display_name, col_idx, data_type, nullable) = odku_new
+                    let (display_name, col_idx, data_type, nullable, collation) = odku_new
                         .alias_cols
                         .get(&name.to_lowercase())
                         .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
@@ -3817,6 +4136,7 @@ impl<'a> Resolver<'a> {
                         nullable: *nullable,
                         default_value: None,
                         is_outer_ref: is_outer,
+                        collation: *collation,
                     }));
                 }
             }
@@ -3828,7 +4148,7 @@ impl<'a> Resolver<'a> {
                 .columns
                 .iter()
                 .enumerate()
-                .find(|(_, (n, _, _))| n.eq_ignore_ascii_case(name))
+                .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
             let global_idx = table_info.column_offset + local_idx;
             Ok(ResolvedExpr::Column(ResolvedColumn {
@@ -3839,15 +4159,17 @@ impl<'a> Resolver<'a> {
                 nullable: col_info.2,
                 default_value: None,
                 is_outer_ref: is_outer,
+                collation: col_info.3,
             }))
         } else {
-            let mut found: Option<(String, usize, DataType, bool)> = None;
+            let mut found: Option<(String, usize, DataType, bool, crate::collation::CollationId)> =
+                None;
             for (table_alias, table_info) in &scope.tables {
                 if let Some((local_idx, col_info)) = table_info
                     .columns
                     .iter()
                     .enumerate()
-                    .find(|(_, (n, _, _))| n.eq_ignore_ascii_case(name))
+                    .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 {
                     if found.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
@@ -3858,12 +4180,13 @@ impl<'a> Resolver<'a> {
                         global_idx,
                         col_info.1.clone(),
                         col_info.2,
+                        col_info.3,
                     ));
                 }
             }
             if let Some(ref odku_new) = scope.odku_new {
                 if odku_new.allow_bare_col_alias {
-                    if let Some((display_name, col_idx, data_type, nullable)) =
+                    if let Some((display_name, col_idx, data_type, nullable, collation)) =
                         odku_new.alias_cols.get(&name.to_lowercase())
                     {
                         if found.is_some() {
@@ -3877,12 +4200,13 @@ impl<'a> Resolver<'a> {
                             odku_new.offset + *col_idx,
                             data_type.clone(),
                             *nullable,
+                            *collation,
                         ));
                     }
                 }
             }
             match found {
-                Some((tbl, index, data_type, nullable)) => {
+                Some((tbl, index, data_type, nullable, collation)) => {
                     Ok(ResolvedExpr::Column(ResolvedColumn {
                         table: tbl,
                         name: name.to_string(),
@@ -3891,6 +4215,7 @@ impl<'a> Resolver<'a> {
                         nullable,
                         default_value: None,
                         is_outer_ref: is_outer,
+                        collation,
                     }))
                 }
                 None => Err(SqlError::ColumnNotFound(name.to_string())),
@@ -4187,9 +4512,9 @@ fn database_name(name: &sp::ObjectName) -> String {
 struct OdkuNewRow {
     offset: usize,
     row_alias: Option<String>,
-    alias_cols: HashMap<String, (String, usize, DataType, bool)>,
+    alias_cols: HashMap<String, (String, usize, DataType, bool, crate::collation::CollationId)>,
     allow_bare_col_alias: bool,
-    values_cols: HashMap<String, (String, usize, DataType, bool)>,
+    values_cols: HashMap<String, (String, usize, DataType, bool, crate::collation::CollationId)>,
 }
 
 struct Scope {
@@ -4204,7 +4529,7 @@ struct Scope {
 
 #[derive(Clone)]
 struct TableInfo {
-    columns: Vec<(String, DataType, bool)>, // (name, type, nullable)
+    columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
     column_offset: usize,
 }
 
@@ -4254,7 +4579,14 @@ impl Scope {
                 columns: table_def
                     .columns
                     .iter()
-                    .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.effective_collation(),
+                        )
+                    })
                     .collect(),
                 column_offset,
             },
@@ -4265,7 +4597,11 @@ impl Scope {
     }
 
     /// Add a derived table (subquery or view) to scope using pre-computed columns
-    fn add_derived_table(&mut self, alias: &str, columns: &[(String, DataType, bool)]) {
+    fn add_derived_table(
+        &mut self,
+        alias: &str,
+        columns: &[(String, DataType, bool, crate::collation::CollationId)],
+    ) {
         let column_offset = self.total_columns;
         let num_columns = columns.len();
 
@@ -4298,13 +4634,19 @@ fn derive_columns_from_select(select: &ResolvedSelect) -> Vec<ColumnDef> {
                     .unwrap_or_else(|| LogicalPlanBuilder::expr_name(expr, idx));
                 let data_type = expr.data_type();
                 let nullable = expr.is_nullable();
-                columns.push(ColumnDef::new(name, data_type).nullable(nullable));
+                let col_id = expr.expr_collation(crate::collation::CollationId::DEFAULT);
+                columns.push(
+                    ColumnDef::new(name, data_type)
+                        .nullable(nullable)
+                        .collation(col_id),
+                );
             }
             ResolvedSelectItem::Columns(cols) => {
                 for col in cols {
                     columns.push(
                         ColumnDef::new(col.name.clone(), col.data_type.clone())
-                            .nullable(col.nullable),
+                            .nullable(col.nullable)
+                            .collation(col.collation),
                     );
                 }
             }
@@ -4318,8 +4660,63 @@ pub fn convert_column_def_pub(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
     convert_column_def(col)
 }
 
-/// Convert column definition
+/// Convert column definition using the default schema collation.
 fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
+    convert_column_def_with_default(col, crate::catalog::DEFAULT_SCHEMA_COLLATION)
+}
+
+/// Resolve an optional `(charset, collation)` pair on a column (supporting
+/// `BINARY_COLLATE_SENTINEL` for `VARCHAR(n) BINARY`).
+fn resolve_column_collation_spec(
+    data_type: &DataType,
+    charset_name: Option<&str>,
+    collation_name: Option<&str>,
+    inherited: crate::collation::CollationId,
+) -> SqlResult<crate::collation::CollationId> {
+    use crate::collation::{CharsetId, CollationError, CollationId};
+    if matches!(data_type, DataType::Blob | DataType::Geometry) {
+        return Ok(CollationId::Binary);
+    }
+    if collation_name == Some(crate::sql::parser::BINARY_COLLATE_SENTINEL) {
+        let cs = match charset_name {
+            Some(name) => CharsetId::from_name(name)
+                .ok_or_else(|| CollationError::UnknownCharset(name.to_string()))?,
+            None => inherited.charset(),
+        };
+        return Ok(cs.binary_collation());
+    }
+    Ok(CollationId::resolve_spec(
+        charset_name,
+        collation_name,
+        inherited,
+    )?)
+}
+
+fn resolve_alter_column_collation(
+    data_type: &DataType,
+    charset_name: Option<&str>,
+    collation_name: Option<&str>,
+    table_default: crate::collation::CollationId,
+) -> SqlResult<Option<crate::collation::CollationId>> {
+    if matches!(data_type, DataType::Varchar(_) | DataType::Text) {
+        Ok(Some(resolve_column_collation_spec(
+            data_type,
+            charset_name,
+            collation_name,
+            table_default,
+        )?))
+    } else if matches!(data_type, DataType::Blob | DataType::Geometry) {
+        Ok(Some(crate::collation::CollationId::Binary))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Convert column definition with an inherited table default collation.
+fn convert_column_def_with_default(
+    col: &sp::ColumnDef,
+    table_default_collation: crate::collation::CollationId,
+) -> SqlResult<ColumnDef> {
     let name = col.name.value.clone();
 
     // Check if this is a VARCHAR with length > 65535 (would be promoted to TEXT)
@@ -4341,7 +4738,9 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
 
     let data_type = convert_data_type(&col.data_type)?;
 
-    let mut col_def = ColumnDef::new(name, data_type);
+    let mut col_def = ColumnDef::new(name, data_type.clone());
+    let mut col_charset: Option<String> = None;
+    let mut col_collation: Option<String> = None;
 
     for option in &col.options {
         match &option.option {
@@ -4353,6 +4752,22 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
             }
             sp::ColumnOption::Default(expr) => {
                 col_def = col_def.default(expr.to_string());
+            }
+            sp::ColumnOption::CharacterSet(name) => {
+                col_charset = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            sp::ColumnOption::Collation(name) => {
+                col_collation = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
             }
             sp::ColumnOption::Unique(_) => {
                 // Unique constraint on column — no special handling needed
@@ -4374,6 +4789,14 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
             _ => {}
         }
     }
+
+    let resolved_collation = resolve_column_collation_spec(
+        &data_type,
+        col_charset.as_deref(),
+        col_collation.as_deref(),
+        table_default_collation,
+    )?;
+    col_def = col_def.collation(resolved_collation);
 
     // MySQL 8.0+ allows defaults on TEXT/BLOB columns (relaxed from older versions)
 
@@ -4920,6 +5343,8 @@ struct AlterColOptions {
     auto_increment: bool,
     inline_primary_key: bool,
     inline_unique: bool,
+    charset: Option<String>,
+    collation: Option<String>,
 }
 
 fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
@@ -4929,12 +5354,30 @@ fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions
         auto_increment: false,
         inline_primary_key: false,
         inline_unique: false,
+        charset: None,
+        collation: None,
     };
     for option in options {
         match option {
             sp::ColumnOption::Null => out.nullable = true,
             sp::ColumnOption::NotNull => out.nullable = false,
             sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
+            sp::ColumnOption::CharacterSet(name) => {
+                out.charset = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            sp::ColumnOption::Collation(name) => {
+                out.collation = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
             sp::ColumnOption::PrimaryKey(_) => {
                 out.nullable = false;
                 out.inline_primary_key = true;
@@ -5043,6 +5486,50 @@ fn parse_auto_increment_value(val: &sp::Value) -> SqlResult<u64> {
             "Invalid AUTO_INCREMENT value '{other}'"
         ))),
     }
+}
+
+fn extract_create_table_collation(
+    opts: &sp::CreateTableOptions,
+    inherited: crate::collation::CollationId,
+) -> SqlResult<crate::collation::CollationId> {
+    let list = match opts {
+        sp::CreateTableOptions::Plain(v)
+        | sp::CreateTableOptions::With(v)
+        | sp::CreateTableOptions::Options(v)
+        | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+        sp::CreateTableOptions::None => return Ok(inherited),
+    };
+    let mut charset_name: Option<String> = None;
+    let mut collation_name: Option<String> = None;
+    for opt in list {
+        if let sp::SqlOption::KeyValue { key, value } = opt {
+            let k = key.value.to_ascii_uppercase();
+            let val_str = match value {
+                sp::Expr::Identifier(id) => id.value.clone(),
+                sp::Expr::Value(v) => match &v.value {
+                    sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                        s.clone()
+                    }
+                    _ => value.to_string().trim_matches('\'').to_string(),
+                },
+                _ => value.to_string().trim_matches('`').to_string(),
+            };
+            if k == "CHARSET"
+                || k == "DEFAULT CHARSET"
+                || k == "CHARACTER SET"
+                || k == "DEFAULT CHARACTER SET"
+            {
+                charset_name = Some(val_str);
+            } else if k == "COLLATE" || k == "DEFAULT COLLATE" {
+                collation_name = Some(val_str);
+            }
+        }
+    }
+    Ok(crate::collation::CollationId::resolve_spec(
+        charset_name.as_deref(),
+        collation_name.as_deref(),
+        inherited,
+    )?)
 }
 
 fn extract_create_table_auto_increment(opts: &sp::CreateTableOptions) -> SqlResult<Option<u64>> {

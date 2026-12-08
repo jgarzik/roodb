@@ -102,9 +102,9 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 
 ## Current Status
 
-**197 official MySQL test extracts across 44 tiers: 164 match their
-recorded result, 33 do not** (`run_mtr_tests.py` lists them; each is a known
-gap, kept so a fix shows up). **23/23 custom tests pass.**
+**194 curated MySQL test extracts across 44 tiers: 161 match their
+recorded result, 33 are expected xfails** (`run_mtr_tests.py` gates regressions
+against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
 
 Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
 recorded result is MySQL's output, line for line. Where RooDB cannot run a
@@ -115,9 +115,9 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | Test | Known differences |
 |------|-------------------|
 | consistent_snapshot, lock_tables_lost_commit | No session counting (`count_sessions.inc`) |
-| trans_read_only | No `wait_until_disconnected.inc`; `@@` in a statement is answered as a variable query |
+| trans_read_only | No `wait_until_disconnected.inc`; `@@` inside general expressions is not resolved |
 | commit | No `ALTER TABLE ... COMMENT`, `HANDLER`, stored functions that change rows; a write in a `READ ONLY` transaction is refused at `EXECUTE`, not `PREPARE` |
-| user_lock | Trigger body errors are 1105; `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types; other character sets |
+| user_lock | Trigger body errors are 1105; `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types |
 | innodb_consistent | `innodb_lock_wait_timeout` set by the session |
 | temp_table_savepoint | No truncation when not strict; `UPDATE IGNORE`, `INTO OUTFILE`, `LOAD DATA`; `INSERT IGNORE` warnings |
 | lock | Multi-table `DELETE` (MTD); `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables, 1442, `LOW_PRIORITY` |
@@ -245,7 +245,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | DO statement | `DO expr` evaluates expression and discards result |
 | ORDER BY aggregate alias | ORDER BY resolves aggregate aliases via transform_to_output_columns |
 | FLOAT/DOUBLE scale validation | ER_TOO_BIG_SCALE (1427) for D>M; scale max 30; display width max 255 |
-| WEIGHT_STRING stub | Stub returns input bytes; sufficient for DO context |
+| Character sets & collations | Pure-Rust UCA 9.0.0 (`utf8mb4_0900_ai_ci` default), `utf8mb4`/`utf8mb3`/`latin1`/`ascii`/`binary` collations, `PAD SPACE`/`NO PAD`, `COLLATE`, introducers, `CONVERT(... USING ...)`, `WEIGHT_STRING()`, `CHARSET()`/`COLLATION()`/`COERCIBILITY()`, DDL/catalog persistence, online index rebuild on collation change |
 | LTRIM/RTRIM functions | Standalone LTRIM()/RTRIM() in eval.rs (resolver already had type inference) |
 | DATE_ADD/DATE_SUB | Full interval arithmetic: DAY, MONTH, YEAR, HOUR, MINUTE, SECOND, etc. |
 | EXTRACT() | EXTRACT(unit FROM expr) for all standard date/time fields |
@@ -353,21 +353,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | SET/TEXT column defaults | Relaxed MySQL 8.0+ default restriction; SET columns accept default values |
 | Correlated subquery aggregates | Correlated subqueries with AVG/SUM/COUNT/MIN/MAX now use full planner pipeline |
 
-## Gap Analysis — Next Steps
-
-### Recently Implemented
-- DATE_ADD/DATE_SUB/ADDDATE/SUBDATE with all interval units
-- EXTRACT(unit FROM expr) for standard date/time fields
-- GROUP BY and ORDER BY ordinal references (GROUP BY 1, ORDER BY 2)
-- INSERT...SELECT partial column list remapping
-- INSERT IGNORE...SELECT duplicate key suppression
-- DEFAULT values for unspecified columns in partial INSERT
-- Aggregates inside CASE WHEN expressions
-- BIT_AND empty-set identity (u64::MAX)
-- DELETE ORDER BY + LIMIT support
-- PointGet suppression when LIMIT or ORDER BY present
-
-### Missing Features (discovered by testing)
+## Remaining Parser/Type Gaps (discovered by testing)
 - `0b` prefix binary literals (sqlparser limitation)
 - GROUP BY WITH ROLLUP (sqlparser limitation)
 - Integer-to-SET member mapping (SET stored as Text, integer insertion stores raw number)
@@ -383,4 +369,4 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 
 Column names: MySQL uses original SQL text; RooDB reconstructs from resolved expression trees via `expr_to_sql()`. We record RooDB's output as our baseline rather than comparing against MySQL's expected results.
 
-Trimmed tests: Some official tests need features we don't support yet (triggers, stored procedures with CONTINUE HANDLER, views, geometry types, JSON, LOAD DATA INFILE). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner. To regenerate: `python3 /tmp/create_trimmed_test.py`.
+Trimmed tests: Some official tests need features we don't support yet (triggers, stored procedures with CONTINUE HANDLER, views, geometry types, JSON, LOAD DATA INFILE). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner.

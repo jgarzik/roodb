@@ -5,7 +5,9 @@
 
 use super::{
     ColumnDef, Constraint, DataType, ProcedureDef, ProcedureParam, TableDef, TableName, ViewDef,
+    DEFAULT_SCHEMA_COLLATION,
 };
+use crate::collation::CollationId;
 use crate::executor::encoding::TableId;
 use crate::executor::{Datum, Row};
 
@@ -177,7 +179,30 @@ pub fn table_statistics_table_def() -> TableDef {
 pub fn databases_table_def() -> TableDef {
     TableDef::new(system_name(SYSTEM_DATABASES))
         .column(ColumnDef::new("database_name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("default_collation", DataType::Varchar(64)).nullable(true))
         .constraint(Constraint::PrimaryKey(vec!["database_name".to_string()]))
+}
+
+/// Encode a database name and its default collation into a `mysql.databases` row.
+pub fn database_to_row(name: &str, collation: CollationId) -> Row {
+    Row::new(vec![
+        Datum::String(name.to_string()),
+        Datum::String(collation.sql_name().to_string()),
+    ])
+}
+
+/// Decode a `mysql.databases` row into `(database_name, default_collation)`.
+pub fn row_to_database(row: &Row) -> Option<(String, CollationId)> {
+    let Datum::String(name) = row.values().first()? else {
+        return None;
+    };
+    let collation = match row.values().get(1) {
+        Some(Datum::String(col_name)) => {
+            CollationId::from_name(col_name).unwrap_or(DEFAULT_SCHEMA_COLLATION)
+        }
+        _ => DEFAULT_SCHEMA_COLLATION,
+    };
+    Some((name.clone(), collation))
 }
 
 /// Create the TableDef for system.procedures
@@ -328,7 +353,13 @@ pub fn bootstrap_system_tables() -> Vec<TableDef> {
     ]
     .into_iter()
     .zip(1..)
-    .map(|(def, id)| def.with_id(TableId(id)))
+    .map(|(mut def, id)| {
+        def.default_collation = CollationId::SYSTEM_KEY;
+        for col in &mut def.columns {
+            col.collation = CollationId::SYSTEM_KEY;
+        }
+        def.with_id(TableId(id))
+    })
     .collect()
 }
 

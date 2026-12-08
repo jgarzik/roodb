@@ -274,6 +274,7 @@ mod tests {
                     column_id: note_col_id,
                     descending: true,
                     prefix_len: Some(12),
+                    collation: None,
                 }],
                 false,
                 false,

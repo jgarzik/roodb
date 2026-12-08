@@ -7,14 +7,17 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
-use super::key::{Binary, CanonicalKey};
+use super::key::CanonicalKey;
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Hash-based distinct executor
 pub struct HashDistinct {
     /// Input executor
     input: Box<dyn Executor>,
+    /// Per-column collations for deduplication
+    collations: Vec<CollationId>,
     /// Seen rows (for deduplication)
     seen: HashSet<Vec<CanonicalKey>>,
     /// Reusable input batch buffer
@@ -24,8 +27,14 @@ pub struct HashDistinct {
 impl HashDistinct {
     /// Create a new distinct executor
     pub fn new(input: Box<dyn Executor>) -> Self {
+        Self::with_collations(input, Vec::new())
+    }
+
+    /// Create a new distinct executor with per-column collations
+    pub fn with_collations(input: Box<dyn Executor>, collations: Vec<CollationId>) -> Self {
         HashDistinct {
             input,
+            collations,
             seen: HashSet::new(),
             in_batch: Vec::new(),
         }
@@ -53,7 +62,7 @@ impl Executor for HashDistinct {
             }
             pulls += 1;
             for row in self.in_batch.drain(..) {
-                let key = CanonicalKey::from_row(row.values(), &Binary);
+                let key = CanonicalKey::from_row_collated(row.values(), &self.collations);
                 if self.seen.insert(key) {
                     out.push(row);
                 }

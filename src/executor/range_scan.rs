@@ -17,9 +17,7 @@ use crate::server::session::UserVariables;
 
 use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::{
-    encode_pk_key, index_key_end, index_key_prefix, table_key_end, table_key_prefix,
-};
+use super::encoding::{index_key_end, index_key_prefix, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
@@ -229,7 +227,7 @@ impl Executor for RangeScan {
                 super::key::encode_part(&mut k, val, &sec.parts[0].to_key_part());
                 k
             } else {
-                encode_pk_key(self.layout.id, std::slice::from_ref(val))
+                self.layout.encode_pk(std::slice::from_ref(val))
             }
         };
 

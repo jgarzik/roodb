@@ -22,9 +22,9 @@ use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
 use super::ddl::{
-    AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex, CreateTable,
-    CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize,
-    RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
+    AlterDatabase, AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex,
+    CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable,
+    Materialize, RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -131,6 +131,8 @@ pub struct ExecutorEngine {
     raft_node: Option<Arc<RaftNode>>,
     /// User variables
     user_variables: UserVariables,
+    /// Session connection collation (used for bare string literals)
+    connection_collation: crate::collation::CollationId,
 }
 
 impl ExecutorEngine {
@@ -149,6 +151,7 @@ impl ExecutorEngine {
             txn_context,
             raft_node: None,
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
     }
 
@@ -168,6 +171,7 @@ impl ExecutorEngine {
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
     }
 
@@ -186,7 +190,14 @@ impl ExecutorEngine {
             txn_context,
             raft_node: None,
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
+    }
+
+    /// Attach the session's `collation_connection`.
+    pub fn with_collation(mut self, collation: crate::collation::CollationId) -> Self {
+        self.connection_collation = collation;
+        self
     }
 
     /// Attach a session's temporary table store so temporary table layouts
@@ -215,14 +226,14 @@ impl ExecutorEngine {
 
     /// Build an executor tree from a physical plan
     pub fn build(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
-        let compiled = CompiledPlan::compile(plan);
+        let compiled = CompiledPlan::compile_with_collation(plan, self.connection_collation);
         self.build_compiled(&compiled, empty_params())
     }
 
     /// Build an executor tree, first materializing any subquery expressions in the plan.
     /// Use this instead of `build()` when the plan may contain scalar or IN subqueries.
     pub async fn build_async(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
-        let compiled = CompiledPlan::compile(plan);
+        let compiled = CompiledPlan::compile_with_collation(plan, self.connection_collation);
         self.build_compiled_async(&compiled, empty_params()).await
     }
 
@@ -330,6 +341,7 @@ impl ExecutorEngine {
                     query,
                     negated,
                     lhs_is_float,
+                    collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
                     if select_has_outer_refs(query) {
@@ -337,6 +349,7 @@ impl ExecutorEngine {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
                                 negated: *negated,
+                                collation: *collation,
                             },
                             query: query.clone(),
                             env: Arc::clone(env),
@@ -345,7 +358,11 @@ impl ExecutorEngine {
                     let values = env.engine.execute_in_subquery(query, &env.params).await?;
                     Ok(ExecExpr::InPrepared {
                         expr: Box::new(mat_inner),
-                        set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
+                        set: Arc::new(PreparedInSet::from_datums(
+                            &values,
+                            *lhs_is_float,
+                            *collation,
+                        )),
                         negated: *negated,
                     })
                 }
@@ -385,10 +402,16 @@ impl ExecutorEngine {
                     name: name.clone(),
                     expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                 }),
-                ExecExpr::BinaryOp { left, op, right } => Ok(ExecExpr::BinaryOp {
+                ExecExpr::BinaryOp {
+                    left,
+                    op,
+                    right,
+                    collation,
+                } => Ok(ExecExpr::BinaryOp {
                     left: Box::new(Self::materialize_exec_expr_box(left, env).await?),
                     op: *op,
                     right: Box::new(Self::materialize_exec_expr_box(right, env).await?),
+                    collation: *collation,
                 }),
                 ExecExpr::UnaryOp { op, expr: inner } => Ok(ExecExpr::UnaryOp {
                     op: *op,
@@ -410,11 +433,13 @@ impl ExecutorEngine {
                     low,
                     high,
                     negated,
+                    collation,
                 } => Ok(ExecExpr::Between {
                     expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     low: Box::new(Self::materialize_exec_expr_box(low, env).await?),
                     high: Box::new(Self::materialize_exec_expr_box(high, env).await?),
                     negated: *negated,
+                    collation: *collation,
                 }),
                 ExecExpr::InPrepared {
                     expr: inner,
@@ -430,6 +455,7 @@ impl ExecutorEngine {
                     items,
                     negated,
                     lhs_is_float,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(items.len());
                     for i in items {
@@ -440,12 +466,14 @@ impl ExecutorEngine {
                         items: out,
                         negated: *negated,
                         lhs_is_float: *lhs_is_float,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::InDynamic {
                     expr: inner,
                     list,
                     negated,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(list.len());
                     for i in list {
@@ -455,6 +483,7 @@ impl ExecutorEngine {
                         expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                         list: out,
                         negated: *negated,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Regex {
@@ -485,6 +514,7 @@ impl ExecutorEngine {
                     conditions,
                     results,
                     else_result,
+                    collation,
                 } => {
                     let op = match operand {
                         Some(e) => Some(Box::new(Self::materialize_exec_expr_box(e, env).await?)),
@@ -507,12 +537,14 @@ impl ExecutorEngine {
                         conditions: conds,
                         results: res,
                         else_result: el,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Function {
                     name,
                     name_upper,
                     args,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(args.len());
                     for a in args {
@@ -522,6 +554,7 @@ impl ExecutorEngine {
                         name: name.clone(),
                         name_upper: name_upper.clone(),
                         args: out,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Coalesce(args) => {
@@ -544,7 +577,9 @@ impl ExecutorEngine {
         let resolved_stmt = ResolvedStatement::Select(query.clone());
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
-        let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
+        let optimized =
+            crate::planner::optimizer::Optimizer::with_collation(self.connection_collation)
+                .optimize(logical);
         let temp_map = self.temp.as_ref().and_then(|t| t.table_defs_snapshot());
         let catalog_read = self.catalog.read();
         let physical = PhysicalPlanner::plan_with_temp(optimized, &catalog_read, temp_map.as_ref())
@@ -563,7 +598,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Datum> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -608,7 +643,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Vec<Datum>> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -640,7 +675,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<bool> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -696,12 +731,43 @@ impl ExecutorEngine {
             .filter_map(|name| {
                 let idx = def.get_column_index(name)?;
                 let col = &def.columns[idx];
-                Some(crate::planner::key_span::KeyColumnSpec::plain(
-                    idx,
-                    col.data_type.clone(),
-                ))
+                Some(
+                    crate::planner::key_span::KeyColumnSpec::plain(idx, col.data_type.clone())
+                        .with_collation(col.effective_collation()),
+                )
             })
             .collect()
+    }
+
+    fn index_key_schema(
+        &self,
+        table: &crate::catalog::TableName,
+        index_id: super::encoding::IndexId,
+    ) -> Option<crate::planner::key_span::KeySchema> {
+        let def = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(table))
+            .or_else(|| self.catalog.read().get_table(table).cloned())?;
+        let idx = def.get_index_by_id(index_id)?;
+        let mut parts = Vec::with_capacity(idx.parts.len());
+        for part in &idx.parts {
+            let col_idx = def.get_column_index_by_id(part.column_id)?;
+            let col = &def.columns[col_idx];
+            parts.push(
+                crate::planner::key_span::KeyColumnSpec::plain(col_idx, col.data_type.clone())
+                    .with_nullable(col.nullable)
+                    .with_descending(part.descending)
+                    .with_prefix(part.prefix_len.map(|n| n as usize))
+                    .with_collation(def.index_part_collation(part)),
+            );
+        }
+        Some(crate::planner::key_span::KeySchema::for_index(
+            idx.id,
+            idx.name.clone(),
+            parts,
+            idx.unique,
+        ))
     }
 
     fn table_indexes(
@@ -790,15 +856,17 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        vec![crate::planner::key_span::KeyColumnSpec::plain(
-                            *key_col_index,
-                            key_type.clone(),
-                        )],
-                        true,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            vec![crate::planner::key_span::KeyColumnSpec::plain(
+                                *key_col_index,
+                                key_type.clone(),
+                            )],
+                            true,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -846,19 +914,21 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    let parts = key_col_indices
-                        .iter()
-                        .zip(key_types.iter())
-                        .map(|(&ci, dt)| {
-                            crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
-                        })
-                        .collect();
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        parts,
-                        true,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        let parts = key_col_indices
+                            .iter()
+                            .zip(key_types.iter())
+                            .map(|(&ci, dt)| {
+                                crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
+                            })
+                            .collect();
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            parts,
+                            true,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -904,15 +974,17 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        vec![crate::planner::key_span::KeyColumnSpec::plain(
-                            *key_col_index,
-                            key_type.clone(),
-                        )],
-                        false,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            vec![crate::planner::key_span::KeyColumnSpec::plain(
+                                *key_col_index,
+                                key_type.clone(),
+                            )],
+                            false,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -1039,6 +1111,7 @@ impl ExecutorEngine {
                 join_type,
                 left_keys,
                 right_keys,
+                key_collations,
                 condition,
             } => {
                 let left_cols = left.output_columns();
@@ -1081,7 +1154,8 @@ impl ExecutorEngine {
                         right_width,
                         self.user_variables.clone(),
                     )
-                    .with_float_keys(float_keys),
+                    .with_float_keys(float_keys)
+                    .with_key_collations(key_collations.clone()),
                 ))
             }
 
@@ -1092,8 +1166,10 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_group = Vec::with_capacity(group_by.len());
-                for _ in group_by {
+                let mut group_collations = Vec::with_capacity(group_by.len());
+                for g in group_by {
                     compiled_group.push(Self::take_expr(exprs, cursor));
+                    group_collations.push(g.expr_collation(self.connection_collation));
                 }
                 let mut compiled_aggs = Vec::with_capacity(aggregates.len());
                 for (agg, _) in aggregates {
@@ -1101,16 +1177,21 @@ impl ExecutorEngine {
                     for _ in &agg.args {
                         args.push(Self::take_expr(exprs, cursor));
                     }
+                    let agg_col = agg.args.first().map_or(self.connection_collation, |a| {
+                        a.expr_collation(self.connection_collation)
+                    });
                     compiled_aggs.push(CompiledAggregate::from_parts(
                         agg.name.clone(),
                         args,
                         agg.distinct,
                         agg.separator.clone(),
+                        agg_col,
                     ));
                 }
                 Ok(Box::new(HashAggregate::from_compiled(
                     input_exec,
                     compiled_group,
+                    group_collations,
                     compiled_aggs,
                     Arc::clone(params),
                     self.user_variables.clone(),
@@ -1124,8 +1205,12 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled.push((Self::take_expr(exprs, cursor), *asc));
+                for (expr, asc) in order_by {
+                    compiled.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        expr.expr_collation(self.connection_collation),
+                    ));
                 }
                 Ok(Box::new(
                     Sort::from_compiled(
@@ -1148,14 +1233,26 @@ impl ExecutorEngine {
             }
 
             PhysicalPlan::HashDistinct { input } => {
+                let cols: Vec<crate::collation::CollationId> = input
+                    .output_columns_with_collation(self.connection_collation)
+                    .into_iter()
+                    .map(|c| c.collation)
+                    .collect();
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
-                Ok(Box::new(HashDistinct::new(input_exec)))
+                Ok(Box::new(HashDistinct::with_collations(input_exec, cols)))
             }
 
             PhysicalPlan::Union { left, right, all } => {
+                let union_cols: Vec<crate::collation::CollationId> = plan
+                    .output_columns_with_collation(self.connection_collation)
+                    .into_iter()
+                    .map(|c| c.collation)
+                    .collect();
                 let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
-                Ok(Box::new(Union::new(left_exec, right_exec, *all)))
+                Ok(Box::new(Union::with_collations(
+                    left_exec, right_exec, *all, union_cols,
+                )))
             }
 
             PhysicalPlan::Window {
@@ -1165,22 +1262,33 @@ impl ExecutorEngine {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
                 for (_, name, args, partition_by, order_by, _) in window_funcs {
+                    let arg_collation = args.first().map_or(self.connection_collation, |a| {
+                        a.expr_collation(self.connection_collation)
+                    });
                     let mut c_args = Vec::with_capacity(args.len());
                     for _ in args {
                         c_args.push(Self::take_expr(exprs, cursor));
                     }
                     let mut c_part = Vec::with_capacity(partition_by.len());
-                    for _ in partition_by {
+                    let mut part_collations = Vec::with_capacity(partition_by.len());
+                    for p in partition_by {
                         c_part.push(Self::take_expr(exprs, cursor));
+                        part_collations.push(p.expr_collation(self.connection_collation));
                     }
                     let mut c_order = Vec::with_capacity(order_by.len());
-                    for (_, asc) in order_by {
-                        c_order.push((Self::take_expr(exprs, cursor), *asc));
+                    for (o, asc) in order_by {
+                        c_order.push((
+                            Self::take_expr(exprs, cursor),
+                            *asc,
+                            o.expr_collation(self.connection_collation),
+                        ));
                     }
                     compiled_wfs.push(CompiledWindowFunc {
                         name: name.clone(),
                         args: c_args,
+                        arg_collation,
                         partition_by: c_part,
+                        partition_collations: part_collations,
                         order_by: c_order,
                     });
                 }
@@ -1311,8 +1419,12 @@ impl ExecutorEngine {
                             reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                for (o, asc) in order_by {
+                    compiled_order.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        o.expr_collation(self.connection_collation),
+                    ));
                 }
                 Ok(Box::new(
                     Update::from_compiled(CompiledUpdateParams {
@@ -1369,8 +1481,12 @@ impl ExecutorEngine {
                             reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                for (o, asc) in order_by {
+                    compiled_order.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        o.expr_collation(self.connection_collation),
+                    ));
                 }
                 Ok(Box::new(
                     Delete::from_compiled(CompiledDeleteParams {
@@ -1400,6 +1516,7 @@ impl ExecutorEngine {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(
@@ -1412,7 +1529,8 @@ impl ExecutorEngine {
                             raft_node.clone(),
                         )
                         .with_indexes(indexes.clone())
-                        .with_auto_increment(*auto_increment),
+                        .with_auto_increment(*auto_increment)
+                        .with_default_collation(*default_collation),
                     ))
                 } else {
                     Ok(Box::new(
@@ -1424,7 +1542,8 @@ impl ExecutorEngine {
                             self.catalog.clone(),
                         )
                         .with_indexes(indexes.clone())
-                        .with_auto_increment(*auto_increment),
+                        .with_auto_increment(*auto_increment)
+                        .with_default_collation(*default_collation),
                     ))
                 }
             }
@@ -1457,6 +1576,7 @@ impl ExecutorEngine {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
@@ -1466,6 +1586,7 @@ impl ExecutorEngine {
                     constraints: constraints.clone(),
                     indexes: indexes.clone(),
                     auto_increment: *auto_increment,
+                    default_collation: *default_collation,
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
@@ -1624,11 +1745,13 @@ impl ExecutorEngine {
             PhysicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateDatabase::with_raft(
                         name.clone(),
                         *if_not_exists,
+                        *collation,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
@@ -1636,6 +1759,24 @@ impl ExecutorEngine {
                     Ok(Box::new(CreateDatabase::new(
                         name.clone(),
                         *if_not_exists,
+                        *collation,
+                        self.catalog.clone(),
+                    )))
+                }
+            }
+
+            PhysicalPlan::AlterDatabase { name, collation } => {
+                if let Some(ref raft_node) = self.raft_node {
+                    Ok(Box::new(AlterDatabase::with_raft(
+                        name.clone(),
+                        *collation,
+                        self.catalog.clone(),
+                        raft_node.clone(),
+                    )))
+                } else {
+                    Ok(Box::new(AlterDatabase::new(
+                        name.clone(),
+                        *collation,
                         self.catalog.clone(),
                     )))
                 }
@@ -1903,12 +2044,14 @@ mod tests {
                     name: "id".to_string(),
                     data_type: DataType::Int,
                     nullable: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
                 OutputColumn {
                     id: 1,
                     name: "name".to_string(),
                     data_type: DataType::Varchar(100),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             ],
             filter: None,
@@ -1940,12 +2083,14 @@ mod tests {
                     name: "id".to_string(),
                     data_type: DataType::Int,
                     nullable: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
                 OutputColumn {
                     id: 1,
                     name: "name".to_string(),
                     data_type: DataType::Varchar(100),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             ],
             filter: Some(ResolvedExpr::BinaryOp {
@@ -1957,6 +2102,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })),
                 op: BinaryOp::Gt,
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -1976,6 +2122,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 }),
                 "id".to_string(),
             )],
@@ -2007,6 +2154,7 @@ mod tests {
                 name: "id".to_string(),
                 data_type: DataType::Int,
                 nullable: false,
+                collation: crate::collation::CollationId::DEFAULT,
             }],
             filter: None,
             required_cols: None,

@@ -153,14 +153,18 @@ impl RowShape {
     }
 }
 
-/// A table as it is stored: the ID its keys begin with, and the shape of
-/// its rows. What an executor needs to read and write the table's rows.
+/// A table as it is stored: the ID its keys begin with, the shape of
+/// its rows, and the key-part descriptors (including collation) of its
+/// primary key. What an executor needs to read and write the table's rows.
 #[derive(Debug, Clone)]
 pub struct TableLayout {
     /// The ID the table's keys begin with.
     pub id: super::encoding::TableId,
     /// The shape of its rows.
     pub shape: std::sync::Arc<RowShape>,
+    /// Key-part descriptors for the table's primary key (collation, direction,
+    /// prefix). Empty falls back to `KeyPart::PLAIN` (binary).
+    pub pk_key_parts: std::sync::Arc<[super::key::KeyPart]>,
 }
 
 impl TableLayout {
@@ -169,7 +173,20 @@ impl TableLayout {
         TableLayout {
             id,
             shape: std::sync::Arc::new(shape),
+            pk_key_parts: std::sync::Arc::from([]),
         }
+    }
+
+    /// Attach primary-key [`super::key::KeyPart`] descriptors (including collations).
+    #[must_use]
+    pub fn with_pk_key_parts(mut self, parts: Vec<super::key::KeyPart>) -> Self {
+        self.pk_key_parts = std::sync::Arc::from(parts);
+        self
+    }
+
+    /// Encode a primary-key tuple for this table using its PK key-part collations.
+    pub fn encode_pk(&self, pk_values: &[Datum]) -> Vec<u8> {
+        super::encoding::encode_pk_key_parts(self.id, pk_values, &self.pk_key_parts)
     }
 
     /// The layout of a table as it is created, with `columns` columns.

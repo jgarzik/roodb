@@ -21,13 +21,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::catalog::DataType;
+use crate::collation::CollationId;
 use crate::executor::datum::Datum;
 use crate::executor::encoding::{IndexId, ROWS};
 use crate::executor::error::ExecutorResult;
 use crate::executor::eval::eval_unary_op;
 use crate::executor::exec_expr::{evaluate, EvalCtx, ExecExpr};
 use crate::executor::key::{
-    encode_part, for_bound, for_lookup, Binary, Bound, Collation, KeyPart, Lookup, Toward,
+    encode_part, encode_sort_key_part, for_bound, for_lookup, Bound, CanonicalKey, KeyPart, Lookup,
+    Toward,
 };
 use crate::planner::logical::{BinaryOp, Literal, ResolvedExpr, UnaryOp};
 use crate::storage::{merge_key_ranges, KeyRange};
@@ -50,7 +52,7 @@ pub struct KeyColumnSpec {
     /// Optional prefix length in chars (strings) or bytes (`KEY (name(10))`).
     pub prefix: Option<usize>,
     /// Collation used to encode string sort keys.
-    pub collation: &'static dyn Collation,
+    pub collation: CollationId,
 }
 
 impl std::fmt::Debug for KeyColumnSpec {
@@ -61,7 +63,7 @@ impl std::fmt::Debug for KeyColumnSpec {
             .field("nullable", &self.nullable)
             .field("descending", &self.descending)
             .field("prefix", &self.prefix)
-            .field("collation", &self.collation.name())
+            .field("collation", &self.collation.sql_name())
             .finish()
     }
 }
@@ -75,8 +77,14 @@ impl KeyColumnSpec {
             nullable: false,
             descending: false,
             prefix: None,
-            collation: &Binary,
+            collation: CollationId::Binary,
         }
+    }
+
+    #[must_use]
+    pub fn with_collation(mut self, collation: CollationId) -> Self {
+        self.collation = collation;
+        self
     }
 
     #[must_use]
@@ -97,7 +105,7 @@ impl KeyColumnSpec {
         self
     }
 
-    pub fn to_key_part(&self) -> KeyPart<'static> {
+    pub fn to_key_part(&self) -> KeyPart {
         KeyPart {
             descending: self.descending,
             prefix: self.prefix,
@@ -189,6 +197,10 @@ pub enum BoundVal {
     Unbounded,
     Included(Datum),
     Excluded(Datum),
+    /// Raw sort-key prefix inclusive bound (used by collated `LIKE 'prefix%'`).
+    SortKeyIncluded(Vec<u8>),
+    /// Raw sort-key prefix exclusive bound (used by collated `LIKE 'prefix%'`).
+    SortKeyExcluded(Vec<u8>),
 }
 
 impl BoundVal {
@@ -281,7 +293,7 @@ impl PartInterval {
         let low = low.canonicalize(spec, true)?;
         let high = high.canonicalize(spec, false)?;
         let iv = Self { low, high };
-        if iv.is_empty() {
+        if iv.is_empty(spec.collation) {
             None
         } else {
             Some(iv)
@@ -410,20 +422,33 @@ impl PartInterval {
             return None;
         }
         let rest = &chars[i..];
-        if rest.is_empty() {
+        let is_prefix_trunc = spec.is_prefix_truncated();
+        if rest.is_empty() && !is_prefix_trunc {
             // No wildcards at all: exact equality on literal string.
-            return Some((
-                Some(Self::point(Datum::String(prefix))),
-                !spec.is_prefix_truncated(),
-            ));
+            // Only exact without residual under Binary collation (PAD SPACE
+            // matches trailing spaces and UCA expansions match multi-char).
+            let exact = spec.collation == CollationId::Binary;
+            return Some((Some(Self::point(Datum::String(prefix))), exact));
+        }
+        // If the index key is prefix-truncated to N chars, truncate the LIKE
+        // prefix to at most N chars so we never skip rows whose truncated key
+        // sorts before the full prefix.
+        let effective_prefix: String = match spec.prefix {
+            Some(limit) if prefix.chars().count() > limit => prefix.chars().take(limit).collect(),
+            _ => prefix,
+        };
+        if effective_prefix.is_empty() {
+            return None;
         }
         let only_pct = rest.iter().all(|&c| c == '%');
-        let exact = only_pct && !spec.is_prefix_truncated();
-        let high = match next_utf8_prefix(&prefix) {
-            Some(upper) => BoundVal::Excluded(Datum::String(upper)),
+        let (lo, hi, bounds_exact) = spec.collation.like_prefix_bounds(&effective_prefix)?;
+        let exact = bounds_exact && only_pct && !is_prefix_trunc;
+        let low = BoundVal::SortKeyIncluded(lo);
+        let high = match hi {
+            Some(upper) => BoundVal::SortKeyExcluded(upper),
             None => BoundVal::Unbounded,
         };
-        let iv = Self::new(BoundVal::Included(Datum::String(prefix)), high, spec);
+        let iv = Self::new(low, high, spec);
         Some((iv, exact))
     }
 
@@ -440,49 +465,101 @@ impl PartInterval {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        match (&self.low, &self.high) {
-            (BoundVal::Unbounded, _) | (_, BoundVal::Unbounded) => false,
-            (BoundVal::Included(l), BoundVal::Included(h)) => l.cmp(h).is_gt(),
-            (BoundVal::Included(l), BoundVal::Excluded(h))
-            | (BoundVal::Excluded(l), BoundVal::Included(h))
-            | (BoundVal::Excluded(l), BoundVal::Excluded(h)) => l.cmp(h).is_ge(),
+    /// Compare two non-Unbounded bound values by their underlying value in
+    /// `collation` order (ignoring inclusivity).
+    fn cmp_bound_value(a: &BoundVal, b: &BoundVal, collation: CollationId) -> Ordering {
+        match (a, b) {
+            (
+                BoundVal::Included(x) | BoundVal::Excluded(x),
+                BoundVal::Included(y) | BoundVal::Excluded(y),
+            ) => x.cmp_collated(y, collation),
+            (
+                BoundVal::SortKeyIncluded(x) | BoundVal::SortKeyExcluded(x),
+                BoundVal::SortKeyIncluded(y) | BoundVal::SortKeyExcluded(y),
+            ) => x.as_slice().cmp(y.as_slice()),
+            (
+                BoundVal::Included(d) | BoundVal::Excluded(d),
+                BoundVal::SortKeyIncluded(sk) | BoundVal::SortKeyExcluded(sk),
+            ) => match d {
+                Datum::Null => Ordering::Less,
+                Datum::String(s) => {
+                    let mut buf = Vec::new();
+                    collation.sort_key(s, &mut buf);
+                    buf.as_slice().cmp(sk.as_slice())
+                }
+                _ => Ordering::Less,
+            },
+            (
+                BoundVal::SortKeyIncluded(sk) | BoundVal::SortKeyExcluded(sk),
+                BoundVal::Included(d) | BoundVal::Excluded(d),
+            ) => match d {
+                Datum::Null => Ordering::Greater,
+                Datum::String(s) => {
+                    let mut buf = Vec::new();
+                    collation.sort_key(s, &mut buf);
+                    sk.as_slice().cmp(buf.as_slice())
+                }
+                _ => Ordering::Greater,
+            },
+            _ => unreachable!("cmp_bound_value called on Unbounded"),
+        }
+    }
+
+    fn is_inclusive(b: &BoundVal) -> bool {
+        matches!(b, BoundVal::Included(_) | BoundVal::SortKeyIncluded(_))
+    }
+
+    fn is_empty(&self, collation: CollationId) -> bool {
+        if matches!(self.low, BoundVal::Unbounded) || matches!(self.high, BoundVal::Unbounded) {
+            return false;
+        }
+        let ord = Self::cmp_bound_value(&self.low, &self.high, collation);
+        if Self::is_inclusive(&self.low) && Self::is_inclusive(&self.high) {
+            ord.is_gt()
+        } else {
+            ord.is_ge()
         }
     }
 
     /// Compare two lower bounds (`-inf` is smallest; for equal datum, `Included < Excluded`).
-    fn cmp_low(a: &BoundVal, b: &BoundVal) -> Ordering {
+    fn cmp_low(a: &BoundVal, b: &BoundVal, collation: CollationId) -> Ordering {
         match (a, b) {
             (BoundVal::Unbounded, BoundVal::Unbounded) => Ordering::Equal,
             (BoundVal::Unbounded, _) => Ordering::Less,
             (_, BoundVal::Unbounded) => Ordering::Greater,
-            (BoundVal::Included(x), BoundVal::Included(y))
-            | (BoundVal::Excluded(x), BoundVal::Excluded(y)) => x.cmp(y),
-            (BoundVal::Included(x), BoundVal::Excluded(y)) => x.cmp(y).then(Ordering::Less),
-            (BoundVal::Excluded(x), BoundVal::Included(y)) => x.cmp(y).then(Ordering::Greater),
+            _ => Self::cmp_bound_value(a, b, collation).then_with(|| {
+                match (Self::is_inclusive(a), Self::is_inclusive(b)) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }),
         }
     }
 
     /// Compare two upper bounds (`+inf` is largest; for equal datum, `Excluded < Included`).
-    fn cmp_high(a: &BoundVal, b: &BoundVal) -> Ordering {
+    fn cmp_high(a: &BoundVal, b: &BoundVal, collation: CollationId) -> Ordering {
         match (a, b) {
             (BoundVal::Unbounded, BoundVal::Unbounded) => Ordering::Equal,
             (BoundVal::Unbounded, _) => Ordering::Greater,
             (_, BoundVal::Unbounded) => Ordering::Less,
-            (BoundVal::Included(x), BoundVal::Included(y))
-            | (BoundVal::Excluded(x), BoundVal::Excluded(y)) => x.cmp(y),
-            (BoundVal::Excluded(x), BoundVal::Included(y)) => x.cmp(y).then(Ordering::Less),
-            (BoundVal::Included(x), BoundVal::Excluded(y)) => x.cmp(y).then(Ordering::Greater),
+            _ => Self::cmp_bound_value(a, b, collation).then_with(|| {
+                match (Self::is_inclusive(a), Self::is_inclusive(b)) {
+                    (false, true) => Ordering::Less,
+                    (true, false) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }),
         }
     }
 
     pub fn intersect(&self, other: &Self, spec: &KeyColumnSpec) -> Option<Self> {
-        let low = if Self::cmp_low(&self.low, &other.low).is_ge() {
+        let low = if Self::cmp_low(&self.low, &other.low, spec.collation).is_ge() {
             self.low.clone()
         } else {
             other.low.clone()
         };
-        let high = if Self::cmp_high(&self.high, &other.high).is_le() {
+        let high = if Self::cmp_high(&self.high, &other.high, spec.collation).is_le() {
             self.high.clone()
         } else {
             other.high.clone()
@@ -493,32 +570,40 @@ impl PartInterval {
     /// True if `self` (assumed `cmp_low(self, other) <= Equal`) overlaps or is
     /// immediately adjacent to `other` (including integer adjacency `5` and `6`).
     pub fn can_merge_ordered(&self, other: &Self, spec: &KeyColumnSpec) -> bool {
-        match (&self.high, &other.low) {
-            (BoundVal::Unbounded, _) | (_, BoundVal::Unbounded) => true,
-            (BoundVal::Included(h), BoundVal::Included(l)) => {
-                if h.cmp(l).is_ge() {
+        if matches!(self.high, BoundVal::Unbounded) || matches!(other.low, BoundVal::Unbounded) {
+            return true;
+        }
+        let ord = Self::cmp_bound_value(&self.high, &other.low, spec.collation);
+        match (
+            Self::is_inclusive(&self.high),
+            Self::is_inclusive(&other.low),
+        ) {
+            (true, true) => {
+                if ord.is_ge() {
                     return true;
                 }
                 if spec.is_integer_type() {
-                    if let Some(next_h) = BoundVal::step_integer(h, &spec.data_type, true) {
-                        return next_h == *l;
+                    if let (BoundVal::Included(h), BoundVal::Included(l)) = (&self.high, &other.low)
+                    {
+                        if let Some(next_h) = BoundVal::step_integer(h, &spec.data_type, true) {
+                            return next_h == *l;
+                        }
                     }
                 }
                 false
             }
-            (BoundVal::Included(h), BoundVal::Excluded(l))
-            | (BoundVal::Excluded(h), BoundVal::Included(l)) => h.cmp(l).is_ge(),
-            (BoundVal::Excluded(h), BoundVal::Excluded(l)) => h.cmp(l).is_gt(),
+            (true, false) | (false, true) => ord.is_ge(),
+            (false, false) => ord.is_gt(),
         }
     }
 
-    pub fn merge_ordered(&self, other: &Self) -> Self {
-        let low = if Self::cmp_low(&self.low, &other.low).is_le() {
+    pub fn merge_ordered(&self, other: &Self, collation: CollationId) -> Self {
+        let low = if Self::cmp_low(&self.low, &other.low, collation).is_le() {
             self.low.clone()
         } else {
             other.low.clone()
         };
-        let high = if Self::cmp_high(&self.high, &other.high).is_ge() {
+        let high = if Self::cmp_high(&self.high, &other.high, collation).is_ge() {
             self.high.clone()
         } else {
             other.high.clone()
@@ -674,6 +759,20 @@ impl KeySpan {
                     next_prefix_bytes(&k, table_end)
                 }
             }
+            BoundVal::SortKeyIncluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                k
+            }
+            BoundVal::SortKeyExcluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                if is_prefix_trunc {
+                    k
+                } else {
+                    next_prefix_bytes(&k, table_end)
+                }
+            }
         };
 
         let end = match s_high {
@@ -687,6 +786,20 @@ impl KeySpan {
                 let mut k = base.clone();
                 encode_part(&mut k, v, &kp);
                 if is_prefix_trunc && !v.is_null() {
+                    next_prefix_bytes(&k, table_end)
+                } else {
+                    k
+                }
+            }
+            BoundVal::SortKeyIncluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                next_prefix_bytes(&k, table_end)
+            }
+            BoundVal::SortKeyExcluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                if is_prefix_trunc {
                     next_prefix_bytes(&k, table_end)
                 } else {
                     k
@@ -765,35 +878,48 @@ impl RangeSet {
             return Self::full();
         }
 
-        // Group spans that share the same leading prefix so adjacent/overlapping
-        // intervals on the next column can merge (e.g., `[1, 1] U [2, 2] -> [1, 2]`,
-        // or `(a=1, b=1) U (a=1, b=2) -> (a=1, b IN [1, 2])`).
-        let mut by_parent: BTreeMap<Vec<Datum>, Vec<PartInterval>> = BTreeMap::new();
+        // Group spans that share the same leading prefix (under each part's
+        // collation) so adjacent/overlapping intervals on the next column merge.
+        let prefix_key = |prefix: &[Datum]| -> Vec<CanonicalKey> {
+            prefix
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let col = schema
+                        .parts
+                        .get(i)
+                        .map_or(CollationId::Binary, |p| p.collation);
+                    CanonicalKey::from_datum(d, col)
+                })
+                .collect()
+        };
+        let mut by_parent: BTreeMap<Vec<CanonicalKey>, (Vec<Datum>, Vec<PartInterval>)> =
+            BTreeMap::new();
         let mut exact_prefixes: Vec<Vec<Datum>> = Vec::new();
 
         for span in spans {
             match span.tail {
                 Some(iv) => {
-                    by_parent.entry(span.prefix_eq).or_default().push(iv);
+                    let key = prefix_key(&span.prefix_eq);
+                    by_parent
+                        .entry(key)
+                        .or_insert_with(|| (span.prefix_eq, Vec::new()))
+                        .1
+                        .push(iv);
                 }
                 None => {
                     if span.prefix_eq.is_empty() {
                         return Self::full();
                     }
-                    // A span with `prefix_eq = [v0, ..., vk]` and `tail = None`:
-                    // treat as a point interval on part `k` under parent `[v0..vk-1]`
-                    // ONLY when it is a full point (all schema columns bound), so
-                    // adjacent full points like `id = 1 OR id = 2` merge into `[1, 2]`!
-                    // Non-full exact prefixes like `(a = 1)` stay in `exact_prefixes`
-                    // (and can also coalesce with siblings sharing `a = 2` if both
-                    // are exact prefixes on part `k`).
                     let mut parent = span.prefix_eq;
                     let last = parent.pop().unwrap();
                     let col_idx = parent.len();
                     if col_idx < schema.len() {
+                        let key = prefix_key(&parent);
                         by_parent
-                            .entry(parent)
-                            .or_default()
+                            .entry(key)
+                            .or_insert_with(|| (parent, Vec::new()))
+                            .1
                             .push(PartInterval::point(last));
                     } else {
                         exact_prefixes.push(parent);
@@ -803,17 +929,17 @@ impl RangeSet {
         }
 
         let mut merged_spans = Vec::new();
-        for (parent, mut intervals) in by_parent {
+        for (_key, (parent, mut intervals)) in by_parent {
             let spec = &schema.parts[parent.len()];
             intervals.sort_by(|a, b| {
-                PartInterval::cmp_low(&a.low, &b.low)
-                    .then_with(|| PartInterval::cmp_high(&a.high, &b.high))
+                PartInterval::cmp_low(&a.low, &b.low, spec.collation)
+                    .then_with(|| PartInterval::cmp_high(&a.high, &b.high, spec.collation))
             });
             let mut coalesced: Vec<PartInterval> = Vec::with_capacity(intervals.len());
             for iv in intervals {
                 if let Some(last) = coalesced.last_mut() {
                     if last.can_merge_ordered(&iv, spec) {
-                        *last = last.merge_ordered(&iv);
+                        *last = last.merge_ordered(&iv, spec.collation);
                         continue;
                     }
                 }
@@ -829,30 +955,37 @@ impl RangeSet {
 
         // Remove any span subsumed by an exact shorter prefix (e.g., `(a=1)`
         // subsumes `(a=1, b=5)`).
-        let exact_short: Vec<Vec<Datum>> = merged_spans
+        let exact_short: Vec<Vec<CanonicalKey>> = merged_spans
             .iter()
             .filter(|s| s.tail.is_none() && s.prefix_eq.len() < schema.len())
-            .map(|s| s.prefix_eq.clone())
+            .map(|s| prefix_key(&s.prefix_eq))
             .collect();
         if !exact_short.is_empty() {
             merged_spans.retain(|s| {
+                let sk = prefix_key(&s.prefix_eq);
                 !exact_short
                     .iter()
-                    .any(|short| short.len() < s.prefix_eq.len() && s.prefix_eq.starts_with(short))
+                    .any(|short| short.len() < sk.len() && sk.starts_with(short))
             });
         }
 
         // Canonical deterministic order by `(prefix_eq, low, high)`.
         merged_spans.sort_by(|a, b| {
-            a.prefix_eq
-                .cmp(&b.prefix_eq)
-                .then_with(|| match (&a.tail, &b.tail) {
+            cmp_prefix_slice(&a.prefix_eq, &b.prefix_eq, schema).then_with(|| {
+                match (&a.tail, &b.tail) {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => Ordering::Less,
                     (Some(_), None) => Ordering::Greater,
-                    (Some(ta), Some(tb)) => PartInterval::cmp_low(&ta.low, &tb.low)
-                        .then_with(|| PartInterval::cmp_high(&ta.high, &tb.high)),
-                })
+                    (Some(ta), Some(tb)) => {
+                        let col = schema
+                            .parts
+                            .get(a.prefix_eq.len())
+                            .map_or(CollationId::Binary, |p| p.collation);
+                        PartInterval::cmp_low(&ta.low, &tb.low, col)
+                            .then_with(|| PartInterval::cmp_high(&ta.high, &tb.high, col))
+                    }
+                }
+            })
         });
         merged_spans.dedup();
 
@@ -943,24 +1076,6 @@ impl RangeSet {
     }
 }
 
-/// Compute the smallest valid UTF-8 string strictly greater than every UTF-8
-/// string starting with `prefix`. Because UTF-8 byte order equals Unicode scalar
-/// (`char`) order, incrementing the last scalar value `< char::MAX` produces an
-/// exact exclusive upper bound. Returns `None` if every char is `char::MAX`.
-fn next_utf8_prefix(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(c) = chars.pop() {
-        let code = c as u32;
-        if code < char::MAX as u32 {
-            let next_code = if code == 0xD7FF { 0xE000 } else { code + 1 };
-            let next_char = char::from_u32(next_code)?;
-            chars.push(next_char);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
-}
-
 /// Convert a static [`Datum`] back into a literal [`ResolvedExpr`] when
 /// representable (for lowering single-point / multi-point / range spans to
 /// `PointGet`, `MultiGet`, and `RangeScan`).
@@ -997,7 +1112,8 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
             ResolvedExpr::UnaryOp { expr, .. }
             | ResolvedExpr::Cast { expr, .. }
             | ResolvedExpr::IsNull { expr, .. }
-            | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. } => stack.push(expr),
             ResolvedExpr::BinaryOp {
                 left, op, right, ..
             } => {
@@ -1220,20 +1336,35 @@ fn expr_contains_placeholder(expr: &ResolvedExpr) -> bool {
         ResolvedExpr::BinaryOp { left, right, .. } => {
             expr_contains_placeholder(left) || expr_contains_placeholder(right)
         }
-        ResolvedExpr::UnaryOp { expr, .. } | ResolvedExpr::Cast { expr, .. } => {
-            expr_contains_placeholder(expr)
-        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => expr_contains_placeholder(expr),
         ResolvedExpr::Function { args, .. } => args.iter().any(expr_contains_placeholder),
         _ => false,
     }
 }
 
+fn cmp_prefix_slice(a: &[Datum], b: &[Datum], schema: &KeySchema) -> Ordering {
+    for (i, (da, db)) in a.iter().zip(b.iter()).enumerate() {
+        let col = schema
+            .parts
+            .get(i)
+            .map_or(CollationId::Binary, |p| p.collation);
+        let ord = da.cmp_collated(db, col);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// Deduplicate and sort a slice of discrete single-point intervals without
 /// coalescing adjacent integers into a `[a, b]` range, so subsequent composite
 /// key parts remain applicable to every point.
-fn dedup_point_intervals(mut ivs: Vec<PartInterval>) -> Vec<PartInterval> {
+fn dedup_point_intervals(mut ivs: Vec<PartInterval>, collation: CollationId) -> Vec<PartInterval> {
     ivs.sort_by(|a, b| {
-        PartInterval::cmp_low(&a.low, &b.low).then_with(|| PartInterval::cmp_high(&a.high, &b.high))
+        PartInterval::cmp_low(&a.low, &b.low, collation)
+            .then_with(|| PartInterval::cmp_high(&a.high, &b.high, collation))
     });
     ivs.dedup();
     ivs
@@ -1603,6 +1734,9 @@ impl DynamicRangeExpr {
                             }
                             start = Some((datum_to_key_expr(d)?, false));
                         }
+                        BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                            return None;
+                        }
                     }
                     match &iv.high {
                         BoundVal::Unbounded => {}
@@ -1617,6 +1751,9 @@ impl DynamicRangeExpr {
                                 return None;
                             }
                             end = Some((datum_to_key_expr(d)?, false));
+                        }
+                        BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                            return None;
                         }
                     }
                 }
@@ -1683,7 +1820,7 @@ impl CompiledDynamicRangeExpr {
                         part_intervals = match part_intervals {
                             None => {
                                 if has_more_parts && ivs.iter().all(|iv| iv.as_point().is_some()) {
-                                    Some(dedup_point_intervals(ivs))
+                                    Some(dedup_point_intervals(ivs, spec.collation))
                                 } else {
                                     Some(coalesce_intervals(ivs, spec))
                                 }
@@ -1702,7 +1839,7 @@ impl CompiledDynamicRangeExpr {
                                 }
                                 if has_more_parts && inter.iter().all(|iv| iv.as_point().is_some())
                                 {
-                                    Some(dedup_point_intervals(inter))
+                                    Some(dedup_point_intervals(inter, spec.collation))
                                 } else {
                                     Some(coalesce_intervals(inter, spec))
                                 }
@@ -1741,7 +1878,8 @@ impl CompiledDynamicRangeExpr {
                             .iter()
                             .all(|s| s.prefix_eq.len() == part_idx + 1 && s.tail.is_none())
                     {
-                        next_spans.sort_by(|a, b| a.prefix_eq.cmp(&b.prefix_eq));
+                        next_spans
+                            .sort_by(|a, b| cmp_prefix_slice(&a.prefix_eq, &b.prefix_eq, schema));
                         next_spans.dedup();
                         current = RangeSet { spans: next_spans };
                     } else {
@@ -1844,6 +1982,7 @@ impl AccessExtraction {
 
 fn try_const_datum(expr: &ResolvedExpr) -> Option<Datum> {
     match expr {
+        ResolvedExpr::Collate { expr: inner, .. } => try_const_datum(inner),
         ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
         ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
         ResolvedExpr::UnaryOp {
@@ -1972,7 +2111,7 @@ fn extract_atomic_part_constraint(
             right,
             ..
         } => {
-            let ResolvedExpr::Column(c) = left.as_ref() else {
+            let ResolvedExpr::Column(c) = left.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref {
@@ -1980,6 +2119,14 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_col =
+                    ResolvedExpr::comparison_collation(left, right, "LIKE", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_col != spec.collation {
+                    return None;
+                }
+            }
             let Datum::String(pattern) = try_const_datum(right)? else {
                 return None;
             };
@@ -1993,31 +2140,39 @@ fn extract_atomic_part_constraint(
         ResolvedExpr::BinaryOp {
             left, op, right, ..
         } => {
-            let (col_idx, effective_op, bound_expr) = if let ResolvedExpr::Column(c) = left.as_ref()
-            {
-                if c.is_outer_ref {
+            let (col_idx, effective_op, bound_expr) =
+                if let ResolvedExpr::Column(c) = left.unwrap_collate() {
+                    if c.is_outer_ref {
+                        return None;
+                    }
+                    (c.index, *op, right.as_ref())
+                } else if let ResolvedExpr::Column(c) = right.unwrap_collate() {
+                    if c.is_outer_ref {
+                        return None;
+                    }
+                    let flipped = match op {
+                        BinaryOp::Eq => BinaryOp::Eq,
+                        BinaryOp::Spaceship => BinaryOp::Spaceship,
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::LtEq => BinaryOp::GtEq,
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::GtEq => BinaryOp::LtEq,
+                        _ => return None,
+                    };
+                    (c.index, flipped, left.as_ref())
+                } else {
                     return None;
-                }
-                (c.index, *op, right.as_ref())
-            } else if let ResolvedExpr::Column(c) = right.as_ref() {
-                if c.is_outer_ref {
-                    return None;
-                }
-                let flipped = match op {
-                    BinaryOp::Eq => BinaryOp::Eq,
-                    BinaryOp::Spaceship => BinaryOp::Spaceship,
-                    BinaryOp::Lt => BinaryOp::Gt,
-                    BinaryOp::LtEq => BinaryOp::GtEq,
-                    BinaryOp::Gt => BinaryOp::Lt,
-                    BinaryOp::GtEq => BinaryOp::LtEq,
-                    _ => return None,
                 };
-                (c.index, flipped, left.as_ref())
-            } else {
-                return None;
-            };
             let part_idx = schema.part_position(col_idx)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_col =
+                    ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_col != spec.collation {
+                    return None;
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let Some(const_val) = try_const_datum(bound_expr) {
                 // MySQL compares string columns against numbers numerically, so
@@ -2113,7 +2268,7 @@ fn extract_atomic_part_constraint(
             high,
             negated: false,
         } => {
-            let ResolvedExpr::Column(c) = lhs.as_ref() else {
+            let ResolvedExpr::Column(c) = lhs.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref {
@@ -2121,6 +2276,17 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_lo =
+                    ResolvedExpr::comparison_collation(lhs, low, "BETWEEN", CollationId::DEFAULT)
+                        .ok()?;
+                let cmp_hi =
+                    ResolvedExpr::comparison_collation(lhs, high, "BETWEEN", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_lo != spec.collation || cmp_hi != spec.collation {
+                    return None;
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let (Some(ld), Some(hd)) = (try_const_datum(low), try_const_datum(high)) {
                 if is_str_col && (is_numeric_or_bool_datum(&ld) || is_numeric_or_bool_datum(&hd)) {
@@ -2166,7 +2332,7 @@ fn extract_atomic_part_constraint(
             list,
             negated: false,
         } => {
-            let ResolvedExpr::Column(c) = lhs.as_ref() else {
+            let ResolvedExpr::Column(c) = lhs.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref || list.len() > MAX_COMPOSITE_SPANS {
@@ -2174,6 +2340,16 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                for item in list {
+                    let cmp_col =
+                        ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT)
+                            .ok()?;
+                    if cmp_col != spec.collation {
+                        return None;
+                    }
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if list.iter().all(|item| try_const_datum(item).is_some()) {
                 let mut intervals = Vec::with_capacity(list.len());
@@ -2658,13 +2834,14 @@ fn coalesce_intervals(mut ivs: Vec<PartInterval>, spec: &KeyColumnSpec) -> Vec<P
         return ivs;
     }
     ivs.sort_by(|a, b| {
-        PartInterval::cmp_low(&a.low, &b.low).then_with(|| PartInterval::cmp_high(&a.high, &b.high))
+        PartInterval::cmp_low(&a.low, &b.low, spec.collation)
+            .then_with(|| PartInterval::cmp_high(&a.high, &b.high, spec.collation))
     });
     let mut out: Vec<PartInterval> = Vec::with_capacity(ivs.len());
     for iv in ivs {
         if let Some(last) = out.last_mut() {
             if last.can_merge_ordered(&iv, spec) {
-                *last = last.merge_ordered(&iv);
+                *last = last.merge_ordered(&iv, spec.collation);
                 continue;
             }
         }
@@ -2687,6 +2864,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::Binary,
         })
     }
 
@@ -2892,7 +3070,7 @@ mod tests {
                     nullable: false,
                     descending: true,
                     prefix: None,
-                    collation: &Binary,
+                    collation: CollationId::Binary,
                 },
                 KeyColumnSpec {
                     col_index: 1,
@@ -2900,7 +3078,7 @@ mod tests {
                     nullable: false,
                     descending: false,
                     prefix: Some(4),
-                    collation: &Binary,
+                    collation: CollationId::Binary,
                 },
             ],
             false,
@@ -3070,8 +3248,8 @@ mod tests {
         assert_eq!(
             ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
-                low: BoundVal::Included(Datum::String("abc".to_string())),
-                high: BoundVal::Excluded(Datum::String("abd".to_string())),
+                low: BoundVal::SortKeyIncluded(b"abc".to_vec()),
+                high: BoundVal::SortKeyExcluded(b"abd".to_vec()),
             })
         );
 

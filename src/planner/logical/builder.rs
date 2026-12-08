@@ -115,6 +115,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
@@ -122,6 +123,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             }),
             ResolvedStatement::CreateTableAs {
                 name,
@@ -130,6 +132,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => {
                 let source_plan = Self::build(*source)?;
@@ -140,6 +143,7 @@ impl LogicalPlanBuilder {
                     indexes,
                     auto_increment,
                     if_not_exists,
+                    default_collation,
                     source: Box::new(source_plan),
                 })
             }
@@ -294,10 +298,15 @@ impl LogicalPlanBuilder {
             ResolvedStatement::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             } => Ok(LogicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             }),
+            ResolvedStatement::AlterDatabase { name, collation } => {
+                Ok(LogicalPlan::AlterDatabase { name, collation })
+            }
             ResolvedStatement::DropDatabase { name, if_exists } => {
                 Ok(LogicalPlan::DropDatabase { name, if_exists })
             }
@@ -386,6 +395,7 @@ impl LogicalPlanBuilder {
                 {
                     let col_idx = num_input_cols + wf_idx;
                     let dt = expr.data_type();
+                    let col = expr.expr_collation(crate::collation::CollationId::DEFAULT);
                     *expr = ResolvedExpr::Column(ResolvedColumn {
                         table: String::new(),
                         name: format!("__window_{}", wf_idx),
@@ -394,6 +404,7 @@ impl LogicalPlanBuilder {
                         nullable: true,
                         default_value: None,
                         is_outer_ref: false,
+                        collation: col,
                     });
                 }
             }
@@ -423,6 +434,8 @@ impl LogicalPlanBuilder {
                             } else {
                                 // Reference the post-aggregate output column by index
                                 let dt = expr.data_type();
+                                let col =
+                                    expr.expr_collation(crate::collation::CollationId::DEFAULT);
                                 final_exprs.push((
                                     ResolvedExpr::Column(ResolvedColumn {
                                         table: String::new(),
@@ -432,6 +445,7 @@ impl LogicalPlanBuilder {
                                         nullable: true,
                                         default_value: None,
                                         is_outer_ref: false,
+                                        collation: col,
                                     }),
                                     name,
                                 ));
@@ -547,11 +561,12 @@ impl LogicalPlanBuilder {
             .columns
             .iter()
             .enumerate()
-            .map(|(i, (name, data_type, nullable))| OutputColumn {
+            .map(|(i, (name, data_type, nullable, collation))| OutputColumn {
                 id: i,
                 name: name.clone(),
                 data_type: data_type.clone(),
                 nullable: *nullable,
+                collation: *collation,
             })
             .collect();
 
@@ -676,6 +691,7 @@ impl LogicalPlanBuilder {
                     || Self::expr_has_aggregate(high)
             }
             ResolvedExpr::BooleanTest { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedExpr::Collate { expr, .. } => Self::expr_has_aggregate(expr),
             // Scalar subqueries are self-contained; aggregates inside don't affect the outer query
             ResolvedExpr::ScalarSubquery { .. } => false,
             ResolvedExpr::InSubquery { expr, .. } => Self::expr_has_aggregate(expr),
@@ -790,6 +806,9 @@ impl LogicalPlanBuilder {
                 Self::collect_aggregates(high, idx, None, out);
             }
             ResolvedExpr::BooleanTest { expr, .. } => {
+                Self::collect_aggregates(expr, idx, None, out);
+            }
+            ResolvedExpr::Collate { expr, .. } => {
                 Self::collect_aggregates(expr, idx, None, out);
             }
             // InSubquery: collect aggregates from the outer expr only (subquery is self-contained)
@@ -911,6 +930,8 @@ impl LogicalPlanBuilder {
                                 nullable: true,
                                 default_value: None,
                                 is_outer_ref: false,
+                                collation: expr
+                                    .expr_collation(crate::collation::CollationId::DEFAULT),
                             });
                             expressions.push((col_ref, name));
                         } else {
@@ -960,6 +981,7 @@ impl LogicalPlanBuilder {
                     nullable: true,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 });
             }
         }
@@ -976,6 +998,7 @@ impl LogicalPlanBuilder {
                 nullable: true,
                 default_value: None,
                 is_outer_ref: false,
+                collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
             });
         }
 
@@ -1089,6 +1112,15 @@ impl LogicalPlanBuilder {
             ResolvedExpr::BooleanTest { expr, test } => ResolvedExpr::BooleanTest {
                 expr: Box::new(Self::rewrite_agg_refs(expr, group_by, all_aggs)),
                 test: *test,
+            },
+            ResolvedExpr::Collate {
+                expr,
+                collation,
+                coercibility,
+            } => ResolvedExpr::Collate {
+                expr: Box::new(Self::rewrite_agg_refs(expr, group_by, all_aggs)),
+                collation: *collation,
+                coercibility: *coercibility,
             },
             // Subqueries are self-contained, pass through
             ResolvedExpr::ScalarSubquery { .. } => expr.clone(),
@@ -1312,6 +1344,18 @@ impl LogicalPlanBuilder {
                 ResolvedExpr::BooleanTest { expr: ea, test: ta },
                 ResolvedExpr::BooleanTest { expr: eb, test: tb },
             ) => ta == tb && Self::exprs_equal(ea, eb),
+            (
+                ResolvedExpr::Collate {
+                    expr: ea,
+                    collation: ca,
+                    coercibility: coa,
+                },
+                ResolvedExpr::Collate {
+                    expr: eb,
+                    collation: cb,
+                    coercibility: cob,
+                },
+            ) => ca == cb && coa == cob && Self::exprs_equal(ea, eb),
             // ExistsSubquery: compare by negation (queries are opaque here)
             (
                 ResolvedExpr::ExistsSubquery { negated: na, .. },
@@ -1361,6 +1405,7 @@ impl LogicalPlanBuilder {
                     nullable: true,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 });
             }
         }
@@ -1425,6 +1470,7 @@ impl LogicalPlanBuilder {
                         nullable: col.nullable,
                         default_value: None,
                         is_outer_ref: false,
+                        collation: col.collation,
                     })
                 } else {
                     expr.clone()
@@ -1479,6 +1525,15 @@ impl LogicalPlanBuilder {
             ResolvedExpr::BooleanTest { expr, test } => ResolvedExpr::BooleanTest {
                 expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
                 test: *test,
+            },
+            ResolvedExpr::Collate {
+                expr,
+                collation,
+                coercibility,
+            } => ResolvedExpr::Collate {
+                expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
+                collation: *collation,
+                coercibility: *coercibility,
             },
             // Subqueries are self-contained, pass through
             ResolvedExpr::ScalarSubquery { .. } => expr.clone(),
@@ -1668,6 +1723,21 @@ impl LogicalPlanBuilder {
                 let arg_strs: Vec<String> = args.iter().map(Self::expr_to_sql).collect();
                 format!("{}({})", name, arg_strs.join(", "))
             }
+            ResolvedExpr::Collate {
+                expr,
+                collation,
+                coercibility,
+            } => {
+                if *coercibility == crate::collation::Coercibility::Explicit {
+                    format!(
+                        "{} COLLATE {}",
+                        Self::expr_to_sql(expr),
+                        collation.sql_name()
+                    )
+                } else {
+                    Self::expr_to_sql(expr)
+                }
+            }
         }
     }
 
@@ -1700,6 +1770,7 @@ impl LogicalPlanBuilder {
                             nullable: true,
                             default_value: None,
                             is_outer_ref: false,
+                            collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                         });
                     }
                     output_idx += 1;
@@ -1729,6 +1800,7 @@ impl LogicalPlanBuilder {
                                         nullable: col.nullable,
                                         default_value: None,
                                         is_outer_ref: false,
+                                        collation: col.collation,
                                     });
                                 }
                             }
@@ -1750,6 +1822,7 @@ impl LogicalPlanBuilder {
                                         nullable: col.nullable,
                                         default_value: None,
                                         is_outer_ref: false,
+                                        collation: col.collation,
                                     });
                                 }
                                 output_idx += 1;
@@ -1859,6 +1932,15 @@ impl LogicalPlanBuilder {
             ResolvedExpr::BooleanTest { expr: inner, test } => ResolvedExpr::BooleanTest {
                 expr: Box::new(Self::transform_to_output_columns(inner, columns)),
                 test: *test,
+            },
+            ResolvedExpr::Collate {
+                expr: inner,
+                collation,
+                coercibility,
+            } => ResolvedExpr::Collate {
+                expr: Box::new(Self::transform_to_output_columns(inner, columns)),
+                collation: *collation,
+                coercibility: *coercibility,
             },
             // Subqueries are self-contained, pass through
             ResolvedExpr::ScalarSubquery { .. } => expr.clone(),

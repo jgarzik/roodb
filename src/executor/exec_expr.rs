@@ -24,8 +24,9 @@ use super::eval::{
     eval_binary_op_with_flags, eval_cast, eval_function_upper, eval_unary_op, sleep_duration,
     StrictFlags,
 };
-use super::key::{Binary, CanonicalKey, KeyDomain};
+use super::key::{CanonicalKey, KeyDomain};
 use super::row::Row;
+use crate::collation::CollationId;
 
 /// Maximum distinct entries kept in a sorted array (binary search) before
 /// promoting to a hash set.
@@ -202,17 +203,26 @@ pub struct PreparedInSet {
     /// When true, `exact` already holds `KeyDomain::Float` keys (LHS is `Float`/`Double`
     /// and every non-null item is numeric).
     float_only: bool,
+    /// Collation used to canonicalize and compare string members.
+    collation: CollationId,
 }
 
 impl PreparedInSet {
     /// Build a prepared `IN` set from constant/bound datums.
-    pub fn from_datums(datums: &[Datum], lhs_is_float: bool) -> Self {
-        Self::from_datums_with_limits(datums, lhs_is_float, MAX_IN_HASH_ENTRIES, MAX_IN_HASH_BYTES)
+    pub fn from_datums(datums: &[Datum], lhs_is_float: bool, collation: CollationId) -> Self {
+        Self::from_datums_with_limits(
+            datums,
+            lhs_is_float,
+            collation,
+            MAX_IN_HASH_ENTRIES,
+            MAX_IN_HASH_BYTES,
+        )
     }
 
     fn from_datums_with_limits(
         datums: &[Datum],
         lhs_is_float: bool,
+        collation: CollationId,
         max_hash_entries: usize,
         max_hash_bytes: usize,
     ) -> Self {
@@ -241,6 +251,7 @@ impl PreparedInSet {
                 has_numerics: true,
                 has_null,
                 float_only: true,
+                collation,
             };
         }
 
@@ -263,13 +274,13 @@ impl PreparedInSet {
                 | Datum::Decimal { .. }
                 | Datum::Bool(_) => {
                     has_numerics = true;
-                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
+                    exact_keys.push(CanonicalKey::from_datum(d, CollationId::Binary));
                 }
                 Datum::String(s) => {
                     string_items.push(s.clone());
-                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
+                    exact_keys.push(CanonicalKey::from_datum(d, collation));
                 }
-                _ => exact_keys.push(CanonicalKey::from_datum(d, &Binary)),
+                _ => exact_keys.push(CanonicalKey::from_datum(d, CollationId::Binary)),
             }
         }
         let exact = InLookup::from_keys_with_limits(exact_keys, max_hash_entries, max_hash_bytes);
@@ -292,6 +303,7 @@ impl PreparedInSet {
             has_numerics,
             has_null,
             float_only: false,
+            collation,
         }
     }
 
@@ -357,7 +369,7 @@ impl PreparedInSet {
             }
             return false;
         }
-        let key = CanonicalKey::from_datum(val, &Binary);
+        let key = CanonicalKey::from_datum(val, self.collation);
         if self.exact.contains(&key) {
             return true;
         }
@@ -382,13 +394,18 @@ impl PreparedInSet {
                         .string_items
                         .iter()
                         .map(|s| {
-                            CanonicalKey::from_datum(&super::key::string_as_sql_datum(s), &Binary)
+                            CanonicalKey::from_datum(
+                                &super::key::string_as_sql_datum(s),
+                                CollationId::Binary,
+                            )
                         })
                         .collect();
                     InLookup::from_keys(keys)
                 });
                 let probe = match val {
-                    Datum::Bool(b) => CanonicalKey::from_datum(&Datum::Int(i64::from(*b)), &Binary),
+                    Datum::Bool(b) => {
+                        CanonicalKey::from_datum(&Datum::Int(i64::from(*b)), CollationId::Binary)
+                    }
                     _ => key,
                 };
                 if view.contains(&probe) {
@@ -397,7 +414,7 @@ impl PreparedInSet {
             }
             Datum::String(s) if self.has_numerics => {
                 let num = super::key::string_as_sql_datum(s);
-                let num_key = CanonicalKey::from_datum(&num, &Binary);
+                let num_key = CanonicalKey::from_datum(&num, CollationId::Binary);
                 if self.exact.contains(&num_key) {
                     return true;
                 }
@@ -421,7 +438,7 @@ fn float_domain_key(d: &Datum) -> Option<CanonicalKey> {
     if let Datum::Float(f) = d {
         if f.is_nan() {
             // Match Datum::sql_cmp where NaN.total_cmp(NaN) == Equal
-            return CanonicalKey::from_datum(d, &Binary).to_float_key();
+            return CanonicalKey::from_datum(d, CollationId::Binary).to_float_key();
         }
     }
     CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
@@ -446,6 +463,7 @@ pub enum ExecExpr {
         left: Box<ExecExpr>,
         op: BinaryOp,
         right: Box<ExecExpr>,
+        collation: CollationId,
     },
     UnaryOp {
         op: UnaryOp,
@@ -464,6 +482,7 @@ pub enum ExecExpr {
         low: Box<ExecExpr>,
         high: Box<ExecExpr>,
         negated: bool,
+        collation: CollationId,
     },
     /// Constant (or pre-bound) `IN` / `NOT IN` set.
     InPrepared {
@@ -478,12 +497,14 @@ pub enum ExecExpr {
         items: Vec<ExecExpr>,
         negated: bool,
         lhs_is_float: bool,
+        collation: CollationId,
     },
     /// Row-dependent `IN (col1, col2, ...)` list evaluated per row.
     InDynamic {
         expr: Box<ExecExpr>,
         list: Vec<ExecExpr>,
         negated: bool,
+        collation: CollationId,
     },
     /// `expr REGEXP 'const_pattern'` with regex compiled once.
     /// `compiled == None` represents an invalid regex pattern (evaluates to `NULL`).
@@ -508,6 +529,7 @@ pub enum ExecExpr {
         conditions: Vec<ExecExpr>,
         results: Vec<ExecExpr>,
         else_result: Option<Box<ExecExpr>>,
+        collation: CollationId,
     },
     /// Scalar function call with original name (for case-sensitive db-qualified
     /// UDF lookup) and pre-uppercased name (for fast built-in dispatch).
@@ -515,6 +537,7 @@ pub enum ExecExpr {
         name: String,
         name_upper: String,
         args: Vec<ExecExpr>,
+        collation: CollationId,
     },
     ScalarSubquery {
         query: Box<ResolvedSelect>,
@@ -524,6 +547,7 @@ pub enum ExecExpr {
         query: Box<ResolvedSelect>,
         negated: bool,
         lhs_is_float: bool,
+        collation: CollationId,
     },
     ExistsSubquery {
         query: Box<ResolvedSelect>,
@@ -556,13 +580,26 @@ pub enum SubqueryTest {
     /// Whether it has rows.
     Exists { negated: bool },
     /// Whether `expr` is among its values.
-    In { expr: Box<ExecExpr>, negated: bool },
+    In {
+        expr: Box<ExecExpr>,
+        negated: bool,
+        collation: CollationId,
+    },
 }
 
 impl ExecExpr {
-    /// Compile a [`ResolvedExpr`] into a thin [`ExecExpr`].
+    /// Compile a [`ResolvedExpr`] into a thin [`ExecExpr`] using the default
+    /// connection collation (`utf8mb4_0900_ai_ci`).
     pub fn compile(expr: &ResolvedExpr) -> Self {
+        Self::compile_with_collation(expr, CollationId::DEFAULT)
+    }
+
+    /// Compile a [`ResolvedExpr`] into a thin [`ExecExpr`] under `conn_col`.
+    pub fn compile_with_collation(expr: &ResolvedExpr, conn_col: CollationId) -> Self {
         match expr {
+            ResolvedExpr::Collate { expr: inner, .. } => {
+                Self::compile_with_collation(inner, conn_col)
+            }
             ResolvedExpr::Column(col) => ExecExpr::Column(col.index),
             ResolvedExpr::Literal(Literal::Placeholder(idx)) => ExecExpr::Param(*idx),
             ResolvedExpr::Literal(lit) => ExecExpr::Literal(Datum::from_literal(lit)),
@@ -580,7 +617,7 @@ impl ExecExpr {
                 };
                 ExecExpr::Assign {
                     name,
-                    expr: Box::new(Self::compile(right)),
+                    expr: Box::new(Self::compile_with_collation(right, conn_col)),
                 }
             }
 
@@ -588,7 +625,7 @@ impl ExecExpr {
                 op: BinaryOp::And, ..
             } => {
                 let mut terms = Vec::new();
-                collect_and_terms(expr, &mut terms);
+                collect_and_terms(expr, conn_col, &mut terms);
                 ExecExpr::And(terms)
             }
 
@@ -596,30 +633,35 @@ impl ExecExpr {
                 op: BinaryOp::Or, ..
             } => {
                 let mut terms = Vec::new();
-                collect_or_terms(expr, &mut terms);
+                collect_or_terms(expr, conn_col, &mut terms);
                 ExecExpr::Or(terms)
             }
 
             ResolvedExpr::BinaryOp {
                 left, op, right, ..
-            } => ExecExpr::BinaryOp {
-                left: Box::new(Self::compile(left)),
-                op: *op,
-                right: Box::new(Self::compile(right)),
-            },
+            } => {
+                let collation = ResolvedExpr::comparison_collation(left, right, "=", conn_col)
+                    .unwrap_or(conn_col);
+                ExecExpr::BinaryOp {
+                    left: Box::new(Self::compile_with_collation(left, conn_col)),
+                    op: *op,
+                    right: Box::new(Self::compile_with_collation(right, conn_col)),
+                    collation,
+                }
+            }
 
             ResolvedExpr::UnaryOp { op, expr, .. } => ExecExpr::UnaryOp {
                 op: *op,
-                expr: Box::new(Self::compile(expr)),
+                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
             },
 
             ResolvedExpr::IsNull { expr, negated } => ExecExpr::IsNull {
-                expr: Box::new(Self::compile(expr)),
+                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
                 negated: *negated,
             },
 
             ResolvedExpr::BooleanTest { expr, test } => ExecExpr::BooleanTest {
-                expr: Box::new(Self::compile(expr)),
+                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
                 test: *test,
             },
 
@@ -628,12 +670,26 @@ impl ExecExpr {
                 low,
                 high,
                 negated,
-            } => ExecExpr::Between {
-                expr: Box::new(Self::compile(expr)),
-                low: Box::new(Self::compile(low)),
-                high: Box::new(Self::compile(high)),
-                negated: *negated,
-            },
+            } => {
+                let collation = crate::collation::derive_collation_many(
+                    &[
+                        expr.collation_attr(conn_col),
+                        low.collation_attr(conn_col),
+                        high.collation_attr(conn_col),
+                    ],
+                    "BETWEEN",
+                    true,
+                )
+                .map(|a| a.collation)
+                .unwrap_or(conn_col);
+                ExecExpr::Between {
+                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
+                    low: Box::new(Self::compile_with_collation(low, conn_col)),
+                    high: Box::new(Self::compile_with_collation(high, conn_col)),
+                    negated: *negated,
+                    collation,
+                }
+            }
 
             ResolvedExpr::InList {
                 expr,
@@ -641,7 +697,15 @@ impl ExecExpr {
                 negated,
             } => {
                 let lhs_is_float = matches!(expr.data_type(), DataType::Float | DataType::Double);
-                let compiled_lhs = Box::new(Self::compile(expr));
+                let mut attrs = Vec::with_capacity(list.len() + 1);
+                attrs.push(expr.collation_attr(conn_col));
+                for item in list {
+                    attrs.push(item.collation_attr(conn_col));
+                }
+                let collation = crate::collation::derive_collation_many(&attrs, "IN", true)
+                    .map(|a| a.collation)
+                    .unwrap_or(conn_col);
+                let compiled_lhs = Box::new(Self::compile_with_collation(expr, conn_col));
 
                 // Fast path 1: every list item folds to a compile-time constant.
                 let mut const_vals = Vec::with_capacity(list.len());
@@ -657,25 +721,34 @@ impl ExecExpr {
                 if all_const {
                     return ExecExpr::InPrepared {
                         expr: compiled_lhs,
-                        set: Arc::new(PreparedInSet::from_datums(&const_vals, lhs_is_float)),
+                        set: Arc::new(PreparedInSet::from_datums(
+                            &const_vals,
+                            lhs_is_float,
+                            collation,
+                        )),
                         negated: *negated,
                     };
                 }
 
                 // Fast path 2: row-independent items (e.g. `?` params) -> bind once per execution.
-                let compiled_items: Vec<ExecExpr> = list.iter().map(Self::compile).collect();
+                let compiled_items: Vec<ExecExpr> = list
+                    .iter()
+                    .map(|e| Self::compile_with_collation(e, conn_col))
+                    .collect();
                 if compiled_items.iter().all(is_row_independent) {
                     ExecExpr::InParameterized {
                         expr: compiled_lhs,
                         items: compiled_items,
                         negated: *negated,
                         lhs_is_float,
+                        collation,
                     }
                 } else {
                     ExecExpr::InDynamic {
                         expr: compiled_lhs,
                         list: compiled_items,
                         negated: *negated,
+                        collation,
                     }
                 }
             }
@@ -683,7 +756,7 @@ impl ExecExpr {
             ResolvedExpr::Cast {
                 expr, target_type, ..
             } => ExecExpr::Cast {
-                expr: Box::new(Self::compile(expr)),
+                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
                 target_type: target_type.clone(),
             },
 
@@ -693,47 +766,120 @@ impl ExecExpr {
                 results,
                 else_result,
                 ..
-            } => ExecExpr::Case {
-                operand: operand.as_ref().map(|e| Box::new(Self::compile(e))),
-                conditions: conditions.iter().map(Self::compile).collect(),
-                results: results.iter().map(Self::compile).collect(),
-                else_result: else_result.as_ref().map(|e| Box::new(Self::compile(e))),
-            },
+            } => {
+                let collation = if let Some(op) = operand {
+                    let mut attrs = Vec::with_capacity(conditions.len() + 1);
+                    attrs.push(op.collation_attr(conn_col));
+                    for c in conditions {
+                        attrs.push(c.collation_attr(conn_col));
+                    }
+                    crate::collation::derive_collation_many(&attrs, "CASE", true)
+                        .map(|a| a.collation)
+                        .unwrap_or(conn_col)
+                } else {
+                    conn_col
+                };
+                ExecExpr::Case {
+                    operand: operand
+                        .as_ref()
+                        .map(|e| Box::new(Self::compile_with_collation(e, conn_col))),
+                    conditions: conditions
+                        .iter()
+                        .map(|e| Self::compile_with_collation(e, conn_col))
+                        .collect(),
+                    results: results
+                        .iter()
+                        .map(|e| Self::compile_with_collation(e, conn_col))
+                        .collect(),
+                    else_result: else_result
+                        .as_ref()
+                        .map(|e| Box::new(Self::compile_with_collation(e, conn_col))),
+                    collation,
+                }
+            }
 
             ResolvedExpr::Function { name, args, .. } => {
                 let name_upper = name.to_uppercase();
+                // Collation metadata functions resolve statically from the
+                // argument's collation attribute without evaluating the arg.
+                if args.len() == 1 {
+                    match name_upper.as_str() {
+                        "CHARSET" => {
+                            let attr = args[0].collation_attr(conn_col);
+                            let cs = match attr.coercibility {
+                                crate::collation::Coercibility::Numeric
+                                | crate::collation::Coercibility::Ignorable => "binary",
+                                _ => attr.collation.charset().sql_name(),
+                            };
+                            return ExecExpr::Literal(Datum::String(cs.to_string()));
+                        }
+                        "COLLATION" => {
+                            let attr = args[0].collation_attr(conn_col);
+                            let col = match attr.coercibility {
+                                crate::collation::Coercibility::Numeric
+                                | crate::collation::Coercibility::Ignorable => "binary",
+                                _ => attr.collation.sql_name(),
+                            };
+                            return ExecExpr::Literal(Datum::String(col.to_string()));
+                        }
+                        "COERCIBILITY" => {
+                            let attr = args[0].collation_attr(conn_col);
+                            return ExecExpr::Literal(Datum::Int(attr.coercibility as i64));
+                        }
+                        _ => {}
+                    }
+                }
                 if (name_upper == "COALESCE" && !args.is_empty())
                     || (name_upper == "IFNULL" && args.len() == 2)
                 {
-                    return ExecExpr::Coalesce(args.iter().map(Self::compile).collect());
+                    return ExecExpr::Coalesce(
+                        args.iter()
+                            .map(|e| Self::compile_with_collation(e, conn_col))
+                            .collect(),
+                    );
                 }
                 if name_upper == "IF" && args.len() == 3 {
                     return ExecExpr::If {
-                        cond: Box::new(Self::compile(&args[0])),
-                        then_expr: Box::new(Self::compile(&args[1])),
-                        else_expr: Box::new(Self::compile(&args[2])),
+                        cond: Box::new(Self::compile_with_collation(&args[0], conn_col)),
+                        then_expr: Box::new(Self::compile_with_collation(&args[1], conn_col)),
+                        else_expr: Box::new(Self::compile_with_collation(&args[2], conn_col)),
                     };
                 }
                 if name_upper == "REGEXP" && args.len() == 2 {
                     if let Some(pat_datum) = try_fold_const(&args[1]) {
                         if pat_datum.is_null() {
                             return ExecExpr::Regex {
-                                expr: Box::new(Self::compile(&args[0])),
+                                expr: Box::new(Self::compile_with_collation(&args[0], conn_col)),
                                 compiled: None,
                             };
                         }
                         let pattern = pat_datum.to_display_string();
                         let compiled = regex::Regex::new(&pattern).ok().map(Arc::new);
                         return ExecExpr::Regex {
-                            expr: Box::new(Self::compile(&args[0])),
+                            expr: Box::new(Self::compile_with_collation(&args[0], conn_col)),
                             compiled,
                         };
                     }
                 }
+                let collation = if args.is_empty() {
+                    conn_col
+                } else if name_upper == "WEIGHT_STRING" {
+                    args[0].expr_collation(conn_col)
+                } else {
+                    let arg_attrs: Vec<_> =
+                        args.iter().map(|a| a.collation_attr(conn_col)).collect();
+                    crate::collation::derive_collation_many(&arg_attrs, &name_upper, false)
+                        .map(|a| a.collation)
+                        .unwrap_or(conn_col)
+                };
                 ExecExpr::Function {
                     name: name.clone(),
                     name_upper,
-                    args: args.iter().map(Self::compile).collect(),
+                    args: args
+                        .iter()
+                        .map(|e| Self::compile_with_collation(e, conn_col))
+                        .collect(),
+                    collation,
                 }
             }
 
@@ -745,12 +891,34 @@ impl ExecExpr {
                 expr,
                 query,
                 negated,
-            } => ExecExpr::InSubquery {
-                lhs_is_float: matches!(expr.data_type(), DataType::Float | DataType::Double),
-                expr: Box::new(Self::compile(expr)),
-                query: query.clone(),
-                negated: *negated,
-            },
+            } => {
+                let rhs_attr = query
+                    .columns
+                    .first()
+                    .map(|item| match item {
+                        crate::planner::logical::ResolvedSelectItem::Expr { expr: e, .. } => {
+                            e.collation_attr(conn_col)
+                        }
+                        crate::planner::logical::ResolvedSelectItem::Columns(cols) => cols
+                            .first()
+                            .map(|c| ResolvedExpr::Column(c.clone()).collation_attr(conn_col))
+                            .unwrap_or_else(|| crate::collation::CollationAttr::implicit(conn_col)),
+                    })
+                    .unwrap_or_else(|| crate::collation::CollationAttr::implicit(conn_col));
+                let collation = crate::collation::derive_comparison_collation(
+                    expr.collation_attr(conn_col),
+                    rhs_attr,
+                    "IN",
+                )
+                .unwrap_or(conn_col);
+                ExecExpr::InSubquery {
+                    lhs_is_float: matches!(expr.data_type(), DataType::Float | DataType::Double),
+                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
+                    query: query.clone(),
+                    negated: *negated,
+                    collation,
+                }
+            }
 
             ResolvedExpr::ExistsSubquery { query, negated } => ExecExpr::ExistsSubquery {
                 query: query.clone(),
@@ -812,6 +980,7 @@ impl ExecExpr {
                 conditions,
                 results,
                 else_result,
+                ..
             } => {
                 operand.as_ref().is_some_and(|e| e.contains_subquery())
                     || conditions.iter().any(Self::contains_subquery)
@@ -880,6 +1049,7 @@ impl ExecExpr {
                 conditions,
                 results,
                 else_result,
+                ..
             } => {
                 operand.as_ref().is_some_and(|e| e.contains_awaiting())
                     || conditions.iter().any(Self::contains_awaiting)
@@ -948,6 +1118,7 @@ impl ExecExpr {
                 conditions,
                 results,
                 else_result,
+                ..
             } => {
                 operand.as_ref().is_some_and(|e| e.contains_param_in())
                     || conditions.iter().any(Self::contains_param_in)
@@ -1030,6 +1201,7 @@ impl ExecExpr {
                 conditions,
                 results,
                 else_result,
+                ..
             } => {
                 if let Some(op) = operand {
                     op.collect_columns(out);
@@ -1076,6 +1248,7 @@ impl ExecExpr {
                 items,
                 negated,
                 lhs_is_float,
+                collation,
             } => {
                 let bound_lhs = Box::new(expr.bind_param_in_ctx(ctx)?);
                 let mut vals = Vec::with_capacity(items.len());
@@ -1084,7 +1257,7 @@ impl ExecExpr {
                 }
                 Ok(ExecExpr::InPrepared {
                     expr: bound_lhs,
-                    set: Arc::new(PreparedInSet::from_datums(&vals, *lhs_is_float)),
+                    set: Arc::new(PreparedInSet::from_datums(&vals, *lhs_is_float, *collation)),
                     negated: *negated,
                 })
             }
@@ -1104,10 +1277,16 @@ impl ExecExpr {
                 name: name.clone(),
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
             }),
-            ExecExpr::BinaryOp { left, op, right } => Ok(ExecExpr::BinaryOp {
+            ExecExpr::BinaryOp {
+                left,
+                op,
+                right,
+                collation,
+            } => Ok(ExecExpr::BinaryOp {
                 left: Box::new(left.bind_param_in_ctx(ctx)?),
                 op: *op,
                 right: Box::new(right.bind_param_in_ctx(ctx)?),
+                collation: *collation,
             }),
             ExecExpr::UnaryOp { op, expr } => Ok(ExecExpr::UnaryOp {
                 op: *op,
@@ -1126,11 +1305,13 @@ impl ExecExpr {
                 low,
                 high,
                 negated,
+                collation,
             } => Ok(ExecExpr::Between {
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
                 low: Box::new(low.bind_param_in_ctx(ctx)?),
                 high: Box::new(high.bind_param_in_ctx(ctx)?),
                 negated: *negated,
+                collation: *collation,
             }),
             ExecExpr::InPrepared { expr, set, negated } => Ok(ExecExpr::InPrepared {
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
@@ -1141,6 +1322,7 @@ impl ExecExpr {
                 expr,
                 list,
                 negated,
+                collation,
             } => Ok(ExecExpr::InDynamic {
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
                 list: list
@@ -1148,6 +1330,7 @@ impl ExecExpr {
                     .map(|i| i.bind_param_in_ctx(ctx))
                     .collect::<ExecutorResult<Vec<_>>>()?,
                 negated: *negated,
+                collation: *collation,
             }),
             ExecExpr::Regex { expr, compiled } => Ok(ExecExpr::Regex {
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
@@ -1171,6 +1354,7 @@ impl ExecExpr {
                 conditions,
                 results,
                 else_result,
+                collation,
             } => Ok(ExecExpr::Case {
                 operand: operand
                     .as_ref()
@@ -1188,11 +1372,13 @@ impl ExecExpr {
                     .as_ref()
                     .map(|e| e.bind_param_in_ctx(ctx).map(Box::new))
                     .transpose()?,
+                collation: *collation,
             }),
             ExecExpr::Function {
                 name,
                 name_upper,
                 args,
+                collation,
             } => Ok(ExecExpr::Function {
                 name: name.clone(),
                 name_upper: name_upper.clone(),
@@ -1200,6 +1386,7 @@ impl ExecExpr {
                     .iter()
                     .map(|a| a.bind_param_in_ctx(ctx))
                     .collect::<ExecutorResult<Vec<_>>>()?,
+                collation: *collation,
             }),
             ExecExpr::Coalesce(args) => Ok(ExecExpr::Coalesce(
                 args.iter()
@@ -1208,9 +1395,14 @@ impl ExecExpr {
             )),
             ExecExpr::Correlated { test, query, env } => Ok(ExecExpr::Correlated {
                 test: match test {
-                    SubqueryTest::In { expr, negated } => SubqueryTest::In {
+                    SubqueryTest::In {
+                        expr,
+                        negated,
+                        collation,
+                    } => SubqueryTest::In {
                         expr: Box::new(expr.bind_param_in_ctx(ctx)?),
                         negated: *negated,
+                        collation: *collation,
                     },
                     other => other.clone(),
                 },
@@ -1223,11 +1415,13 @@ impl ExecExpr {
                 query,
                 negated,
                 lhs_is_float,
+                collation,
             } => Ok(ExecExpr::InSubquery {
                 expr: Box::new(expr.bind_param_in_ctx(ctx)?),
                 query: query.clone(),
                 negated: *negated,
                 lhs_is_float: *lhs_is_float,
+                collation: *collation,
             }),
             other => Ok(other.clone()),
         }
@@ -1266,7 +1460,8 @@ fn collect_resolved_expr_columns_inner(
             ResolvedExpr::UnaryOp { expr: inner, .. }
             | ResolvedExpr::IsNull { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
-            | ResolvedExpr::Cast { expr: inner, .. } => {
+            | ResolvedExpr::Cast { expr: inner, .. }
+            | ResolvedExpr::Collate { expr: inner, .. } => {
                 stack.push(inner);
             }
             ResolvedExpr::Between {
@@ -1388,7 +1583,7 @@ fn collect_outer_refs_in_select(
 }
 
 /// Iteratively flatten a tree of `BinaryOp::And` into left-to-right terms.
-fn collect_and_terms(expr: &ResolvedExpr, out: &mut Vec<ExecExpr>) {
+fn collect_and_terms(expr: &ResolvedExpr, conn_col: CollationId, out: &mut Vec<ExecExpr>) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         if let ResolvedExpr::BinaryOp {
@@ -1401,13 +1596,13 @@ fn collect_and_terms(expr: &ResolvedExpr, out: &mut Vec<ExecExpr>) {
             stack.push(right);
             stack.push(left);
         } else {
-            out.push(ExecExpr::compile(cur));
+            out.push(ExecExpr::compile_with_collation(cur, conn_col));
         }
     }
 }
 
 /// Iteratively flatten a tree of `BinaryOp::Or` into left-to-right terms.
-fn collect_or_terms(expr: &ResolvedExpr, out: &mut Vec<ExecExpr>) {
+fn collect_or_terms(expr: &ResolvedExpr, conn_col: CollationId, out: &mut Vec<ExecExpr>) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         if let ResolvedExpr::BinaryOp {
@@ -1420,7 +1615,7 @@ fn collect_or_terms(expr: &ResolvedExpr, out: &mut Vec<ExecExpr>) {
             stack.push(right);
             stack.push(left);
         } else {
-            out.push(ExecExpr::compile(cur));
+            out.push(ExecExpr::compile_with_collation(cur, conn_col));
         }
     }
 }
@@ -1428,6 +1623,7 @@ fn collect_or_terms(expr: &ResolvedExpr, out: &mut Vec<ExecExpr>) {
 /// Fold a constant literal (or unary `+`/`-` applied to a constant literal) at compile time.
 fn try_fold_const(expr: &ResolvedExpr) -> Option<Datum> {
     match expr {
+        ResolvedExpr::Collate { expr: inner, .. } => try_fold_const(inner),
         ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
         ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
         ResolvedExpr::UnaryOp {
@@ -1541,10 +1737,15 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             })
         }
 
-        ExecExpr::BinaryOp { left, op, right } => {
+        ExecExpr::BinaryOp {
+            left,
+            op,
+            right,
+            collation,
+        } => {
             let lval = evaluate(left, ctx)?;
             let rval = evaluate(right, ctx)?;
-            eval_binary_op_with_flags(op, &lval, &rval, ctx.strict)
+            eval_binary_op_with_flags(op, &lval, &rval, ctx.strict, *collation)
         }
 
         ExecExpr::UnaryOp { op, expr } => {
@@ -1597,6 +1798,7 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             low,
             high,
             negated,
+            collation,
         } => {
             let val = evaluate(expr, ctx)?;
             let low_val = evaluate(low, ctx)?;
@@ -1604,7 +1806,8 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             if val.is_null() || low_val.is_null() || high_val.is_null() {
                 return Ok(Datum::Null);
             }
-            let in_range = val.sql_cmp(&low_val).is_ge() && val.sql_cmp(&high_val).is_le();
+            let in_range = val.sql_cmp(&low_val, *collation).is_ge()
+                && val.sql_cmp(&high_val, *collation).is_le();
             Ok(Datum::Bool(if *negated { !in_range } else { in_range }))
         }
 
@@ -1617,12 +1820,14 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             expr,
             items,
             negated,
+            collation,
             ..
         }
         | ExecExpr::InDynamic {
             expr,
             list: items,
             negated,
+            collation,
         } => {
             if items.is_empty() {
                 return Ok(Datum::Bool(*negated));
@@ -1639,7 +1844,7 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
                     has_null = true;
                     continue;
                 }
-                if val.sql_eq(&item_val) {
+                if val.sql_eq(&item_val, *collation) {
                     found = true;
                     break;
                 }
@@ -1691,12 +1896,16 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             conditions,
             results,
             else_result,
+            collation,
         } => {
             if let Some(op) = operand {
                 let op_val = evaluate(op, ctx)?;
                 for (cond, result) in conditions.iter().zip(results.iter()) {
                     let cond_val = evaluate(cond, ctx)?;
-                    if !op_val.is_null() && !cond_val.is_null() && op_val == cond_val {
+                    if !op_val.is_null()
+                        && !cond_val.is_null()
+                        && op_val.sql_eq(&cond_val, *collation)
+                    {
                         return evaluate(result, ctx);
                     }
                 }
@@ -1718,12 +1927,13 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             name,
             name_upper,
             args,
+            collation,
         } => {
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
                 arg_vals.push(evaluate(a, ctx)?);
             }
-            eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
+            eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
         }
 
         ExecExpr::Coalesce(args) => {
@@ -1797,13 +2007,17 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     let exists = env.exists(query, ctx.row).await?;
                     Ok(Datum::Bool(exists != *negated))
                 }
-                SubqueryTest::In { expr, negated } => {
+                SubqueryTest::In {
+                    expr,
+                    negated,
+                    collation,
+                } => {
                     let left = eval_part(expr, ctx).await?;
                     if left.is_null() {
                         return Ok(Datum::Null);
                     }
                     let values = env.values(query, ctx.row).await?;
-                    Ok(in_values(&left, &values, *negated))
+                    Ok(in_values(&left, &values, *negated, *collation))
                 }
             },
 
@@ -1811,6 +2025,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 name,
                 name_upper,
                 args,
+                collation,
             } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -1824,7 +2039,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 if name_upper == "GET_LOCK" {
                     return super::user_lock::get_lock(&arg_vals).await;
                 }
-                eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars))
+                eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
             }
 
             ExecExpr::Assign { name, expr } => {
@@ -1897,12 +2112,16 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 conditions,
                 results,
                 else_result,
+                collation,
             } => {
                 if let Some(op) = operand {
                     let op_val = eval_part(op, ctx).await?;
                     for (cond, result) in conditions.iter().zip(results.iter()) {
                         let cond_val = eval_part(cond, ctx).await?;
-                        if !op_val.is_null() && !cond_val.is_null() && op_val == cond_val {
+                        if !op_val.is_null()
+                            && !cond_val.is_null()
+                            && op_val.sql_eq(&cond_val, *collation)
+                        {
                             return eval_part(result, ctx).await;
                         }
                     }
@@ -1923,12 +2142,14 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 expr,
                 items: list,
                 negated,
+                collation,
                 ..
             }
             | ExecExpr::InDynamic {
                 expr,
                 list,
                 negated,
+                collation,
             } => {
                 if list.is_empty() {
                     return Ok(Datum::Bool(*negated));
@@ -1942,7 +2163,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     let item_val = eval_part(item, ctx).await?;
                     if item_val.is_null() {
                         has_null = true;
-                    } else if val.sql_eq(&item_val) {
+                    } else if val.sql_eq(&item_val, *collation) {
                         return Ok(Datum::Bool(!*negated));
                     }
                 }
@@ -1953,10 +2174,15 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 })
             }
 
-            ExecExpr::BinaryOp { left, op, right } => {
+            ExecExpr::BinaryOp {
+                left,
+                op,
+                right,
+                collation,
+            } => {
                 let lval = eval_part(left, ctx).await?;
                 let rval = eval_part(right, ctx).await?;
-                eval_binary_op_with_flags(op, &lval, &rval, ctx.strict)
+                eval_binary_op_with_flags(op, &lval, &rval, ctx.strict, *collation)
             }
             ExecExpr::UnaryOp { op, expr } => {
                 let val = eval_part(expr, ctx).await?;
@@ -1987,6 +2213,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 low,
                 high,
                 negated,
+                collation,
             } => {
                 let val = eval_part(expr, ctx).await?;
                 let low_val = eval_part(low, ctx).await?;
@@ -1997,6 +2224,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                         low: lit(low_val),
                         high: lit(high_val),
                         negated: *negated,
+                        collation: *collation,
                     },
                     ctx,
                 )
@@ -2035,12 +2263,12 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
 
 /// `left IN (values)`, `left` not NULL: NULL if it is not found and a value
 /// is NULL.
-fn in_values(left: &Datum, values: &[Datum], negated: bool) -> Datum {
+fn in_values(left: &Datum, values: &[Datum], negated: bool, collation: CollationId) -> Datum {
     let mut has_null = false;
     for v in values {
         if v.is_null() {
             has_null = true;
-        } else if left.sql_eq(v) {
+        } else if left.sql_eq(v, collation) {
             return Datum::Bool(!negated);
         }
     }
@@ -2067,14 +2295,21 @@ pub struct CompiledPlan {
 }
 
 impl CompiledPlan {
-    /// Compile every expression in `physical` in deterministic pre-order.
+    /// Compile every expression in `physical` in deterministic pre-order under
+    /// the default connection collation.
     pub fn compile(physical: PhysicalPlan) -> Self {
+        Self::compile_with_collation(physical, CollationId::DEFAULT)
+    }
+
+    /// Compile every expression in `physical` in deterministic pre-order under `conn_col`.
+    pub fn compile_with_collation(physical: PhysicalPlan, conn_col: CollationId) -> Self {
         let output_columns = physical.output_columns();
         let mut exprs = Vec::new();
         let mut has_subqueries = false;
         let mut has_param_in = false;
         compile_plan_exprs(
             &physical,
+            conn_col,
             &mut exprs,
             &mut has_subqueries,
             &mut has_param_in,
@@ -2093,11 +2328,12 @@ impl CompiledPlan {
 
 fn push_compiled(
     expr: &ResolvedExpr,
+    conn_col: CollationId,
     out: &mut Vec<Arc<ExecExpr>>,
     has_subqueries: &mut bool,
     has_param_in: &mut bool,
 ) {
-    let compiled = ExecExpr::compile(expr);
+    let compiled = ExecExpr::compile_with_collation(expr, conn_col);
     if !*has_subqueries && compiled.contains_subquery() {
         *has_subqueries = true;
     }
@@ -2111,6 +2347,7 @@ fn push_compiled(
 /// Must match `ExecutorEngine::build_compiled_node` cursor order exactly.
 fn compile_plan_exprs(
     plan: &PhysicalPlan,
+    conn_col: CollationId,
     out: &mut Vec<Arc<ExecExpr>>,
     has_subqueries: &mut bool,
     has_param_in: &mut bool,
@@ -2118,7 +2355,7 @@ fn compile_plan_exprs(
     match plan {
         PhysicalPlan::TableScan { filter, .. } => {
             if let Some(f) = filter {
-                push_compiled(f, out, has_subqueries, has_param_in);
+                push_compiled(f, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::PointGet {
@@ -2126,9 +2363,9 @@ fn compile_plan_exprs(
             remaining_filter,
             ..
         } => {
-            push_compiled(key_value, out, has_subqueries, has_param_in);
+            push_compiled(key_value, conn_col, out, has_subqueries, has_param_in);
             if let Some(rf) = remaining_filter {
-                push_compiled(rf, out, has_subqueries, has_param_in);
+                push_compiled(rf, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::MultiGet {
@@ -2138,11 +2375,11 @@ fn compile_plan_exprs(
         } => {
             for tuple in keys {
                 for expr in tuple {
-                    push_compiled(expr, out, has_subqueries, has_param_in);
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
             }
             if let Some(rf) = remaining_filter {
-                push_compiled(rf, out, has_subqueries, has_param_in);
+                push_compiled(rf, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::RangeScan {
@@ -2152,13 +2389,13 @@ fn compile_plan_exprs(
             ..
         } => {
             if let Some(sk) = start_key {
-                push_compiled(sk, out, has_subqueries, has_param_in);
+                push_compiled(sk, conn_col, out, has_subqueries, has_param_in);
             }
             if let Some(ek) = end_key {
-                push_compiled(ek, out, has_subqueries, has_param_in);
+                push_compiled(ek, conn_col, out, has_subqueries, has_param_in);
             }
             if let Some(rf) = remaining_filter {
-                push_compiled(rf, out, has_subqueries, has_param_in);
+                push_compiled(rf, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::MultiRange {
@@ -2166,19 +2403,20 @@ fn compile_plan_exprs(
             remaining_filter,
             ..
         } => {
-            range_source.push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
+            range_source
+                .push_exprs(&mut |e| push_compiled(e, conn_col, out, has_subqueries, has_param_in));
             if let Some(rf) = remaining_filter {
-                push_compiled(rf, out, has_subqueries, has_param_in);
+                push_compiled(rf, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::Filter { input, predicate } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
-            push_compiled(predicate, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
+            push_compiled(predicate, conn_col, out, has_subqueries, has_param_in);
         }
         PhysicalPlan::Project { input, expressions } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for (expr, _) in expressions {
-                push_compiled(expr, out, has_subqueries, has_param_in);
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::NestedLoopJoin {
@@ -2193,10 +2431,10 @@ fn compile_plan_exprs(
             condition,
             ..
         } => {
-            compile_plan_exprs(left, out, has_subqueries, has_param_in);
-            compile_plan_exprs(right, out, has_subqueries, has_param_in);
+            compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
+            compile_plan_exprs(right, conn_col, out, has_subqueries, has_param_in);
             if let Some(c) = condition {
-                push_compiled(c, out, has_subqueries, has_param_in);
+                push_compiled(c, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::HashAggregate {
@@ -2204,47 +2442,47 @@ fn compile_plan_exprs(
             group_by,
             aggregates,
         } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for g in group_by {
-                push_compiled(g, out, has_subqueries, has_param_in);
+                push_compiled(g, conn_col, out, has_subqueries, has_param_in);
             }
             for (agg, _) in aggregates {
                 for arg in &agg.args {
-                    push_compiled(arg, out, has_subqueries, has_param_in);
+                    push_compiled(arg, conn_col, out, has_subqueries, has_param_in);
                 }
             }
         }
         PhysicalPlan::Sort {
             input, order_by, ..
         } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for (expr, _) in order_by {
-                push_compiled(expr, out, has_subqueries, has_param_in);
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::Limit { input, .. }
         | PhysicalPlan::HashDistinct { input }
         | PhysicalPlan::Materialize { input } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
         }
         PhysicalPlan::Union { left, right, .. } => {
-            compile_plan_exprs(left, out, has_subqueries, has_param_in);
-            compile_plan_exprs(right, out, has_subqueries, has_param_in);
+            compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
+            compile_plan_exprs(right, conn_col, out, has_subqueries, has_param_in);
         }
         PhysicalPlan::Window {
             input,
             window_funcs,
         } => {
-            compile_plan_exprs(input, out, has_subqueries, has_param_in);
+            compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for (_, _, args, partition_by, order_by, _) in window_funcs {
                 for a in args {
-                    push_compiled(a, out, has_subqueries, has_param_in);
+                    push_compiled(a, conn_col, out, has_subqueries, has_param_in);
                 }
                 for p in partition_by {
-                    push_compiled(p, out, has_subqueries, has_param_in);
+                    push_compiled(p, conn_col, out, has_subqueries, has_param_in);
                 }
                 for (o, _) in order_by {
-                    push_compiled(o, out, has_subqueries, has_param_in);
+                    push_compiled(o, conn_col, out, has_subqueries, has_param_in);
                 }
             }
         }
@@ -2255,11 +2493,11 @@ fn compile_plan_exprs(
         } => {
             for row in values {
                 for expr in row {
-                    push_compiled(expr, out, has_subqueries, has_param_in);
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
             }
             for (_, expr) in on_duplicate {
-                push_compiled(expr, out, has_subqueries, has_param_in);
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::InsertSelect {
@@ -2267,13 +2505,13 @@ fn compile_plan_exprs(
             on_duplicate,
             ..
         } => {
-            compile_plan_exprs(source, out, has_subqueries, has_param_in);
+            compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
             for (_, expr) in on_duplicate {
-                push_compiled(expr, out, has_subqueries, has_param_in);
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::CreateTableAs { source, .. } => {
-            compile_plan_exprs(source, out, has_subqueries, has_param_in);
+            compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
         }
         PhysicalPlan::Update {
             assignments,
@@ -2285,25 +2523,26 @@ fn compile_plan_exprs(
             ..
         } => {
             for (_, expr) in assignments {
-                push_compiled(expr, out, has_subqueries, has_param_in);
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
             if let Some(f) = filter {
-                push_compiled(f, out, has_subqueries, has_param_in);
+                push_compiled(f, conn_col, out, has_subqueries, has_param_in);
             }
             if let Some(kv) = key_value {
-                push_compiled(kv, out, has_subqueries, has_param_in);
+                push_compiled(kv, conn_col, out, has_subqueries, has_param_in);
             }
             for tuple in multi_keys {
                 for expr in tuple {
-                    push_compiled(expr, out, has_subqueries, has_param_in);
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
             }
             if let Some(scan) = index_scan {
-                scan.range_source
-                    .push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
+                scan.range_source.push_exprs(&mut |e| {
+                    push_compiled(e, conn_col, out, has_subqueries, has_param_in)
+                });
             }
             for (o, _) in order_by {
-                push_compiled(o, out, has_subqueries, has_param_in);
+                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::Delete {
@@ -2315,22 +2554,23 @@ fn compile_plan_exprs(
             ..
         } => {
             if let Some(f) = filter {
-                push_compiled(f, out, has_subqueries, has_param_in);
+                push_compiled(f, conn_col, out, has_subqueries, has_param_in);
             }
             if let Some(kv) = key_value {
-                push_compiled(kv, out, has_subqueries, has_param_in);
+                push_compiled(kv, conn_col, out, has_subqueries, has_param_in);
             }
             for tuple in multi_keys {
                 for expr in tuple {
-                    push_compiled(expr, out, has_subqueries, has_param_in);
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
             }
             if let Some(scan) = index_scan {
-                scan.range_source
-                    .push_exprs(&mut |e| push_compiled(e, out, has_subqueries, has_param_in));
+                scan.range_source.push_exprs(&mut |e| {
+                    push_compiled(e, conn_col, out, has_subqueries, has_param_in)
+                });
             }
             for (o, _) in order_by {
-                push_compiled(o, out, has_subqueries, has_param_in);
+                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::SingleRow
@@ -2345,6 +2585,7 @@ fn compile_plan_exprs(
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }
+        | PhysicalPlan::AlterDatabase { .. }
         | PhysicalPlan::DropDatabase { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }
@@ -2494,28 +2735,37 @@ mod tests {
     #[test]
     fn test_prepared_in_set_three_tiers_and_memory_cap_degradation() {
         // Tier 1: Single
-        let s1 = PreparedInSet::from_datums(&[Datum::Int(42), Datum::Int(42)], false);
+        let s1 = PreparedInSet::from_datums(
+            &[Datum::Int(42), Datum::Int(42)],
+            false,
+            CollationId::DEFAULT,
+        );
         assert!(matches!(s1.exact, InLookup::Single(_)));
         assert_eq!(s1.eval(&Datum::Int(42), false), Datum::Bool(true));
         assert_eq!(s1.eval(&Datum::Int(7), false), Datum::Bool(false));
 
         // Tier 2: SortedArray (<= 32)
         let v16: Vec<Datum> = (0..16).map(Datum::Int).collect();
-        let s2 = PreparedInSet::from_datums(&v16, false);
+        let s2 = PreparedInSet::from_datums(&v16, false, CollationId::DEFAULT);
         assert!(matches!(s2.exact, InLookup::SortedArray(_)));
         assert_eq!(s2.eval(&Datum::Int(15), false), Datum::Bool(true));
         assert_eq!(s2.eval(&Datum::Int(16), false), Datum::Bool(false));
 
         // Tier 3: HashSet (> 32)
         let v64: Vec<Datum> = (0..64).map(Datum::Int).collect();
-        let s3 = PreparedInSet::from_datums(&v64, false);
+        let s3 = PreparedInSet::from_datums(&v64, false, CollationId::DEFAULT);
         assert!(matches!(s3.exact, InLookup::HashSet(_)));
         assert_eq!(s3.eval(&Datum::Int(63), false), Datum::Bool(true));
         assert_eq!(s3.eval(&Datum::Int(64), false), Datum::Bool(false));
 
         // Memory-cap degradation: tight byte budget forces SortedArray fallback
-        let s_capped_bytes =
-            PreparedInSet::from_datums_with_limits(&v64, false, MAX_IN_HASH_ENTRIES, 128);
+        let s_capped_bytes = PreparedInSet::from_datums_with_limits(
+            &v64,
+            false,
+            CollationId::DEFAULT,
+            MAX_IN_HASH_ENTRIES,
+            128,
+        );
         assert!(matches!(s_capped_bytes.exact, InLookup::SortedArray(_)));
         assert_eq!(
             s_capped_bytes.eval(&Datum::Int(33), false),
@@ -2527,8 +2777,13 @@ mod tests {
         );
 
         // Entry-cap degradation: tight entry budget forces SortedArray fallback
-        let s_capped_entries =
-            PreparedInSet::from_datums_with_limits(&v64, false, 40, MAX_IN_HASH_BYTES);
+        let s_capped_entries = PreparedInSet::from_datums_with_limits(
+            &v64,
+            false,
+            CollationId::DEFAULT,
+            40,
+            MAX_IN_HASH_BYTES,
+        );
         assert!(matches!(s_capped_entries.exact, InLookup::SortedArray(_)));
         assert_eq!(
             s_capped_entries.eval(&Datum::Int(0), false),
@@ -2539,7 +2794,11 @@ mod tests {
     #[test]
     fn test_prepared_in_set_nulls_and_cross_type_numerics() {
         // 3VL NULL handling
-        let set = PreparedInSet::from_datums(&[Datum::Int(1), Datum::Null, Datum::Int(3)], false);
+        let set = PreparedInSet::from_datums(
+            &[Datum::Int(1), Datum::Null, Datum::Int(3)],
+            false,
+            CollationId::DEFAULT,
+        );
         assert_eq!(set.eval(&Datum::Int(1), false), Datum::Bool(true));
         assert_eq!(set.eval(&Datum::Int(2), false), Datum::Null);
         assert_eq!(set.eval(&Datum::Int(1), true), Datum::Bool(false));
@@ -2548,7 +2807,7 @@ mod tests {
         assert_eq!(set.eval(&Datum::Null, true), Datum::Null);
 
         // Empty list (e.g., empty IN subquery)
-        let empty = PreparedInSet::from_datums(&[], false);
+        let empty = PreparedInSet::from_datums(&[], false, CollationId::DEFAULT);
         assert_eq!(empty.eval(&Datum::Null, false), Datum::Bool(false));
         assert_eq!(empty.eval(&Datum::Null, true), Datum::Bool(true));
 
@@ -2560,6 +2819,7 @@ mod tests {
                 Datum::Bit { value: 5, width: 8 },
             ],
             false,
+            CollationId::DEFAULT,
         );
         // Float(0.1) probes exact Decimal(0.1) via lazy float projection
         assert_eq!(dec_set.eval(&Datum::Float(0.1), false), Datum::Bool(true));
@@ -2581,6 +2841,7 @@ mod tests {
             nullable: true,
             default_value: None,
             is_outer_ref: false,
+            collation: CollationId::DEFAULT,
         });
         let regex_expr = ResolvedExpr::Function {
             name: "REGEXP".to_string(),
@@ -2637,6 +2898,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: CollationId::DEFAULT,
         });
         let in_expr = ResolvedExpr::InList {
             expr: Box::new(col),

@@ -177,6 +177,7 @@ mod tests {
             name: "id".to_string(),
             data_type: DataType::Int,
             nullable: false,
+            collation: crate::collation::CollationId::DEFAULT,
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header
@@ -195,6 +196,7 @@ mod tests {
             name: "id".to_string(),
             data_type: DataType::Int,
             nullable: true,
+            collation: crate::collation::CollationId::DEFAULT,
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header
@@ -210,6 +212,7 @@ mod tests {
             name: "name".to_string(),
             data_type: DataType::Varchar(255),
             nullable: false,
+            collation: crate::collation::CollationId::DEFAULT,
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header

@@ -44,9 +44,9 @@ impl TypeChecker {
             ResolvedStatement::CreateView { .. } | ResolvedStatement::DropView { .. } => Ok(()),
 
             // Database DDL doesn't need type checking
-            ResolvedStatement::CreateDatabase { .. } | ResolvedStatement::DropDatabase { .. } => {
-                Ok(())
-            }
+            ResolvedStatement::CreateDatabase { .. }
+            | ResolvedStatement::AlterDatabase { .. }
+            | ResolvedStatement::DropDatabase { .. } => Ok(()),
 
             // Auth statements don't need type checking
             ResolvedStatement::CreateUser { .. }

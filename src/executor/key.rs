@@ -19,49 +19,29 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::catalog::DataType;
+use crate::collation::CollationId;
 
 use super::datum::{cmp_json, hash_json, Datum, ExactNum};
 
-/// Turns a string into the bytes it sorts by.
-pub trait Collation: Send + Sync {
-    /// The collation's name, as SQL spells it.
-    fn name(&self) -> &'static str;
-    /// Append `text`'s sort key to `out`. Two strings the collation holds
-    /// equal give the same bytes; otherwise the bytes order as the strings.
-    fn sort_key(&self, text: &str, out: &mut Vec<u8>);
-}
-
-/// Strings sort by their bytes.
-pub struct Binary;
-
-impl Collation for Binary {
-    fn name(&self) -> &'static str {
-        "utf8mb4_bin"
-    }
-
-    fn sort_key(&self, text: &str, out: &mut Vec<u8>) {
-        out.extend_from_slice(text.as_bytes());
-    }
-}
-
 /// How one value is written into a key.
-#[derive(Clone, Copy)]
-pub struct KeyPart<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyPart {
     /// Larger values first.
     pub descending: bool,
     /// Only the first so many characters (strings) or bytes of the value
     /// take part (`KEY (name(10))`).
     pub prefix: Option<usize>,
     /// What strings sort by.
-    pub collation: &'a dyn Collation,
+    pub collation: CollationId,
 }
 
-impl KeyPart<'_> {
-    /// Ascending, whole value, binary collation.
-    pub const PLAIN: KeyPart<'static> = KeyPart {
+impl KeyPart {
+    /// Ascending, whole value, raw binary collation (used for internal system
+    /// keys and lossless round-trip encoding).
+    pub const PLAIN: KeyPart = KeyPart {
         descending: false,
         prefix: None,
-        collation: &Binary,
+        collation: CollationId::Binary,
     };
 }
 
@@ -69,7 +49,7 @@ const ABSENT: u8 = 0x00;
 const PRESENT: u8 = 0x01;
 
 /// Append `datum` to `key` as one part.
-pub fn encode_part(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart<'_>) {
+pub fn encode_part(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart) {
     let start = key.len();
     match datum {
         Datum::Null => key.push(ABSENT),
@@ -85,7 +65,20 @@ pub fn encode_part(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart<'_>) {
     }
 }
 
-fn encode_value(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart<'_>) {
+/// Append a pre-computed non-NULL string sort key as one key part (used for
+/// collation-aware `LIKE 'prefix%'` range bounds).
+pub fn encode_sort_key_part(key: &mut Vec<u8>, sort_key: &[u8], descending: bool) {
+    let start = key.len();
+    key.push(PRESENT);
+    encode_bytes(key, sort_key);
+    if descending {
+        for byte in &mut key[start..] {
+            *byte = !*byte;
+        }
+    }
+}
+
+fn encode_value(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart) {
     match datum {
         Datum::Null => {}
         Datum::Bool(value) => key.push(u8::from(*value)),
@@ -225,10 +218,18 @@ fn unfloat_bits(bits: u64) -> f64 {
     }
 }
 
-/// Whether values of `data_type` can be losslessly decoded back from an index
-/// key part (for covering index-only scans).
-pub fn is_decodable(data_type: &DataType) -> bool {
-    !matches!(data_type, DataType::Json)
+/// Whether values of `data_type` under `collation` can be losslessly decoded
+/// back from an index key part (for covering index-only scans).
+///
+/// String columns encoded under a non-binary collation store a lossy sort key
+/// (case/accent folded or space-padded), so covering index decoding is only
+/// lossless when `collation == CollationId::Binary`.
+pub fn is_decodable(data_type: &DataType, collation: CollationId) -> bool {
+    match data_type {
+        DataType::Json => false,
+        DataType::Varchar(_) | DataType::Text => collation == CollationId::Binary,
+        _ => true,
+    }
 }
 
 /// Decode one key part encoded with [`encode_part`], returning `(datum, bytes_consumed)`.
@@ -390,7 +391,7 @@ pub(crate) fn compare_numeric_and_string(num: &Datum, text: &str) -> Ordering {
     };
     let s_datum = Datum::String(text.to_string());
     match exact_decimal(&s_datum) {
-        Some(Ok(dec)) => coerced_num.cmp(&dec),
+        Some(Ok(dec)) => coerced_num.cmp_collated(&dec, CollationId::Binary),
         // String's numeric value overflows i128 on `side`, so `num` lies on the opposite side.
         Some(Err(side)) => side.reverse(),
         None => {
@@ -757,16 +758,16 @@ fn whole_number(datum: &Datum, toward: Toward) -> Option<(i128, bool)> {
 /// floats meet integers or decimals, and collation-aware string comparison)
 /// from raw [`Datum`] storage values so hash sets, hash joins, `GROUP BY`,
 /// `DISTINCT`, `WINDOW`, and prepared `IN` sets all satisfy `Eq + Ord + Hash`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyDomain {
     /// General value domain: exact numeric equivalence plus `collation` for strings.
-    Generic(&'static dyn Collation),
+    Generic(CollationId),
     /// Floating-point comparison domain (MySQL `DOUBLE` promotion).
     Float,
     /// Exact numeric domain (`Int`, `UnsignedInt`, `Bit`, `Decimal`, exact `Float`).
     ExactNumeric,
     /// Collation-aware string domain.
-    String(&'static dyn Collation),
+    String(CollationId),
 }
 
 /// Canonical, collation-aware comparison and hash key derived from a [`Datum`].
@@ -792,7 +793,7 @@ enum CanonicalKeyRepr {
 
 impl CanonicalKey {
     /// Build a canonical key in the general domain using `collation` for strings.
-    pub fn from_datum(datum: &Datum, collation: &'static dyn Collation) -> Self {
+    pub fn from_datum(datum: &Datum, collation: CollationId) -> Self {
         if let Some(num) = ExactNum::from_datum(datum) {
             return Self(CanonicalKeyRepr::Number(num));
         }
@@ -817,12 +818,24 @@ impl CanonicalKey {
         Self(repr)
     }
 
-    /// Build a canonical key for a slice of datums (e.g. `GROUP BY`, `DISTINCT`,
-    /// `HashJoin`, `WINDOW` partition).
-    pub fn from_row(values: &[Datum], collation: &'static dyn Collation) -> Vec<Self> {
+    /// Build a canonical key for a slice of datums using a single `collation`.
+    pub fn from_row(values: &[Datum], collation: CollationId) -> Vec<Self> {
         values
             .iter()
             .map(|d| Self::from_datum(d, collation))
+            .collect()
+    }
+
+    /// Build a canonical key for a slice of datums where each position has its
+    /// own [`CollationId`] (falling back to `CollationId::DEFAULT` if shorter).
+    pub fn from_row_collated(values: &[Datum], collations: &[CollationId]) -> Vec<Self> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let col = collations.get(i).copied().unwrap_or(CollationId::DEFAULT);
+                Self::from_datum(d, col)
+            })
             .collect()
     }
 
@@ -1314,23 +1327,15 @@ mod tests {
     fn canonical_key_respects_collation_and_domains() {
         use std::collections::HashSet;
 
-        struct AsciiCi;
-        impl Collation for AsciiCi {
-            fn name(&self) -> &'static str {
-                "ascii_ci"
-            }
-            fn sort_key(&self, text: &str, out: &mut Vec<u8>) {
-                out.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
-            }
-        }
-
         // Binary vs case-insensitive collation
-        let bin_a = CanonicalKey::from_datum(&Datum::String("Foo".into()), &Binary);
-        let bin_b = CanonicalKey::from_datum(&Datum::String("foo".into()), &Binary);
+        let bin_a = CanonicalKey::from_datum(&Datum::String("Foo".into()), CollationId::Binary);
+        let bin_b = CanonicalKey::from_datum(&Datum::String("foo".into()), CollationId::Binary);
         assert_ne!(bin_a, bin_b);
 
-        let ci_a = CanonicalKey::from_datum(&Datum::String("Foo".into()), &AsciiCi);
-        let ci_b = CanonicalKey::from_datum(&Datum::String("foo".into()), &AsciiCi);
+        let ci_a =
+            CanonicalKey::from_datum(&Datum::String("Foo".into()), CollationId::Utf8mb40900AiCi);
+        let ci_b =
+            CanonicalKey::from_datum(&Datum::String("foo".into()), CollationId::Utf8mb40900AiCi);
         assert_eq!(ci_a, ci_b);
         let mut set = HashSet::new();
         set.insert(ci_a);
@@ -1442,7 +1447,7 @@ mod tests {
                 let kp = KeyPart {
                     descending,
                     prefix: None,
-                    collation: &Binary,
+                    collation: CollationId::Binary,
                 };
                 // Non-NULL value followed by trailing suffix bytes
                 let mut buf = Vec::new();
@@ -1537,11 +1542,11 @@ mod tests {
         let trailing = b"CLUSTERED_PK_SUFFIX";
         for descending in [false, true] {
             for (dt, datum) in &cases {
-                assert!(is_decodable(dt));
+                assert!(is_decodable(dt, CollationId::Binary));
                 let kp = KeyPart {
                     descending,
                     prefix: None,
-                    collation: &Binary,
+                    collation: CollationId::Binary,
                 };
                 let mut buf = Vec::new();
                 encode_part(&mut buf, datum, &kp);
@@ -1564,6 +1569,11 @@ mod tests {
                 );
             }
         }
-        assert!(!is_decodable(&DataType::Json));
+        assert!(!is_decodable(&DataType::Json, CollationId::Binary));
+        assert!(!is_decodable(
+            &DataType::Varchar(32),
+            CollationId::Utf8mb40900AiCi
+        ));
+        assert!(!is_decodable(&DataType::Text, CollationId::Utf8mb4Bin));
     }
 }

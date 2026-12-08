@@ -13,7 +13,7 @@ SELECT @@character_set_client;
 utf8mb4
 SELECT @@collation_connection;
 @@collation_connection
-utf8mb4_general_ci
+utf8mb4_0900_ai_ci
 SELECT @@autocommit;
 @@autocommit
 1

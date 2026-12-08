@@ -92,14 +92,28 @@ pub fn parse_table_index_key(key: &[u8]) -> Option<(TableId, IndexId)> {
     Some((table_id, index_id))
 }
 
-/// The key of a row: the table's row prefix and the primary key values as
-/// key parts (see `key`): bytes that sort as the values do. The values
-/// must be in the key columns' types (a stored row's are; a looked-up value
-/// goes through `key::for_lookup` first).
+/// The key of a row using plain binary key parts (used for internal system
+/// tables and integer-keyed helpers). For user tables whose primary key may
+/// contain collated string columns, use [`encode_pk_key_parts`].
 pub fn encode_pk_key(table: TableId, pk_values: &[Datum]) -> Vec<u8> {
     let mut key = index_key_prefix(table, ROWS);
     for val in pk_values {
         super::key::encode_part(&mut key, val, &super::key::KeyPart::PLAIN);
+    }
+    key
+}
+
+/// The key of a row with per-column [`super::key::KeyPart`] descriptors
+/// (collation, direction, prefix).
+pub fn encode_pk_key_parts(
+    table: TableId,
+    pk_values: &[Datum],
+    parts: &[super::key::KeyPart],
+) -> Vec<u8> {
+    let mut key = index_key_prefix(table, ROWS);
+    for (i, val) in pk_values.iter().enumerate() {
+        let kp = parts.get(i).copied().unwrap_or(super::key::KeyPart::PLAIN);
+        super::key::encode_part(&mut key, val, &kp);
     }
     key
 }

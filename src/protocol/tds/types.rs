@@ -922,12 +922,14 @@ mod tests {
                 name: "id".to_string(),
                 data_type: DataType::Int,
                 nullable: false,
+                collation: crate::collation::CollationId::Binary,
             },
             OutputColumn {
                 id: 1,
                 name: "name".to_string(),
                 data_type: DataType::Varchar(50),
                 nullable: true,
+                collation: crate::collation::CollationId::DEFAULT,
             },
         ];
         let mut buf = Vec::new();
@@ -952,6 +954,7 @@ mod tests {
             name: name.to_string(),
             data_type,
             nullable: true,
+            collation: crate::collation::CollationId::DEFAULT,
         };
         let columns = [
             column("ok", DataType::Int),

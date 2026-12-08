@@ -6,22 +6,22 @@ CREATE TABLE t1 (st varchar(255) NOT NULL, u int(11) NOT NULL);
 INSERT INTO t1 VALUES ('a',1),('A',1),('aa',1),('AA',1),('a',1),('aaa',0),('BBB',0);
 select if(1,st,st) s from t1 order by s;
 s
-A
-AA
-BBB
 a
+A
 a
 aa
+AA
 aaa
+BBB
 select if(u=1,st,st) s from t1 order by s;
 s
-A
-AA
-BBB
 a
+A
 a
 aa
+AA
 aaa
+BBB
 select nullif(u, 1) from t1;
 NULLIF(u,1)
 NULL

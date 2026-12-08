@@ -10,13 +10,13 @@ LOCATE('lo','hello',2)
 4
 select locate('HE','hello');
 LOCATE('HE','hello')
-0
+1
 select locate('HE','hello',2);
 LOCATE('HE','hello',2)
 0
 select locate('LO','hello',2);
 LOCATE('LO','hello',2)
-0
+4
 SELECT 'a' = 'a ';
 'a' = 'a '
 0
@@ -25,7 +25,7 @@ SELECT 'a' like 'a';
 1
 SELECT 'A' like 'a';
 'A' LIKE 'a'
-0
+1
 select insert('txs',2,1,'hi'),insert('is ',4,0,'a'),insert('txxxxt',2,4,'es');
 INSERT('txs',2,1,'hi')	INSERT('is ',4,0,'a')	INSERT('txxxxt',2,4,'es')
 this	is 	test
@@ -220,6 +220,8 @@ abc
 abcd
 select * from t1 where a like "ABC%";
 a
+abc
+abcd
 select * from t1 where a like "test%";
 a
 test

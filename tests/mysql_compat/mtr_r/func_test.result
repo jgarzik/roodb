@@ -4,10 +4,10 @@ select 0=0,1>0,1>=1,1<0,1<=0,1!=0,strcmp("abc","abcd"),strcmp("b","a"),strcmp("a
 1	1	1	0	0	1	-1	1	0
 select "a"<"b","a"<="b","b">="a","b">"a","a"="A","a"<>"b";
 'a' < 'b'	'a' <= 'b'	'b' >= 'a'	'b' > 'a'	'a' = 'A'	'a' <> 'b'
-1	1	1	1	0	1
+1	1	1	1	1	1
 select "a "="A", "A "="a", "a  " <= "A b";
 'a ' = 'A'	'A ' = 'a'	'a  ' <= 'A b'
-0	0	0
+0	0	1
 select "abc" like "a%", "abc" not like "%d%", "a%" like "a\%","abc%" like "a%\%","abcde" like "a%_e","abc" like "abc%";
 'abc' LIKE 'a%'	'abc' NOT LIKE '%d%'	'a%' LIKE 'a\%'	'abc%' LIKE 'a%\%'	'abcde' LIKE 'a%_e'	'abc' LIKE 'abc%'
 1	1	1	1	1	1
@@ -34,7 +34,7 @@ select 2 between 1 and 3, "monty" between "max" and "my",2=2 and "monty" between
 1	1	1
 select 'b' between 'a' and 'c', 'B' between 'a' and 'c';
 'b' BETWEEN 'a' AND 'c'	'B' BETWEEN 'a' AND 'c'
-1	0
+1	1
 select 2 in (3,2,5,9,5,1),"monty" in ("david","monty","allan"), 1.2 in (1.4,1.2,1.0);
 2 IN (3, 2, 5, 9, 5, 1)	'monty' IN ('david', 'monty', 'allan')	1.2 IN (1.4, 1.2, 1.0)
 1	1	1

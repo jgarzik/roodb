@@ -2,6 +2,7 @@
 
 use super::ResolvedExpr;
 use crate::catalog::DataType;
+use crate::collation::CollationId;
 
 /// Unique ID for columns in the plan
 pub type ColumnId = usize;
@@ -17,6 +18,8 @@ pub struct OutputColumn {
     pub data_type: DataType,
     /// Whether the column can be NULL
     pub nullable: bool,
+    /// Effective collation for string values in this column (`Binary` for blobs/bytes).
+    pub collation: CollationId,
 }
 
 /// Aggregate function specification

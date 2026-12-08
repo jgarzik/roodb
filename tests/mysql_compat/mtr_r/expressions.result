@@ -145,11 +145,12 @@ id	REPLACE(s,'l','L')
 SELECT id, s FROM t1 WHERE s > '' ORDER BY s;
 id	s
 4	  spaces  
-2	WORLD
 1	hello
+2	WORLD
 SELECT id, s FROM t1 WHERE s LIKE '%o%';
 id	s
 1	hello
+2	WORLD
 SELECT id, s FROM t1 WHERE s LIKE 'h%';
 id	s
 1	hello

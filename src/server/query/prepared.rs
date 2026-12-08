@@ -35,6 +35,8 @@ pub struct CachedPlan {
     pub used: Arc<[(crate::catalog::TableName, crate::catalog::ObjectStamp)]>,
     /// Whether the statement uses a temporary table of the session.
     pub uses_temp: bool,
+    /// Connection collation when this plan was cached (invalidate if session changes it).
+    pub collation_connection: crate::collation::CollationId,
 }
 
 // ── PreparedStatement ───────────────────────────────────────────────

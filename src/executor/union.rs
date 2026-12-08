@@ -8,9 +8,10 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
-use super::key::{Binary, CanonicalKey};
+use super::key::CanonicalKey;
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Union executor: runs left side, then right side, concatenating results.
 /// For UNION (not ALL), deduplicates rows via hash set.
@@ -18,16 +19,27 @@ pub struct Union {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_exhausted: bool,
+    collations: Vec<CollationId>,
     seen: Option<HashSet<Vec<CanonicalKey>>>,
     in_batch: Vec<Row>,
 }
 
 impl Union {
     pub fn new(left: Box<dyn Executor>, right: Box<dyn Executor>, all: bool) -> Self {
+        Self::with_collations(left, right, all, Vec::new())
+    }
+
+    pub fn with_collations(
+        left: Box<dyn Executor>,
+        right: Box<dyn Executor>,
+        all: bool,
+        collations: Vec<CollationId>,
+    ) -> Self {
         Union {
             left,
             right,
             left_exhausted: false,
+            collations,
             seen: if all { None } else { Some(HashSet::new()) },
             in_batch: Vec::new(),
         }
@@ -70,7 +82,7 @@ impl Executor for Union {
 
             if let Some(ref mut seen) = self.seen {
                 for row in self.in_batch.drain(..) {
-                    let key = CanonicalKey::from_row(row.values(), &Binary);
+                    let key = CanonicalKey::from_row_collated(row.values(), &self.collations);
                     if seen.insert(key) {
                         out.push(row);
                     }
