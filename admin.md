@@ -392,10 +392,10 @@ SHOW CLUSTER MEMBERS;
 -- 2        10.0.0.2:4307   SECONDARY
 -- 3        10.0.0.3:4307   SECONDARY
 
--- on the primary, as root: take node 3 out of the cluster
+-- on the primary, with SUPER: take node 3 out of the cluster
 ALTER CLUSTER REMOVE NODE 3;
 
--- on the primary, as root: make node 2 the primary (before maintenance on
+-- on the primary, with SUPER: make node 2 the primary (before maintenance on
 -- this node, say)
 ALTER CLUSTER SET PRIMARY 2;
 ```
@@ -597,24 +597,43 @@ No databases are created. A new server has `mysql` (the system tables) and `info
 
 ## User Management
 
-> **Status:** account management through SQL does not work yet. `CREATE USER`,
-> `ALTER USER`, `DROP USER`, `SET PASSWORD` and `SHOW GRANTS` are not
-> functional, and an account created any other way cannot log in; `root`, set
-> up by `roodb_init`, is the only usable account. This section describes the
-> intended interface. [SQL.md](SQL.md#users-and-privileges) states what is
-> accepted today.
+Accounts and roles follow MySQL 8.0 semantics and are stored in Raft-replicated
+system tables (`mysql.users`, `mysql.grants`, `mysql.roles`, `mysql.role_grants`).
+Changes commit implicitly (before and after) and take effect immediately across
+all open connections on the primary and secondaries without reconnecting.
 
-### Creating Users
+All accounts use `mysql_native_password` authentication over mandatory TLS
+(unknown plugins are refused with error 1524). Login failures (unknown user,
+wrong password, locked account, expired password) uniformly return error 1045
+(SQL Server 18456 on TDS) to prevent account enumeration.
+
+### Creating, Modifying, Renaming, and Removing Users
 
 ```sql
-CREATE USER 'username'@'host' IDENTIFIED BY 'password';
+CREATE USER [IF NOT EXISTS] 'username'@'host'
+    [IDENTIFIED [WITH mysql_native_password] BY 'password']
+    [ACCOUNT {LOCK | UNLOCK}]
+    [PASSWORD EXPIRE [NEVER | DEFAULT]];
+
+ALTER USER [IF EXISTS] 'username'@'host'
+    [IDENTIFIED [WITH mysql_native_password] BY 'new_password']
+    [ACCOUNT {LOCK | UNLOCK}]
+    [PASSWORD EXPIRE [NEVER | DEFAULT]];
+
+SET PASSWORD [FOR 'username'@'host'] = 'new_password';
+
+RENAME USER 'old_user'@'host' TO 'new_user'@'host';
+
+DROP USER [IF EXISTS] 'username'@'host';
 ```
 
-Host patterns:
-- `%` - matches any host
-- `localhost` - local connections only
-- `192.168.%` - IP wildcard matching
-- `192.168.1.100` - specific IP
+Host patterns are matched using MySQL specificity ranking (exact match >
+`localhost` > longest literal prefix with `%`/`_` wildcards > `%`):
+
+- `%` — matches any host (default when `@host` is omitted)
+- `localhost` — local loopback connections
+- `192.168.%` — wildcard prefix matching
+- `192.168.1.100` — exact IP
 
 Examples:
 ```sql
@@ -624,88 +643,113 @@ CREATE USER 'app_user'@'%' IDENTIFIED BY 'app_password';
 -- Local connections only
 CREATE USER 'local_admin'@'localhost' IDENTIFIED BY 'admin_pass';
 
--- Specific subnet
-CREATE USER 'internal'@'192.168.%' IDENTIFIED BY 'internal_pass';
+-- Lock or expire an account; reset with ALTER USER or SET PASSWORD
+ALTER USER 'app_user'@'%' ACCOUNT LOCK;
+ALTER USER 'app_user'@'%' ACCOUNT UNLOCK;
+ALTER USER 'app_user'@'%' PASSWORD EXPIRE;
+SET PASSWORD FOR 'app_user'@'%' = 'rotated_password';
+
+-- Rename transfers the account's grants and role memberships
+RENAME USER 'app_user'@'%' TO 'svc_app'@'%';
+
+DROP USER IF EXISTS 'svc_app'@'%';
 ```
 
-### Changing Passwords
+Session identity functions `USER()`, `CURRENT_USER()`, and `CURRENT_ROLE()`
+report the authenticated client identity, matched account, and active roles.
+MySQL clients may also re-authenticate on an existing connection via
+`COM_CHANGE_USER`.
+
+### Roles
+
+Roles are accounts (`'role_name'@'host'`, defaulting to `'%'`) that can be
+granted privileges and assigned to users or other roles (transitive role graphs
+are resolved safely even in the presence of cycles):
 
 ```sql
-ALTER USER 'username'@'host' IDENTIFIED BY 'new_password';
+CREATE ROLE [IF NOT EXISTS] 'app_read', 'app_write';
+GRANT SELECT ON mydb.* TO 'app_read';
+GRANT INSERT, UPDATE, DELETE ON mydb.* TO 'app_write';
+GRANT 'app_read' TO 'app_write';
 
--- Or use SET PASSWORD
-SET PASSWORD FOR 'username'@'host' = 'new_password';
-```
+-- Assign roles to users (optional WITH ADMIN OPTION allows delegation)
+GRANT 'app_write' TO 'alice'@'%' WITH ADMIN OPTION;
 
-### Removing Users
+-- Activate roles by default on login (default: NONE)
+SET DEFAULT ROLE 'app_write' TO 'alice'@'%';
+SET DEFAULT ROLE ALL TO 'alice'@'%';
 
-```sql
-DROP USER 'username'@'host';
+-- Activate or deactivate roles within a session
+SET ROLE 'app_write';
+SET ROLE ALL;
+SET ROLE ALL EXCEPT 'app_read';
+SET ROLE DEFAULT;
+SET ROLE NONE;
 
--- Use IF EXISTS to avoid error when user doesn't exist
-DROP USER IF EXISTS 'username'@'host';
+-- Globally activate all granted roles on login (default: OFF; requires SUPER or SYSTEM_VARIABLES_ADMIN)
+SET GLOBAL activate_all_roles_on_login = ON;
+
+REVOKE 'app_write' FROM 'alice'@'%';
+DROP ROLE [IF EXISTS] 'app_read', 'app_write';
 ```
 
 ## Privilege System
 
-> **Status:** see the note under User Management. `GRANT` and `REVOKE` accept
-> only `ALL`, `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `CREATE`, and since
-> only `root` can log in, and `root` bypasses the checks, they have no
-> practical effect yet.
-
-RooDB implements MySQL-compatible privileges at multiple levels.
+RooDB enforces privileges at every statement entry point (before acquiring
+metadata locks, so unauthorized requests never block active transactions) with
+no hardcoded `root` bypasses: `root@%` holds `ALL PRIVILEGES` with `GRANT OPTION`
+and all administrative privileges created by `roodb_init`. Direct writes
+(`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `LOAD DATA`) to built-in `mysql.*`
+system tables are refused with error 3554 even for `SUPER` accounts.
 
 ### Privilege Levels
 
 | Level | Syntax | Description |
 |-------|--------|-------------|
-| Global | `*.*` | All databases, all tables |
-| Database | `db_name.*` | All tables in database |
-| Table | `db_name.table_name` | Specific table |
+| Global | `*.*` | All databases, tables, and routines; administrative privileges |
+| Database | `db_name.*` | All objects in `db_name` (evaluated independently of session DB) |
+| Table | `db_name.table_name` | Specific table or view |
+| Routine | `PROCEDURE db.name` / `FUNCTION db.name` | Specific stored procedure or function (`EXECUTE`, `ALTER ROUTINE`, `GRANT OPTION`) |
 
 ### Privilege Types
 
-| Privilege | Description |
-|-----------|-------------|
-| `ALL PRIVILEGES` | All available privileges |
-| `SELECT` | Read data from tables |
-| `INSERT` | Insert new rows |
-| `UPDATE` | Modify existing rows |
-| `DELETE` | Remove rows |
-| `CREATE` | Create tables and indexes |
-| `DROP` | Drop tables and indexes |
-| `ALTER` | Alter table structure |
-| `INDEX` | Create and drop indexes |
-| `GRANT OPTION` | Grant privileges to others |
+- **Object privileges:** `ALL [PRIVILEGES]`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `CREATE VIEW`, `SHOW VIEW`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EXECUTE`, `TRIGGER`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `GRANT OPTION`
+- **Global / administrative privileges:** `CREATE USER`, `SHOW DATABASES`, `PROCESS`, `RELOAD`, `FILE`, `SUPER`, `CONNECTION_ADMIN`, `ROLE_ADMIN`, `SYSTEM_VARIABLES_ADMIN`, `SET_USER_ID`, `SHOW_ROUTINE`
 
-### Granting Privileges
+Key enforcement rules:
+- **Locking reads** (`SELECT ... FOR UPDATE` / `FOR SHARE`) require `SELECT` plus at least one of `UPDATE`, `DELETE`, or `LOCK TABLES`.
+- **`LOCK TABLES`** requires database-level `LOCK TABLES` (1044) and table-level `SELECT` (1142).
+- **`LOAD DATA INFILE`** requires global `FILE` plus `INSERT` (and `DELETE` for `REPLACE`).
+- **`KILL`** allows killing connections owned by the caller's `user@host` account; killing others requires `CONNECTION_ADMIN` or `SUPER`.
+- **`SHOW [FULL] PROCESSLIST`** and `information_schema.PROCESSLIST` list the caller's connections unless `PROCESS` or `SUPER` is held.
+- **`SHOW` and `INFORMATION_SCHEMA`** (`SCHEMATA`, `TABLES`, `COLUMNS`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`) filter results to objects the caller holds privileges on.
+- **`DEFINER` / `INVOKER` security:** views, stored procedures, stored functions, and triggers record their `DEFINER` and `SQL SECURITY {DEFINER | INVOKER}` and evaluate rights accordingly (returning 1449 if a definer was dropped or 1356 if a view's definer/invoker lacks underlying table access). Specifying another account as `DEFINER` requires `SUPER` or `SET_USER_ID`.
+
+### Granting, Revoking, and Inspecting Privileges
 
 ```sql
 -- Full admin access
 GRANT ALL PRIVILEGES ON *.* TO 'admin'@'%' WITH GRANT OPTION;
 
--- Read-only access to database
+-- Read-only access to a database
 GRANT SELECT ON mydb.* TO 'reader'@'%';
 
--- Application access to specific table
-GRANT SELECT, INSERT, UPDATE, DELETE ON mydb.users TO 'app'@'%';
+-- Application access to a specific table or stored procedure
+GRANT SELECT, INSERT, UPDATE, DELETE ON mydb.orders TO 'app'@'%';
+GRANT EXECUTE ON PROCEDURE mydb.process_order TO 'app'@'%';
 
--- DDL permissions for developers
-GRANT CREATE, DROP, ALTER, INDEX ON mydb.* TO 'developer'@'%';
-```
+-- Revoke specific or all privileges (takes effect immediately on live sessions)
+REVOKE DELETE ON mydb.orders FROM 'app'@'%';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'app'@'%';
 
-### Revoking Privileges
+-- Inspect grants and supported privileges
+SHOW GRANTS;
+SHOW GRANTS FOR 'alice'@'%';
+SHOW GRANTS FOR 'alice'@'%' USING 'app_write';
+SHOW PRIVILEGES;
 
-```sql
-REVOKE DELETE ON mydb.* FROM 'app'@'%';
-REVOKE ALL PRIVILEGES ON *.* FROM 'user'@'%';
-```
-
-### Viewing Grants
-
-```sql
-SHOW GRANTS;                           -- Current user
-SHOW GRANTS FOR 'username'@'host';     -- Specific user
+-- Reload in-memory ACL cache from storage (requires RELOAD or SUPER)
+FLUSH PRIVILEGES;
 ```
 
 ## Security Recommendations

@@ -1,6 +1,6 @@
 //! Shared server state handed to every client connection.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -27,6 +27,10 @@ pub struct ServerContext {
     pub txn_manager: Arc<TransactionManager>,
     /// Raft node for consensus
     pub raft_node: Arc<RaftNode>,
+    /// Raft-synchronized, lock-free-read ACL store
+    pub acl_store: Arc<crate::sql::AclStore>,
+    /// Global `activate_all_roles_on_login` system variable (default OFF per MySQL 8.0)
+    pub activate_all_roles_on_login: Arc<AtomicBool>,
     /// Next connection ID
     next_conn_id: Arc<AtomicU32>,
     /// The open connections, for `KILL`
@@ -53,11 +57,14 @@ impl ServerContext {
             raft_node.clone(),
             DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         ));
+        let acl_store = raft_node.acl_store();
         Self {
             storage,
             catalog,
             txn_manager,
             raft_node,
+            acl_store,
+            activate_all_roles_on_login: Arc::new(AtomicBool::new(false)),
             next_conn_id: Arc::new(AtomicU32::new(1)),
             connections: Arc::new(Connections::default()),
             secure_file_priv: None,

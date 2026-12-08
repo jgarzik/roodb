@@ -1185,6 +1185,10 @@ pub struct ProcedureDef {
     pub body_sql: String,
     /// For CREATE FUNCTION: return type (e.g. "BIGINT"). None for procedures.
     pub returns_type: Option<String>,
+    /// Account that defined this routine (for `SQL SECURITY DEFINER`).
+    pub definer: crate::sql::AccountId,
+    /// Whether the routine executes with `DEFINER` or `INVOKER` privileges.
+    pub sql_security: crate::sql::SqlSecurity,
 }
 
 /// View definition
@@ -1192,6 +1196,10 @@ pub struct ProcedureDef {
 pub struct ViewDef {
     pub name: TableName,
     pub query_sql: String,
+    /// Account that defined this view (for `SQL SECURITY DEFINER`).
+    pub definer: crate::sql::AccountId,
+    /// Whether the view checks underlying tables as `DEFINER` or `INVOKER`.
+    pub sql_security: crate::sql::SqlSecurity,
 }
 
 /// Trigger timing (BEFORE or AFTER)
@@ -1220,6 +1228,8 @@ pub struct TriggerDef {
     pub body: sqlparser::ast::Statement,
     /// Original SQL for SHOW CREATE TRIGGER
     pub create_sql: String,
+    /// Account that defined this trigger (triggers execute with DEFINER privileges).
+    pub definer: crate::sql::AccountId,
 }
 
 impl TriggerDef {
@@ -1269,6 +1279,7 @@ impl TriggerDef {
             event,
             body,
             create_sql: sql.to_string(),
+            definer: crate::sql::AccountId::root(),
         })
     }
 }
@@ -1900,6 +1911,8 @@ impl Catalog {
             Some(view) => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 view.query_sql.hash(&mut hasher);
+                view.definer.hash(&mut hasher);
+                view.sql_security.hash(&mut hasher);
                 ObjectStamp::View(hasher.finish())
             }
             None => ObjectStamp::Missing,

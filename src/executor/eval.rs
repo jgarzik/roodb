@@ -3149,9 +3149,13 @@ pub(crate) fn eval_function_upper(
 
         "CONNECTION_ID" => Ok(Datum::Int(get_connection_id(vars) as i64)),
 
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
+        "USER" | "SESSION_USER" | "SYSTEM_USER" => {
             Ok(get_sys_var_string(vars, "__sys_user", "root@localhost"))
         }
+
+        "CURRENT_USER" => Ok(get_sys_var_string(vars, "__sys_current_user", "root@%")),
+
+        "CURRENT_ROLE" => Ok(get_sys_var_string(vars, "__sys_current_role", "NONE")),
 
         "VERSION" => Ok(Datum::String("8.0.0-RooDB".to_string())),
 

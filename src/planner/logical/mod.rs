@@ -293,8 +293,8 @@ impl ResolvedExpr {
             } => {
                 let upper = name.to_ascii_uppercase();
                 match upper.as_str() {
-                    "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
-                    | "SCHEMA" | "VERSION" | "CHARSET" | "COLLATION" => {
+                    "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "SYSTEM_USER"
+                    | "DATABASE" | "SCHEMA" | "VERSION" | "CHARSET" | "COLLATION" => {
                         CollationAttr::sysconst(CollationId::Utf8mb3GeneralCi)
                     }
                     "WEIGHT_STRING" | "UNHEX" | "AES_ENCRYPT" | "AES_DECRYPT" | "COMPRESS"
@@ -555,6 +555,14 @@ impl ResolvedIndexHint {
     }
 }
 
+/// View security metadata attached when a view is expanded in the resolver.
+#[derive(Debug, Clone)]
+pub struct ViewSecurity {
+    pub view: TableName,
+    pub definer: crate::sql::AccountId,
+    pub sql_security: crate::sql::SqlSecurity,
+}
+
 /// Resolved table reference
 #[derive(Debug, Clone)]
 pub struct ResolvedTableRef {
@@ -571,6 +579,8 @@ pub struct ResolvedTableRef {
     pub inner_query: Option<Box<ResolvedSelect>>,
     /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
     pub index_hints: Vec<ResolvedIndexHint>,
+    /// Set when this table ref came from expanding a view (for DEFINER/INVOKER checks)
+    pub view_security: Option<ViewSecurity>,
 }
 
 /// Resolved ORDER BY item

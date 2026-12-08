@@ -12,7 +12,7 @@ use std::sync::Arc;
 use sqlparser::ast::{self as sp, Expr, Statement, Value};
 
 use crate::executor::exec_expr::CompiledPlan;
-use crate::sql::privileges::RequiredPrivilege;
+use crate::sql::privileges::PrivilegeRequirement;
 
 use super::error::{ProtocolError, ProtocolResult};
 
@@ -24,7 +24,7 @@ pub struct CachedPlan {
     /// Compiled physical plan and expressions (shared read-only across executions)
     pub compiled: Arc<CompiledPlan>,
     /// Required privileges for authorization
-    pub required_privileges: Arc<[RequiredPrivilege]>,
+    pub required_privileges: Arc<[PrivilegeRequirement]>,
     /// Schema version when this plan was cached (invalidate on DDL)
     pub schema_version: u64,
     /// Session temporary-table schema version when this plan was cached
@@ -35,6 +35,8 @@ pub struct CachedPlan {
     pub used: Arc<[(crate::catalog::TableName, crate::catalog::ObjectStamp)]>,
     /// Whether the statement uses a temporary table of the session.
     pub uses_temp: bool,
+    /// Whether the statement reads any virtual `information_schema` table.
+    pub uses_info_schema: bool,
     /// Connection collation when this plan was cached (invalidate if session changes it).
     pub collation_connection: crate::collation::CollationId,
 }
@@ -71,6 +73,7 @@ pub struct PreparedStatementManager {
 pub(crate) fn refuse_unpreparable(sql: &str) -> ProtocolResult<()> {
     use crate::sql::txn_stmt::{parse, TxnStmt};
     let refused = is_diagnostic(sql)
+        || crate::sql::acl_stmt::parse(sql).is_some()
         || matches!(
             parse(sql),
             Some(Ok(TxnStmt::LockTables(_)

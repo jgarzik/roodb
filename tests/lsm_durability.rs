@@ -1043,7 +1043,9 @@ async fn initialisation_writes_rows_the_server_reads() {
         }
     };
     assert_eq!(first(SYSTEM_USERS).await, ["root"]);
-    assert_eq!(first(SYSTEM_GRANTS).await, ["root"]);
+    let grant_grantees = first(SYSTEM_GRANTS).await;
+    assert!(!grant_grantees.is_empty());
+    assert!(grant_grantees.iter().all(|g| g == "root"));
     // No databases but the system's own, which are not stored.
     assert!(first(SYSTEM_DATABASES).await.is_empty());
 

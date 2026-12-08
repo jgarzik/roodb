@@ -41,6 +41,15 @@ pub const SYSTEM_SCHEMA_JOBS: &str = "schema_jobs";
 // Per-index distinct-prefix cardinality statistics (ANALYZE TABLE)
 pub const SYSTEM_INDEX_STATISTICS: &str = "index_statistics";
 
+/// Check if a table ID belongs to one of the 4 auth system tables
+/// (`mysql.users`, `mysql.grants`, `mysql.roles`, `mysql.role_grants`).
+pub fn is_auth_system_table_id(id: TableId) -> bool {
+    id == system_table_id(SYSTEM_USERS)
+        || id == system_table_id(SYSTEM_GRANTS)
+        || id == system_table_id(SYSTEM_ROLES)
+        || id == system_table_id(SYSTEM_ROLE_GRANTS)
+}
+
 /// Check if a table ID belongs to one of the system's own tables (`1..FIRST_USER_TABLE_ID`).
 pub fn is_system_table_id(id: TableId) -> bool {
     id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
@@ -109,6 +118,7 @@ pub fn users_table_def() -> TableDef {
         .column(ColumnDef::new("password_expired", DataType::Boolean).nullable(false))
         .column(ColumnDef::new("created_at", DataType::Timestamp).nullable(true))
         .column(ColumnDef::new("updated_at", DataType::Timestamp).nullable(true))
+        .column(ColumnDef::new("default_roles", DataType::Text).nullable(true))
         .constraint(Constraint::PrimaryKey(vec![
             "username".to_string(),
             "host".to_string(),
@@ -142,8 +152,12 @@ pub fn grants_table_def() -> TableDef {
 pub fn roles_table_def() -> TableDef {
     TableDef::new(system_name(SYSTEM_ROLES))
         .column(ColumnDef::new("role_name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("role_host", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("created_at", DataType::Timestamp).nullable(true))
-        .constraint(Constraint::PrimaryKey(vec!["role_name".to_string()]))
+        .constraint(Constraint::PrimaryKey(vec![
+            "role_name".to_string(),
+            "role_host".to_string(),
+        ]))
 }
 
 /// Create the TableDef for system.role_grants (auth)
@@ -152,12 +166,14 @@ pub fn role_grants_table_def() -> TableDef {
         .column(ColumnDef::new("username", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("host", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("role_name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("role_host", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("with_admin_option", DataType::Boolean).nullable(false))
         .column(ColumnDef::new("granted_at", DataType::Timestamp).nullable(true))
         .constraint(Constraint::PrimaryKey(vec![
             "username".to_string(),
             "host".to_string(),
             "role_name".to_string(),
+            "role_host".to_string(),
         ]))
 }
 
@@ -213,6 +229,9 @@ pub fn procedures_table_def() -> TableDef {
         .column(ColumnDef::new("params_json", DataType::Text).nullable(false))
         .column(ColumnDef::new("body_sql", DataType::Text).nullable(false))
         .column(ColumnDef::new("returns_type", DataType::Varchar(255)).nullable(true))
+        .column(ColumnDef::new("definer_user", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("definer_host", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("sql_security", DataType::Varchar(16)).nullable(false))
         .constraint(Constraint::PrimaryKey(vec![
             "database_name".to_string(),
             "procedure_name".to_string(),
@@ -225,6 +244,9 @@ pub fn views_table_def() -> TableDef {
         .column(ColumnDef::new("database_name", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("view_name", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("query_sql", DataType::Text).nullable(false))
+        .column(ColumnDef::new("definer_user", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("definer_host", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("sql_security", DataType::Varchar(16)).nullable(false))
         .constraint(Constraint::PrimaryKey(vec![
             "database_name".to_string(),
             "view_name".to_string(),
@@ -240,6 +262,8 @@ pub fn triggers_table_def() -> TableDef {
         .column(ColumnDef::new("trigger_name", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("table_name", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("create_sql", DataType::Text).nullable(false))
+        .column(ColumnDef::new("definer_user", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("definer_host", DataType::Varchar(255)).nullable(false))
         .constraint(Constraint::PrimaryKey(vec![
             "database_name".to_string(),
             "trigger_name".to_string(),
@@ -253,13 +277,16 @@ pub fn trigger_def_to_row(def: &crate::catalog::TriggerDef) -> Row {
         Datum::String(def.name.clone()),
         Datum::String(def.table_name.table.clone()),
         Datum::String(def.create_sql.clone()),
+        Datum::String(def.definer.user.clone()),
+        Datum::String(def.definer.host.clone()),
     ])
 }
 
 /// Rebuild a trigger from its system.triggers row.
 pub fn row_to_trigger_def(row: &Row) -> Option<crate::catalog::TriggerDef> {
+    let vals = row.values();
     let [Datum::String(database), Datum::String(name), Datum::String(table), Datum::String(create_sql)] =
-        row.values()
+        vals.get(0..4)?
     else {
         return None;
     };
@@ -268,6 +295,9 @@ pub fn row_to_trigger_def(row: &Row) -> Option<crate::catalog::TriggerDef> {
     // the row holds the canonical names with their database.
     def.name = name.clone();
     def.table_name = TableName::new(database.clone(), table.clone());
+    if let (Some(Datum::String(u)), Some(Datum::String(h))) = (vals.get(4), vals.get(5)) {
+        def.definer = crate::sql::AccountId::new(u, h);
+    }
     Some(def)
 }
 
@@ -412,13 +442,17 @@ pub fn procedure_def_to_row(def: &ProcedureDef) -> Row {
         Datum::String(params_json),
         Datum::String(def.body_sql.clone()),
         Datum::String(def.returns_type.clone().unwrap_or_default()),
+        Datum::String(def.definer.user.clone()),
+        Datum::String(def.definer.host.clone()),
+        Datum::String(def.sql_security.as_str().to_string()),
     ])
 }
 
 /// Reconstruct a ProcedureDef from a system.procedures row
 pub fn row_to_procedure_def(row: &Row) -> Option<ProcedureDef> {
+    let vals = row.values();
     let [Datum::String(database), Datum::String(name), Datum::String(params_json), Datum::String(body_sql), returns] =
-        row.values()
+        vals.get(0..5)?
     else {
         return None;
     };
@@ -427,12 +461,22 @@ pub fn row_to_procedure_def(row: &Row) -> Option<ProcedureDef> {
         Datum::String(s) if !s.is_empty() => Some(s.clone()),
         _ => None,
     };
+    let definer = match (vals.get(5), vals.get(6)) {
+        (Some(Datum::String(u)), Some(Datum::String(h))) => crate::sql::AccountId::new(u, h),
+        _ => crate::sql::AccountId::root(),
+    };
+    let sql_security = match vals.get(7) {
+        Some(Datum::String(s)) => crate::sql::SqlSecurity::parse_str(s).unwrap_or_default(),
+        _ => crate::sql::SqlSecurity::Definer,
+    };
     Some(ProcedureDef {
         database: database.clone(),
         name: name.clone(),
         params,
         body_sql: body_sql.clone(),
         returns_type,
+        definer,
+        sql_security,
     })
 }
 
@@ -442,18 +486,33 @@ pub fn view_def_to_row(def: &ViewDef) -> Row {
         Datum::String(def.name.database.clone()),
         Datum::String(def.name.table.clone()),
         Datum::String(def.query_sql.clone()),
+        Datum::String(def.definer.user.clone()),
+        Datum::String(def.definer.host.clone()),
+        Datum::String(def.sql_security.as_str().to_string()),
     ])
 }
 
 /// Reconstruct a ViewDef from a system.views row
 pub fn row_to_view_def(row: &Row) -> Option<ViewDef> {
-    let [Datum::String(database), Datum::String(view), Datum::String(query_sql)] = row.values()
+    let vals = row.values();
+    let [Datum::String(database), Datum::String(view), Datum::String(query_sql)] =
+        vals.get(0..3)?
     else {
         return None;
+    };
+    let definer = match (vals.get(3), vals.get(4)) {
+        (Some(Datum::String(u)), Some(Datum::String(h))) => crate::sql::AccountId::new(u, h),
+        _ => crate::sql::AccountId::root(),
+    };
+    let sql_security = match vals.get(5) {
+        Some(Datum::String(s)) => crate::sql::SqlSecurity::parse_str(s).unwrap_or_default(),
+        _ => crate::sql::SqlSecurity::Definer,
     };
     Some(ViewDef {
         name: TableName::new(database.clone(), view.clone()),
         query_sql: query_sql.clone(),
+        definer,
+        sql_security,
     })
 }
 

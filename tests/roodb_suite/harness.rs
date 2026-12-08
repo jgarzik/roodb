@@ -41,6 +41,13 @@ impl TestServer {
         ServerManager::global().connect_as(user, password).await
     }
 
+    /// Connect as `user` without selecting an initial database.
+    pub async fn connect_as_no_db(&self, user: &str, password: &str) -> mysql_async::Result<Conn> {
+        ServerManager::global()
+            .connect_as_no_db(user, password)
+            .await
+    }
+
     /// Get the server port.
     pub fn port(&self) -> u16 {
         ServerManager::global().port()

@@ -185,10 +185,15 @@ where
                 .await;
         }
 
-        let authenticated = crate::server::auth::authenticate(
-            &self.engine.storage,
+        let activate_all = self
+            .engine
+            .activate_all_roles_on_login
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let authenticated = crate::server::auth::authenticate_with_acl(
+            &self.engine.acl_store,
             &response.username,
             self.engine.client_ip,
+            activate_all,
             |stored_hash| {
                 verify_native_password_with_hash(
                     &self.scramble,
@@ -196,11 +201,10 @@ where
                     &response.auth_response,
                 )
             },
-        )
-        .await;
+        );
 
-        match authenticated {
-            Ok(()) => {}
+        let auth_account = match authenticated {
+            Ok(acc) => acc,
             Err(AuthError::Denied) => return self.send_auth_error("Access denied").await,
             Err(AuthError::Internal(e)) => {
                 warn!(error = %e, "User lookup failed");
@@ -208,27 +212,40 @@ where
                     "Internal error during authentication".to_string(),
                 ));
             }
-        }
+        };
 
-        // Set authenticated user in session
-        self.engine.set_user(&response.username);
+        // Set authenticated account and initial active roles in session
+        self.engine.set_authenticated(auth_account);
         self.login_reader().set_max_payload(MAX_TOTAL_PAYLOAD_SIZE);
 
-        // A session may begin in a database, which must be there (an empty
-        // name is none).
+        // A session may begin in a database: check privilege first (1044),
+        // then existence (1049), as MySQL does.
         if let Some(db) = response.database.as_ref().filter(|db| !db.is_empty()) {
-            if !self.engine.catalog.read().database_exists(db) {
-                let message = format!("Unknown database '{db}'");
-                self.out().set_sequence(3);
-                self.out().packet(&encode_err_packet(
-                    codes::ER_BAD_DB_ERROR,
-                    "42000",
-                    &message,
+            if !crate::catalog::info_schema::is_info_schema_db(db) {
+                if let Err(err) = self.engine.authorize_database_access(db) {
+                    self.out().set_sequence(3);
+                    self.out()
+                        .packet(&encode_err_packet(err.code, err.sql_state, &err.message));
+                    self.out().flush().await?;
+                    return Err(ProtocolError::AuthFailed(err.message));
+                }
+                if !self.engine.catalog.read().database_exists(db) {
+                    let message = format!("Unknown database '{db}'");
+                    self.out().set_sequence(3);
+                    self.out().packet(&encode_err_packet(
+                        codes::ER_BAD_DB_ERROR,
+                        "42000",
+                        &message,
+                    ));
+                    self.out().flush().await?;
+                    return Err(ProtocolError::AuthFailed(message));
+                }
+                self.engine.session.set_database(Some(db.clone()));
+            } else {
+                self.engine.session.set_database(Some(
+                    crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
                 ));
-                self.out().flush().await?;
-                return Err(ProtocolError::AuthFailed(message));
             }
-            self.engine.session.set_database(Some(db.clone()));
         }
 
         Ok(())
@@ -360,6 +377,19 @@ where
 
             ParsedCommand::InitDb(db) => {
                 debug!(connection_id = self.connection_id, database = %db, "COM_INIT_DB");
+                if crate::catalog::info_schema::is_info_schema_db(&db) {
+                    self.engine.session.set_database(Some(
+                        crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+                    ));
+                    self.engine.send_ok().await?;
+                    return Ok(true);
+                }
+                if let Err(err) = self.engine.authorize_database_access(&db) {
+                    self.engine
+                        .send_error(err.code, err.sql_state, &err.message)
+                        .await?;
+                    return Ok(true);
+                }
                 // Validate database exists
                 let exists = {
                     let catalog = self.engine.catalog.read();
@@ -434,6 +464,107 @@ where
                 // The selected database is kept.
                 self.engine.reset_session(false).await;
                 self.param_types.clear();
+                self.engine.send_ok().await?;
+                Ok(true)
+            }
+
+            ParsedCommand::ChangeUser {
+                username,
+                auth_response,
+                database,
+                auth_plugin_name,
+            } => {
+                debug!(connection_id = self.connection_id, username = %username, "COM_CHANGE_USER");
+                let plugin = auth_plugin_name.as_deref().unwrap_or(AUTH_PLUGIN_NAME);
+                if plugin != AUTH_PLUGIN_NAME {
+                    self.engine
+                        .send_error(
+                            codes::ER_ACCESS_DENIED,
+                            states::ACCESS_DENIED,
+                            "Unsupported authentication plugin",
+                        )
+                        .await?;
+                    self.engine.close_after_reply = true;
+                    return Ok(true);
+                }
+
+                let activate_all = self
+                    .engine
+                    .activate_all_roles_on_login
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let authenticated = crate::server::auth::authenticate_with_acl(
+                    &self.engine.acl_store,
+                    &username,
+                    self.engine.client_ip,
+                    activate_all,
+                    |stored_hash| {
+                        verify_native_password_with_hash(
+                            &self.scramble,
+                            stored_hash,
+                            &auth_response,
+                        )
+                    },
+                );
+                let auth_account = match authenticated {
+                    Ok(acc) => acc,
+                    Err(_) => {
+                        let host = crate::server::auth::client_host_string(self.engine.client_ip);
+                        self.engine
+                            .send_error(
+                                codes::ER_ACCESS_DENIED,
+                                states::ACCESS_DENIED,
+                                &format!(
+                                    "Access denied for user '{}'@'{}' (using password: {})",
+                                    username,
+                                    host,
+                                    if auth_response.is_empty() {
+                                        "NO"
+                                    } else {
+                                        "YES"
+                                    }
+                                ),
+                            )
+                            .await?;
+                        self.engine.close_after_reply = true;
+                        return Ok(true);
+                    }
+                };
+
+                // Reset session state (transaction, temp tables, prepared statements, vars)
+                self.engine.reset_session(false).await;
+                self.param_types.clear();
+                self.engine.set_authenticated(auth_account);
+
+                if let Some(db) = database {
+                    if crate::catalog::info_schema::is_info_schema_db(&db) {
+                        self.engine.session.set_database(Some(
+                            crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+                        ));
+                    } else {
+                        if let Err(err) = self.engine.authorize_database_access(&db) {
+                            self.engine
+                                .send_error(err.code, err.sql_state, &err.message)
+                                .await?;
+                            self.engine.close_after_reply = true;
+                            return Ok(true);
+                        }
+                        if !self.engine.catalog.read().database_exists(&db) {
+                            self.engine
+                                .send_error(
+                                    codes::ER_BAD_DB_ERROR,
+                                    "42000",
+                                    &format!("Unknown database '{}'", db),
+                                )
+                                .await?;
+                            self.engine.close_after_reply = true;
+                            return Ok(true);
+                        }
+                        self.engine.session.set_database(Some(db));
+                    }
+                } else {
+                    self.engine.session.set_database(None);
+                }
+
                 self.engine.send_ok().await?;
                 Ok(true)
             }

@@ -12,7 +12,6 @@ multi-core machines.
 |------|-------|
 | MTD | Multi-table DELETE and UPDATE |
 | FKC | Foreign keys and CHECK |
-| ACL | Accounts and authorization |
 | MIG | Data directory format versions and migration |
 | MTS | MySQL test suite |
 | OPT | Deep CPU and adaptive performance |
@@ -48,44 +47,6 @@ Both are stored and never enforced.
   and column ID; the indexes MySQL requires on both sides;
   `foreign_key_checks`.
 - `CHECK` constraints, with MySQL's error codes.
-
-## ACL — Accounts and authorization
-
-Only `root` can log in, and `root` bypasses every check.
-
-- `CREATE USER`, `ALTER USER`, `DROP USER`, `RENAME USER`, `SET PASSWORD`,
-  `SHOW GRANTS`, roles; `mysql_native_password`. Account statements commit
-  implicitly, before and after, as `GRANT` and `REVOKE` do (add new ones
-  to `commits_around`).
-- The privilege model: database-level grants that do not depend on the
-  session's current database, the full set of MySQL privileges, `SUPER` in
-  place of the name `root`.
-  - `KILL` of another user's connection: `CONNECTION_ADMIN` or `SUPER`
-    (now the name `root`).
-  - Seeing other users' connections in `SHOW PROCESSLIST`: `PROCESS`
-    (now the name `root`).
-  - `LOCK TABLES`: the `LOCK TABLES` privilege besides `SELECT` on each
-    table (now `SELECT` alone).
-  - A connection's owner is its account (`user@host`), not its user name,
-    for `KILL` and the process list.
-- Enforcement at one choke point for planned statements, and in every
-  statement handled outside the planner (views, procedures, functions,
-  triggers, `LOAD DATA`, `SET GLOBAL`).
-  - Tables read by a subquery inside an expression (`WHERE x IN (SELECT
-    ...)`, the select list) are not checked: only those of `FROM`, joins,
-    derived tables and source queries are.
-  - A statement handled outside the planner that changes the schema
-    takes its metadata locks before anything checks who is asking:
-    privileges are to be checked first, so that an account without them
-    cannot hold a table against others.
-  - System tables are written through SQL statements only.
-  - `LOAD DATA INFILE` needs the `FILE` privilege.
-  - Locking reads need `SELECT` and one of `UPDATE`, `DELETE`,
-    `LOCK TABLES`.
-  - `SHOW` output filtered by what the account may see.
-  - Definer and invoker rights for views, procedures and triggers.
-- admin.md: the User Management and Privilege System sections describe the
-  intended interface; rewrite them from what works.
 
 ## MIG — Data directory format versions and migration
 
@@ -198,8 +159,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 - Not parsed (found by implicit_commit.test): `SHOW TRIGGERS`,
   `SHOW OPEN TABLES`, `SHOW ENGINE ...`,
-  `SHOW CREATE TRIGGER`, `SHOW PRIVILEGES`, `SHOW PROFILE`, `SHOW EVENTS`,
-  `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`, `RENAME USER`,
+  `SHOW CREATE TRIGGER`, `SHOW PROFILE`, `SHOW EVENTS`,
+  `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`,
   `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
   Those that change something commit implicitly in MySQL, before and
   after (`commits_around` in the engine).
@@ -244,8 +205,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   (1064 at the comma), both as a statement and in a `CREATE PROCEDURE`
   body (`SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`, `SELECT 6, 7
   INTO @'j 1', @`j 2``); MySQL accepts both.
-- An account name that is a keyword followed by a space and a quoted host
-  (`... user @'h'`) is read as a user variable `@'h'`.
 - A procedure argument that is a subquery expression
   (`CALL p((1) IN (SELECT ...))`) is refused.
 - `IF` in a function body returns NULL.
@@ -261,7 +220,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Almost no statement raises a warning (MySQL's truncation and conversion
   warnings: 1265, 1292, 1366, ...), so `SHOW WARNINGS` is mostly empty;
   `SHOW VARIABLES` lists only charset/collation variables.
-- `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).
 - An unaliased expression is labelled with its parsed form, not its text:
@@ -280,7 +238,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Protocol and interruption**
 - `LOAD DATA LOCAL INFILE` (`0xFB` client file request and `local_infile`).
 - `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
-  exchange (it takes no reply); `COM_CHANGE_USER` is refused.
+  exchange (it takes no reply).
 - An unknown command byte closes the connection without an error packet.
 - `XA` transactions.
 - `FLUSH TABLES WITH READ LOCK`.

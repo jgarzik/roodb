@@ -630,13 +630,10 @@ async fn set_values_are_read_with_the_users_privileges() {
     root.query_drop("INSERT INTO tsp_secret VALUES ('hunter2')")
         .await
         .unwrap();
-    root.query_drop(
-        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
-         VALUES ('tsp_user', '%', '', 'mysql_native_password', FALSE, FALSE)",
-    )
-    .await
-    .unwrap();
-    let mut user = server.connect_as("tsp_user", "").await.unwrap();
+    root.query_drop("CREATE USER 'tsp_user'@'%' IDENTIFIED BY ''")
+        .await
+        .unwrap();
+    let mut user = server.connect_as_no_db("tsp_user", "").await.unwrap();
     let db: String = root
         .query_first("SELECT DATABASE()")
         .await
@@ -663,9 +660,7 @@ async fn set_values_are_read_with_the_users_privileges() {
     assert_ne!(x.flatten().as_deref(), Some("hunter2"));
 
     drop(user);
-    root.query_drop("DELETE FROM mysql.users WHERE username = 'tsp_user'")
-        .await
-        .unwrap();
+    root.query_drop("DROP USER 'tsp_user'@'%'").await.unwrap();
     root.query_drop("DROP TABLE tsp_secret").await.unwrap();
 }
 
@@ -999,6 +994,12 @@ async fn statements_that_commit_implicitly() {
     ] {
         conn.query_drop(sql).await.unwrap();
     }
+    for sql in [
+        "DROP USER IF EXISTS 'ic_user'@'%'",
+        "CREATE USER 'ic_user'@'%'",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
     for (sql, commits) in [
         ("SELECT * FROM ic_t1", false),
         (
@@ -1050,6 +1051,7 @@ async fn statements_that_commit_implicitly() {
         "SET autocommit = 1",
         "DROP TEMPORARY TABLE ic_tmp",
         "DROP PROCEDURE ic_p",
+        "DROP USER IF EXISTS 'ic_user'@'%'",
         "DROP TABLE ic_trans, ic_t1, ic_t2, ic_t3",
     ] {
         conn.query_drop(sql).await.unwrap();

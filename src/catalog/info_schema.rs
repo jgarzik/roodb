@@ -356,11 +356,20 @@ impl InfoSchemaTable {
         td
     }
 
-    /// Materialize all rows of this virtual table from `catalog`.
-    /// `PROCESSLIST` is not in the catalog: its rows come from the server
-    /// (`server::connections::ProcessList`), and here it is empty.
+    /// Materialize all rows of this virtual table from `catalog` without
+    /// privilege filtering (used by unit tests and internal callers).
     pub fn materialize(self, catalog: &Catalog) -> Vec<Row> {
-        match self {
+        self.materialize_filtered(catalog, None)
+    }
+
+    /// Materialize rows of this virtual table from `catalog`, filtering by
+    /// `privs` (when `Some`) according to MySQL `INFORMATION_SCHEMA` visibility rules.
+    pub fn materialize_filtered(
+        self,
+        catalog: &Catalog,
+        privs: Option<&crate::sql::EffectivePrivileges>,
+    ) -> Vec<Row> {
+        let rows = match self {
             Self::Schemata => materialize_schemata(catalog),
             Self::Tables => materialize_tables(catalog),
             Self::Columns => materialize_columns(catalog),
@@ -375,7 +384,88 @@ impl InfoSchemaTable {
             Self::CharacterSets => materialize_character_sets(),
             Self::Collations => materialize_collations(),
             Self::Plugins | Self::Processlist => Vec::new(),
+        };
+        let Some(eff) = privs else {
+            return rows;
+        };
+        filter_info_schema_rows(self, rows, eff)
+    }
+}
+
+fn str_col(row: &Row, idx: usize) -> &str {
+    match row.values().get(idx) {
+        Some(Datum::String(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+fn filter_info_schema_rows(
+    table: InfoSchemaTable,
+    rows: Vec<Row>,
+    eff: &crate::sql::EffectivePrivileges,
+) -> Vec<Row> {
+    use crate::sql::{Privilege, RequiredPrivilege, RoutineKind};
+    match table {
+        InfoSchemaTable::Schemata => {
+            if eff.can_see_all_databases() {
+                return rows;
+            }
+            rows.into_iter()
+                .filter(|r| eff.has_any_on_database(str_col(r, 1)))
+                .collect()
         }
+        InfoSchemaTable::Tables
+        | InfoSchemaTable::Columns
+        | InfoSchemaTable::Statistics
+        | InfoSchemaTable::Views => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 1), str_col(r, 2)))
+            .collect(),
+        InfoSchemaTable::TableConstraints => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 3), str_col(r, 4)))
+            .collect(),
+        InfoSchemaTable::KeyColumnUsage => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 4), str_col(r, 5)))
+            .collect(),
+        InfoSchemaTable::ReferentialConstraints => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 1), str_col(r, 9)))
+            .collect(),
+        InfoSchemaTable::Routines => {
+            let can_see_all = eff.has_privilege(&RequiredPrivilege::global(Privilege::Super))
+                || eff.has_privilege(&RequiredPrivilege::select(
+                    crate::catalog::system_tables::SYSTEM_DATABASE,
+                    crate::catalog::system_tables::SYSTEM_PROCEDURES,
+                ));
+            if can_see_all {
+                return rows;
+            }
+            let self_definer = eff.account.to_string();
+            rows.into_iter()
+                .filter(|r| {
+                    let db = str_col(r, 2);
+                    let name = str_col(r, 3);
+                    let kind = if str_col(r, 4).eq_ignore_ascii_case("FUNCTION") {
+                        RoutineKind::Function
+                    } else {
+                        RoutineKind::Procedure
+                    };
+                    let definer = str_col(r, 27);
+                    definer == self_definer || eff.has_any_on_routine(kind, db, name)
+                })
+                .collect()
+        }
+        InfoSchemaTable::Triggers => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 5), str_col(r, 6)))
+            .collect(),
+        InfoSchemaTable::Engines
+        | InfoSchemaTable::Plugins
+        | InfoSchemaTable::CharacterSets
+        | InfoSchemaTable::Collations
+        | InfoSchemaTable::Processlist => rows,
     }
 }
 
@@ -1124,8 +1214,8 @@ fn materialize_views(catalog: &Catalog) -> Vec<Row> {
                 s(&v.query_sql),
                 s("NONE"),
                 s("NO"),
-                s("root@%"),
-                s("DEFINER"),
+                s(v.definer.to_string()),
+                s(v.sql_security.as_str()),
                 s("utf8mb4"),
                 s("utf8mb4_bin"),
             ])
@@ -1186,12 +1276,12 @@ fn materialize_routines(catalog: &Catalog) -> Vec<Row> {
                 s("NO"),
                 s("CONTAINS SQL"),
                 Datum::Null,
-                s("DEFINER"),
+                s(p.sql_security.as_str()),
                 Datum::Null,
                 Datum::Null,
                 s(""),
                 s(""),
-                s("root@%"),
+                s(p.definer.to_string()),
                 s("utf8mb4"),
                 s("utf8mb4_bin"),
                 s("utf8mb4_bin"),
@@ -1253,7 +1343,7 @@ fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
                 s("NEW"),
                 Datum::Null,
                 s(""),
-                s("root@%"),
+                s(t.definer.to_string()),
                 s("utf8mb4"),
                 s("utf8mb4_bin"),
                 s("utf8mb4_bin"),

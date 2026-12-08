@@ -144,6 +144,13 @@ pub enum ParsedCommand {
     StmtReset(u32),
     /// COM_RESET_CONNECTION
     ResetConnection,
+    /// COM_CHANGE_USER: re-authenticate and reset session state
+    ChangeUser {
+        username: String,
+        auth_response: Vec<u8>,
+        database: Option<String>,
+        auth_plugin_name: Option<String>,
+    },
     /// COM_PROCESS_KILL with the connection ID to end
     ProcessKill(u32),
     /// Unsupported command
@@ -222,6 +229,8 @@ pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
 
         Command::ResetConnection => Ok(ParsedCommand::ResetConnection),
 
+        Command::ChangeUser => parse_change_user(payload),
+
         Command::ProcessKill => {
             if payload.len() < 4 {
                 return Err(ProtocolError::InvalidPacket(
@@ -234,6 +243,85 @@ pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
 
         _ => Ok(ParsedCommand::Unsupported(cmd)),
     }
+}
+
+/// Parse a `COM_CHANGE_USER` (0x11) payload.
+///
+/// Layout: `username\0`, `auth_len` (1 byte) + `auth_response`, `database\0`,
+/// optional `2-byte charset`, optional `auth_plugin_name\0`.
+fn parse_change_user(payload: &[u8]) -> ProtocolResult<ParsedCommand> {
+    let user_end = payload.iter().position(|&b| b == 0).ok_or_else(|| {
+        ProtocolError::InvalidPacket("COM_CHANGE_USER missing NUL after user".into())
+    })?;
+    let username = String::from_utf8(payload[..user_end].to_vec()).map_err(|_| {
+        ProtocolError::InvalidPacket("invalid UTF-8 in COM_CHANGE_USER user".into())
+    })?;
+    let mut pos = user_end + 1;
+
+    if pos >= payload.len() {
+        return Err(ProtocolError::InvalidPacket(
+            "COM_CHANGE_USER missing auth_response".into(),
+        ));
+    }
+    let auth_len = payload[pos] as usize;
+    pos += 1;
+    if pos + auth_len > payload.len() {
+        return Err(ProtocolError::InvalidPacket(
+            "COM_CHANGE_USER auth_response truncated".into(),
+        ));
+    }
+    let auth_response = payload[pos..pos + auth_len].to_vec();
+    pos += auth_len;
+
+    let database = if pos < payload.len() {
+        let db_end = payload[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(payload.len());
+        let db = String::from_utf8(payload[pos..db_end].to_vec()).map_err(|_| {
+            ProtocolError::InvalidPacket("invalid UTF-8 in COM_CHANGE_USER database".into())
+        })?;
+        pos = (db_end + 1).min(payload.len());
+        if db.is_empty() {
+            None
+        } else {
+            Some(db)
+        }
+    } else {
+        None
+    };
+
+    // Optional 2-byte character set
+    if pos + 2 <= payload.len() {
+        pos += 2;
+    }
+
+    // Optional NUL-terminated auth_plugin_name
+    let auth_plugin_name = if pos < payload.len() {
+        let end = payload[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(payload.len());
+        let plugin = String::from_utf8(payload[pos..end].to_vec()).map_err(|_| {
+            ProtocolError::InvalidPacket("invalid UTF-8 in COM_CHANGE_USER auth plugin".into())
+        })?;
+        if plugin.is_empty() {
+            None
+        } else {
+            Some(plugin)
+        }
+    } else {
+        None
+    };
+
+    Ok(ParsedCommand::ChangeUser {
+        username,
+        auth_response,
+        database,
+        auth_plugin_name,
+    })
 }
 
 #[cfg(test)]

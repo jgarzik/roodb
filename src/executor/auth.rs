@@ -146,6 +146,7 @@ impl CreateUser {
             Datum::Bool(false),                            // password_expired
             Datum::Null,                                   // created_at
             Datum::Null,                                   // updated_at
+            Datum::Null,                                   // default_roles
         ]);
 
         // The account's row, under its name and host. Two sessions that
@@ -544,6 +545,15 @@ impl Grant {
                     "TABLE".to_string(),
                     Datum::String(database.clone()),
                     Datum::String(table.clone()),
+                ),
+                PrivilegeObject::Routine {
+                    kind,
+                    database,
+                    name,
+                } => (
+                    kind.as_str().to_string(),
+                    Datum::String(database.clone()),
+                    Datum::String(name.clone()),
                 ),
             };
 

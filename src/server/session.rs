@@ -1,6 +1,6 @@
 //! Session state for RooDB connections
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// MySQL 8.0 default sql_mode values
@@ -160,6 +160,20 @@ pub struct Session {
     pub database: Option<String>,
     /// Authenticated username
     pub user: String,
+    /// Matched grant account (`user@host_pattern`) from `mysql.users`
+    pub account: Option<crate::sql::AccountId>,
+    /// Client connecting host string (for `USER()`)
+    pub client_host: String,
+    /// Currently active roles in this session (`SET ROLE`)
+    pub active_roles: BTreeSet<crate::sql::AccountId>,
+    /// Generation-tagged pre-flattened effective privileges (zero-lock hot path)
+    cached_acl: Option<(u64, crate::sql::EffectivePrivileges)>,
+    /// Saved `(account, active_roles)` frames while executing inside a
+    /// `SQL SECURITY DEFINER` procedure, function, or trigger.
+    security_stack: Vec<(
+        Option<crate::sql::AccountId>,
+        BTreeSet<crate::sql::AccountId>,
+    )>,
 
     // Transaction state
     /// Active transaction ID (None = autocommit mode, no explicit transaction)
@@ -245,6 +259,11 @@ impl Session {
             connection_id,
             database: None,
             user: String::new(),
+            account: None,
+            client_host: "localhost".to_string(),
+            active_roles: BTreeSet::new(),
+            cached_acl: None,
+            security_stack: Vec::new(),
             // Transaction defaults
             current_txn: None,
             txn_view: None,
@@ -300,10 +319,20 @@ impl Session {
                 "__sys_connection_id".to_string(),
                 Datum::Int(self.connection_id as i64),
             );
-            // Store user and database for USER()/DATABASE() functions
+            // Store user, current_user, current_role and database for SQL session functions
+            let user_str = format!("{}@{}", self.user, self.client_host);
+            let cur_user_str = match &self.account {
+                Some(acc) => acc.to_string(),
+                None => user_str.clone(),
+            };
+            w.insert("__sys_user".to_string(), Datum::String(user_str));
             w.insert(
-                "__sys_user".to_string(),
-                Datum::String(format!("{}@localhost", self.user)),
+                "__sys_current_user".to_string(),
+                Datum::String(cur_user_str),
+            );
+            w.insert(
+                "__sys_current_role".to_string(),
+                Datum::String(Self::format_active_roles(&self.active_roles)),
             );
             w.insert(
                 "__sys_database".to_string(),
@@ -351,9 +380,158 @@ impl Session {
         session
     }
 
-    /// Set the authenticated user
+    /// Format active roles for `CURRENT_ROLE()` (MySQL 8.0 format: `` `r`@`h`,... `` or `NONE`).
+    pub fn format_active_roles(roles: &BTreeSet<crate::sql::AccountId>) -> String {
+        if roles.is_empty() {
+            "NONE".to_string()
+        } else {
+            roles
+                .iter()
+                .map(|r| {
+                    format!(
+                        "`{}`@`{}`",
+                        r.user.replace('`', "``"),
+                        r.host.replace('`', "``")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    }
+
+    /// Populate session identity after authentication succeeds.
+    pub fn set_authenticated(&mut self, auth: crate::server::auth::AuthenticatedAccount) {
+        self.user = auth.account.user.clone();
+        self.account = Some(auth.account);
+        self.client_host = auth.client_host;
+        self.active_roles = auth.initial_roles;
+        self.cached_acl = None;
+        self.sync_identity_vars();
+    }
+
+    /// Set the authenticated user (helper for internal tests).
     pub fn set_user(&mut self, user: String) {
+        self.account = Some(crate::sql::AccountId::with_any_host(&user));
         self.user = user;
+        self.cached_acl = None;
+        self.sync_identity_vars();
+    }
+
+    /// Update active roles for `SET ROLE` and invalidate the local ACL cache.
+    pub fn set_active_roles(&mut self, roles: BTreeSet<crate::sql::AccountId>) {
+        self.active_roles = roles;
+        self.cached_acl = None;
+        self.user_variables.write().insert(
+            "__sys_current_role".to_string(),
+            Datum::String(Self::format_active_roles(&self.active_roles)),
+        );
+    }
+
+    /// Sync `__sys_user`, `__sys_current_user`, and `__sys_current_role` in user_variables.
+    pub fn sync_identity_vars(&self) {
+        let user_str = format!("{}@{}", self.user, self.client_host);
+        let cur_user_str = match &self.account {
+            Some(acc) => acc.to_string(),
+            None => user_str.clone(),
+        };
+        let mut w = self.user_variables.write();
+        w.insert("__sys_user".to_string(), Datum::String(user_str));
+        w.insert(
+            "__sys_current_user".to_string(),
+            Datum::String(cur_user_str),
+        );
+        w.insert(
+            "__sys_current_role".to_string(),
+            Datum::String(Self::format_active_roles(&self.active_roles)),
+        );
+    }
+
+    /// Temporarily override `__sys_current_user` (used by DEFINER security contexts).
+    pub fn sync_current_user_var(&self, account: &crate::sql::AccountId) {
+        self.user_variables.write().insert(
+            "__sys_current_user".to_string(),
+            Datum::String(account.to_string()),
+        );
+    }
+
+    /// Push a `SQL SECURITY DEFINER` context onto the session security stack.
+    ///
+    /// Fails with MySQL 1449 (`ER_NO_SUCH_USER`) if `definer` no longer exists.
+    /// Callers MUST pair every `Ok(())` with [`Session::pop_security_context`].
+    pub fn push_definer_context(
+        &mut self,
+        acl_store: &crate::sql::AclStore,
+        definer: &crate::sql::AccountId,
+    ) -> Result<(), crate::sql::AuthzError> {
+        let snap = acl_store.snapshot();
+        if !snap.account_or_role_exists(definer) {
+            return Err(crate::sql::AuthzError::no_such_definer(definer));
+        }
+        let definer_roles = snap
+            .get_user(definer)
+            .map(|u| snap.login_roles(u, false))
+            .unwrap_or_default();
+        let prev_account = self.account.replace(definer.clone());
+        let prev_roles = std::mem::replace(&mut self.active_roles, definer_roles);
+        self.security_stack.push((prev_account, prev_roles));
+        self.cached_acl = None;
+        self.sync_current_user_var(definer);
+        self.user_variables.write().insert(
+            "__sys_current_role".to_string(),
+            Datum::String(Self::format_active_roles(&self.active_roles)),
+        );
+        Ok(())
+    }
+
+    /// Pop the innermost `SQL SECURITY DEFINER` frame and restore the caller's
+    /// account, active roles, and `CURRENT_USER()` / `CURRENT_ROLE()` state.
+    pub fn pop_security_context(&mut self) {
+        if let Some((prev_account, prev_roles)) = self.security_stack.pop() {
+            self.account = prev_account;
+            self.active_roles = prev_roles;
+            self.cached_acl = None;
+            self.sync_identity_vars();
+        }
+    }
+
+    /// Return the session's pre-flattened effective privileges.
+    ///
+    /// Hot path: one `AtomicU64::load(Acquire)` and direct reference return
+    /// (zero locks, zero `Arc` clones, zero allocations). Cold path refreshes
+    /// from `acl_store` only when the global ACL generation has advanced or
+    /// `SET ROLE` invalidated the local cache.
+    #[inline]
+    pub fn effective_privileges(
+        &mut self,
+        acl_store: &crate::sql::AclStore,
+    ) -> &crate::sql::EffectivePrivileges {
+        let gen = acl_store.generation();
+        let stale = !matches!(self.cached_acl, Some((g, _)) if g == gen);
+        if stale {
+            let mut pruned_roles = false;
+            let eff = match &self.account {
+                Some(account) => {
+                    let snap = acl_store.snapshot();
+                    // Prune any active roles that were revoked or dropped since the last generation.
+                    if !self.active_roles.is_empty() {
+                        let direct = snap.direct_roles(account);
+                        let before = self.active_roles.len();
+                        self.active_roles
+                            .retain(|r| direct.iter().any(|(dr, _)| dr == r));
+                        pruned_roles = self.active_roles.len() != before;
+                    }
+                    snap.compile_effective(account, &self.active_roles)
+                }
+                None => crate::sql::EffectivePrivileges::empty(crate::sql::AccountId::new(
+                    &self.user, "%",
+                )),
+            };
+            if pruned_roles {
+                self.sync_identity_vars();
+            }
+            self.cached_acl = Some((gen, eff));
+        }
+        &self.cached_acl.as_ref().expect("cached_acl populated").1
     }
 
     /// Set the current database

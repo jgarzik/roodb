@@ -9,6 +9,7 @@ use crate::catalog::info_schema::InfoSchemaTable;
 use crate::catalog::Catalog;
 use crate::server::connections::ProcessList;
 use crate::server::session::UserVariables;
+use crate::sql::EffectivePrivileges;
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
@@ -19,7 +20,7 @@ use super::row::Row;
 use super::Executor;
 
 /// Streams rows materialized from a virtual `information_schema` table,
-/// applying any pushed-down `WHERE` filter expression.
+/// applying privilege visibility filtering and any pushed-down `WHERE` filter.
 pub struct InfoSchemaScan {
     table: InfoSchemaTable,
     catalog: Arc<RwLock<Catalog>>,
@@ -28,6 +29,8 @@ pub struct InfoSchemaScan {
     user_variables: UserVariables,
     /// Where `PROCESSLIST` rows come from; without it the table is empty.
     processes: Option<ProcessList>,
+    /// Caller's effective privileges for filtering visible schemas/tables/routines/triggers.
+    privileges: Option<Arc<EffectivePrivileges>>,
     rows: Vec<Row>,
     cursor: usize,
 }
@@ -40,6 +43,7 @@ impl InfoSchemaScan {
         params: Arc<[Datum]>,
         user_variables: UserVariables,
         processes: Option<ProcessList>,
+        privileges: Option<Arc<EffectivePrivileges>>,
     ) -> Self {
         Self {
             table,
@@ -48,6 +52,7 @@ impl InfoSchemaScan {
             params,
             user_variables,
             processes,
+            privileges,
             rows: Vec::new(),
             cursor: 0,
         }
@@ -61,7 +66,8 @@ impl Executor for InfoSchemaScan {
             (InfoSchemaTable::Processlist, Some(processes)) => processes.rows(),
             _ => {
                 let guard = self.catalog.read();
-                self.table.materialize(&guard)
+                self.table
+                    .materialize_filtered(&guard, self.privileges.as_deref())
             }
         };
         if let Some(ref filter) = self.filter {

@@ -110,7 +110,7 @@ Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
 recorded result is MySQL's output, line for line. Where RooDB cannot run a
 part yet, the extract drops it with a `# [RooDB-skip]` note, or adjusts it
 with a `# [RooDB-changed]` note, naming the reason and its roadmap item
-(MTS, MTD, ACL). Tier 44's known differences:
+(MTS, MTD). Tier 44's known differences:
 
 | Test | Known differences |
 |------|-------------------|
@@ -121,7 +121,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | innodb_consistent | `innodb_lock_wait_timeout` set by the session |
 | temp_table_savepoint | No truncation when not strict; `UPDATE IGNORE`, `INTO OUTFILE`, `LOAD DATA`; `INSERT IGNORE` warnings |
 | lock | Multi-table `DELETE` (MTD); `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables, 1442, `LOW_PRIORITY` |
-| implicit_commit | Statements not parsed yet: accounts and grants, events, tablespaces, key caches, `HANDLER`, profiling, replication `SHOW`s, `ALTER VIEW/PROCEDURE/FUNCTION` |
+| implicit_commit | Statements not parsed yet: events, tablespaces, key caches, `HANDLER`, profiling, replication `SHOW`s, `ALTER VIEW/PROCEDURE/FUNCTION` |
 | sp_trans | Functions and triggers that change rows; `SQLEXCEPTION` handlers; multi-table `UPDATE` (MTD) |
 | lock_multi | MyISAM `READ LOCAL` concurrent inserts; expression labels keep their parsed form (`GET_LOCK('l',100)`) |
 | deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC`; no `SHOW ENGINE INNODB STATUS` |

@@ -45,6 +45,8 @@ pub struct Resolver<'a> {
     temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
     /// Whether any table resolved during this statement came from `temp_tables`.
     used_temp: RefCell<Option<String>>,
+    /// Whether any virtual `information_schema` table was resolved.
+    used_info_schema: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -65,6 +67,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -82,6 +85,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -110,6 +114,11 @@ impl<'a> Resolver<'a> {
     /// Whether any table resolved so far was a session temporary table.
     pub fn used_temp_table(&self) -> bool {
         self.used_temp.borrow().is_some()
+    }
+
+    /// Whether any table resolved so far was a virtual `information_schema` table.
+    pub fn used_info_schema(&self) -> bool {
+        self.used_info_schema.get()
     }
 
     /// The name of the first session temporary table resolved, if any.
@@ -1779,6 +1788,7 @@ impl<'a> Resolver<'a> {
                                 columns: joined_cols.clone(),
                                 inner_query: None,
                                 index_hints: Vec::new(),
+                                view_security: None,
                             }],
                             joins: vec![],
                             filter: None,
@@ -2020,6 +2030,7 @@ impl<'a> Resolver<'a> {
                                 columns: joined_cols.clone(),
                                 inner_query: None,
                                 index_hints: Vec::new(),
+                                view_security: None,
                             }],
                             joins: vec![],
                             filter: None,
@@ -2809,6 +2820,7 @@ impl<'a> Resolver<'a> {
                         columns: vec![],
                         inner_query: None,
                         index_hints: Vec::new(),
+                        view_security: None,
                     });
                 }
 
@@ -2857,6 +2869,7 @@ impl<'a> Resolver<'a> {
                             columns,
                             inner_query: Some(Box::new(cte_select.clone())),
                             index_hints: Vec::new(),
+                            view_security: None,
                         });
                     }
                 }
@@ -2869,6 +2882,7 @@ impl<'a> Resolver<'a> {
                         crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
                     {
                         self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
+                        self.used_info_schema.set(true);
                         return Ok(ResolvedTableRef {
                             name: table_name.table.clone(),
                             table: Some(table_name),
@@ -2882,6 +2896,7 @@ impl<'a> Resolver<'a> {
                                 .collect(),
                             inner_query: None,
                             index_hints: Vec::new(),
+                            view_security: None,
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -2908,6 +2923,7 @@ impl<'a> Resolver<'a> {
                             .collect(),
                         inner_query: None,
                         index_hints: resolved_hints,
+                        view_security: None,
                     });
                 }
 
@@ -2936,6 +2952,7 @@ impl<'a> Resolver<'a> {
                         database: Some(view_def.name.database.clone()),
                         temp_tables: None,
                         used_temp: RefCell::new(None),
+                        used_info_schema: Cell::new(false),
                         used: Default::default(),
                         connection_collation: self.connection_collation,
                     };
@@ -2973,6 +2990,9 @@ impl<'a> Resolver<'a> {
                             .resolve_query_order_limit(&mut inner_select, &query)
                             .map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
+                        if within.used_info_schema() {
+                            self.used_info_schema.set(true);
+                        }
                         let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> = inner_select
                             .columns
                             .iter()
@@ -2999,6 +3019,11 @@ impl<'a> Resolver<'a> {
                             .collect();
                         let effective_alias =
                             alias_name.unwrap_or_else(|| table_name.table.clone());
+                        let view_security = crate::planner::logical::ViewSecurity {
+                            view: view_def.name.clone(),
+                            definer: view_def.definer.clone(),
+                            sql_security: view_def.sql_security,
+                        };
                         return Ok(ResolvedTableRef {
                             name: table_name.table.clone(),
                             // The view, in its database: what a
@@ -3008,6 +3033,7 @@ impl<'a> Resolver<'a> {
                             columns,
                             inner_query: Some(Box::new(inner_select)),
                             index_hints: Vec::new(),
+                            view_security: Some(view_security),
                         });
                     }
                 }
@@ -3062,6 +3088,7 @@ impl<'a> Resolver<'a> {
                     columns,
                     inner_query: Some(Box::new(inner_select)),
                     index_hints: Vec::new(),
+                    view_security: None,
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),
@@ -5907,6 +5934,13 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
             "Access denied for user to database 'information_schema'",
         ));
     }
+    if crate::catalog::system_tables::is_system_table(name) {
+        return Err(SqlError::mysql(
+            3554,
+            "HY000",
+            format!("Access to system table '{}' is rejected.", name),
+        ));
+    }
     Ok(())
 }
 
@@ -6359,8 +6393,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "WEIGHT_STRING" => Ok(DataType::Blob),
         "CRC32" => Ok(DataType::BigInt),
         "CONNECTION_ID" | "LAST_INSERT_ID" => Ok(DataType::BigInt),
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "VERSION" | "DATABASE"
-        | "SCHEMA" => Ok(DataType::Text),
+        "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "SYSTEM_USER" | "VERSION"
+        | "DATABASE" | "SCHEMA" => Ok(DataType::Text),
         "SLEEP" => Ok(DataType::BigInt),
         "FOUND_ROWS" | "ROW_COUNT" => Ok(DataType::BigInt),
         "BIT_COUNT" => Ok(DataType::BigInt),
