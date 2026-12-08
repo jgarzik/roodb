@@ -1288,14 +1288,14 @@ impl QueryEngine {
 
         if killed {
             self.abandon_statement(start).await;
-            self.out.error(&interrupted());
+            self.emit_error(&interrupted());
         } else if let Some(e) = row_error {
             self.abandon_statement(start).await;
             if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
                 self.roll_back_open_transaction().await;
             }
             let (code, state, msg) = executor_error_code_and_state(&e);
-            self.out.error(&QueryError::new(code, state, msg));
+            self.emit_error(&QueryError::new(code, state, msg));
         } else {
             let status = self.status();
             self.end_rows(status);
@@ -1432,19 +1432,25 @@ impl QueryEngine {
                 && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         };
 
-        // Handle DO statement — evaluate expression, discard result, send OK
-        // Errors are propagated (e.g., overflow), but successful results are discarded.
+        // Handle DO statement — evaluate expression(s), discard result, send OK.
+        // Errors propagate with their exact MySQL error code, SQLSTATE, and diagnostics.
         if starts_with_ci("DO ") {
-            let expr_sql = trimmed[3..].trim().trim_end_matches(';');
-            let select_sql = format!("SELECT {}", expr_sql);
-            match self.execute_sql_silent(&select_sql).await {
-                Ok(_) => return self.send_ok().await,
-                Err(e) => {
-                    return self
-                        .send_error(codes::ER_DATA_OUT_OF_RANGE, states::GENERAL_ERROR, &e)
-                        .await;
-                }
+            let expr_sql = trimmed[3..].trim().trim_end_matches(';').trim();
+            if expr_sql.is_empty() {
+                return self
+                    .send_error(
+                        codes::ER_PARSE_ERROR,
+                        states::SYNTAX_ERROR,
+                        "You have an error in your SQL syntax near ''",
+                    )
+                    .await;
             }
+            let select_sql = format!("SELECT {expr_sql}");
+            let prev = self.rows_as_ok;
+            self.rows_as_ok = true;
+            let res = self.handle_query(&select_sql).await;
+            self.rows_as_ok = prev;
+            return res;
         }
 
         // Handle SQL-level PREPARE/EXECUTE/DEALLOCATE (text protocol prepared statements)
@@ -1530,22 +1536,17 @@ impl QueryEngine {
                 {
                     return self.send_authz_error(&e).await;
                 }
+                if let Err(msg) = crate::sql::SqlMode::parse(
+                    mode_val.trim().trim_matches('\'').trim_matches('"'),
+                    crate::sql::SqlMode::DEFAULT,
+                ) {
+                    return self.send_error(1231, "42000", &msg).await;
+                }
                 return self.send_ok().await;
             }
-            self.session.set_sql_mode(&mode_val);
-            // Update evaluator flag immediately for the current session
-            crate::executor::eval::set_no_unsigned_subtraction(
-                &self.session.user_variables(),
-                self.session.has_sql_mode("NO_UNSIGNED_SUBTRACTION"),
-            );
-            crate::executor::eval::set_error_for_division_by_zero(
-                &self.session.user_variables(),
-                self.session.has_sql_mode("ERROR_FOR_DIVISION_BY_ZERO"),
-            );
-            crate::executor::eval::set_strict_trans_tables(
-                &self.session.user_variables(),
-                self.session.has_sql_mode("STRICT_TRANS_TABLES"),
-            );
+            if let Err(msg) = self.session.set_sql_mode(&mode_val) {
+                return self.send_error(1231, "42000", &msg).await;
+            }
             return self.send_ok().await;
         }
 
@@ -1782,7 +1783,7 @@ impl QueryEngine {
                 return match self.kill(id, query_only) {
                     Ok(()) => self.send_ok().await,
                     Err(e) => {
-                        self.out.error(&e);
+                        self.emit_error(&e);
                         Ok(())
                     }
                 };
@@ -3099,8 +3100,7 @@ impl QueryEngine {
             .await
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
-        let strict = self.session.has_sql_mode("STRICT_TRANS_TABLES")
-            || self.session.has_sql_mode("STRICT_ALL_TABLES");
+        let strict = self.session.sql_mode().is_strict();
         let mdl_owner = self.lock_owner();
         let mdl_wait = self.session.metadata_lock_wait;
 
@@ -7453,36 +7453,98 @@ impl QueryEngine {
                     .map(|_| Some(())),
             }
         }
-        // SHOW WARNINGS
-        else if sql_upper.starts_with("SHOW WARNINGS") {
-            let rows: Vec<Vec<String>> = self
+        // SHOW WARNINGS [LIMIT [offset,] count]
+        else if sql_upper == "SHOW WARNINGS"
+            || sql_upper.starts_with("SHOW WARNINGS ")
+            || sql_upper.starts_with("SHOW WARNINGS;")
+        {
+            let tail = &sql_trimmed["SHOW WARNINGS".len()..];
+            let (offset, limit) = match crate::sql::parse_show_diagnostics_limit(tail) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return self
+                        .send_error(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, &msg)
+                        .await
+                        .map(Some);
+                }
+            };
+            let rows: Vec<crate::executor::row::Row> = self
                 .session
-                .warnings()
+                .diagnostics
+                .slice_conditions(offset, limit)
                 .iter()
-                .map(|w| vec![w.level.clone(), w.code.to_string(), w.message.clone()])
+                .map(|c| {
+                    crate::executor::row::Row::new(vec![
+                        Datum::String(c.level.as_str().to_string()),
+                        Datum::UnsignedInt(u64::from(c.code)),
+                        Datum::String(c.message.clone()),
+                    ])
+                })
                 .collect();
-            self.send_custom_result_set(&["Level", "Code", "Message"], &rows)
-                .await
-                .map(Some)
+            self.send_typed_result_set(
+                &[
+                    ("Level", crate::catalog::DataType::Varchar(7)),
+                    ("Code", crate::catalog::DataType::BigIntUnsigned),
+                    ("Message", crate::catalog::DataType::Varchar(512)),
+                ],
+                rows,
+            )
+            .await
+            .map(Some)
         }
-        // SHOW ERRORS
-        else if sql_upper.starts_with("SHOW ERRORS") {
-            let rows: Vec<Vec<String>> = self
+        // SHOW ERRORS [LIMIT [offset,] count]
+        else if sql_upper == "SHOW ERRORS"
+            || sql_upper.starts_with("SHOW ERRORS ")
+            || sql_upper.starts_with("SHOW ERRORS;")
+        {
+            let tail = &sql_trimmed["SHOW ERRORS".len()..];
+            let (offset, limit) = match crate::sql::parse_show_diagnostics_limit(tail) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return self
+                        .send_error(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, &msg)
+                        .await
+                        .map(Some);
+                }
+            };
+            let rows: Vec<crate::executor::row::Row> = self
                 .session
-                .warnings()
-                .iter()
-                .filter(|w| w.level == "Error")
-                .map(|w| vec![w.level.clone(), w.code.to_string(), w.message.clone()])
+                .diagnostics
+                .slice_errors(offset, limit)
+                .into_iter()
+                .map(|c| {
+                    crate::executor::row::Row::new(vec![
+                        Datum::String(c.level.as_str().to_string()),
+                        Datum::UnsignedInt(u64::from(c.code)),
+                        Datum::String(c.message.clone()),
+                    ])
+                })
                 .collect();
-            self.send_custom_result_set(&["Level", "Code", "Message"], &rows)
-                .await
-                .map(Some)
+            self.send_typed_result_set(
+                &[
+                    ("Level", crate::catalog::DataType::Varchar(7)),
+                    ("Code", crate::catalog::DataType::BigIntUnsigned),
+                    ("Message", crate::catalog::DataType::Varchar(512)),
+                ],
+                rows,
+            )
+            .await
+            .map(Some)
         }
-        // SHOW COUNT(*) WARNINGS
-        else if sql_upper.contains("SHOW COUNT") && sql_upper.contains("WARNINGS") {
-            let count = self.session.warning_count();
-            let rows = vec![vec![count.to_string()]];
-            self.send_custom_result_set(&["@@session.warning_count"], &rows)
+        // SHOW COUNT(*) WARNINGS / SHOW COUNT(*) ERRORS
+        else if let Some(is_errors) = Self::parse_show_count_diagnostics(sql_trimmed) {
+            let (col_name, count) = if is_errors {
+                ("@@session.error_count", self.session.total_error_count())
+            } else {
+                (
+                    "@@session.warning_count",
+                    self.session.total_warning_count(),
+                )
+            };
+            let rows = vec![crate::executor::row::Row::new(vec![Datum::Int(
+                count as i64,
+            )])];
+            self.send_typed_result_set(&[(col_name, crate::catalog::DataType::BigInt)], rows)
                 .await
                 .map(Some)
         }
@@ -8386,6 +8448,13 @@ impl QueryEngine {
                     Some(dir) => Datum::String(dir.clone()),
                     None => Datum::Null,
                 },
+                "warning_count" => {
+                    Datum::UnsignedInt(self.session.diagnostics.prev_warning_count())
+                }
+                "error_count" => Datum::UnsignedInt(self.session.diagnostics.prev_error_count()),
+                "max_error_count" => {
+                    Datum::UnsignedInt(self.session.diagnostics.max_error_count() as u64)
+                }
                 "version" => Datum::String("8.0.0-RooDB".to_string()),
                 "version_comment" => Datum::String("RooDB".to_string()),
                 "default_storage_engine" | "storage_engine" => Datum::String("RooDB".to_string()),
@@ -11014,6 +11083,41 @@ impl QueryEngine {
         Ok(())
     }
 
+    /// Record an error in the session's diagnostics area and send it to the client.
+    pub(crate) fn emit_error(&mut self, err: &QueryError) {
+        self.session
+            .diagnostics
+            .push_error(err.code, err.sqlstate.clone(), err.message.clone());
+        self.out.error(err);
+    }
+
+    /// Match `SHOW COUNT(*) WARNINGS` (returns `Some(false)`) or
+    /// `SHOW COUNT(*) ERRORS` (returns `Some(true)`), tolerating whitespace.
+    fn parse_show_count_diagnostics(sql: &str) -> Option<bool> {
+        fn kw<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+            let head = text.get(..word.len())?;
+            let after = &text[word.len()..];
+            let ends = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            (head.eq_ignore_ascii_case(word) && ends).then(|| after.trim_start())
+        }
+        let rest = kw(sql.trim_start(), "SHOW")?;
+        let rest = kw(rest, "COUNT")?;
+        let rest = rest.strip_prefix('(')?.trim_start();
+        let rest = rest.strip_prefix('*')?.trim_start();
+        let rest = rest.strip_prefix(')')?.trim_start();
+        if let Some(tail) = kw(rest, "WARNINGS") {
+            if tail.trim_end_matches(';').trim().is_empty() {
+                return Some(false);
+            }
+        }
+        if let Some(tail) = kw(rest, "ERRORS") {
+            if tail.trim_end_matches(';').trim().is_empty() {
+                return Some(true);
+            }
+        }
+        None
+    }
+
     /// Send an error
     pub(crate) async fn send_error(
         &mut self,
@@ -11040,8 +11144,8 @@ impl QueryEngine {
         } else {
             message
         };
-        self.out
-            .error(&QueryError::new(code, state.to_string(), message));
+        let err = QueryError::new(code, state.to_string(), message);
+        self.emit_error(&err);
         Ok(())
     }
 

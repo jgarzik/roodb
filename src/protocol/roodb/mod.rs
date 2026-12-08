@@ -571,9 +571,10 @@ where
 
             ParsedCommand::ProcessKill(id) => {
                 // As KILL CONNECTION id
+                self.engine.session.clear_warnings();
                 match self.engine.kill(u64::from(id), false) {
                     Ok(()) => self.engine.send_ok().await?,
-                    Err(e) => self.engine.out.error(&e),
+                    Err(e) => self.engine.emit_error(&e),
                 }
                 Ok(true)
             }
@@ -594,6 +595,11 @@ where
 
     /// Handle COM_STMT_PREPARE: parse SQL, store AST, send COM_STMT_PREPARE_OK.
     async fn handle_stmt_prepare(&mut self, sql: &str) -> ProtocolResult<()> {
+        // Clear previous statement's diagnostics so a refused prepare records its
+        // own Error in SHOW WARNINGS / SHOW ERRORS, and a successful prepare reports
+        // only its own warning count.
+        self.engine.session.clear_warnings();
+
         let ps = match self.engine.prepared_stmts.prepare(sql) {
             Ok(ps) => ps,
             Err(e) => {
@@ -609,9 +615,10 @@ where
         // in the prepare response; without them it hangs waiting for data.
         let col_names = select_column_names(&ps.parsed_stmt).unwrap_or_default();
         let num_columns = col_names.len() as u16;
+        let warning_count = self.engine.session.warning_count();
 
         // Send COM_STMT_PREPARE_OK
-        let ok_packet = encode_prepare_ok(stmt_id, num_columns, num_params);
+        let ok_packet = encode_prepare_ok(stmt_id, num_columns, num_params, warning_count);
         self.out().packet(&ok_packet);
 
         // Send parameter column definitions (type=VARCHAR as placeholder)
