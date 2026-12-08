@@ -446,8 +446,8 @@ wait records what it waits for in the connection's `Interrupt`
 (`cancel::waiting`, a guard: metadata locks, user-level locks, `SLEEP`), and that shows as
 the State in its place. `SHOW [FULL] PROCESSLIST` reads the registry
 directly; `information_schema.PROCESSLIST` through the executor, which an
-`ExecutorEngine` gets as a `ProcessList` (the registry and the viewer's
-user: `root` sees all).
+`ExecutorEngine` gets as a `ProcessList` (the registry, the viewer's
+`AccountId`, and whether `PROCESS` or `SUPER` is held).
 
 **Additional Files**:
 - `prepared.rs` — Prepared statement lifecycle (prepare, execute, close)
@@ -589,11 +589,11 @@ SQL parsing and semantic analysis.
   GLOBAL values live in `TransactionManager::defaults` (`SessionDefaults`)
   and are what a session starts with, at login and reset
 
-**Privileges** (`privileges.rs`):
-- MySQL-compatible privilege checking with hierarchical scope: global (`*.*`), database (`db.*`), table (`db.table`)
-- `Privilege` enum: All, Select, Insert, Update, Delete, Create, Drop, Alter, Index, GrantOption
-- `HostPattern`: MySQL-style `'user'@'host'` wildcard matching with specificity ranking
-- `check_privilege()` / `check_privileges()`: Verify grants from `mysql.users` / `mysql.grants`
+**Privileges and ACL** (`privileges.rs`, `acl_stmt.rs`, `server/query/engine/acl.rs`):
+- Typed `StaticPrivs` / `DynamicPrivs` bitmasks (`u64`) across global (`*.*`), database (`db.*`), table (`db.tbl`), and routine (`PROCEDURE`/`FUNCTION db.name`) scopes
+- Raft-synced `AclStore`: lock-free `AtomicU64` generation counter (Shared L1 state across cores on the hot path) + `RwLock<Arc<AclSnapshot>>` touched only on login, role changes, or auth DDL / `FLUSH PRIVILEGES` commits; per-session cached `EffectivePrivileges` gives instant cluster-wide revocation with zero locks on normal queries
+- Unforgeable zero-sized `Authorized` proof token required at compile time before MDL acquisition and execution across all planned and unplanned paths (zero hardcoded `root` bypasses)
+- Full MySQL 8.0 account & role lifecycle (`CREATE`/`ALTER`/`DROP`/`RENAME USER`, `SET PASSWORD`, `CREATE`/`DROP ROLE`, transitive cycle-safe role grants, `SET DEFAULT ROLE`, `SET ROLE`, `SHOW GRANTS [USING]`, `SHOW PRIVILEGES`), `HostPattern` specificity ranking, `DEFINER`/`INVOKER` security for views/routines/triggers, `SHOW`/`INFORMATION_SCHEMA` visibility filtering, and refusal of direct writes to built-in `mysql.*` system tables (error 3554)
 
 ### `storage/`
 

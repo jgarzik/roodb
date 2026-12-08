@@ -40,13 +40,15 @@ temporary tables never leave the session that owns them.
 
 ## Module Locking Inventory
 
-### Server (`src/server/`)
+### Server (`src/server/`, `src/sql/privileges.rs`)
 
 | Component | Type | Purpose |
 |-----------|------|---------|
 | `next_conn_id` | AtomicU32 | Connection ID allocation |
+| `AclStore::generation` | AtomicU64 | Lock-free L1-shared generation counter checked by every session on each statement to detect ACL changes |
+| `AclStore::snapshot` | parking_lot::RwLock<Arc<AclSnapshot>> | Immutable in-memory snapshot of users, grants, and roles; read only on login, role changes, or generation bumps; replaced on Raft apply of auth system-table changesets and `FLUSH PRIVILEGES` |
 
-No locks held during connection spawn.
+No locks held during connection spawn. In `LsmStateMachine::apply`, `AclStore::reload_from_storage` completes before acquiring `Catalog`'s write lock (never nested with `Catalog` and never held across an `await`).
 
 ### Query engine (`src/server/query/`, `src/server/temp_store.rs`)
 
