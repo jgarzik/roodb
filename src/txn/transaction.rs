@@ -143,12 +143,13 @@ impl CompletionType {
 }
 
 /// What a session starts with: the `GLOBAL` values of the transaction
-/// variables.
+/// variables and session constraint flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionDefaults {
     pub traits: TxnTraits,
     pub autocommit: bool,
     pub completion: CompletionType,
+    pub foreign_key_checks: bool,
 }
 
 impl Default for SessionDefaults {
@@ -157,6 +158,7 @@ impl Default for SessionDefaults {
             traits: TxnTraits::default(),
             autocommit: true,
             completion: CompletionType::NoChain,
+            foreign_key_checks: true,
         }
     }
 }

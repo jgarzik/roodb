@@ -1696,6 +1696,8 @@ impl ExecutorEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -1711,6 +1713,8 @@ impl ExecutorEngine {
                             raft_node.clone(),
                         )
                         .with_indexes(indexes.clone())
+                        .with_foreign_keys(foreign_keys.clone())
+                        .with_check_constraints(check_constraints.clone())
                         .with_auto_increment(*auto_increment)
                         .with_default_collation(*default_collation),
                     ))
@@ -1724,6 +1728,8 @@ impl ExecutorEngine {
                             self.catalog.clone(),
                         )
                         .with_indexes(indexes.clone())
+                        .with_foreign_keys(foreign_keys.clone())
+                        .with_check_constraints(check_constraints.clone())
                         .with_auto_increment(*auto_increment)
                         .with_default_collation(*default_collation),
                     ))
@@ -1756,6 +1762,8 @@ impl ExecutorEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -1767,6 +1775,8 @@ impl ExecutorEngine {
                     columns: columns.clone(),
                     constraints: constraints.clone(),
                     indexes: indexes.clone(),
+                    foreign_keys: foreign_keys.clone(),
+                    check_constraints: check_constraints.clone(),
                     auto_increment: *auto_increment,
                     default_collation: *default_collation,
                     if_not_exists: *if_not_exists,

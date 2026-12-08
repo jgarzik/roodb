@@ -633,18 +633,20 @@ pub fn apply_alter_table_ops(
                 def.add_constraint(constraint.clone());
             }
 
+            AlterTableOp::AddForeignKey(_)
+            | AlterTableOp::AddCheck(_)
+            | AlterTableOp::DropCheck { .. }
+            | AlterTableOp::AlterCheck { .. } => {
+                // Full DDL validation & application wired in Commit 2.
+            }
+
             AlterTableOp::DropPrimaryKey => {
                 return Err(needs_rebuild("dropping the primary key"));
             }
 
             AlterTableOp::DropForeignKey { name } => {
-                def.constraints.retain(|c| {
-                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(name)
-                    } else {
-                        true
-                    }
-                });
+                def.foreign_keys
+                    .retain(|fk| !fk.name.eq_ignore_ascii_case(name));
             }
 
             AlterTableOp::DropConstraint { name } => {
@@ -1218,19 +1220,19 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 _ => def.add_constraint(constraint.clone()),
             },
 
+            AlterTableOp::AddForeignKey(_)
+            | AlterTableOp::AddCheck(_)
+            | AlterTableOp::DropCheck { .. }
+            | AlterTableOp::AlterCheck { .. } => {}
+
             AlterTableOp::DropPrimaryKey => {
                 def.drop_primary_key()
                     .map_err(|_| ExecutorError::CantDropKey("PRIMARY".to_string()))?;
             }
 
             AlterTableOp::DropForeignKey { name } => {
-                def.constraints.retain(|c| {
-                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(name)
-                    } else {
-                        true
-                    }
-                });
+                def.foreign_keys
+                    .retain(|fk| !fk.name.eq_ignore_ascii_case(name));
             }
 
             AlterTableOp::DropConstraint { name } => {
@@ -1676,6 +1678,10 @@ pub struct CreateTable {
     constraints: Vec<Constraint>,
     /// Index specifications (PRIMARY KEY and secondary KEY/INDEX/UNIQUE)
     indexes: Vec<IndexSpec>,
+    /// Foreign key specifications
+    foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    /// CHECK constraint specifications
+    check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
     /// Optional explicit initial AUTO_INCREMENT value
     auto_increment: Option<u64>,
     /// Default table collation
@@ -1704,6 +1710,8 @@ impl CreateTable {
             columns,
             constraints,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
@@ -1727,6 +1735,8 @@ impl CreateTable {
             columns,
             constraints,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
@@ -1747,6 +1757,23 @@ impl CreateTable {
     #[must_use]
     pub fn with_indexes(mut self, indexes: Vec<IndexSpec>) -> Self {
         self.indexes = indexes;
+        self
+    }
+
+    /// Attach foreign key specifications.
+    #[must_use]
+    pub fn with_foreign_keys(mut self, foreign_keys: Vec<crate::catalog::ForeignKeySpec>) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
+    }
+
+    /// Attach CHECK constraint specifications.
+    #[must_use]
+    pub fn with_check_constraints(
+        mut self,
+        check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
+    ) -> Self {
+        self.check_constraints = check_constraints;
         self
     }
 
@@ -2586,7 +2613,11 @@ impl_one_shot_ddl!(RenameTable);
 
 /// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
 /// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
-pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>) -> String {
+pub fn reconstruct_create_table(
+    td: &TableDef,
+    next_auto_increment: Option<u64>,
+    catalog: Option<&Catalog>,
+) -> String {
     use crate::catalog::system_tables::data_type_to_string;
 
     let mut parts = Vec::new();
@@ -2668,35 +2699,91 @@ pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>)
                 let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
                 parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
             }
-            Constraint::ForeignKey {
-                name,
-                columns,
-                ref_table,
-                ref_columns,
+        }
+    }
+
+    for fk in &td.foreign_keys {
+        let col_list: Vec<String> = fk
+            .column_ids
+            .iter()
+            .filter_map(|&cid| td.get_column_by_id(cid).map(|c| format!("`{}`", c.name)))
+            .collect();
+        let (ref_tbl_sql, ref_cols): (String, Vec<String>) = match &fk.target {
+            crate::catalog::ForeignKeyTarget::Bound {
+                table_id,
+                column_ids,
             } => {
-                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
-                let ref_list: Vec<String> =
-                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
-                if let Some(fk_name) = name {
-                    parts.push(format!(
-                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        fk_name,
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
+                if let Some(parent) = if *table_id == td.id && td.id.0 != 0 {
+                    Some(td)
                 } else {
-                    parts.push(format!(
-                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
+                    catalog.and_then(|c| c.table_by_id(*table_id))
+                } {
+                    let tbl = if parent.name.database == td.name.database {
+                        format!("`{}`", parent.name.table)
+                    } else {
+                        format!("`{}`.`{}`", parent.name.database, parent.name.table)
+                    };
+                    let rcols = column_ids
+                        .iter()
+                        .filter_map(|&cid| {
+                            parent
+                                .get_column_by_id(cid)
+                                .map(|c| format!("`{}`", c.name))
+                        })
+                        .collect();
+                    (tbl, rcols)
+                } else {
+                    continue;
                 }
             }
-            Constraint::Check(expr) => {
-                parts.push(format!("CHECK ({})", expr));
+            crate::catalog::ForeignKeyTarget::Unbound {
+                table_name,
+                column_names,
+            } => {
+                let tbl = if table_name.database == td.name.database {
+                    format!("`{}`", table_name.table)
+                } else {
+                    format!("`{}`.`{}`", table_name.database, table_name.table)
+                };
+                let rcols = column_names.iter().map(|c| format!("`{}`", c)).collect();
+                (tbl, rcols)
             }
+        };
+        let mut line = format!(
+            "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES {} ({})",
+            fk.name,
+            col_list.join(", "),
+            ref_tbl_sql,
+            ref_cols.join(", ")
+        );
+        if !matches!(
+            fk.on_delete,
+            crate::catalog::ReferentialAction::NoAction
+                | crate::catalog::ReferentialAction::Restrict
+        ) {
+            line.push_str(&format!(" ON DELETE {}", fk.on_delete.sql_name()));
+        }
+        if !matches!(
+            fk.on_update,
+            crate::catalog::ReferentialAction::NoAction
+                | crate::catalog::ReferentialAction::Restrict
+        ) {
+            line.push_str(&format!(" ON UPDATE {}", fk.on_update.sql_name()));
+        }
+        parts.push(line);
+    }
+
+    for chk in &td.check_constraints {
+        if chk.enforced {
+            parts.push(format!(
+                "CONSTRAINT `{}` CHECK ({})",
+                chk.name, chk.expr_sql
+            ));
+        } else {
+            parts.push(format!(
+                "CONSTRAINT `{}` CHECK ({}) /*!80016 NOT ENFORCED */",
+                chk.name, chk.expr_sql
+            ));
         }
     }
 
@@ -2907,7 +2994,7 @@ impl ShowCreateTable {
             } else {
                 None
             };
-            let ddl = reconstruct_create_table(&td, next_auto_inc);
+            let ddl = reconstruct_create_table(&td, next_auto_inc, Some(&self.catalog.read()));
             Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
         } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
             let ddl = format!(
@@ -3728,6 +3815,10 @@ pub struct CreateTableAs {
     columns: Vec<ColumnDef>,
     constraints: Vec<Constraint>,
     indexes: Vec<IndexSpec>,
+    #[allow(dead_code)]
+    foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    #[allow(dead_code)]
+    check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
     auto_increment: Option<u64>,
     default_collation: crate::collation::CollationId,
     if_not_exists: bool,
@@ -3745,6 +3836,8 @@ pub struct CreateTableAsParams {
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<Constraint>,
     pub indexes: Vec<IndexSpec>,
+    pub foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    pub check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
     pub auto_increment: Option<u64>,
     pub default_collation: crate::collation::CollationId,
     pub if_not_exists: bool,
@@ -3761,6 +3854,8 @@ impl CreateTableAs {
             columns: params.columns,
             constraints: params.constraints,
             indexes: params.indexes,
+            foreign_keys: params.foreign_keys,
+            check_constraints: params.check_constraints,
             auto_increment: params.auto_increment,
             default_collation: params.default_collation,
             if_not_exists: params.if_not_exists,

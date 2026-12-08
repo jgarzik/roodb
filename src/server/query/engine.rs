@@ -5508,6 +5508,7 @@ impl QueryEngine {
                         },
                         autocommit: self.session.autocommit,
                         completion: self.session.completion_type,
+                        foreign_key_checks: self.session.foreign_key_checks,
                     },
                 };
                 return Ok(match var {
@@ -5517,6 +5518,7 @@ impl QueryEngine {
                     }
                     TxnVar::TransactionReadOnly => TxnVarValue::Flag(defaults.traits.read_only),
                     TxnVar::CompletionType => TxnVarValue::Completion(defaults.completion),
+                    TxnVar::ForeignKeyChecks => TxnVarValue::Flag(defaults.foreign_key_checks),
                 });
             }
             VarValue::Other(expr) => self.evaluate_var_expr(var, expr).await?,
@@ -5553,11 +5555,13 @@ impl QueryEngine {
                 };
                 Ok(TxnVarValue::Isolation(level))
             }
-            TxnVar::Autocommit | TxnVar::TransactionReadOnly => match (index, text.as_str()) {
-                (Some(0), _) | (None, "OFF") => Ok(TxnVarValue::Flag(false)),
-                (Some(1), _) | (None, "ON") => Ok(TxnVarValue::Flag(true)),
-                _ => Err(refused()),
-            },
+            TxnVar::Autocommit | TxnVar::TransactionReadOnly | TxnVar::ForeignKeyChecks => {
+                match (index, text.as_str()) {
+                    (Some(0), _) | (None, "OFF") => Ok(TxnVarValue::Flag(false)),
+                    (Some(1), _) | (None, "ON") => Ok(TxnVarValue::Flag(true)),
+                    _ => Err(refused()),
+                }
+            }
             TxnVar::CompletionType => {
                 use crate::txn::CompletionType as C;
                 match (index, text.as_str()) {
@@ -5675,6 +5679,16 @@ impl QueryEngine {
                         }),
                     },
                 )
+            }
+            TxnVarValue::Flag(on) if var == crate::sql::txn_stmt::TxnVar::ForeignKeyChecks => {
+                if scope == TxnScope::Global {
+                    self.require_global_admin()?;
+                    self.txn_manager
+                        .update_defaults(|d| d.foreign_key_checks = on);
+                } else {
+                    self.session.foreign_key_checks = on;
+                }
+                Ok(())
             }
             TxnVarValue::Flag(on) => {
                 if scope == TxnScope::Global {
@@ -6240,6 +6254,8 @@ impl QueryEngine {
             columns,
             constraints,
             indexes,
+            foreign_keys,
+            check_constraints,
             auto_increment,
             if_not_exists,
             default_collation,
@@ -6250,6 +6266,8 @@ impl QueryEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -6258,6 +6276,8 @@ impl QueryEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -6268,6 +6288,8 @@ impl QueryEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -6277,6 +6299,8 @@ impl QueryEngine {
                 columns,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation,
@@ -6290,6 +6314,15 @@ impl QueryEngine {
                 ))));
             }
         };
+
+        if !foreign_keys.is_empty() {
+            return Ok(Some(Err(QueryError::new(
+                1215,
+                "HY000",
+                "Cannot add foreign key constraint",
+            ))));
+        }
+        let _ = check_constraints;
 
         if crate::catalog::system_tables::is_system_table(&name) {
             return Ok(Some(Err(QueryError::new(
@@ -7219,6 +7252,12 @@ impl QueryEngine {
                     .as_deref()
                     .map(|db| self.catalog.read().database_collation(db))
                     .unwrap_or(crate::collation::CollationId::DEFAULT);
+                let is_global = sql_upper.starts_with("SHOW GLOBAL VARIABLES");
+                let fkc_val = if is_global {
+                    self.txn_manager.defaults().foreign_key_checks
+                } else {
+                    self.session.foreign_key_checks
+                };
                 let vars = [
                     (
                         "character_set_client",
@@ -7260,6 +7299,10 @@ impl QueryEngine {
                         crate::collation::CollationId::DEFAULT
                             .sql_name()
                             .to_string(),
+                    ),
+                    (
+                        "foreign_key_checks",
+                        if fkc_val { "ON" } else { "OFF" }.to_string(),
                     ),
                 ];
                 vars.into_iter()
@@ -7945,6 +7988,11 @@ impl QueryEngine {
                     defaults.autocommit
                 } else {
                     self.session.autocommit
+                }),
+                "foreign_key_checks" => flag(if global {
+                    defaults.foreign_key_checks
+                } else {
+                    self.session.foreign_key_checks
                 }),
                 "innodb_lock_wait_timeout" => {
                     Datum::String(self.session.lock_wait_timeout.as_secs().to_string())

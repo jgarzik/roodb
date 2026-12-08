@@ -535,13 +535,14 @@ pub fn parse(sql: &str) -> Option<Result<TxnStmt, SyntaxError>> {
     Some(stmt.and_then(|stmt| p.end().map(|()| stmt)))
 }
 
-/// A transaction variable `SET` can assign.
+/// A transaction or constraint-check variable `SET` can assign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnVar {
     Autocommit,
     TransactionIsolation,
     TransactionReadOnly,
     CompletionType,
+    ForeignKeyChecks,
 }
 
 impl TxnVar {
@@ -551,6 +552,7 @@ impl TxnVar {
             "transaction_isolation" => Self::TransactionIsolation,
             "transaction_read_only" => Self::TransactionReadOnly,
             "completion_type" => Self::CompletionType,
+            "foreign_key_checks" => Self::ForeignKeyChecks,
             _ => return None,
         })
     }
@@ -562,6 +564,7 @@ impl TxnVar {
             Self::TransactionIsolation => "transaction_isolation",
             Self::TransactionReadOnly => "transaction_read_only",
             Self::CompletionType => "completion_type",
+            Self::ForeignKeyChecks => "foreign_key_checks",
         }
     }
 }
@@ -1084,6 +1087,32 @@ mod tests {
             mixed.rest.as_deref(),
             Some("SET GLOBAL sql_mode = 'A,B', @x = (1, 2)")
         );
+        assert!(
+            parse_set_variables("SET foreign_key_checks = 0").is_some_and(|s| s.assignments
+                == vec![a(
+                    TxnScope::Session,
+                    TxnVar::ForeignKeyChecks,
+                    VarValue::Int(0)
+                )]
+                && s.rest.is_none())
+        );
+        assert!(parse_set_variables(
+            "SET GLOBAL foreign_key_checks = OFF, @@foreign_key_checks = ON"
+        )
+        .is_some_and(|s| s.assignments
+            == vec![
+                a(
+                    TxnScope::Global,
+                    TxnVar::ForeignKeyChecks,
+                    VarValue::Text("OFF".into())
+                ),
+                a(
+                    TxnScope::Session,
+                    TxnVar::ForeignKeyChecks,
+                    VarValue::Text("ON".into())
+                ),
+            ]
+            && s.rest.is_none()));
         for sql in [
             "SET sql_mode = ''",
             "SET @x = 1",
