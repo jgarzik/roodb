@@ -1197,19 +1197,34 @@ pub fn extract_definer_and_security(
     let mut definer = None;
     let mut security = None;
 
-    // Strip `DEFINER = <account | CURRENT_USER[()]>` if present before VIEW/PROCEDURE/FUNCTION/TRIGGER.
+    // Strip `DEFINER = <account | CURRENT_USER[()]>` if present before VIEW/PROCEDURE/FUNCTION/TRIGGER,
+    // collapsing adjacent whitespace to a single space so downstream `CREATE PROCEDURE` / `CREATE FUNCTION`
+    // prefix checks still match.
     if let Some((start, end, parsed)) = find_definer_clause(&out)? {
         definer = Some(parsed);
-        out.replace_range(start..end, " ");
+        replace_clause_single_space(&mut out, start, end);
     }
 
     // Strip `SQL SECURITY {DEFINER | INVOKER}`
     if let Some((start, end, parsed)) = find_sql_security_clause(&out)? {
         security = Some(parsed);
-        out.replace_range(start..end, " ");
+        replace_clause_single_space(&mut out, start, end);
     }
 
     Ok((definer, security, out))
+}
+
+fn replace_clause_single_space(s: &mut String, start: usize, end: usize) {
+    let bytes = s.as_bytes();
+    let mut lo = start;
+    while lo > 0 && bytes[lo - 1].is_ascii_whitespace() {
+        lo -= 1;
+    }
+    let mut hi = end;
+    while hi < bytes.len() && bytes[hi].is_ascii_whitespace() {
+        hi += 1;
+    }
+    s.replace_range(lo..hi, " ");
 }
 
 /// Find a `DEFINER = <account>` clause outside string literals and comments.

@@ -317,7 +317,11 @@ impl QueryEngine {
             required
                 .push(RequiredPrivilege::select(&lock.table.database, &lock.table.table).into());
             required.push(
-                RequiredPrivilege::lock_tables(&lock.table.database, &lock.table.table).into(),
+                RequiredPrivilege::new(
+                    crate::sql::Privilege::LockTables,
+                    crate::sql::PrivilegeObject::Database(lock.table.database.clone()),
+                )
+                .into(),
             );
         }
         let _auth = self

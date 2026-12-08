@@ -418,29 +418,39 @@ drop temporary table t4;
 --echo # SQLCOM_GRANT
 --echo #
 
-# [RooDB-skip] create user mysqltest_2@localhost;
-# [RooDB-skip] grant all on test.t1 to mysqltest_2@localhost with grant option;
+create user mysqltest_2@localhost;
+let $statement=
+  grant all on test.t1 to mysqltest_2@localhost with grant option;
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_REVOKE
 --echo #
-# [RooDB-skip] revoke select on test.t1 from mysqltest_2@localhost;
+let $statement=
+  revoke select on test.t1 from mysqltest_2@localhost;
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_REVOKE_ALL
 --echo #
 
-# [RooDB-skip] revoke all on test.t1 from mysqltest_2@localhost;
+let $statement=
+  revoke all on test.t1 from mysqltest_2@localhost;
+source include/implicit_commit_helper.inc;
 
-# [RooDB-skip] drop user mysqltest_2@localhost;
+drop user mysqltest_2@localhost;
 
 --echo #
 --echo # SQLCOM_SHOW_GRANTS
 --echo #
 
-# [RooDB-skip] show grants;
+let $statement=
+  show grants;
+source include/implicit_commit_helper.inc;
 
-# [RooDB-skip] show grants for current_user();
+let $statement=
+  show grants for current_user();
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_LOCK_TABLES
@@ -719,7 +729,9 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_PRIVILEGES
 --echo #
 
-# [RooDB-skip] show privileges;
+let $statement=
+  show privileges;
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_HELP
@@ -731,19 +743,25 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_CREATE_USER
 --echo #
 
-# [RooDB-skip] create user trxusr1;
+let $statement=
+  create user trxusr1;
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_RENAME_USER
 --echo #
 
-# [RooDB-skip] rename user 'trxusr1' to 'trxusr2';
+let $statement=
+  rename user 'trxusr1' to 'trxusr2';
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_DROP_USER
 --echo #
 
-# [RooDB-skip] drop user trxusr2;
+let $statement=
+  drop user trxusr2;
+source include/implicit_commit_helper.inc;
 
 --echo #
 --echo # SQLCOM_CHECKSUM

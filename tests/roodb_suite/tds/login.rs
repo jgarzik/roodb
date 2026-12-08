@@ -268,3 +268,79 @@ async fn test_tds_login_without_database_creates_and_drops_table() {
 
     server.shutdown().await;
 }
+
+/// Multi-user TDS login honors ACL grants and denies unauthorized writes.
+#[tokio::test]
+async fn test_tds_multi_user_privileges() {
+    use mysql_async::prelude::*;
+
+    let server = TestServer::start("tds_acl_multi_user").await;
+    let mut root = server.connect().await;
+    let _ = root.query_drop("DROP USER IF EXISTS 'tds_ro'@'%'").await;
+    let _ = root.query_drop("DROP DATABASE IF EXISTS tds_acl_db").await;
+    root.query_drop("CREATE DATABASE tds_acl_db").await.unwrap();
+    root.query_drop("CREATE TABLE tds_acl_db.items (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO tds_acl_db.items VALUES (99)")
+        .await
+        .unwrap();
+    root.query_drop("CREATE USER 'tds_ro'@'%' IDENTIFIED BY 'tdspw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT ON tds_acl_db.items TO 'tds_ro'@'%'")
+        .await
+        .unwrap();
+
+    // Initial database `test` without privileges must be denied with SQL Server 4060.
+    match connect_as(&server, TRANSPORTS[0].0, "tds_ro", "tdspw").await {
+        Err(tiberius::error::Error::Server(e)) => {
+            assert_eq!(e.code(), 4060, "expected 4060 for unauthorized DB: {e:?}");
+        }
+        other => panic!("expected TDS 4060 for unauthorized DB, got {other:?}"),
+    }
+
+    // Connecting to authorized database `tds_acl_db` succeeds and enforces read-only.
+    let mut cfg = tiberius::Config::new();
+    cfg.host("127.0.0.1");
+    cfg.port(server.tds_port());
+    cfg.authentication(tiberius::AuthMethod::sql_server("tds_ro", "tdspw"));
+    cfg.database("tds_acl_db");
+    cfg.encryption(TRANSPORTS[0].0);
+    cfg.trust_cert();
+    let tcp = TcpStream::connect(cfg.get_addr()).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let mut client = tiberius::Client::connect(
+        cfg,
+        tokio_util::compat::TokioAsyncWriteCompatExt::compat_write(tcp),
+    )
+    .await
+    .expect("TDS login as tds_ro to tds_acl_db must succeed");
+    let row = client
+        .simple_query("SELECT id FROM tds_acl_db.items")
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<i32, _>(0), Some(99));
+
+    let write_res = match client
+        .simple_query("INSERT INTO tds_acl_db.items VALUES (100)")
+        .await
+    {
+        Ok(stream) => stream.into_results().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    assert!(
+        write_res.is_err(),
+        "TDS user without INSERT privilege must be denied"
+    );
+    drop(client);
+
+    root.query_drop("DROP USER 'tds_ro'@'%'").await.unwrap();
+    root.query_drop("DROP DATABASE tds_acl_db").await.unwrap();
+    drop(root);
+    server.shutdown().await;
+}

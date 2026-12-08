@@ -178,6 +178,8 @@ struct PlanUse {
     used: Arc<[(TableName, crate::catalog::ObjectStamp)]>,
     /// Whether it uses a temporary table of the session too.
     uses_temp: bool,
+    /// Whether it reads any virtual `information_schema` table.
+    uses_info_schema: bool,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -198,6 +200,7 @@ impl PlanUse {
         PlanUse {
             used,
             uses_temp: resolver.used_temp_table(),
+            uses_info_schema: resolver.used_info_schema(),
             planned_at: catalog.schema_version(),
         }
     }
@@ -976,6 +979,7 @@ impl QueryEngine {
                     PlanUse {
                         used: Arc::clone(&cp.used),
                         uses_temp: cp.uses_temp,
+                        uses_info_schema: cp.uses_info_schema,
                         planned_at: cp.schema_version,
                     },
                 ))
@@ -1157,6 +1161,7 @@ impl QueryEngine {
                 temp_version,
                 used: Arc::clone(&plan_use.used),
                 uses_temp: plan_use.uses_temp,
+                uses_info_schema: plan_use.uses_info_schema,
                 collation_connection: self.session.collation_connection,
             });
         }
@@ -1384,15 +1389,16 @@ impl QueryEngine {
         self.sync_functions();
         self.read_lock = None;
 
-        // Check for transaction commands first
-        if let Some(()) = self.try_handle_transaction_command(sql).await? {
+        // Handle MySQL account, role, grant, revoke, SET PASSWORD/ROLE, and
+        // SHOW GRANTS/PRIVILEGES BEFORE transaction/SET variable parsing so
+        // `SET ROLE`, `SET DEFAULT ROLE`, and `SET PASSWORD` are never eaten
+        // by `parse_set_variables`.
+        if let Some(()) = self.try_handle_acl_statement(sql).await? {
             return Ok(());
         }
 
-        // Handle MySQL account, role, grant, revoke, and SHOW GRANTS/PRIVILEGES
-        // statements (before LOCK TABLES generic parser check, since acl_stmt
-        // enforces LOCK TABLES 1100 and implicit commits directly).
-        if let Some(()) = self.try_handle_acl_statement(sql).await? {
+        // Check for transaction commands
+        if let Some(()) = self.try_handle_transaction_command(sql).await? {
             return Ok(());
         }
 
@@ -6930,11 +6936,7 @@ impl QueryEngine {
         &mut self,
         plan_use: &PlanUse,
     ) -> Option<Arc<crate::sql::EffectivePrivileges>> {
-        let touches_is = plan_use
-            .used
-            .iter()
-            .any(|(name, _)| crate::catalog::info_schema::is_info_schema_db(&name.database));
-        if touches_is {
+        if plan_use.uses_info_schema {
             Some(Arc::new(
                 self.session.effective_privileges(&self.acl_store).clone(),
             ))

@@ -418,3 +418,126 @@ async fn test_write_delete_sequence() {
     node2.shutdown().await.unwrap();
     node3.shutdown().await.unwrap();
 }
+
+/// Auth system-table changes proposed through Raft automatically reload
+/// `AclStore` on the leader and all followers (instant cluster-wide grant and
+/// revocation propagation).
+#[tokio::test]
+#[serial]
+async fn test_raft_acl_store_replication_and_instant_reload() {
+    use roodb::catalog::store::insert_row;
+    use roodb::catalog::system_tables::SYSTEM_USERS;
+    use roodb::executor::datum::Datum;
+    use roodb::executor::row::Row;
+    use roodb::sql::AccountId;
+
+    let (tls1, tls2, tls3, _cert_files) = generate_cluster_tls_configs();
+    let base_port = test_port(16400);
+
+    let addr1: SocketAddr = format!("127.0.0.1:{}", base_port).parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+
+    let storage1 = test_storage("acl_repl1").await;
+    let storage2 = test_storage("acl_repl2").await;
+    let storage3 = test_storage("acl_repl3").await;
+    let catalog1 = test_catalog();
+    let catalog2 = test_catalog();
+    let catalog3 = test_catalog();
+
+    let mut node1 = RaftNode::new(1, addr1, tls1, storage1.0, catalog1, storage1.1, false)
+        .await
+        .unwrap();
+    let mut node2 = RaftNode::new(2, addr2, tls2, storage2.0, catalog2, storage2.1, false)
+        .await
+        .unwrap();
+    let mut node3 = RaftNode::new(3, addr3, tls3, storage3.0, catalog3, storage3.1, false)
+        .await
+        .unwrap();
+
+    node1.add_peer(2, addr2);
+    node1.add_peer(3, addr3);
+    node2.add_peer(1, addr1);
+    node2.add_peer(3, addr3);
+    node3.add_peer(1, addr1);
+    node3.add_peer(2, addr2);
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    let members = vec![(1, addr1), (2, addr2), (3, addr3)];
+    node1.bootstrap_cluster(members).await.unwrap();
+
+    let nodes = [&node1, &node2, &node3];
+    wait_for_leader(&nodes, LEADER_ELECTION_TIMEOUT_MS)
+        .await
+        .expect("No leader found");
+
+    let init_gens: Vec<u64> = nodes.iter().map(|n| n.acl_store().generation()).collect();
+    let target = AccountId::new("repl_user", "%");
+
+    // Insert a mysql.users row for repl_user@%.
+    let user_row = Row::new(vec![
+        Datum::String("repl_user".to_string()),
+        Datum::String("%".to_string()),
+        Datum::String(String::new()),
+        Datum::String("mysql_native_password".to_string()),
+        Datum::Bool(false),
+        Datum::Bool(false),
+        Datum::Bool(false),
+        Datum::String("NONE".to_string()),
+    ]);
+    let ins_change = insert_row(SYSTEM_USERS, &user_row);
+    let del_key = ins_change.key.clone();
+    let mut insert_cs = ChangeSet::new();
+    insert_cs.push(ins_change);
+    propose_on_leader(&nodes, insert_cs, LEADER_ELECTION_TIMEOUT_MS)
+        .await
+        .unwrap();
+
+    // Wait for all 3 nodes to apply the replicated ACL change and bump AclStore generation.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let all_synced = nodes.iter().enumerate().all(|(i, n)| {
+            n.acl_store().generation() > init_gens[i]
+                && n.acl_store().snapshot().get_user(&target).is_some()
+        });
+        if all_synced {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "all Raft nodes must reload AclStore after auth table commit"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Now delete the account through Raft and verify instant removal across all nodes.
+    let mid_gens: Vec<u64> = nodes.iter().map(|n| n.acl_store().generation()).collect();
+    let mut del_cs = ChangeSet::new();
+    del_cs.push(RowChange::delete(del_key));
+    propose_on_leader(&nodes, del_cs, LEADER_ELECTION_TIMEOUT_MS)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let all_revoked = nodes.iter().enumerate().all(|(i, n)| {
+            n.acl_store().generation() > mid_gens[i]
+                && n.acl_store().snapshot().get_user(&target).is_none()
+        });
+        if all_revoked {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "all Raft nodes must propagate account deletion to AclStore"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    node1.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node3.shutdown().await.unwrap();
+}

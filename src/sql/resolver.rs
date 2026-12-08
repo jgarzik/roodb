@@ -45,6 +45,8 @@ pub struct Resolver<'a> {
     temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
     /// Whether any table resolved during this statement came from `temp_tables`.
     used_temp: RefCell<Option<String>>,
+    /// Whether any virtual `information_schema` table was resolved.
+    used_info_schema: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -65,6 +67,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -82,6 +85,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -110,6 +114,11 @@ impl<'a> Resolver<'a> {
     /// Whether any table resolved so far was a session temporary table.
     pub fn used_temp_table(&self) -> bool {
         self.used_temp.borrow().is_some()
+    }
+
+    /// Whether any table resolved so far was a virtual `information_schema` table.
+    pub fn used_info_schema(&self) -> bool {
+        self.used_info_schema.get()
     }
 
     /// The name of the first session temporary table resolved, if any.
@@ -2873,6 +2882,7 @@ impl<'a> Resolver<'a> {
                         crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
                     {
                         self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
+                        self.used_info_schema.set(true);
                         return Ok(ResolvedTableRef {
                             name: table_name.table.clone(),
                             table: Some(table_name),
@@ -2942,6 +2952,7 @@ impl<'a> Resolver<'a> {
                         database: Some(view_def.name.database.clone()),
                         temp_tables: None,
                         used_temp: RefCell::new(None),
+                        used_info_schema: Cell::new(false),
                         used: Default::default(),
                         connection_collation: self.connection_collation,
                     };
@@ -2979,6 +2990,9 @@ impl<'a> Resolver<'a> {
                             .resolve_query_order_limit(&mut inner_select, &query)
                             .map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
+                        if within.used_info_schema() {
+                            self.used_info_schema.set(true);
+                        }
                         let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> = inner_select
                             .columns
                             .iter()
