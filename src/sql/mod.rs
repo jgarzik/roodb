@@ -6,6 +6,7 @@
 //! - `TypeChecker`: Validates types in expressions
 //! - `privileges`: MySQL-compatible privilege system
 
+pub mod acl_stmt;
 pub mod error;
 pub mod load_data;
 pub mod parser;

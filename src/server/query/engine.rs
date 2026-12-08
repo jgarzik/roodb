@@ -339,6 +339,7 @@ const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try resta
 /// What a write gets on a node that is not the primary.
 use crate::raft::NOT_PRIMARY;
 
+mod acl;
 mod lock_tables;
 
 /// A transaction variable's value, checked.
@@ -609,6 +610,41 @@ fn parse_set_lock_wait_timeout(sql_upper: &str) -> Option<(LockWait, bool, u64)>
         LockWait::Metadata => crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS,
     };
     Some((which, global, seconds.clamp(1, most)))
+}
+
+/// `SET [GLOBAL | SESSION] <var_name> = value` (also the `@@` forms):
+/// returns `(is_global, unquoted_value)` if `sql` sets `target_var_upper`.
+fn parse_set_global_bool_var(sql: &str, target_var_upper: &str) -> Option<(bool, String)> {
+    let rest = sql.trim().trim_end_matches(';').trim();
+    let rest = rest
+        .get(..4)
+        .filter(|set| set.eq_ignore_ascii_case("SET "))
+        .map(|_| &rest[4..])?;
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim().to_ascii_uppercase();
+    let (global, name) = if let Some(n) = name.strip_prefix("GLOBAL ") {
+        (true, n.trim())
+    } else if let Some(n) = name.strip_prefix("@@GLOBAL.") {
+        (true, n)
+    } else if let Some(n) = name
+        .strip_prefix("SESSION ")
+        .or_else(|| name.strip_prefix("LOCAL "))
+    {
+        (false, n.trim())
+    } else if let Some(n) = name
+        .strip_prefix("@@SESSION.")
+        .or_else(|| name.strip_prefix("@@LOCAL."))
+        .or_else(|| name.strip_prefix("@@"))
+    {
+        (false, n)
+    } else {
+        (false, name.as_str())
+    };
+    if name != target_var_upper {
+        return None;
+    }
+    let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+    Some((global, value.to_string()))
 }
 
 /// `SET [GLOBAL | SESSION] innodb_deadlock_detect = value` (also the
@@ -1361,6 +1397,13 @@ impl QueryEngine {
             return Ok(());
         }
 
+        // Handle MySQL account, role, grant, revoke, and SHOW GRANTS/PRIVILEGES
+        // statements (before LOCK TABLES generic parser check, since acl_stmt
+        // enforces LOCK TABLES 1100 and implicit commits directly).
+        if let Some(()) = self.try_handle_acl_statement(sql).await? {
+            return Ok(());
+        }
+
         // Holding table locks, a statement may use the tables locked alone.
         // Checked here, before the statement is taken apart by any of the
         // paths below; what the parser cannot read is checked by none.
@@ -1485,11 +1528,52 @@ impl QueryEngine {
         {
             return self.send_ok().await;
         }
-        // FLUSH has nothing to do here (tables and privileges are never
-        // cached apart from storage), but commits implicitly, as in MySQL.
+        // FLUSH commits implicitly, requires RELOAD (or granular FLUSH_*) privilege,
+        // and reloads AclStore on FLUSH PRIVILEGES.
         if starts_with_ci("FLUSH ") {
             if !self.commit_implicitly().await? {
                 return Ok(());
+            }
+            let flush_upper = trimmed.to_ascii_uppercase();
+            let req = if flush_upper.contains("TABLES") {
+                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::FlushTables),
+                    RequiredPrivilege::global(Privilege::Super),
+                ])
+            } else if flush_upper.contains("STATUS") {
+                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::FlushStatus),
+                    RequiredPrivilege::global(Privilege::Super),
+                ])
+            } else if flush_upper.contains("OPTIMIZER_COSTS") {
+                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::FlushOptimizerCosts),
+                    RequiredPrivilege::global(Privilege::Super),
+                ])
+            } else if flush_upper.contains("USER_RESOURCES") {
+                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::FlushUserResources),
+                    RequiredPrivilege::global(Privilege::Super),
+                ])
+            } else {
+                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::Super),
+                ])
+            };
+            if let Err(e) = self.authorize_requirements(&[req]) {
+                return self.send_authz_error(&e).await;
+            }
+            if flush_upper.contains("PRIVILEGES") {
+                if let Err(e) = self.reload_privileges().await {
+                    return self
+                        .send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &e)
+                        .await;
+                }
             }
             return self.send_ok().await;
         }
@@ -3550,6 +3634,44 @@ impl QueryEngine {
             };
         }
         let sql_upper = sql_trimmed.to_uppercase();
+
+        // SET GLOBAL activate_all_roles_on_login = {ON | OFF | 1 | 0 | DEFAULT}
+        if let Some((global, value)) =
+            parse_set_global_bool_var(sql_trimmed, "ACTIVATE_ALL_ROLES_ON_LOGIN")
+        {
+            if !global {
+                return self
+                    .send_error(
+                        1229,
+                        "HY000",
+                        "Variable 'activate_all_roles_on_login' is a GLOBAL variable and should \
+                         be set with SET GLOBAL",
+                    )
+                    .await
+                    .map(Some);
+            }
+            if let Err(e) =
+                self.authorize_requirements(&[crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Super),
+                    RequiredPrivilege::global(Privilege::SystemVariablesAdmin),
+                ])])
+            {
+                return self.send_authz_error(&e).await.map(Some);
+            }
+            let on = match value.to_ascii_uppercase().as_str() {
+                "ON" | "1" | "TRUE" => true,
+                "OFF" | "0" | "FALSE" | "DEFAULT" => false,
+                _ => {
+                    let message = format!(
+                        "Variable 'activate_all_roles_on_login' can't be set to the value of '{value}'"
+                    );
+                    return self.send_error(1231, "42000", &message).await.map(Some);
+                }
+            };
+            self.activate_all_roles_on_login
+                .store(on, std::sync::atomic::Ordering::Relaxed);
+            return self.send_ok().await.map(Some);
+        }
 
         // SET GLOBAL innodb_deadlock_detect = {ON | OFF | DEFAULT}
         if let Some((global, value)) = parse_set_deadlock_detect(sql_trimmed) {
@@ -7895,6 +8017,22 @@ impl QueryEngine {
                 }),
                 "innodb_lock_wait_timeout" => {
                     Datum::String(self.session.lock_wait_timeout.as_secs().to_string())
+                }
+                "activate_all_roles_on_login" => {
+                    if !scope.is_empty() && !global {
+                        return self
+                            .send_error(
+                                1238,
+                                "HY000",
+                                "Variable 'activate_all_roles_on_login' is a GLOBAL variable",
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    flag(
+                        self.activate_all_roles_on_login
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
                 }
                 "innodb_deadlock_detect" => {
                     if !scope.is_empty() && !global {
