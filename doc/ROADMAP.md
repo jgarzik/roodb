@@ -11,7 +11,6 @@ multi-core machines.
 | Code | Phase |
 |------|-------|
 | MTD | Multi-table DELETE and UPDATE |
-| COL | Character sets and collations |
 | FKC | Foreign keys and CHECK |
 | ACL | Accounts and authorization |
 | MIG | Data directory format versions and migration |
@@ -38,20 +37,6 @@ t1, t2`) fail with 1146.
   values from any joined table); MySQL's errors (1066 for a repeated name,
   1093 for a target read in a subquery, 1706 / 1288 where they apply).
 - `ORDER BY` and `LIMIT` refused as MySQL refuses them for these forms.
-
-## COL — Character sets and collations
-
-Strings compare as raw bytes everywhere. MySQL's default collation
-(`utf8mb4_0900_ai_ci`) ignores case and accents.
-
-- Collations behind the hooks IDX and QEX leave in key encoding and
-  `ExecExpr` / canonical membership keys: `utf8mb4_0900_ai_ci` as the
-  default, `utf8mb4_bin`, the `general_ci` family; used by comparison,
-  `IN`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `LIKE` (including prefix
-  bounds) and keys alike.
-- `CHARACTER SET` / `COLLATE` on columns, tables, databases and
-  expressions; `PAD SPACE` and `NO PAD`.
-- Changing a column's collation rebuilds the indexes on it, online.
 
 ## FKC — Foreign keys and CHECK
 
@@ -175,7 +160,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A `DECIMAL(p,s)` value is shown without its trailing zeros (`100.55` in
   `DECIMAL(6,3)`; MySQL shows `100.550`).
 - No range or length checks on any type, strict mode or not.
-- Any statement containing `@@` is answered as a system-variable query.
+- System variables (`@@var`) inside general expressions (e.g. `SELECT @@var != 'x'`
+  or mixed with other expressions) are not resolved by the SQL expression evaluator.
 - `CAST(X'6869' AS CHAR)` gives the text `0x6869`, not the string `hi`.
 - `GROUP_CONCAT` ignores `ORDER BY` and `DISTINCT`; `JSON_OBJECTAGG` returns
   nulls; `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` return NULL; a running
@@ -210,8 +196,8 @@ finds. Known already, from an audit of SQL.md against a running server:
 - A write prepared in a `READ ONLY` transaction is refused (1792) when it
   is executed; MySQL refuses the `PREPARE`.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
-- Not parsed (found by implicit_commit.test): `SHOW KEYS`, `SHOW TRIGGERS`,
-  `SHOW OPEN TABLES`, `SHOW ENGINE ...`, `SHOW CREATE DATABASE`,
+- Not parsed (found by implicit_commit.test): `SHOW TRIGGERS`,
+  `SHOW OPEN TABLES`, `SHOW ENGINE ...`,
   `SHOW CREATE TRIGGER`, `SHOW PRIVILEGES`, `SHOW PROFILE`, `SHOW EVENTS`,
   `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`, `RENAME USER`,
   `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
@@ -274,7 +260,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 **Session and metadata**
 - Almost no statement raises a warning (MySQL's truncation and conversion
   warnings: 1265, 1292, 1366, ...), so `SHOW WARNINGS` is mostly empty;
-  `SHOW VARIABLES` is empty.
+  `SHOW VARIABLES` lists only charset/collation variables.
 - `USER()` and `CURRENT_USER()` return an empty user name.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).
@@ -308,8 +294,7 @@ Deferred from issue #27 until MTS passes and real profiles justify each
 item.
 
 - Specialized typed expression opcodes / compact bytecode interpreter in
-  `ExecExpr` (once COL and MTS freeze collation and coercion rules; no
-  JIT).
+  `ExecExpr` (once MTS freezes remaining coercion rules; no JIT).
 - Columnar vectorized execution (`ColumnBatch`, selection bitmasks, SIMD)
   for analytical scans, filters and aggregates, preserving the scalar fast
   path for point queries.

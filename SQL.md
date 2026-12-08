@@ -51,8 +51,11 @@ Every declared type is stored as one of the following.
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
 `DESCRIBE` and `SHOW CREATE TABLE` show the stored type, not the type as
-declared. `ZEROFILL`, display widths, `CHARACTER SET` and `COLLATE` on a
-column are accepted and ignored.
+declared. `ZEROFILL` and integer display widths are accepted and ignored.
+`CHARACTER SET` and `COLLATE` (and the column-level `BINARY` shorthand) on
+string columns are stored, inherited from the table/database/server default
+(`utf8mb4_0900_ai_ci`), and enforced across comparisons, indexes, and
+operators.
 
 **Declared sizes are not enforced.** All signed integer types hold any
 64-bit value (`TINYINT` accepts `128`), unsigned types accept negative
@@ -68,10 +71,12 @@ Other type names (for example `UUID`, array types) are refused.
 ### Databases
 
 ```
-CREATE DATABASE [IF NOT EXISTS] name
+CREATE {DATABASE | SCHEMA} [IF NOT EXISTS] name [[DEFAULT] CHARACTER SET [=] cs] [[DEFAULT] COLLATE [=] col]
+ALTER {DATABASE | SCHEMA} [name] [[DEFAULT] CHARACTER SET [=] cs] [[DEFAULT] COLLATE [=] col]
 DROP {DATABASE | SCHEMA} [IF EXISTS] name
 USE name
 SHOW DATABASES
+SHOW CREATE {DATABASE | SCHEMA} name
 ```
 
 A new server has no databases but its own: `mysql`, which holds the
@@ -95,8 +100,9 @@ database the view, procedure or trigger belongs to, whatever the current
 database of the session that uses it.
 
 `CREATE DATABASE` of an existing name is error 1007, `DROP DATABASE` of a
-missing one 1008. `CREATE SCHEMA` is not accepted (`DROP SCHEMA` is).
-`CHARACTER SET` and similar options on `CREATE DATABASE` are ignored.
+missing one 1008. Database default character set and collation are persisted
+in `mysql.databases`, inherited by newly created tables, and shown by
+`SHOW CREATE DATABASE` and `information_schema.SCHEMATA`.
 
 ### CREATE TABLE
 
@@ -125,9 +131,11 @@ keys (1068), more than 64 keys per table (1069), more than 16 parts per key
 (1070), keys exceeding 3072 bytes (1071), missing key columns (1072), invalid
 prefix lengths (1089), unprefixed `TEXT`/`BLOB` keys (1170), invisible primary
 keys (3522), and `FULLTEXT`, `SPATIAL`, or functional indexes (1235).
-Table options (`ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, `COMMENT=`) and column
-`COMMENT` are accepted and ignored; `AUTO_INCREMENT=n` sets the table's initial
-`AUTO_INCREMENT` counter (persisted and replicated).
+Table `DEFAULT CHARSET=` and `COLLATE=` options are stored, inherited by
+string columns without an explicit collation, and shown by `SHOW CREATE TABLE`.
+`ENGINE=` and `COMMENT=` table options and column `COMMENT` are accepted and
+ignored; `AUTO_INCREMENT=n` sets the table's initial `AUTO_INCREMENT` counter
+(persisted and replicated).
 `CREATE TABLE ... AS SELECT` creates the table from the query's columns and
 copies the rows. With `IF NOT EXISTS` and a table that is already there, nothing
 is done: the query's rows are not stored.
@@ -161,10 +169,12 @@ ALTER TABLE name operation [, operation ...]
 |-----------|---|
 | `ADD [COLUMN] column_definition [FIRST \| AFTER column]` | Rows already there read the column as its `DEFAULT`; as the type's own default (`0`, empty) if it has none and is `NOT NULL`; otherwise as `NULL` |
 | `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); dropping a primary key or composite secondary index column on a populated table triggers a table rebuild; a foreign key naming it is removed |
-| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
-| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit; otherwise rebuilds the table with type conversion |
+| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit and collation is unchanged; changing a string column's collation rebuilds affected secondary indexes online (`LOCK=NONE`) or rebuilds the table for PK columns; other type changes rebuild the table |
+| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Same rebuild rules as `MODIFY COLUMN` |
 | `RENAME COLUMN old TO new` | Constraints and indexes follow |
 | `ALTER [COLUMN] name SET DEFAULT value` / `DROP DEFAULT` | |
+| `[DEFAULT] CHARACTER SET [=] cs [[DEFAULT] COLLATE [=] col]` / `[DEFAULT] COLLATE [=] col` | Updates the table's default collation (metadata-only; existing columns keep their collation) |
+| `CONVERT TO CHARACTER SET [=] cs [COLLATE [=] col]` | Updates the table's default collation and converts all string columns, rebuilding affected secondary indexes online (or the table if a PK column changed) |
 | `ADD [CONSTRAINT name] {PRIMARY KEY \| UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table (`ADD PRIMARY KEY` rebuilds the table; secondary indexes on populated permanent tables backfill online) |
 | `DROP PRIMARY KEY`, `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | `DROP PRIMARY KEY` rebuilds the table |
 | `RENAME {INDEX \| KEY} old TO new` | Renames a secondary index (1176 if missing, 1061 if duplicate, 1280 for `PRIMARY`) |
@@ -197,8 +207,7 @@ range/length/NULL checks when strict `sql_mode` is enabled), all indexes and
 via Raft while forgetting the old range. On any error, duplicate key (1062), or
 `KILL`, the staged table is forgotten and the original table stays untouched.
 
-Other forms (`ENGINE=`, `COMMENT=`, `CONVERT TO`, `ORDER BY`,
-partitioning) are refused.
+Other forms (`ENGINE=`, `COMMENT=`, `ORDER BY`, partitioning) are refused.
 
 ### RENAME TABLE
 
@@ -720,7 +729,7 @@ error (1690).
 | `[NOT] EXISTS (select)`, `(select)` | Subqueries |
 | `CASE WHEN c THEN r ... [ELSE r] END`, `CASE x WHEN v THEN r ... END` | |
 | `CAST(expr AS type)`, `CONVERT(expr, type)` | Types: `SIGNED`, `UNSIGNED`, `CHAR[(n)]`, `BINARY`, `DECIMAL(p,s)`, `DOUBLE`, `FLOAT`, `DATE`, `DATETIME`, `TIME`, `JSON` |
-| `CONVERT(expr USING charset)`, `expr COLLATE name`, `_charset'text'` | Accepted; the charset or collation is ignored |
+| `CONVERT(expr USING charset)`, `expr COLLATE name`, `_charset'text'` | Real charset/collation conversion, explicit collation override (coercibility 0), and charset introducer (coercibility 4); incompatible mixes return MySQL error 1267/1271 |
 | `BINARY expr` | Cast to binary |
 | `expr + INTERVAL n unit`, `expr - INTERVAL n unit` | Units: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, `YEAR` |
 | `EXTRACT(unit FROM expr)` | Single units only |
@@ -734,10 +743,18 @@ units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
 
 ### Comparison rules
 
-- **Strings compare byte-wise and case-sensitively**, in `=`, `<`, `IN`,
-  `LIKE`, `ORDER BY`, `GROUP BY` and `DISTINCT` (`'a' = 'A'` is false,
-  `'B' < 'a'` is true). Trailing spaces are significant. `COLLATE` has no
-  effect.
+- **Strings compare according to their resolved collation** (default
+  `utf8mb4_0900_ai_ci`: UCA 9.0.0 accent-insensitive, case-insensitive,
+  `NO PAD`), in `=`, `<=>`, `<`, `BETWEEN`, `IN`, `LIKE`, `CASE`, `ORDER BY`,
+  `GROUP BY`, `DISTINCT`, `JOIN`, `UNION`, `WINDOW`, `MIN`/`MAX`, `COUNT(DISTINCT)`,
+  and string comparison functions (`STRCMP`, `GREATEST`, `LEAST`, `FIELD`,
+  `FIND_IN_SET`, `LOCATE`, `INSTR`, `NULLIF`). Supported charsets are
+  `utf8mb4` (`utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_ci`, `utf8mb4_0900_as_cs`,
+  `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`), `utf8mb3`/`utf8`,
+  `latin1`, `ascii`, and `binary` (with exact `NO PAD` vs `PAD SPACE`
+  trailing-space semantics). `BLOB` / `BINARY` / `VARBINARY` columns always
+  compare byte-wise (`binary`). Incompatible collation mixes raise MySQL
+  error 1267 or 1271.
 - **A number is not converted for comparison with a string**:
   `1 = '1'` is false and `WHERE int_column = '1'` matches nothing. Compare
   like with like, or `CAST`. (Arithmetic does convert: `1 + '1'` is `2`.)
@@ -802,7 +819,7 @@ need: `COALESCE` stops at the first that is not `NULL`.
 | `LOCATE` / `POSITION`, `INSTR`, `FIELD`, `ELT`, `FIND_IN_SET`, `MAKE_SET`, `EXPORT_SET` | |
 | `STRCMP`, `REGEXP(s, pattern)` | |
 | `ASCII` / `ORD`, `CHAR`, `HEX`, `UNHEX`, `BIN`, `OCT`, `CONV` | |
-| `FORMAT`, `QUOTE`, `WEIGHT_STRING` | |
+| `FORMAT`, `QUOTE`, `WEIGHT_STRING`, `CHARSET`, `COLLATION`, `COERCIBILITY` | `WEIGHT_STRING` returns collation sort-key weights; `CHARSET`/`COLLATION`/`COERCIBILITY` inspect expression collation attributes |
 | `TO_BASE64`, `FROM_BASE64` | |
 
 ### Numeric
@@ -1144,21 +1161,23 @@ checked, nor are the statements of routine bodies.
 | `SHOW CLUSTER MEMBERS` | The nodes of the cluster: `Node_id`, `Address` (of its Raft port), `Role` (`PRIMARY`, `SECONDARY`, or `LEARNER` for a node still being brought up to date). Works on any node |
 | `SHOW [FULL] TABLES [{FROM \| IN} db]` | All tables and views in the current or named database (and virtual tables for `information_schema`); `SHOW FULL TABLES` adds `Table_type` (`BASE TABLE`, `VIEW`, or `SYSTEM VIEW`) |
 | `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
-| `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, live `AUTO_INCREMENT=n`), or the view definition |
+| `SHOW CREATE {DATABASE \| SCHEMA} name` | Reconstructed `CREATE DATABASE` statement with `DEFAULT CHARACTER SET` and `COLLATE` |
+| `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns with non-default charset/collation, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, `DEFAULT CHARSET=... COLLATE=...`, live `AUTO_INCREMENT=n`), or the view definition |
 | `SHOW CREATE VIEW [db.]name` | Reconstructed `CREATE ALGORITHM=UNDEFINED VIEW` definition (error 1347 if `name` is a base table) |
-| `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | `Field`, `Type`, `Null`, `Key`, `Default`, `Extra` (also supports `information_schema` virtual tables); a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
+| `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | 6 columns (`Field`, `Type`, `Null`, `Key`, `Default`, `Extra`), or 9 columns with `FULL` (adds real `Collation` — `NULL` for non-string columns — plus `Privileges`, `Comment`); also supports `information_schema` virtual tables; a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | The warnings of the last statement that was not one of these (they leave them in place, as in MySQL); populated by statements such as `LOAD DATA INFILE` and otherwise empty. The OK or end-of-rows packet of each statement carries its warning count, as MySQL clients expect; these three report 0 of their own. They cannot be prepared (1295), as in MySQL |
-| `SHOW ENGINES`, `SHOW COLLATION`, `SHOW CHARACTER SET` / `SHOW CHARSET` | One fixed row each (`RooDB`, `utf8mb4_general_ci`, `utf8mb4`) |
-| `SHOW [GLOBAL \| SESSION] VARIABLES`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` is empty; `STATUS` reports live lock counts |
+| `SHOW ENGINES` | Supported storage engine (`RooDB`) |
+| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`) with default collation and maxlen |
+| `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
+| `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` reports session/server charset and collation variables; `STATUS` reports live lock and storage counters |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. A user sees their own connections, `root` all. Also `information_schema.PROCESSLIST` |
 | `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
 
 Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
-`SHOW CREATE TRIGGER`, `SHOW CREATE DATABASE`,
-`SHOW GRANTS`, `SHOW PRIVILEGES`, `SHOW PLUGINS`, `EXPLAIN table`.
+`SHOW CREATE TRIGGER`, `SHOW GRANTS`, `SHOW PRIVILEGES`, `SHOW PLUGINS`, `EXPLAIN table`.
 
 ### `information_schema` and `performance_schema`
 
@@ -1169,6 +1188,7 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 `DESCRIBE information_schema.<table>`). Available virtual tables:
 
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
+- `CHARACTER_SETS`, `COLLATIONS`
 - `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
 - `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
 - `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
@@ -1203,16 +1223,17 @@ made.
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
 | `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (`root` only, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
-| `SET NAMES ...`, `SET CHARACTER SET ...` | Accepted, no effect |
+| `SET NAMES {charset \| DEFAULT} [COLLATE collation]`, `SET {CHARACTER SET \| CHARSET} {charset \| DEFAULT}` | Updates session `character_set_client`, `character_set_results`, and `collation_connection` (affecting string literal collation and prepared-statement cache); unknown charset is error 1115, unknown collation 1273, mismatched charset/collation 1253 |
+| `SET [SESSION \| @@] {collation_connection \| character_set_client \| character_set_connection \| character_set_results} = value` | Updates the session's character set / collation variable |
 | Any other `SET ...` (including unknown variables, `SET GLOBAL ...`, `SET PASSWORD ...`) | Accepted, **no effect** |
 
 ### System variables
 
-A statement that contains `@@name` is answered with one row holding the
-value of each `@@` variable it mentions, and nothing else: the rest of the
-statement is not evaluated (`SELECT 1, @@version` returns one column). This
-also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
-`@@local.` prefixes are accepted.
+Pure `SELECT @@name [AS alias] [, ...]` queries (with no `FROM` clause or
+mixed expressions) return one row holding the requested system variables.
+`@@global.`, `@@session.` and `@@local.` prefixes are accepted. System
+variables inside general expressions (e.g. `SELECT @@version != 'x'`) are
+not yet resolved by the expression evaluator.
 
 | Variable | Value |
 |----------|-------|
@@ -1224,8 +1245,10 @@ also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
 | `innodb_deadlock_detect` | Global only (`@@session.` is 1238, a session `SET` 1229); `1` unless set `OFF` |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
 | `max_allowed_packet` | `16777216` |
-| `character_set_client`, `character_set_connection`, `character_set_results` | `utf8mb4` |
-| `collation_connection` | `utf8mb4_general_ci` |
+| `character_set_client`, `character_set_connection`, `character_set_results` | Session values; initially `utf8mb4` |
+| `collation_connection` | Session value; initially `utf8mb4_0900_ai_ci` |
+| `character_set_database`, `collation_database` | Current database's default charset/collation (or server default if no database is selected) |
+| `character_set_server`, `collation_server` | `utf8mb4` / `utf8mb4_0900_ai_ci` |
 | `time_zone` | `SYSTEM` |
 | `system_time_zone` | `UTC` |
 | `default_storage_engine`, `storage_engine` | `RooDB` |
@@ -1236,8 +1259,9 @@ also applies to `@@` inside a string literal. `@@global.`, `@@session.` and
 | `net_read_timeout` | `30` |
 | `socket` | `/tmp/roodb.sock` |
 
-Unknown variables return an empty string. Apart from `sql_mode` these are
-fixed compatibility values; setting them changes nothing.
+Unknown variables return an empty string. Apart from `sql_mode`, transaction/lock
+variables, and session charset/collation variables, these are fixed compatibility
+values.
 
 ## Prepared Statements
 
@@ -1292,7 +1316,7 @@ with `SELECT`:
 | `mysql.views` | `database_name`, `view_name`, `query_sql` |
 | `mysql.triggers` | `database_name`, `trigger_name`, `table_name`, `create_sql` |
 | `mysql.procedures` | `database_name`, `procedure_name`, `params_json`, `body_sql`, `returns_type` (set for functions) |
-| `mysql.databases` | `database_name` (the databases that were created; the system's own are not listed) |
+| `mysql.databases` | `database_name`, `default_collation` (the databases that were created; the system's own are not listed) |
 | `mysql.table_statistics` | `database_name`, `table_name`, `row_count`, `data_size`, `last_analyzed` |
 | `mysql.index_statistics` | `table_id`, `index_id`, `prefix_len`, `n_diff`, `sample_rows`, `updated_at` |
 | `mysql.users` | `username`, `host`, `password_hash`, `auth_plugin`, `ssl_subject`, `ssl_issuer`, `account_locked`, `password_expired`, `created_at`, `updated_at` |
@@ -1367,12 +1391,16 @@ returns most often:
 | 1064 | 42000 | Syntax error |
 | 1065 | HY000 | Empty query |
 | 1105 | HY000 | General error. Used for unsupported statements and expressions, and most errors in views, procedures, functions and triggers |
+| 1115 | 42000 | Unknown character set |
 | 1136 | 21S01 | Column count does not match value count |
 | 1205 | HY000 | Lock wait timeout exceeded |
 | 1213 | 40001 | Deadlock, or a conflict found at `COMMIT`; the transaction was rolled back |
 | 1146 | 42S02 | Table does not exist |
 | 1222 | 21000 | `UNION` branches have different numbers of columns |
+| 1253 | 42000 | Collation is not valid for character set |
 | 1264, 1690 | 22003 | Numeric value out of range. 1690 is also reported for errors raised while a result is being returned, such as an unknown function |
+| 1267, 1271 | HY000 | Illegal mix of collations |
+| 1273 | HY000 | Unknown collation |
 | 1292 | 22007 | Truncated incorrect value |
 | 1290 | HY000 | The node is a secondary of its cluster: it is read-only |
 | 1295 | HY000 | Statement cannot be prepared, or cannot be prepared with parameters |
@@ -1414,8 +1442,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- String comparison is case-sensitive and byte-wise; there are no
-  collations.
 - `JOIN ... USING` and `NATURAL JOIN` lose their join condition.
 - No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
   `ANY` / `ALL`, row constructors, window frames or named windows.
@@ -1445,10 +1471,10 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 - No working `CREATE USER`, `ALTER USER`, `DROP USER`, `SET PASSWORD` or
   `SHOW GRANTS`; `root` is the only usable account.
-- Unknown `SET` statements succeed without effect; system variables other
-  than `sql_mode` are fixed values, and a statement containing `@@` returns
-  only those variables.
-- `SHOW VARIABLES` is empty; `SHOW STATUS` reports
+- Unknown `SET` statements succeed without effect; `@@` system variables
+  are only handled in pure `SELECT @@var [, ...]` queries (not inside
+  general expressions).
+- `SHOW VARIABLES` lists charset/collation variables only; `SHOW STATUS` reports
   only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
   `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`),
   storage counters (`Roodb_snapshots`, `Roodb_history_length`,
