@@ -154,7 +154,7 @@ is done: the query's rows are not stored.
 | `PRIMARY KEY` | Enforced. One or more columns; the columns become `NOT NULL`. A duplicate key is error 1062. Rows are stored and looked up by primary key. |
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
-| `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
+| `DEFAULT value` | Literal defaults and `DEFAULT CURRENT_TIMESTAMP` (honouring `SET timestamp` and statement-fixed time) are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. |
 | `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0` (unless `NO_AUTO_VALUE_ON_ZERO` is set in `sql_mode`), the table's next number is generated according to `auto_increment_increment` and `auto_increment_offset` (default `1`, `1`). Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option), up to the column type's maximum (including `BIGINT UNSIGNED` up to `u64::MAX`), returning MySQL error 1467 when exhausted. `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
 | `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
 | `FOREIGN KEY` (table-level) | Enforced on `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `ALTER TABLE`, `DROP TABLE` (3730), and `TRUNCATE TABLE` (1701). Supports `ON DELETE`/`ON UPDATE` `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` (recursive cascades up to depth 15; `SET DEFAULT` refused with 1215), self-referencing and composite keys, `MATCH SIMPLE`/`FULL`/`PARTIAL`, and `@@foreign_key_checks` (forward-referenced parents created under `foreign_key_checks = 0` re-bind automatically when the parent table is created). Requires an existing index on the referenced parent columns (1822), auto-creates a supporting child index if absent, protects supporting indexes from `DROP INDEX`/`DROP PRIMARY KEY` (1553), and tracks parent table/column renames and `ALGORITHM=COPY` table rebuilds by ID. Inline column-level `REFERENCES` is parsed and ignored, matching MySQL 8.0. Not supported on temporary tables (1215). |
@@ -486,19 +486,24 @@ in a `FROM` / `JOIN` clause return error 1066.
 
 **Subqueries:** scalar subqueries, `[NOT] IN (select)` and
 `[NOT] EXISTS (select)` in the select list and in `WHERE`; derived tables
-in `FROM`. Scalar and `EXISTS` subqueries may be correlated (refer to the
-outer query); an `IN` subquery may not (error 1146). A correlated subquery
-runs for each outer row, in the statement's transaction: it sees the
-transaction's own changes and the session's temporary tables. A scalar
-subquery returning more than one row is error 1242. `ANY` / `ALL` / `SOME`
-comparisons and row constructors (`(a, b) IN (...)`, `(a, b) = (1, 2)`)
-are not supported.
+in `FROM`. Scalar, `IN` / `NOT IN` (with exact SQL three-valued `NULL`
+semantics, including `NULL IN () -> FALSE` and `NULL NOT IN () -> TRUE`),
+and `EXISTS` subqueries may all be correlated (refer to the outer query) and
+may wrap `UNION` queries. A correlated subquery runs for each outer row, in
+the statement's transaction: it sees the transaction's own changes and the
+session's temporary tables. A scalar subquery returning more than one row is
+error 1242. `ANY` / `ALL` / `SOME` comparisons and row constructors
+(`(a, b) = (1, 2)`) are not supported.
 
-**Set operations:** `UNION` and `UNION ALL` between top-level `SELECT`s,
-with an optional final `ORDER BY` (by column name or position) and `LIMIT`.
-The number of columns must match (error 1222). `UNION DISTINCT`,
-`INTERSECT` and `EXCEPT` are not supported, nor is a `UNION` inside a
-derived table.
+**Set operations:** `UNION`, `UNION DISTINCT`, and `UNION ALL` are unified
+into the typed `ResolvedQuery` pipeline and work anywhere a query is allowed:
+top-level statements, derived tables, CTEs, views, `INSERT ... SELECT`,
+`CREATE TABLE ... SELECT`, and `IN` / `EXISTS` / scalar subqueries. Chains
+associate left-to-right (mixing `UNION ALL` and `UNION DISTINCT`), parenthesized
+branches support per-branch `ORDER BY` / `LIMIT` / locking clauses, and a
+trailing `ORDER BY` (by column name, alias, expression, or ordinal) and
+`LIMIT` / `OFFSET` apply to the combined result. Mismatched branch column counts
+return error 1222. `INTERSECT` and `EXCEPT` are not supported.
 
 **Common table expressions:** non-recursive `WITH name AS (...)`, one or
 several, a later one may refer to an earlier one. `WITH RECURSIVE` and CTE
@@ -518,12 +523,19 @@ the first row's value deterministically.
 - `SELECT` without `FROM`, and `FROM DUAL`, evaluate expressions once.
 - `ORDER BY` sorts `NULL` first ascending; `NULLS FIRST` / `NULLS LAST` are
   parsed and ignored.
-- `FOR UPDATE` and `FOR SHARE` (or `LOCK IN SHARE MODE`) make the query a
-  locking read: see [How transactions behave](#how-transactions-behave).
-  `OF name` limits the locking to the table named, as the query names it
-  (its alias, if it has one); a name the query does not have is error
-  3568. Several names may be given (`OF a, b`). `NOWAIT` and
+- `FOR UPDATE` and `FOR SHARE` (or `LOCK IN SHARE MODE`) attach per-scan
+  `ScanLock` metadata to the scans of their own query block (including
+  subqueries, derived tables, views, and `UNION` branches) without over-locking
+  other query blocks: see [How transactions behave](#how-transactions-behave).
+  Multiple locking clauses in one `SELECT` (such as `FOR UPDATE OF a FOR SHARE
+  OF b`) are supported. `OF name` limits the locking to the table named, as the
+  query names it (its alias, if it has one); a name the query does not have is
+  error 3568. Several names may be given (`OF a, b`). `NOWAIT` and
   `SKIP LOCKED` are supported.
+- Without `DISTINCT`, `LIMIT` / `OFFSET` are applied before evaluating
+  `SELECT`-list projection expressions so side-effecting expressions (such as
+  `@n := @n + 1` or `SLEEP()`) are never evaluated for rows skipped by `OFFSET`
+  or past `LIMIT`.
 - `SQL_CALC_FOUND_ROWS` is accepted and ignored. `FOUND_ROWS()` returns the
   number of rows the previous `SELECT` returned.
 - Table index hints (`{USE | FORCE | IGNORE} {INDEX | KEY} [FOR {JOIN | ORDER BY | GROUP BY}] (index_list)`)
@@ -881,7 +893,7 @@ need: `COALESCE` stops at the first that is not `NULL`.
 
 | Functions | |
 |-----------|---|
-| `NOW` / `CURRENT_TIMESTAMP` / `SYSDATE` / `LOCALTIME` / `LOCALTIMESTAMP`, `CURDATE` / `CURRENT_DATE`, `CURTIME` / `CURRENT_TIME` | Current date and time |
+| `NOW` / `CURRENT_TIMESTAMP` / `LOCALTIME` / `LOCALTIMESTAMP`, `CURDATE` / `CURRENT_DATE`, `CURTIME` / `CURRENT_TIME`, `SYSDATE` | Current date and time (`NOW()` and relatives are fixed once at statement start and honour `SET timestamp`; `SYSDATE()` reads the live wall clock on each evaluation) |
 | `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME` | |
 | `DATE`, `TIME`, `YEAR`, `QUARTER`, `MONTH`, `DAY` / `DAYOFMONTH`, `HOUR`, `MINUTE`, `SECOND`, `MICROSECOND` | Parts |
 | `DAYOFWEEK`, `DAYOFYEAR`, `WEEKDAY`, `DAYNAME`, `MONTHNAME`, `WEEK`, `WEEKOFYEAR`, `YEARWEEK`, `LAST_DAY` | |
@@ -940,27 +952,36 @@ last two check only the schema's `type`)
 | `COUNT(*)`, `COUNT([DISTINCT] expr)` | |
 | `SUM([DISTINCT] expr)`, `AVG([DISTINCT] expr)` | |
 | `MIN(expr)`, `MAX(expr)` | |
-| `GROUP_CONCAT(expr [SEPARATOR 'sep'])` | `ORDER BY` inside the call is ignored |
+| `GROUP_CONCAT([DISTINCT] expr [, expr ...] [ORDER BY expr [ASC \| DESC], ...] [SEPARATOR 'sep'])` | Multi-arg concatenation (skipping rows where any arg is `NULL`), collation-aware `ORDER BY`, `DISTINCT`, custom separator |
 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | |
 | `STD` / `STDDEV` / `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE` / `VAR_POP`, `VAR_SAMP` | `STD` and `STDDEV` compute the sample deviation |
 | `ANY_VALUE(expr)` | |
-| `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key, value)` | |
+| `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key, value)` | Returns `NULL` on empty input; `JSON_OBJECTAGG` rejects `NULL` keys with MySQL error 3158 (`SQLSTATE 22032`) |
 
 ### Window
 
 ```
-function(...) OVER ([PARTITION BY expr, ...] [ORDER BY expr [ASC | DESC], ...])
+function(...) OVER (
+    [PARTITION BY expr, ...]
+    [ORDER BY expr [ASC | DESC], ...]
+    [{ROWS | RANGE} {frame_start | BETWEEN frame_start AND frame_end}]
+)
 ```
 
-`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE(n)`, `LAG`, `LEAD`,
-`FIRST_VALUE`, `LAST_VALUE`, and the aggregates `SUM`, `COUNT`, `AVG`,
-`MIN`, `MAX`.
+`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE(n)`,
+`LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE(expr, n)`, and the
+aggregates `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`. Window functions may appear at
+the top level of the `SELECT` list, nested inside scalar expressions (such as
+`ROUND(PERCENT_RANK() OVER (...), 4)` or `v - AVG(v) OVER (...)`), and over
+post-aggregate expressions.
 
-Frames are not supported: an aggregate with `OVER` is always computed over
-the whole partition, also when `ORDER BY` or a `ROWS` / `RANGE` clause is
-given (there are no running totals). Named windows (`WINDOW w AS`) are not
-supported. Other window functions (`PERCENT_RANK`, `CUME_DIST`,
-`NTH_VALUE`) return `NULL`.
+Frame bounds support `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`,
+`n FOLLOWING`, and `UNBOUNDED FOLLOWING` for both `ROWS` and numeric `RANGE`
+frames (evaluated in O(N) time with prefix sums and monotonic deques). When no
+explicit frame is specified, MySQL 8.0 defaults apply: `RANGE BETWEEN UNBOUNDED
+PRECEDING AND CURRENT ROW` when `ORDER BY` is present (running totals with peer
+inclusion), and the whole partition otherwise. Named windows (`WINDOW w AS`)
+are not supported.
 
 ## Transaction Control
 
@@ -1531,12 +1552,11 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
-  `ANY` / `ALL`, row constructors, window frames or named windows.
-- `GROUP_CONCAT(... ORDER BY ...)` and `NULLS FIRST/LAST` are parsed and
-  ignored. `ONLY_FULL_GROUP_BY` is enforced by default (1055/1140). Optimizer
-  comment hints (`/*+ ... */`) are not yet supported; table index hints
-  (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
+- No `INTERSECT`, `EXCEPT`, recursive CTEs, `WITH ROLLUP`, `ANY` / `ALL`,
+  row constructors, or named windows (`WINDOW w AS`).
+- `NULLS FIRST/LAST` is parsed and ignored. `ONLY_FULL_GROUP_BY` is enforced
+  by default (1055/1140). Optimizer comment hints (`/*+ ... */`) are not yet
+  supported; table index hints (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
 - `/` is floating-point; division by zero gives `NULL`.
 - One statement per request.
 
@@ -1546,17 +1566,18 @@ unknown function, duplicate view or procedure) are reported as 1105.
   handlers other than `SQLSTATE`.
 - Functions accept only single-word types and a `BEGIN ... END` body
   without control flow.
-- Views are read-only and are not validated when created.
-- No generated columns, `DEFAULT CURRENT_TIMESTAMP`, `ON UPDATE`,
+- Simple single-table views are updatable in `UPDATE` / `DELETE` (`INSERT` into
+  a view is not yet supported); view definitions are not validated against the
+  catalog when created.
+- No generated columns, `ON UPDATE CURRENT_TIMESTAMP`,
   partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes, or events.
 
 **Administration through SQL**
 
-- Unknown `SET` statements succeed without effect; `@@` system variables
-  are only handled in pure `SELECT @@var [, ...]` queries (not inside
-  general expressions).
-- `SHOW VARIABLES` lists charset/collation variables only; `SHOW STATUS` reports
-  only lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
+- System variables are validated against the typed `SysVar` registry
+  (`SET` rejects unknown variables with error 1193, scope mismatches with
+  1228/1229, and read-only variables with 1238); `SHOW STATUS` reports
+  lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
   `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`),
   storage counters (`Roodb_snapshots`, `Roodb_history_length`,
   `Roodb_tombstones`, `Roodb_tombstone_compactions`) and the open

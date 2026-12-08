@@ -289,14 +289,19 @@ its key, then checks the gap, and if the gap is locked gives the key back
 before it waits (`TransactionContext::lock_for_insert`): the gap's holder
 may want that key, and comes first.
 
-`SELECT ... FOR UPDATE` / `FOR SHARE` lock in the scan executors
-(`TableScan`, `RangeScan`, `PointGet`, `MultiGet`, `MultiRange`) through
+`SELECT ... FOR UPDATE` / `FOR SHARE` attach a per-scan 2-byte `Copy`
+`ScanLock { mode, wait }` during SQL resolution onto each `ResolvedTableRef`
+in the locking clause's own query block (supporting subqueries, derived
+tables, views, `UNION` branches, and mixed `FOR UPDATE OF a FOR SHARE OF b`
+clauses without over-locking unrelated blocks). The `ScanLock` flows through
+`LogicalPlan::Scan` → `PhysicalPlan::{TableScan, PointGet, MultiGet, RangeScan,
+MultiRange}` into the scan executors (`TableScan`, `RangeScan`, `MultiRange`,
+`PointGet`, `MultiGet`, `SecondaryIndexScanner`), which lock through
 `TransactionContext::open_row_stream` / `open_multi_range_stream` /
 `locked_read` / `locked_multi_get`: gap first, then each row, each read as it
-stands after it is locked. In a SERIALIZABLE transaction a plain read is
-one of these, `FOR SHARE` (`QueryEngine::serializable_lock`, applied in
-`begin_statement` to any statement that only reads), except on a
-secondary, which takes no locks.
+stands after it is locked. In a `SERIALIZABLE` transaction, `QueryEngine`
+applies a default `ScanLock::share_wait()` fallback in `begin_statement` to
+any unlocked read scan, except on a secondary, which takes no locks.
 `MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
 `locked_multi_get_dml`) sorts and deduplicates storage keys before taking
 row locks in ascending key order, preventing cyclic lock-order deadlocks
@@ -378,7 +383,7 @@ Each is then compared with what it was when the plan was made
 digest of a view's query): a schema change may have got in between planning
 and locking, and then the statement is planned again, keeping the locks it
 has, so that the same schema change cannot get in twice (a statement of a
-routine's body, or a side of a `UNION`, fails with error 1412 instead, as
+routine's body fails with error 1412 instead, as
 does a statement planned again `MAX_REPLANS` times). A transaction's locks go when it
 ends (`end_session_transaction`); everything else the session holds goes at
 the end of each statement a client sent (`end_of_statement`), and all of it

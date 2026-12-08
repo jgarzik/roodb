@@ -103,13 +103,16 @@ protocol front-end (RooDbConnection / TdsConnection)
 
 **Statement start**: every statement that is not a schema change gets its
 transaction and executor context from `QueryEngine::begin_statement`,
-whichever path it comes by (a client's statement, a prepared statement, a
-side of a `UNION`, `LOAD DATA`, the source of `CREATE TEMPORARY TABLE ...
-AS`, a statement of a procedure or trigger body): the open transaction if
-there is one (its own changes visible, its locks taken for it), else an
-implicit transaction for a statement that writes or locks, else a plain
-read that takes no locks. The statement's `FOR UPDATE` / `FOR SHARE` is
-passed in, not kept by the engine, so a body statement carries its own.
+whichever path it comes by (a client's statement, a prepared statement,
+`LOAD DATA`, the source of `CREATE TEMPORARY TABLE ... AS`, a statement of a
+procedure or trigger body): the open transaction if there is one (its own
+changes visible, its locks taken for it), else an implicit transaction for a
+statement that writes or locks, else a plain read that takes no locks.
+`FOR UPDATE` / `FOR SHARE` locks are carried per-scan as a 2-byte `Copy`
+`ScanLock` on `LogicalPlan::Scan` / read `PhysicalPlan` nodes (computed per
+query block during resolution), while `SERIALIZABLE` supplies a fallback
+`FOR SHARE` lock mode for unlocked scans. `UNION` queries are unified into
+`ResolvedQuery` and execute through the standard single-plan pipeline.
 A statement nested in an autocommit statement (a trigger body) runs in
 that statement's implicit transaction.
 
@@ -351,11 +354,14 @@ Query planning and optimization.
 **Logical Plan** (`logical/mod.rs`):
 ```rust
 pub enum LogicalPlan {
-    Scan { table, columns, filter },
+    Scan { table, columns, filter, scan_lock, .. },
     Filter { input, predicate },
     Project { input, expressions },
     Join { left, right, join_type, condition },
     Aggregate { input, group_by, aggregates },
+    Window { input, window_funcs },
+    Union { left, right, all },
+    DerivedTable { input, alias },
     Sort { input, order_by },
     Limit { input, limit, offset },
     Distinct { input },
@@ -365,15 +371,16 @@ pub enum LogicalPlan {
 ```
 
 **Build Order** (SELECT):
-1. FROM → `Scan`
+1. FROM → `Scan` / `DerivedTable`
 2. JOIN → nested `Join` nodes
 3. WHERE → `Filter`
 4. GROUP BY → `Aggregate`
 5. HAVING → `Filter` (post-aggregate)
-6. SELECT → `Project`
-7. DISTINCT → `Distinct`
-8. ORDER BY → `Sort`
-9. LIMIT → `Limit`
+6. WINDOW → `Window` (over post-aggregate or scan output)
+7. ORDER BY → `Sort` (before `Project` for non-aggregate queries)
+8. LIMIT → `Limit` (pushed below `Project` when `!DISTINCT` so projections are not evaluated past `LIMIT` / `OFFSET`)
+9. SELECT → `Project`
+10. DISTINCT → `Distinct` (with post-distinct `LIMIT` when `DISTINCT` is set)
 
 **Optimizer Rules**:
 - `PredicateNormalize`: Iterative, stack-safe canonicalization (flattening and balanced-tree rebuild, `OR`-to-`IN` folding, `IN` intersection, bound tightening, and contradiction detection to `FALSE`) with purity and error-safety guards
