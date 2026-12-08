@@ -2,9 +2,9 @@
   "suite": "curated",
   "summary": {
     "total": 200,
-    "pass": 188,
-    "xfail": 12,
-    "pass_pct": 94.0
+    "pass": 190,
+    "xfail": 10,
+    "pass_pct": 95.0
   },
   "tests": {
     "aggregate_expressions": "pass",
@@ -164,7 +164,7 @@
     "subquery_in": "pass",
     "subquery_nested": "pass",
     "subquery_scalar": "pass",
-    "subquery_union": "xfail",
+    "subquery_union": "pass",
     "subquery_where_complex": "pass",
     "subselect": "pass",
     "sum_distinct": "pass",
@@ -197,7 +197,7 @@
     "type_year": "xfail",
     "union": "pass",
     "union_multiway": "pass",
-    "union_order_limit": "xfail",
+    "union_order_limit": "pass",
     "update": "pass",
     "update_expr": "pass",
     "update_join": "pass",

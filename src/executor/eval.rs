@@ -6779,14 +6779,56 @@ fn aes_ecb_decrypt(ciphertext: &[u8], key: &[u8]) -> Option<Vec<u8>> {
 
 /// Basic JSON Schema validation (Draft 4 subset).
 /// Checks: type, properties, required, items, minimum, maximum, minLength, maxLength, enum.
-/// Substitute outer-ref column references in a ResolvedSelect's filter
+/// Substitute outer-ref column references throughout a `ResolvedQuery` (`SELECT` or `UNION`)
+/// with literal values from the given outer row.
+pub(crate) fn substitute_outer_refs_in_query(
+    query: &mut crate::planner::logical::ResolvedQuery,
+    row: &super::row::Row,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            substitute_outer_refs_in_select(select, row);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            substitute_outer_refs_in_query(&mut u.left, row);
+            substitute_outer_refs_in_query(&mut u.right, row);
+            for ob in &mut u.order_by {
+                substitute_outer_refs(&mut ob.expr, row);
+            }
+        }
+    }
+}
+
+/// Substitute outer-ref column references in a ResolvedSelect
 /// with literal values from the given row.
 pub(crate) fn substitute_outer_refs_in_select(
     select: &mut crate::planner::logical::ResolvedSelect,
     row: &super::row::Row,
 ) {
+    for tbl in &mut select.from {
+        if let Some(ref mut inner) = tbl.inner_query {
+            substitute_outer_refs_in_query(inner, row);
+        }
+    }
+    for join in &mut select.joins {
+        if let Some(ref mut inner) = join.table.inner_query {
+            substitute_outer_refs_in_query(inner, row);
+        }
+        if let Some(ref mut cond) = join.condition {
+            substitute_outer_refs(cond, row);
+        }
+    }
     if let Some(ref mut filter) = select.filter {
         substitute_outer_refs(filter, row);
+    }
+    for g in &mut select.group_by {
+        substitute_outer_refs(g, row);
+    }
+    if let Some(ref mut having) = select.having {
+        substitute_outer_refs(having, row);
+    }
+    for ob in &mut select.order_by {
+        substitute_outer_refs(&mut ob.expr, row);
     }
     for item in &mut select.columns {
         if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
@@ -6807,13 +6849,16 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
             substitute_outer_refs(left, row);
             substitute_outer_refs(right, row);
         }
-        ResolvedExpr::UnaryOp { expr: inner, .. } => substitute_outer_refs(inner, row),
+        ResolvedExpr::UnaryOp { expr: inner, .. }
+        | ResolvedExpr::IsNull { expr: inner, .. }
+        | ResolvedExpr::BooleanTest { expr: inner, .. }
+        | ResolvedExpr::Cast { expr: inner, .. }
+        | ResolvedExpr::Collate { expr: inner, .. } => substitute_outer_refs(inner, row),
         ResolvedExpr::Function { args, .. } => {
             for arg in args {
                 substitute_outer_refs(arg, row);
             }
         }
-        ResolvedExpr::IsNull { expr: inner, .. } => substitute_outer_refs(inner, row),
         ResolvedExpr::InList { expr, list, .. } => {
             substitute_outer_refs(expr, row);
             for item in list {
@@ -6845,6 +6890,29 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
             }
             if let Some(e) = else_result {
                 substitute_outer_refs(e, row);
+            }
+        }
+        ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
+            substitute_outer_refs_in_query(query, row);
+        }
+        ResolvedExpr::InSubquery { expr, query, .. } => {
+            substitute_outer_refs(expr, row);
+            substitute_outer_refs_in_query(query, row);
+        }
+        ResolvedExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                substitute_outer_refs(a, row);
+            }
+            for p in partition_by {
+                substitute_outer_refs(p, row);
+            }
+            for (o, _) in order_by {
+                substitute_outer_refs(o, row);
             }
         }
         _ => {}

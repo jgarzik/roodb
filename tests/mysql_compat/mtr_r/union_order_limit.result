@@ -10,23 +10,49 @@ SELECT id, val, score FROM t1
 UNION
 SELECT id, val, score FROM t2
 ORDER BY score DESC;
+id	val	score
+7	eta	95
+1	alpha	90
+6	zeta	85
+2	beta	80
+3	gamma	70
+8	theta	65
+4	delta	60
+5	epsilon	55
 # --- UNION ALL with ORDER BY ---
 SELECT id, val FROM t1
 UNION ALL
 SELECT id, val FROM t2
 ORDER BY id;
+id	val
+1	alpha
+2	beta
+3	gamma
+4	delta
+5	epsilon
+6	zeta
+7	eta
+8	theta
 # --- UNION with LIMIT ---
 SELECT id, val, score FROM t1
 UNION
 SELECT id, val, score FROM t2
 ORDER BY score DESC
 LIMIT 3;
+id	val	score
+7	eta	95
+1	alpha	90
+6	zeta	85
 # --- UNION ALL with LIMIT and OFFSET ---
 SELECT id, val, score FROM t1
 UNION ALL
 SELECT id, val, score FROM t2
 ORDER BY id
 LIMIT 3 OFFSET 2;
+id	val	score
+3	gamma	70
+4	delta	60
+5	epsilon	55
 # --- Three-way UNION with ORDER BY ---
 SELECT id, val, score FROM t1
 UNION
@@ -34,6 +60,19 @@ SELECT id, val, score FROM t2
 UNION
 SELECT id, val, score FROM t3
 ORDER BY score;
+id	val	score
+12	mu	45
+9	iota	50
+5	epsilon	55
+4	delta	60
+8	theta	65
+3	gamma	70
+11	lambda	75
+2	beta	80
+6	zeta	85
+1	alpha	90
+7	eta	95
+10	kappa	100
 # --- Three-way UNION ALL with LIMIT ---
 SELECT id, val, score FROM t1
 UNION ALL
@@ -42,21 +81,46 @@ UNION ALL
 SELECT id, val, score FROM t3
 ORDER BY id
 LIMIT 5;
+id	val	score
+1	alpha	90
+2	beta	80
+3	gamma	70
+4	delta	60
+5	epsilon	55
 # --- UNION with ORDER BY on expression ---
 SELECT id, val, score FROM t1
 UNION
 SELECT id, val, score FROM t2
 ORDER BY score * -1;
+id	val	score
+7	eta	95
+1	alpha	90
+6	zeta	85
+2	beta	80
+3	gamma	70
+8	theta	65
+4	delta	60
+5	epsilon	55
 # --- Parenthesized UNION with per-branch LIMIT ---
 (SELECT id, val, score FROM t1 ORDER BY score DESC LIMIT 2)
 UNION ALL
 (SELECT id, val, score FROM t2 ORDER BY score DESC LIMIT 2)
 ORDER BY score DESC;
+id	val	score
+7	eta	95
+1	alpha	90
+6	zeta	85
+2	beta	80
 # --- UNION DISTINCT with ORDER BY ---
 SELECT id, val FROM t1 WHERE id <= 2
 UNION DISTINCT
 SELECT id, val FROM t1 WHERE id >= 2
 ORDER BY id;
+id	val
+1	alpha
+2	beta
+3	gamma
+4	delta
 # --- UNION with NULL values ---
 SELECT id, val, score FROM t1 WHERE id = 1
 UNION ALL
@@ -64,6 +128,10 @@ SELECT NULL, NULL, NULL
 UNION ALL
 SELECT id, val, score FROM t2 WHERE id = 5
 ORDER BY id;
+id	val	score
+NULL	NULL	NULL
+1	alpha	90
+5	epsilon	55
 # --- UNION with aggregate in branches ---
 SELECT 'max' AS stat, MAX(score) AS value FROM t1
 UNION ALL
@@ -73,11 +141,21 @@ SELECT 'max' AS stat, MAX(score) AS value FROM t2
 UNION ALL
 SELECT 'min' AS stat, MIN(score) AS value FROM t2
 ORDER BY stat, value;
+stat	value
+max	90
+max	95
+min	55
+min	60
 # --- UNION with WHERE and ORDER BY ---
 SELECT id, val, score FROM t1 WHERE score >= 70
 UNION
 SELECT id, val, score FROM t2 WHERE score >= 70
 ORDER BY score DESC
 LIMIT 4;
+id	val	score
+7	eta	95
+1	alpha	90
+6	zeta	85
+2	beta	80
 # --- Cleanup ---
 DROP TABLE t1, t2, t3;

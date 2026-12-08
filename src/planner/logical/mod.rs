@@ -217,18 +217,18 @@ pub enum ResolvedExpr {
     },
     /// Scalar subquery: (SELECT expr FROM ...) that returns a single value
     ScalarSubquery {
-        query: Box<ResolvedSelect>,
+        query: Box<ResolvedQuery>,
         result_type: DataType,
     },
     /// IN subquery: expr [NOT] IN (SELECT col FROM ...)
     InSubquery {
         expr: Box<ResolvedExpr>,
-        query: Box<ResolvedSelect>,
+        query: Box<ResolvedQuery>,
         negated: bool,
     },
     /// EXISTS / NOT EXISTS subquery
     ExistsSubquery {
-        query: Box<ResolvedSelect>,
+        query: Box<ResolvedQuery>,
         negated: bool,
     },
     /// Window function: func OVER (PARTITION BY ... ORDER BY ...)
@@ -359,7 +359,7 @@ impl ResolvedExpr {
                 CollationAttr::numeric(connection_collation)
             }
             ResolvedExpr::ScalarSubquery { query, result_type } => {
-                if let Some(first) = query.columns.first() {
+                if let Some(first) = query.leftmost_select().columns.first() {
                     match first {
                         ResolvedSelectItem::Expr { expr, .. } => {
                             return expr.collation_attr(connection_collation);
@@ -592,8 +592,8 @@ pub struct ResolvedTableRef {
     pub table: Option<TableName>,
     pub alias: Option<String>,
     pub columns: Vec<(String, DataType, bool, crate::collation::CollationId)>, // (name, type, nullable, collation)
-    /// Set for derived tables (subquery in FROM) and view expansions
-    pub inner_query: Option<Box<ResolvedSelect>>,
+    /// Set for derived tables (subquery in FROM), CTEs, and view expansions
+    pub inner_query: Option<Box<ResolvedQuery>>,
     /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
     pub index_hints: Vec<ResolvedIndexHint>,
     /// Set when this table ref came from expanding a view (for DEFINER/INVOKER checks)
@@ -678,6 +678,208 @@ pub struct ResolvedMultiUpdateTarget {
 pub struct ResolvedAssignment {
     pub column: ResolvedColumn,
     pub value: ResolvedExpr,
+}
+
+/// Resolved UNION query with optional trailing ORDER BY / LIMIT / OFFSET.
+#[derive(Debug, Clone)]
+pub struct ResolvedUnion {
+    pub left: Box<ResolvedQuery>,
+    pub right: Box<ResolvedQuery>,
+    pub all: bool,
+    pub order_by: Vec<ResolvedOrderByItem>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
+
+/// A resolved query expression: either a single SELECT block or a UNION tree.
+#[derive(Debug, Clone)]
+pub enum ResolvedQuery {
+    Select(Box<ResolvedSelect>),
+    Union(ResolvedUnion),
+}
+
+impl ResolvedSelect {
+    /// Number of output columns produced by this SELECT block.
+    pub fn output_column_count(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|item| match item {
+                ResolvedSelectItem::Columns(cols) => cols.len(),
+                ResolvedSelectItem::Expr { .. } => 1,
+            })
+            .sum()
+    }
+
+    /// Output column metadata `(name, data_type, nullable, collation)` for this SELECT block.
+    pub fn output_columns_meta(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> Vec<(String, DataType, bool, crate::collation::CollationId)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, item)| match item {
+                ResolvedSelectItem::Columns(cols) => cols
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable, c.collation))
+                    .collect::<Vec<_>>(),
+                ResolvedSelectItem::Expr { expr, alias } => {
+                    let name = alias.clone().unwrap_or_else(|| {
+                        crate::planner::logical::builder::LogicalPlanBuilder::expr_name(expr, idx)
+                    });
+                    vec![(
+                        name,
+                        expr.data_type(),
+                        expr.is_nullable(),
+                        expr.expr_collation(connection_collation),
+                    )]
+                }
+            })
+            .collect()
+    }
+}
+
+/// Widen two column types for UNION output typing (MySQL rules: NULL adopts the
+/// other branch's type, integers widen toward BigInt/Decimal/Double, strings widen
+/// to the larger Varchar/Text).
+pub fn widen_union_data_type(left: &DataType, right: &DataType) -> DataType {
+    if left == right {
+        return left.clone();
+    }
+    match (left, right) {
+        (DataType::Varchar(a), DataType::Varchar(b)) => DataType::Varchar((*a).max(*b)),
+        (DataType::Text, _) | (_, DataType::Text) => DataType::Text,
+        (DataType::Double, _) | (_, DataType::Double) => {
+            if matches!(left, DataType::Varchar(_) | DataType::Blob)
+                || matches!(right, DataType::Varchar(_) | DataType::Blob)
+            {
+                DataType::Varchar(64)
+            } else {
+                DataType::Double
+            }
+        }
+        (
+            DataType::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            DataType::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) => {
+            let s = (*s1).max(*s2);
+            let i1 = p1.saturating_sub(*s1);
+            let i2 = p2.saturating_sub(*s2);
+            let p = (i1.max(i2) + s).min(65);
+            DataType::Decimal {
+                precision: p,
+                scale: s,
+            }
+        }
+        (
+            DataType::Decimal { .. },
+            DataType::TinyInt
+            | DataType::SmallInt
+            | DataType::Int
+            | DataType::BigInt
+            | DataType::Boolean,
+        ) => left.clone(),
+        (
+            DataType::TinyInt
+            | DataType::SmallInt
+            | DataType::Int
+            | DataType::BigInt
+            | DataType::Boolean,
+            DataType::Decimal { .. },
+        ) => right.clone(),
+        (
+            DataType::TinyInt
+            | DataType::SmallInt
+            | DataType::Int
+            | DataType::BigInt
+            | DataType::Boolean,
+            DataType::TinyInt
+            | DataType::SmallInt
+            | DataType::Int
+            | DataType::BigInt
+            | DataType::Boolean,
+        ) => {
+            let rank = |dt: &DataType| match dt {
+                DataType::Boolean | DataType::TinyInt => 1,
+                DataType::SmallInt => 2,
+                DataType::Int => 3,
+                DataType::BigInt => 4,
+                _ => 0,
+            };
+            if rank(left) >= rank(right) {
+                left.clone()
+            } else {
+                right.clone()
+            }
+        }
+        (
+            DataType::BigIntUnsigned,
+            DataType::BigInt | DataType::Int | DataType::SmallInt | DataType::TinyInt,
+        )
+        | (
+            DataType::BigInt | DataType::Int | DataType::SmallInt | DataType::TinyInt,
+            DataType::BigIntUnsigned,
+        ) => DataType::Decimal {
+            precision: 20,
+            scale: 0,
+        },
+        (DataType::Varchar(_), _) | (_, DataType::Varchar(_)) => DataType::Varchar(255),
+        _ => left.clone(),
+    }
+}
+
+/// Merge output columns from the left and right branches of a UNION:
+/// names come from `left`, nullability is OR'd, and data types are widened.
+pub fn merge_union_output_columns(
+    mut left: Vec<OutputColumn>,
+    right: Vec<OutputColumn>,
+) -> Vec<OutputColumn> {
+    for (l, r) in left.iter_mut().zip(right) {
+        l.data_type = widen_union_data_type(&l.data_type, &r.data_type);
+        l.nullable = l.nullable || r.nullable;
+    }
+    left
+}
+
+impl ResolvedQuery {
+    /// The leftmost SELECT block (determines output column names per MySQL rules).
+    pub fn leftmost_select(&self) -> &ResolvedSelect {
+        match self {
+            ResolvedQuery::Select(s) => s,
+            ResolvedQuery::Union(u) => u.left.leftmost_select(),
+        }
+    }
+
+    /// Number of output columns produced by this query.
+    pub fn output_column_count(&self) -> usize {
+        self.leftmost_select().output_column_count()
+    }
+
+    /// Output column metadata `(name, data_type, nullable, collation)` with
+    /// names from the leftmost branch and types/nullability merged across branches.
+    pub fn output_columns_meta(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> Vec<(String, DataType, bool, crate::collation::CollationId)> {
+        match self {
+            ResolvedQuery::Select(s) => s.output_columns_meta(connection_collation),
+            ResolvedQuery::Union(u) => {
+                let mut left = u.left.output_columns_meta(connection_collation);
+                let right = u.right.output_columns_meta(connection_collation);
+                for (l, r) in left.iter_mut().zip(right) {
+                    l.1 = widen_union_data_type(&l.1, &r.1);
+                    l.2 = l.2 || r.2;
+                }
+                left
+            }
+        }
+    }
 }
 
 /// Resolved SELECT statement
@@ -978,12 +1180,8 @@ pub enum ResolvedStatement {
     },
     /// SELECT with resolved references
     Select(ResolvedSelect),
-    /// UNION of two operands (right may be another Union for 3+ way chains)
-    Union {
-        left: Box<ResolvedSelect>,
-        right: Box<ResolvedStatement>,
-        all: bool,
-    },
+    /// UNION query tree (with optional trailing ORDER BY / LIMIT / OFFSET)
+    Union(ResolvedUnion),
     /// CREATE TABLE ... SELECT (CTAS) — source can be Select or Union
     CreateTableAs {
         name: TableName,
@@ -1510,8 +1708,10 @@ impl LogicalPlan {
             // ANALYZE TABLE returns a result set (handled by executor)
             LogicalPlan::AnalyzeTable { .. } => vec![],
 
-            // UNION: output columns from left side
-            LogicalPlan::Union { left, .. } => left.output_columns(),
+            // UNION: output columns from left side, widened with right side
+            LogicalPlan::Union { left, right, .. } => {
+                merge_union_output_columns(left.output_columns(), right.output_columns())
+            }
 
             // EXPLAIN returns MySQL-format result set (handled by executor)
             LogicalPlan::Explain { .. } => vec![],

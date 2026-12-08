@@ -547,17 +547,17 @@ pub enum ExecExpr {
         collation: CollationId,
     },
     ScalarSubquery {
-        query: Box<ResolvedSelect>,
+        query: Box<crate::planner::logical::ResolvedQuery>,
     },
     InSubquery {
         expr: Box<ExecExpr>,
-        query: Box<ResolvedSelect>,
+        query: Box<crate::planner::logical::ResolvedQuery>,
         negated: bool,
         lhs_is_float: bool,
         collation: CollationId,
     },
     ExistsSubquery {
-        query: Box<ResolvedSelect>,
+        query: Box<crate::planner::logical::ResolvedQuery>,
         negated: bool,
     },
     WindowFunction,
@@ -569,7 +569,7 @@ pub enum ExecExpr {
     /// variables and parameters. Run for each row; the reads are awaited.
     Correlated {
         test: SubqueryTest,
-        query: Box<ResolvedSelect>,
+        query: Box<crate::planner::logical::ResolvedQuery>,
         env: Arc<super::engine::StatementEnv>,
     },
     /// The root of an expression that waits while it is evaluated (it has
@@ -905,6 +905,7 @@ impl ExecExpr {
                 negated,
             } => {
                 let rhs_attr = query
+                    .leftmost_select()
                     .columns
                     .first()
                     .map(|item| match item {
@@ -1015,10 +1016,10 @@ impl ExecExpr {
         match self {
             ExecExpr::Correlated { .. } | ExecExpr::Awaits(_) => true,
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
-                select_has_outer_refs(query)
+                query_has_outer_refs(query)
             }
             ExecExpr::InSubquery { expr, query, .. } => {
-                expr.contains_awaiting() || select_has_outer_refs(query)
+                expr.contains_awaiting() || query_has_outer_refs(query)
             }
             ExecExpr::Function {
                 name_upper, args, ..
@@ -1169,7 +1170,7 @@ impl ExecExpr {
                 if let SubqueryTest::In { expr, .. } = test {
                     expr.collect_columns(out);
                 }
-                collect_outer_refs_in_select(query, out);
+                collect_outer_refs_in_query(query, out);
             }
             ExecExpr::Awaits(expr) => expr.collect_columns(out),
             ExecExpr::Assign { expr, .. }
@@ -1232,11 +1233,11 @@ impl ExecExpr {
                 }
             }
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
-                collect_outer_refs_in_select(query, out);
+                collect_outer_refs_in_query(query, out);
             }
             ExecExpr::InSubquery { expr, query, .. } => {
                 expr.collect_columns(out);
-                collect_outer_refs_in_select(query, out);
+                collect_outer_refs_in_query(query, out);
             }
             ExecExpr::Literal(_)
             | ExecExpr::Param(_)
@@ -1269,7 +1270,7 @@ impl ExecExpr {
                 if let SubqueryTest::In { expr, .. } = test {
                     expr.collect_sysvars(out);
                 }
-                collect_sysvars_in_select(query, out);
+                collect_sysvars_in_query(query, out);
             }
             ExecExpr::Awaits(expr)
             | ExecExpr::Assign { expr, .. }
@@ -1332,11 +1333,11 @@ impl ExecExpr {
                 }
             }
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
-                collect_sysvars_in_select(query, out);
+                collect_sysvars_in_query(query, out);
             }
             ExecExpr::InSubquery { expr, query, .. } => {
                 expr.collect_sysvars(out);
-                collect_sysvars_in_select(query, out);
+                collect_sysvars_in_query(query, out);
             }
             ExecExpr::Literal(_)
             | ExecExpr::Param(_)
@@ -1641,13 +1642,13 @@ fn collect_resolved_expr_columns_inner(
             }
             ResolvedExpr::ScalarSubquery { query, .. }
             | ResolvedExpr::ExistsSubquery { query, .. } => {
-                collect_outer_refs_in_select(query, out);
+                collect_outer_refs_in_query(query, out);
             }
             ResolvedExpr::InSubquery {
                 expr: inner, query, ..
             } => {
                 stack.push(inner);
-                collect_outer_refs_in_select(query, out);
+                collect_outer_refs_in_query(query, out);
             }
             ResolvedExpr::Literal(_)
             | ResolvedExpr::UserVariable { .. }
@@ -1734,15 +1735,33 @@ fn collect_sysvars_in_resolved_expr(
             }
             ResolvedExpr::ScalarSubquery { query, .. }
             | ResolvedExpr::ExistsSubquery { query, .. } => {
-                collect_sysvars_in_select(query, out);
+                collect_sysvars_in_query(query, out);
             }
             ResolvedExpr::InSubquery { expr, query, .. } => {
                 stack.push(expr);
-                collect_sysvars_in_select(query, out);
+                collect_sysvars_in_query(query, out);
             }
             ResolvedExpr::Column(_)
             | ResolvedExpr::Literal(_)
             | ResolvedExpr::UserVariable { .. } => {}
+        }
+    }
+}
+
+fn collect_sysvars_in_query(
+    query: &crate::planner::logical::ResolvedQuery,
+    out: &mut Vec<(crate::sql::SysVarScope, crate::sql::SysVar)>,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            collect_sysvars_in_select(select, out);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            collect_sysvars_in_query(&u.left, out);
+            collect_sysvars_in_query(&u.right, out);
+            for o in &u.order_by {
+                collect_sysvars_in_resolved_expr(&o.expr, out);
+            }
         }
     }
 }
@@ -1758,12 +1777,12 @@ fn collect_sysvars_in_select(
     }
     for tbl in &select.from {
         if let Some(ref inner) = tbl.inner_query {
-            collect_sysvars_in_select(inner, out);
+            collect_sysvars_in_query(inner, out);
         }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
-            collect_sysvars_in_select(inner, out);
+            collect_sysvars_in_query(inner, out);
         }
         if let Some(ref cond) = join.condition {
             collect_sysvars_in_resolved_expr(cond, out);
@@ -1783,12 +1802,30 @@ fn collect_sysvars_in_select(
     }
 }
 
-/// Whether `select` uses a column of a query around it: a correlated
+/// Whether `query` uses a column of a query around it: a correlated
 /// subquery, run again for each row of the outer query.
-pub(crate) fn select_has_outer_refs(select: &ResolvedSelect) -> bool {
+pub(crate) fn query_has_outer_refs(query: &crate::planner::logical::ResolvedQuery) -> bool {
     let mut refs = std::collections::BTreeSet::new();
-    collect_outer_refs_in_select(select, &mut refs);
+    collect_outer_refs_in_query(query, &mut refs);
     !refs.is_empty()
+}
+
+fn collect_outer_refs_in_query(
+    query: &crate::planner::logical::ResolvedQuery,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            collect_outer_refs_in_select(select, out);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            collect_outer_refs_in_query(&u.left, out);
+            collect_outer_refs_in_query(&u.right, out);
+            for o in &u.order_by {
+                collect_resolved_expr_columns_inner(&o.expr, true, out);
+            }
+        }
+    }
 }
 
 fn collect_outer_refs_in_select(
@@ -1802,12 +1839,12 @@ fn collect_outer_refs_in_select(
     }
     for tbl in &select.from {
         if let Some(ref inner) = tbl.inner_query {
-            collect_outer_refs_in_select(inner, out);
+            collect_outer_refs_in_query(inner, out);
         }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
-            collect_outer_refs_in_select(inner, out);
+            collect_outer_refs_in_query(inner, out);
         }
         if let Some(ref cond) = join.condition {
             collect_resolved_expr_columns_inner(cond, true, out);

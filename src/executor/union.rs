@@ -19,6 +19,7 @@ pub struct Union {
     left: Box<dyn Executor>,
     right: Box<dyn Executor>,
     left_exhausted: bool,
+    right_opened: bool,
     collations: Vec<CollationId>,
     seen: Option<HashSet<Vec<CanonicalKey>>>,
     in_batch: Vec<Row>,
@@ -39,6 +40,7 @@ impl Union {
             left,
             right,
             left_exhausted: false,
+            right_opened: false,
             collations,
             seen: if all { None } else { Some(HashSet::new()) },
             in_batch: Vec::new(),
@@ -50,8 +52,8 @@ impl Union {
 impl Executor for Union {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.left.open().await?;
-        self.right.open().await?;
         self.left_exhausted = false;
+        self.right_opened = false;
         self.in_batch.clear();
         if let Some(ref mut seen) = self.seen {
             seen.clear();
@@ -70,9 +72,17 @@ impl Executor for Union {
                 self.left.next_batch(&mut self.in_batch).await?;
                 if self.in_batch.is_empty() {
                     self.left_exhausted = true;
+                    if !self.right_opened {
+                        self.right.open().await?;
+                        self.right_opened = true;
+                    }
                     self.right.next_batch(&mut self.in_batch).await?;
                 }
             } else {
+                if !self.right_opened {
+                    self.right.open().await?;
+                    self.right_opened = true;
+                }
                 self.right.next_batch(&mut self.in_batch).await?;
             }
             if self.in_batch.is_empty() {
@@ -100,7 +110,10 @@ impl Executor for Union {
     async fn close(&mut self) -> ExecutorResult<()> {
         self.in_batch.clear();
         self.left.close().await?;
-        self.right.close().await?;
+        if self.right_opened {
+            self.right.close().await?;
+            self.right_opened = false;
+        }
         Ok(())
     }
 }

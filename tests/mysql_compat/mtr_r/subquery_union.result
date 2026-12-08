@@ -10,26 +10,55 @@ SELECT a, b FROM t1 WHERE a IN (SELECT a FROM t2)
 UNION
 SELECT a, b FROM t3 WHERE a IN (SELECT a FROM t2)
 ORDER BY a;
+a	b
+3	three
+4	four
+5	five
+5	funf
+6	sechs
+7	sieben
 # --- UNION ALL of queries with scalar subqueries ---
 SELECT a, b FROM t1 WHERE a > (SELECT MIN(a) FROM t2)
 UNION ALL
 SELECT a, b FROM t3 WHERE a < (SELECT MAX(a) FROM t2)
 ORDER BY a;
+a	b
+4	four
+5	five
+5	funf
+6	sechs
 # --- UNION of queries filtering by subquery with aggregate ---
 SELECT a, b FROM t1 WHERE a >= (SELECT AVG(a) FROM t1)
 UNION
 SELECT a, b FROM t2 WHERE a <= (SELECT AVG(a) FROM t2)
 ORDER BY a;
+a	b
+3	three
+3	tres
+4	four
+4	cuatro
+5	five
+5	cinco
 # --- UNION ALL with scalar subquery in SELECT list ---
 SELECT a, b, (SELECT MAX(a) FROM t2) AS max_t2 FROM t1 WHERE a <= 2
 UNION ALL
 SELECT a, b, (SELECT MIN(a) FROM t1) AS min_t1 FROM t3 WHERE a >= 8
 ORDER BY a;
+a	b	max_t2
+1	one	7
+2	two	7
+8	acht	1
+9	neun	1
 # --- UNION with NOT IN subquery ---
 SELECT a, b FROM t1 WHERE a NOT IN (SELECT a FROM t2)
 UNION
 SELECT a, b FROM t3 WHERE a NOT IN (SELECT a FROM t2)
 ORDER BY a;
+a	b
+1	one
+2	two
+8	acht
+9	neun
 # --- UNION of three queries with subqueries ---
 SELECT a, 't1' AS src FROM t1 WHERE a IN (SELECT a FROM t2)
 UNION
@@ -37,6 +66,17 @@ SELECT a, 't2' AS src FROM t2 WHERE a IN (SELECT a FROM t3)
 UNION
 SELECT a, 't3' AS src FROM t3 WHERE a NOT IN (SELECT a FROM t1)
 ORDER BY a, src;
+a	src
+3	t1
+4	t1
+5	t1
+5	t2
+6	t2
+6	t3
+7	t2
+7	t3
+8	t3
+9	t3
 DROP TABLE t1, t2, t3;
 # --- Real-world scenario: product reports ---
 CREATE TABLE products (
@@ -72,6 +112,13 @@ UNION
 SELECT id, name, 'low stock' AS reason FROM products
 WHERE id IN (SELECT product_id FROM inventory WHERE stock < 20)
 ORDER BY id, reason;
+id	name	reason
+1	Widget A	ordered
+2	Widget B	ordered
+3	Service X	low stock
+3	Service X	ordered
+4	Service Y	low stock
+5	Gadget Z	ordered
 # --- UNION ALL of aggregates from derived subqueries ---
 SELECT 'orders' AS source, SUM(sub.total) AS value FROM (
 SELECT o.product_id, SUM(o.qty * p.price) AS total
@@ -83,6 +130,9 @@ UNION ALL
 SELECT 'inventory' AS source, SUM(i.stock * p.price) AS value FROM
 inventory i
 JOIN products p ON i.product_id = p.id;
+source	value
+orders	675
+inventory	8000
 # --- UNION with GROUP BY in each branch ---
 SELECT category, SUM(price) AS total_price
 FROM products
@@ -94,6 +144,10 @@ FROM products
 WHERE id NOT IN (SELECT product_id FROM orders)
 GROUP BY category
 ORDER BY category, total_price;
+category	total_price
+hardware	85
+service	100
+service	200
 # --- UNION with different WHERE subquery patterns ---
 SELECT id, name, price FROM products
 WHERE price > (SELECT AVG(price) FROM products)
@@ -101,12 +155,18 @@ UNION
 SELECT id, name, price FROM products
 WHERE id NOT IN (SELECT product_id FROM orders)
 ORDER BY id;
+id	name	price
+3	Service X	100.00
+4	Service Y	200.00
 # --- UNION ALL counting: ordered vs not ordered ---
 SELECT 'ordered' AS status, COUNT(*) AS cnt FROM products
 WHERE id IN (SELECT product_id FROM orders)
 UNION ALL
 SELECT 'not_ordered' AS status, COUNT(*) AS cnt FROM products
 WHERE id NOT IN (SELECT product_id FROM orders);
+status	cnt
+ordered	4
+not_ordered	1
 # --- UNION with HAVING in each branch ---
 SELECT category, COUNT(*) AS cnt, SUM(price) AS total
 FROM products
@@ -120,6 +180,10 @@ WHERE id NOT IN (SELECT product_id FROM orders)
 GROUP BY category
 HAVING COUNT(*) >= 1
 ORDER BY category;
+category	cnt	total
+hardware	3	85
+service	1	100
+service	1	200
 # --- UNION of derived table aggregates ---
 SELECT sub1.category, sub1.order_cnt
 FROM (
@@ -138,5 +202,9 @@ WHERE i.stock > 20
 GROUP BY p.category
 ) sub2
 ORDER BY category;
+category	order_cnt
+hardware	4
+hardware	3
+service	1
 # --- Cleanup ---
 DROP TABLE products, orders, inventory;

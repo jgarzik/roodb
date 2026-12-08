@@ -1313,11 +1313,6 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Handle UNION queries by executing each side and concatenating results
-        if let Some(()) = self.try_handle_union(sql).await? {
-            return Ok(());
-        }
-
         // Handle SET variable assignments (system variables and/or user variables)
         // via the typed SysVar registry (rejects unknown system variables with 1193).
         if let Some(()) = self.try_handle_set_variables(sql).await? {
@@ -5706,355 +5701,6 @@ impl QueryEngine {
         plan.exclusive_lock_tables()
             .iter()
             .any(|name| !self.temp.is_temp_table(name))
-    }
-
-    /// Handle UNION queries by parsing with sqlparser, executing each side,
-    /// and concatenating results.
-    async fn try_handle_union(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // Quick zero-allocation check before expensive parsing
-        let has_union = sql
-            .as_bytes()
-            .windows(7)
-            .any(|w| w.eq_ignore_ascii_case(b" UNION "));
-        if !has_union {
-            return Ok(None);
-        }
-
-        // Parse with sqlparser to detect UNION
-        let stmt = match crate::sql::Parser::parse_one(sql) {
-            Ok(stmt) => stmt,
-            Err(_) => return Ok(None),
-        };
-
-        // Check if it's a UNION query
-        let is_union = match &stmt {
-            sqlparser::ast::Statement::Query(q) => {
-                matches!(
-                    q.body.as_ref(),
-                    sqlparser::ast::SetExpr::SetOperation { .. }
-                )
-            }
-            _ => false,
-        };
-
-        if !is_union {
-            return Ok(None);
-        }
-
-        let union_locking = matches!(
-            &stmt,
-            sqlparser::ast::Statement::Query(q) if !q.locks.is_empty()
-        );
-        let union_exclusive = matches!(
-            &stmt,
-            sqlparser::ast::Statement::Query(q)
-                if q.locks.iter().any(|l| matches!(l.lock_type, sqlparser::ast::LockType::Update))
-        );
-
-        // Extract the parts of the UNION by splitting the SQL
-        // This is a simplified approach — split on UNION keyword
-        let union_re = regex::Regex::new(r"(?i)\bUNION\s+(ALL\s+)?").unwrap();
-        let parts: Vec<&str> = union_re.split(sql.trim().trim_end_matches(';')).collect();
-
-        if parts.len() < 2 {
-            return Ok(None);
-        }
-
-        // Execute first query to get columns and initial rows
-        let first_sql = parts[0].trim();
-        let (plan, plan_use, first_privs) = {
-            let temp_map = self.temp.table_defs_snapshot();
-            let catalog_guard = self.catalog.read();
-            let stmt = crate::sql::Parser::parse_one(first_sql).map_err(ProtocolError::Sql)?;
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(ProtocolError::Sql)?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            let privs = self.extract_required_privileges(&resolved, &catalog_guard);
-            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
-                .map_err(ProtocolError::Sql)?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
-            let optimized =
-                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
-            let plan =
-                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
-                    .map_err(ProtocolError::Planner)?;
-            (plan, plan_use, privs)
-        };
-        let locking_read = union_locking || plan.has_locking_read();
-        let exclusive_read = union_exclusive || plan.has_exclusive_locking_read();
-        let side_use = if exclusive_read {
-            TableUse::LockingRead(plan_use.used.iter().map(|(n, _)| n.clone()).collect())
-        } else {
-            TableUse::of(&plan)
-        };
-        let first_auth = match self.authorize_requirements(&first_privs) {
-            Ok(a) => a,
-            Err(e) => return self.send_authz_error(&e).await.map(Some),
-        };
-        self.lock_used_now(&first_auth, &plan_use, &[], side_use)
-            .await?;
-
-        let columns = plan.output_columns_with_collation(self.session.collation_connection);
-        let mvcc = self.mvcc.clone();
-
-        // A locking read FOR UPDATE of a lasting table, in a read-only
-        // transaction: 1792.
-        if self.statement_read_only()
-            && exclusive_read
-            && plan_use
-                .used
-                .iter()
-                .any(|(name, _)| !self.temp.is_temp_table(name))
-        {
-            let e = read_only_transaction_error();
-            return self
-                .send_error(e.code, &e.sqlstate, &e.message)
-                .await
-                .map(Some);
-        }
-        // Every side of the UNION reads in the statement's transaction.
-        let start = self.statement_start();
-        let (mut txn_context, implicit_txn_id) = self.begin_statement(false, locking_read)?;
-        if !locking_read || plan.has_unlocked_scan() {
-            self.consistent_read(&mut txn_context, &plan_use).await?;
-        }
-        let mut txn_context = Some(txn_context);
-
-        // Execute first query
-        let compiled_first = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-            plan,
-            self.session.collation_connection,
-        );
-        self.populate_plan_sysvars(&compiled_first);
-        let engine = ExecutorEngine::with_raft(
-            mvcc.clone(),
-            self.catalog.clone(),
-            txn_context.clone(),
-            self.raft_node.clone(),
-            self.session.user_variables(),
-        )
-        .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list_for(&plan_use))
-        .with_privileges(self.info_schema_privileges(&plan_use))
-        .with_collation(self.session.collation_connection);
-        let mut executor = engine
-            .build_compiled_async(&compiled_first, Arc::from([] as [Datum; 0]))
-            .await?;
-        executor.open().await?;
-        let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
-        executor.close().await?;
-
-        // Execute remaining parts and collect rows
-        for part in &parts[1..] {
-            let part_sql = part.trim();
-            if part_sql.is_empty() {
-                continue;
-            }
-            // A part that names something that does not exist fails the
-            // whole statement; it is not quietly left out of the result.
-            let planned = {
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog_guard = self.catalog.read();
-                let stmt = match crate::sql::Parser::parse_one(part_sql) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let resolver = crate::sql::Resolver::new(&catalog_guard)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                match resolver.resolve(stmt) {
-                    Ok(resolved) => {
-                        let plan_use = PlanUse::of(&resolver, &catalog_guard);
-                        let privs = self.extract_required_privileges(&resolved, &catalog_guard);
-                        match crate::sql::TypeChecker::check_with_mode(
-                            &resolved,
-                            self.session.sql_mode(),
-                        ) {
-                            Err(e) => Err(e),
-                            Ok(()) => {
-                                let logical = match LogicalPlanBuilder::build(resolved) {
-                                    Ok(l) => l,
-                                    Err(_) => continue,
-                                };
-                                let optimized =
-                                    Optimizer::with_collation(self.session.collation_connection)
-                                        .optimize(logical);
-                                match PhysicalPlanner::plan_with_temp(
-                                    optimized,
-                                    &catalog_guard,
-                                    temp_map.as_ref(),
-                                ) {
-                                    Ok(p) => Ok((p, plan_use, privs)),
-                                    Err(_) => continue,
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            let (plan, part_plan_use) = match planned {
-                Ok((plan, plan_use, part_privs)) => {
-                    let part_auth = match self.authorize_requirements(&part_privs) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            self.abandon_statement(start).await;
-                            return self.send_authz_error(&e).await.map(Some);
-                        }
-                    };
-                    self.lock_used_now(
-                        &part_auth,
-                        &plan_use,
-                        &[],
-                        if plan.reads_definition_only() {
-                            TableUse::Definition
-                        } else if exclusive_read {
-                            TableUse::LockingRead(
-                                plan_use.used.iter().map(|(n, _)| n.clone()).collect(),
-                            )
-                        } else {
-                            TableUse::of(&plan)
-                        },
-                    )
-                    .await?;
-                    if !locking_read {
-                        if let Some(context) = txn_context.as_mut() {
-                            self.consistent_read(context, &plan_use).await?;
-                        }
-                    }
-                    (plan, plan_use)
-                }
-                Err(e) => {
-                    // The statement is over: what its first sides locked is
-                    // given back.
-                    self.abandon_statement(start).await;
-                    return self.send_sql_error(&e).await.map(|_| Some(()));
-                }
-            };
-
-            // Validate column count matches first SELECT
-            let part_cols = plan.output_columns_with_collation(self.session.collation_connection);
-            if part_cols.len() != columns.len() {
-                self.abandon_statement(start).await;
-                return self
-                    .send_error(
-                        1222,
-                        "21000",
-                        "The used SELECT statements have a different number of columns",
-                    )
-                    .await
-                    .map(|_| Some(()));
-            }
-
-            let compiled_part = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-                plan,
-                self.session.collation_connection,
-            );
-            self.populate_plan_sysvars(&compiled_part);
-            let engine = ExecutorEngine::with_raft(
-                mvcc.clone(),
-                self.catalog.clone(),
-                txn_context.clone(),
-                self.raft_node.clone(),
-                self.session.user_variables(),
-            )
-            .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list_for(&part_plan_use))
-            .with_privileges(self.info_schema_privileges(&part_plan_use))
-            .with_collation(self.session.collation_connection);
-            let mut executor = engine
-                .build_compiled_async(&compiled_part, Arc::from([] as [Datum; 0]))
-                .await?;
-            executor.open().await?;
-            all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
-            executor.close().await?;
-        }
-
-        // Check if DISTINCT (UNION without ALL)
-        let is_all = sql
-            .as_bytes()
-            .windows(9)
-            .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
-        let union_collations: Vec<crate::collation::CollationId> =
-            columns.iter().map(|c| c.collation).collect();
-        if !is_all {
-            // UNION DISTINCT: remove duplicate rows using canonical keys
-            let mut seen = std::collections::HashSet::new();
-            all_rows.retain(|row| {
-                let key = crate::executor::key::CanonicalKey::from_row_collated(
-                    row.values(),
-                    &union_collations,
-                );
-                seen.insert(key)
-            });
-        }
-
-        // Apply trailing ORDER BY to the combined UNION result
-        // Extract ORDER BY from the parsed statement (sqlparser already parsed it)
-        if let sqlparser::ast::Statement::Query(q) = &stmt {
-            // Apply ORDER BY from the full UNION query
-            if let Some(ref order_by) = q.order_by {
-                if let sqlparser::ast::OrderByKind::Expressions(ref exprs) = order_by.kind {
-                    let col_names: Vec<String> =
-                        columns.iter().map(|c| c.name.to_uppercase()).collect();
-                    all_rows.sort_by(|a, b| {
-                        for ob_expr in exprs {
-                            let col_idx = match &ob_expr.expr {
-                                sqlparser::ast::Expr::Identifier(ident) => col_names
-                                    .iter()
-                                    .position(|n| n.eq_ignore_ascii_case(&ident.value)),
-                                sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                                    value: sqlparser::ast::Value::Number(n, _),
-                                    ..
-                                }) => n.parse::<usize>().ok().map(|i| i - 1),
-                                _ => None,
-                            };
-                            if let Some(idx) = col_idx {
-                                let va = a.get_opt(idx).unwrap_or(&Datum::Null);
-                                let vb = b.get_opt(idx).unwrap_or(&Datum::Null);
-                                let col = union_collations
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(crate::collation::CollationId::DEFAULT);
-                                let ord = va.cmp_collated(vb, col);
-                                let ord = if ob_expr.options.asc == Some(false) {
-                                    ord.reverse()
-                                } else {
-                                    ord
-                                };
-                                if ord != std::cmp::Ordering::Equal {
-                                    return ord;
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal
-                    });
-                }
-            }
-
-            // Apply LIMIT
-            if let Some(sqlparser::ast::LimitClause::LimitOffset {
-                limit:
-                    Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                        value: sqlparser::ast::Value::Number(ref n, _),
-                        ..
-                    })),
-                ..
-            }) = q.limit_clause
-            {
-                if let Ok(limit) = n.parse::<usize>() {
-                    all_rows.truncate(limit);
-                }
-            }
-        }
-
-        if let Some(txn_id) = implicit_txn_id {
-            self.end_implicit_txn(txn_id, false).await?;
-        }
-
-        // Send result set
-        self.send_collected_result_set(&columns, all_rows).await?;
-        Ok(Some(()))
     }
 
     /// Clean up temporary tables when the connection closes.
@@ -10933,7 +10579,7 @@ pub(super) fn required_privileges_for_stmt(
                 .chain(source.joins.iter().map(|j| &j.table))
             {
                 if tr.inner_query.is_some() {
-                    select_privileges(
+                    query_privileges(
                         tr.inner_query.as_deref().unwrap(),
                         temp,
                         catalog,
@@ -11003,7 +10649,7 @@ pub(super) fn required_privileges_for_stmt(
                 .chain(source.joins.iter().map(|j| &j.table))
             {
                 if tr.inner_query.is_some() {
-                    select_privileges(
+                    query_privileges(
                         tr.inner_query.as_deref().unwrap(),
                         temp,
                         catalog,
@@ -11214,14 +10860,47 @@ pub(super) fn required_privileges_for_stmt(
             .filter(|table| !temp.is_temp_table(table))
             .map(|table| RequiredPrivilege::select(&table.database, &table.table).into())
             .collect(),
-        ResolvedStatement::Union { left, right, .. } => {
-            let mut privs = select_from(left);
-            privs.extend(required_privileges_for_stmt(right, temp, catalog, db));
+        ResolvedStatement::Union(u) => {
+            let mut privs = Vec::new();
+            union_privileges(u, temp, catalog, db, &mut privs);
             privs
         }
         ResolvedStatement::Explain { inner, .. } => {
             required_privileges_for_stmt(inner, temp, catalog, db)
         }
+    }
+}
+
+/// Extract privileges for a `ResolvedQuery` (`SELECT` or `UNION`).
+fn query_privileges(
+    query: &crate::planner::logical::ResolvedQuery,
+    temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
+    required: &mut Vec<crate::sql::PrivilegeRequirement>,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            select_privileges(select, temp, catalog, session_db, required);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            union_privileges(u, temp, catalog, session_db, required);
+        }
+    }
+}
+
+/// Extract privileges for a `ResolvedUnion`.
+fn union_privileges(
+    union: &crate::planner::logical::ResolvedUnion,
+    temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
+    required: &mut Vec<crate::sql::PrivilegeRequirement>,
+) {
+    query_privileges(&union.left, temp, catalog, session_db, required);
+    query_privileges(&union.right, temp, catalog, session_db, required);
+    for item in &union.order_by {
+        expr_privileges(&item.expr, temp, catalog, session_db, required);
     }
 }
 
@@ -11255,7 +10934,7 @@ fn select_privileges(
                 ]));
             }
             let mut inner_reqs = Vec::new();
-            select_privileges(inner, temp, catalog, &vs.view.database, &mut inner_reqs);
+            query_privileges(inner, temp, catalog, &vs.view.database, &mut inner_reqs);
             match vs.sql_security {
                 crate::sql::SqlSecurity::Definer => {
                     required.push(crate::sql::PrivilegeRequirement::AsViewDefiner {
@@ -11290,7 +10969,7 @@ fn select_privileges(
                     }
                 }
             }
-            (None, Some(inner)) => select_privileges(inner, temp, catalog, session_db, required),
+            (None, Some(inner)) => query_privileges(inner, temp, catalog, session_db, required),
             // DUAL
             (None, None) => {}
         }
@@ -11398,11 +11077,11 @@ fn expr_privileges(
             }
         }
         E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
-            select_privileges(query, temp, catalog, session_db, required)
+            query_privileges(query, temp, catalog, session_db, required)
         }
         E::InSubquery { expr, query, .. } => {
             expr_privileges(expr, temp, catalog, session_db, required);
-            select_privileges(query, temp, catalog, session_db, required);
+            query_privileges(query, temp, catalog, session_db, required);
         }
         E::WindowFunction {
             args,

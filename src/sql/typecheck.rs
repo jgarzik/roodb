@@ -86,11 +86,8 @@ impl TypeChecker {
             // Multi-table DROP doesn't need type checking
             ResolvedStatement::DropMultipleTables { .. } => Ok(()),
 
-            // UNION - type check both sides (right may be nested Union)
-            ResolvedStatement::Union { left, right, .. } => {
-                Self::check_select(left, sql_mode)?;
-                Self::check_with_mode(right, sql_mode)
-            }
+            // UNION - type check both sides
+            ResolvedStatement::Union(u) => Self::check_union(u, sql_mode),
 
             // EXPLAIN - type check the inner statement
             ResolvedStatement::Explain { inner, .. } => Self::check_with_mode(inner, sql_mode),
@@ -155,12 +152,12 @@ impl TypeChecker {
     fn check_expr_subqueries(expr: &ResolvedExpr, sql_mode: SqlMode) -> SqlResult<()> {
         match expr {
             ResolvedExpr::ScalarSubquery { query, .. }
-            | ResolvedExpr::ExistsSubquery { query, .. } => Self::check_select(query, sql_mode),
+            | ResolvedExpr::ExistsSubquery { query, .. } => Self::check_query(query, sql_mode),
             ResolvedExpr::InSubquery {
                 expr: inner, query, ..
             } => {
                 Self::check_expr_subqueries(inner, sql_mode)?;
-                Self::check_select(query, sql_mode)
+                Self::check_query(query, sql_mode)
             }
             ResolvedExpr::BinaryOp { left, right, .. } => {
                 Self::check_expr_subqueries(left, sql_mode)?;
@@ -240,17 +237,43 @@ impl TypeChecker {
         }
     }
 
+    /// Check a ResolvedQuery (SELECT or UNION)
+    fn check_query(
+        query: &crate::planner::logical::ResolvedQuery,
+        sql_mode: SqlMode,
+    ) -> SqlResult<()> {
+        match query {
+            crate::planner::logical::ResolvedQuery::Select(select) => {
+                Self::check_select(select, sql_mode)
+            }
+            crate::planner::logical::ResolvedQuery::Union(u) => Self::check_union(u, sql_mode),
+        }
+    }
+
+    /// Check a ResolvedUnion
+    fn check_union(
+        union: &crate::planner::logical::ResolvedUnion,
+        sql_mode: SqlMode,
+    ) -> SqlResult<()> {
+        Self::check_query(&union.left, sql_mode)?;
+        Self::check_query(&union.right, sql_mode)?;
+        for item in &union.order_by {
+            Self::check_expr_subqueries(&item.expr, sql_mode)?;
+        }
+        Ok(())
+    }
+
     /// Check SELECT statement
     fn check_select(select: &ResolvedSelect, sql_mode: SqlMode) -> SqlResult<()> {
         // Recursively check derived tables / views in FROM and JOINs
         for tbl in &select.from {
             if let Some(inner) = &tbl.inner_query {
-                Self::check_select(inner, sql_mode)?;
+                Self::check_query(inner, sql_mode)?;
             }
         }
         for join in &select.joins {
             if let Some(inner) = &join.table.inner_query {
-                Self::check_select(inner, sql_mode)?;
+                Self::check_query(inner, sql_mode)?;
             }
             if let Some(cond) = &join.condition {
                 Self::check_expr_subqueries(cond, sql_mode)?;

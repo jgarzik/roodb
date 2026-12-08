@@ -3,8 +3,9 @@
 //! Converts resolved SQL statements into logical query plans.
 
 use super::{
-    BinaryOp, JoinType, Literal, ResolvedColumn, ResolvedExpr, ResolvedSelect, ResolvedSelectItem,
-    ResolvedStatement, ResolvedTableRef, UnaryOp, WindowFuncDesc,
+    BinaryOp, JoinType, Literal, ResolvedColumn, ResolvedExpr, ResolvedQuery, ResolvedSelect,
+    ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, ResolvedUnion, UnaryOp,
+    WindowFuncDesc,
 };
 use crate::catalog::DataType;
 
@@ -25,23 +26,7 @@ impl LogicalPlanBuilder {
     pub fn build(stmt: ResolvedStatement) -> PlannerResult<LogicalPlan> {
         match stmt {
             ResolvedStatement::Select(select) => Self::build_select(select),
-            ResolvedStatement::Union { left, right, all } => {
-                let left_plan = Self::build_select(*left)?;
-                let right_plan = match *right {
-                    ResolvedStatement::Select(s) => Self::build_select(s)?,
-                    ResolvedStatement::Union { .. } => Self::build(*right)?,
-                    _ => {
-                        return Err(crate::planner::error::PlannerError::InvalidPlan(
-                            "UNION right side must be SELECT or UNION".to_string(),
-                        ))
-                    }
-                };
-                Ok(LogicalPlan::Union {
-                    left: Box::new(left_plan),
-                    right: Box::new(right_plan),
-                    all,
-                })
-            }
+            ResolvedStatement::Union(u) => Self::build_union(u),
             ResolvedStatement::Insert {
                 table,
                 columns,
@@ -607,11 +592,49 @@ impl LogicalPlanBuilder {
         Ok(plan)
     }
 
+    /// Build a logical plan from a resolved query (`SELECT` or `UNION`).
+    pub fn build_query(query: ResolvedQuery) -> PlannerResult<LogicalPlan> {
+        match query {
+            ResolvedQuery::Select(select) => Self::build_select(*select),
+            ResolvedQuery::Union(u) => Self::build_union(u),
+        }
+    }
+
+    /// Build a logical plan from a resolved UNION with optional trailing ORDER BY and LIMIT/OFFSET.
+    pub fn build_union(u: ResolvedUnion) -> PlannerResult<LogicalPlan> {
+        let left_plan = Self::build_query(*u.left)?;
+        let right_plan = Self::build_query(*u.right)?;
+        let mut plan = LogicalPlan::Union {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            all: u.all,
+        };
+        if !u.order_by.is_empty() {
+            let order_by = u
+                .order_by
+                .into_iter()
+                .map(|item| (item.expr, item.ascending))
+                .collect();
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                order_by,
+            };
+        }
+        if u.limit.is_some() || u.offset.is_some() {
+            plan = LogicalPlan::Limit {
+                input: Box::new(plan),
+                limit: u.limit,
+                offset: u.offset,
+            };
+        }
+        Ok(plan)
+    }
+
     /// Build a plan node for a single table source (physical table or derived table)
     fn build_table_source(table: &ResolvedTableRef) -> PlannerResult<LogicalPlan> {
         if let Some(inner_query) = &table.inner_query {
             let alias = table.alias.clone().unwrap_or_else(|| table.name.clone());
-            let inner_plan = Self::build_select(*inner_query.clone())?;
+            let inner_plan = Self::build_query(*inner_query.clone())?;
             Ok(LogicalPlan::DerivedTable {
                 input: Box::new(inner_plan),
                 alias,

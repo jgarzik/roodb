@@ -8,7 +8,6 @@ use parking_lot::RwLock;
 
 use crate::catalog::Catalog;
 use crate::planner::logical::builder::LogicalPlanBuilder;
-use crate::planner::logical::ResolvedStatement;
 use crate::planner::physical::PhysicalPlanner;
 use crate::planner::PhysicalPlan;
 use crate::raft::RaftNode;
@@ -30,7 +29,7 @@ use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
 use super::error::{ExecutorError, ExecutorResult};
 use super::exec_expr::{
-    empty_params, select_has_outer_refs, CompiledPlan, ExecExpr, PreparedInSet, SubqueryTest,
+    empty_params, query_has_outer_refs, CompiledPlan, ExecExpr, PreparedInSet, SubqueryTest,
 };
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
@@ -72,18 +71,18 @@ impl std::fmt::Debug for StatementEnv {
 impl StatementEnv {
     /// `query` with the outer query's columns taken from `row`.
     fn for_row(
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
-    ) -> crate::planner::logical::ResolvedSelect {
+    ) -> crate::planner::logical::ResolvedQuery {
         let mut bound = query.clone();
-        super::eval::substitute_outer_refs_in_select(&mut bound, row);
+        super::eval::substitute_outer_refs_in_query(&mut bound, row);
         bound
     }
 
     /// The one value of `query` for the outer row `row`.
     pub(crate) async fn scalar(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<Datum> {
         let bound = Self::for_row(query, row);
@@ -95,7 +94,7 @@ impl StatementEnv {
     /// Whether `query` has rows for the outer row `row`.
     pub(crate) async fn exists(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<bool> {
         let bound = Self::for_row(query, row);
@@ -107,7 +106,7 @@ impl StatementEnv {
     /// The values of `query` for the outer row `row`.
     pub(crate) async fn values(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<Vec<Datum>> {
         let bound = Self::for_row(query, row);
@@ -366,7 +365,7 @@ impl ExecutorEngine {
             }
             match expr {
                 ExecExpr::ScalarSubquery { query } => {
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::Scalar,
                             query: query.clone(),
@@ -387,7 +386,7 @@ impl ExecutorEngine {
                     collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
@@ -410,7 +409,7 @@ impl ExecutorEngine {
                     })
                 }
                 ExecExpr::ExistsSubquery { query, negated } => {
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::Exists { negated: *negated },
                             query: query.clone(),
@@ -612,13 +611,12 @@ impl ExecutorEngine {
         })
     }
 
-    /// Plan a subquery from a ResolvedSelect into a PhysicalPlan (sync helper).
+    /// Plan a subquery from a ResolvedQuery (SELECT or UNION) into a PhysicalPlan.
     fn plan_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
     ) -> ExecutorResult<PhysicalPlan> {
-        let resolved_stmt = ResolvedStatement::Select(query.clone());
-        let logical = LogicalPlanBuilder::build(resolved_stmt)
+        let logical = LogicalPlanBuilder::build_query(query.clone())
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
         let optimized =
             crate::planner::optimizer::Optimizer::with_collation(self.connection_collation)
@@ -637,7 +635,7 @@ impl ExecutorEngine {
     /// Returns an error if the subquery returns more than one row.
     async fn execute_scalar_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Datum> {
         let physical = self.plan_subquery(query)?;
@@ -682,7 +680,7 @@ impl ExecutorEngine {
     /// Execute an IN subquery and return all result values as a Vec<Datum>.
     async fn execute_in_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Vec<Datum>> {
         let physical = self.plan_subquery(query)?;
@@ -714,7 +712,7 @@ impl ExecutorEngine {
     /// Execute an EXISTS subquery and return whether any rows exist.
     async fn execute_exists_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<bool> {
         let physical = self.plan_subquery(query)?;

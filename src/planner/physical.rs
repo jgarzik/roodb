@@ -648,6 +648,11 @@ impl PhysicalPlan {
                 let mut cols = left.output_columns_with_collation(conn_col);
                 let rcols = right.output_columns_with_collation(conn_col);
                 for (lc, rc) in cols.iter_mut().zip(rcols.iter()) {
+                    lc.data_type = crate::planner::logical::widen_union_data_type(
+                        &lc.data_type,
+                        &rc.data_type,
+                    );
+                    lc.nullable = lc.nullable || rc.nullable;
                     if matches!(lc.data_type, DataType::Varchar(_) | DataType::Text)
                         && matches!(rc.data_type, DataType::Varchar(_) | DataType::Text)
                     {
@@ -968,12 +973,24 @@ impl PhysicalPlan {
                 (None, None) => None,
             }
         }
+        fn query_lock_mode(q: &crate::planner::logical::ResolvedQuery) -> Option<LockMode> {
+            match q {
+                crate::planner::logical::ResolvedQuery::Select(sel) => select_lock_mode(sel),
+                crate::planner::logical::ResolvedQuery::Union(u) => {
+                    let mut acc = merge(query_lock_mode(&u.left), query_lock_mode(&u.right));
+                    for ob in &u.order_by {
+                        acc = merge(acc, expr_lock_mode(&ob.expr));
+                    }
+                    acc
+                }
+            }
+        }
         fn select_lock_mode(sel: &crate::planner::logical::ResolvedSelect) -> Option<LockMode> {
             let mut acc = None;
             for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
                 acc = merge(acc, t.scan_lock.map(|l| l.mode));
                 if let Some(ref inner) = t.inner_query {
-                    acc = merge(acc, select_lock_mode(inner));
+                    acc = merge(acc, query_lock_mode(inner));
                 }
             }
             for j in &sel.joins {
@@ -1000,9 +1017,9 @@ impl PhysicalPlan {
         fn expr_lock_mode(expr: &ResolvedExpr) -> Option<LockMode> {
             match expr {
                 ResolvedExpr::ScalarSubquery { query, .. }
-                | ResolvedExpr::ExistsSubquery { query, .. } => select_lock_mode(query),
+                | ResolvedExpr::ExistsSubquery { query, .. } => query_lock_mode(query),
                 ResolvedExpr::InSubquery { expr, query, .. } => {
-                    merge(expr_lock_mode(expr), select_lock_mode(query))
+                    merge(expr_lock_mode(expr), query_lock_mode(query))
                 }
                 ResolvedExpr::BinaryOp { left, right, .. } => {
                     merge(expr_lock_mode(left), expr_lock_mode(right))
@@ -1240,11 +1257,11 @@ impl PhysicalPlan {
                     }
                 }
                 E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
-                    collect_select(query, out);
+                    collect_query(query, out);
                 }
                 E::InSubquery { expr, query, .. } => {
                     collect_expr(expr, out);
-                    collect_select(query, out);
+                    collect_query(query, out);
                 }
                 E::WindowFunction {
                     args,
@@ -1267,12 +1284,24 @@ impl PhysicalPlan {
             out: &mut Vec<TableName>,
         ) {
             if let Some(ref inner) = t.inner_query {
-                collect_select(inner, out);
+                collect_query(inner, out);
                 return;
             }
             if t.scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
                 if let Some(ref tbl) = t.table {
                     out.push(tbl.clone());
+                }
+            }
+        }
+        fn collect_query(q: &crate::planner::logical::ResolvedQuery, out: &mut Vec<TableName>) {
+            match q {
+                crate::planner::logical::ResolvedQuery::Select(s) => collect_select(s, out),
+                crate::planner::logical::ResolvedQuery::Union(u) => {
+                    collect_query(&u.left, out);
+                    collect_query(&u.right, out);
+                    for o in &u.order_by {
+                        collect_expr(&o.expr, out);
+                    }
                 }
             }
         }
@@ -1506,10 +1535,10 @@ impl PhysicalPlan {
                         || else_result.as_deref().is_some_and(expr_has_unlocked)
                 }
                 E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
-                    select_has_unlocked(query)
+                    query_has_unlocked(query)
                 }
                 E::InSubquery { expr, query, .. } => {
-                    expr_has_unlocked(expr) || select_has_unlocked(query)
+                    expr_has_unlocked(expr) || query_has_unlocked(query)
                 }
                 E::WindowFunction {
                     args,
@@ -1525,9 +1554,19 @@ impl PhysicalPlan {
         }
         fn table_ref_has_unlocked(t: &crate::planner::logical::ResolvedTableRef) -> bool {
             if let Some(ref inner) = t.inner_query {
-                return select_has_unlocked(inner);
+                return query_has_unlocked(inner);
             }
             t.table.is_some() && t.scan_lock.is_none()
+        }
+        fn query_has_unlocked(q: &crate::planner::logical::ResolvedQuery) -> bool {
+            match q {
+                crate::planner::logical::ResolvedQuery::Select(s) => select_has_unlocked(s),
+                crate::planner::logical::ResolvedQuery::Union(u) => {
+                    query_has_unlocked(&u.left)
+                        || query_has_unlocked(&u.right)
+                        || u.order_by.iter().any(|o| expr_has_unlocked(&o.expr))
+                }
+            }
         }
         fn select_has_unlocked(s: &crate::planner::logical::ResolvedSelect) -> bool {
             s.from.iter().any(table_ref_has_unlocked)

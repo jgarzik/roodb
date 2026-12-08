@@ -16,8 +16,9 @@ use crate::executor::encoding::ROWS;
 use crate::planner::logical::{
     BinaryOp, BooleanTestType, IndexHintKind, IndexHintScope, JoinType, Literal,
     ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
-    ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedSelect,
-    ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, UnaryOp, ViewSecurity,
+    ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedQuery,
+    ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, ResolvedUnion,
+    UnaryOp, ViewSecurity,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -33,7 +34,7 @@ pub struct Resolver<'a> {
     /// Track view expansion depth to prevent infinite recursion from circular views
     view_depth: Cell<usize>,
     /// CTE definitions (WITH ... AS) — populated at resolve_query time
-    ctes: std::cell::RefCell<std::collections::HashMap<String, ResolvedSelect>>,
+    ctes: std::cell::RefCell<std::collections::HashMap<String, ResolvedQuery>>,
     /// Whether resolving on behalf of a client session (enforces selected
     /// database and database existence checks).
     for_session: bool,
@@ -784,7 +785,7 @@ impl<'a> Resolver<'a> {
             // Extract a ResolvedSelect for column derivation
             let select_for_cols = match &resolved {
                 ResolvedStatement::Select(rs) => rs,
-                ResolvedStatement::Union { left, .. } => left.as_ref(),
+                ResolvedStatement::Union(u) => u.left.leftmost_select(),
                 _ => {
                     return Err(SqlError::Unsupported(
                         "CTAS source must be SELECT or UNION".to_string(),
@@ -3288,97 +3289,48 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Resolve SELECT query
+    /// Resolve SELECT or UNION query into a top-level ResolvedStatement.
     fn resolve_query(&self, query: &sp::Query) -> SqlResult<ResolvedStatement> {
+        match self.resolve_query_inner(query, None)? {
+            ResolvedQuery::Select(select) => Ok(ResolvedStatement::Select(*select)),
+            ResolvedQuery::Union(union) => Ok(ResolvedStatement::Union(union)),
+        }
+    }
+
+    /// Resolve a parsed `sp::Query` (SELECT or UNION, with optional WITH/ORDER BY/LIMIT/locks)
+    /// into a typed [`ResolvedQuery`].
+    fn resolve_query_inner(
+        &self,
+        query: &sp::Query,
+        outer_scope: Option<&Scope>,
+    ) -> SqlResult<ResolvedQuery> {
         // Process CTEs (WITH ... AS) — resolve each CTE body and register it
         if let Some(ref with) = query.with {
             for cte in &with.cte_tables {
                 let cte_name = cte.alias.name.value.to_lowercase();
-                let cte_select = self.resolve_query(&cte.query)?;
-                match cte_select {
-                    ResolvedStatement::Select(resolved) => {
-                        self.ctes.borrow_mut().insert(cte_name, resolved);
-                    }
-                    ResolvedStatement::Union { ref left, .. } => {
-                        // For UNION CTEs, use the left branch metadata
-                        self.ctes.borrow_mut().insert(cte_name, (**left).clone());
-                    }
-                    _ => {
-                        return Err(SqlError::Unsupported(
-                            "CTE must be a SELECT or UNION".to_string(),
-                        ));
-                    }
-                }
+                let cte_query = self.resolve_query_inner(&cte.query, outer_scope)?;
+                self.ctes.borrow_mut().insert(cte_name, cte_query);
             }
         }
 
-        // Check for UNION at the top level (also check parenthesized queries)
-        if Self::contains_union(query.body.as_ref()) {
-            // Collect all UNION leaves and their ALL flags by walking the
-            // left-nested tree iteratively. This correctly handles 3+ way
-            // UNIONs like A UNION B UNION C (parsed as Union(Union(A,B), C)).
-            let mut leaves = Vec::new();
-            let mut all_flags = Vec::new();
-            self.collect_union_parts(query.body.as_ref(), &mut leaves, &mut all_flags)?;
-
-            if leaves.len() < 2 {
-                return Err(SqlError::Parse(
-                    "UNION requires at least 2 operands".to_string(),
-                ));
+        let mut rq = self.resolve_set_expr(query.body.as_ref(), outer_scope)?;
+        match &mut rq {
+            ResolvedQuery::Select(select) => {
+                self.resolve_query_order_limit(select, query)?;
             }
-
-            if !query.locks.is_empty() {
-                for leaf in &mut leaves {
-                    Self::apply_select_locks(leaf, &query.locks)?;
-                }
+            ResolvedQuery::Union(union) => {
+                self.resolve_union_order_limit(union, query)?;
             }
-
-            // Fold leaves right-associatively: [A,B,C] with flags [all_ab, all_bc]
-            // => Union(A, Union(B, C, all_bc), all_ab)
-            let mut result = ResolvedStatement::Select(leaves.pop().unwrap());
-            while let Some(leaf) = leaves.pop() {
-                let all = all_flags.pop().unwrap_or(false);
-                result = ResolvedStatement::Union {
-                    left: Box::new(leaf),
-                    right: Box::new(result),
-                    all,
-                };
-            }
-
-            return Ok(result);
         }
-
-        if let sp::SetExpr::SetOperation { op, .. } = query.body.as_ref() {
-            return Err(SqlError::Unsupported(format!("Set operation: {:?}", op)));
-        }
-
-        let select = self.resolve_select_body(query.body.as_ref())?;
-
-        let mut result = select;
-
-        self.resolve_query_order_limit(&mut result, query)?;
-
-        Ok(ResolvedStatement::Select(result))
+        Ok(rq)
     }
 
-    /// Check if a SetExpr contains a UNION (directly or inside parentheses)
-    fn contains_union(expr: &sp::SetExpr) -> bool {
-        match expr {
-            sp::SetExpr::SetOperation { op, .. } => matches!(op, sp::SetOperator::Union),
-            sp::SetExpr::Query(inner) => Self::contains_union(inner.body.as_ref()),
-            _ => false,
-        }
-    }
-
-    /// Recursively collect all leaf SELECTs from a UNION tree and the ALL flags
-    /// between each adjacent pair. For A UNION ALL B UNION C:
-    /// leaves = [A, B, C], all_flags = [true, false]
-    fn collect_union_parts(
+    /// Resolve a `SetExpr` (leaf SELECT, parenthesized Query, or left-associative UNION).
+    fn resolve_set_expr(
         &self,
         expr: &sp::SetExpr,
-        leaves: &mut Vec<ResolvedSelect>,
-        all_flags: &mut Vec<bool>,
-    ) -> SqlResult<()> {
+        outer_scope: Option<&Scope>,
+    ) -> SqlResult<ResolvedQuery> {
         match expr {
             sp::SetExpr::SetOperation {
                 left,
@@ -3387,34 +3339,157 @@ impl<'a> Resolver<'a> {
                 set_quantifier,
                 ..
             } => {
-                // Recurse into left (which may itself be a UNION)
-                self.collect_union_parts(left, leaves, all_flags)?;
-                // The ALL flag applies between the last left leaf and the right leaf
+                let left_q = self.resolve_set_expr(left, outer_scope)?;
+                let right_q = self.resolve_set_expr(right, outer_scope)?;
+                if left_q.output_column_count() != right_q.output_column_count() {
+                    return Err(SqlError::mysql(
+                        1222,
+                        "21000",
+                        "The used SELECT statements have a different number of columns",
+                    ));
+                }
                 let all = matches!(
                     set_quantifier,
                     sp::SetQuantifier::All | sp::SetQuantifier::AllByName
                 );
-                all_flags.push(all);
-                // Recurse into right
-                self.collect_union_parts(right, leaves, all_flags)?;
-                Ok(())
+                Ok(ResolvedQuery::Union(ResolvedUnion {
+                    left: Box::new(left_q),
+                    right: Box::new(right_q),
+                    all,
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                }))
             }
-            sp::SetExpr::Query(inner_query) => {
-                // Parenthesized query — may contain a UNION itself
-                if Self::contains_union(inner_query.body.as_ref()) {
-                    // Recurse into the parenthesized UNION
-                    self.collect_union_parts(inner_query.body.as_ref(), leaves, all_flags)?;
-                } else {
-                    leaves.push(self.resolve_select_body(expr)?);
+            sp::SetExpr::SetOperation { op, .. } => {
+                Err(SqlError::Unsupported(format!("Set operation: {:?}", op)))
+            }
+            sp::SetExpr::Query(inner_query) => self.resolve_query_inner(inner_query, outer_scope),
+            _ => Ok(ResolvedQuery::Select(Box::new(
+                self.resolve_select_body_inner(expr, outer_scope)?,
+            ))),
+        }
+    }
+
+    /// Parse LIMIT and OFFSET values from a `sp::LimitClause`.
+    fn parse_limit_clause(
+        limit_clause: &Option<sp::LimitClause>,
+    ) -> SqlResult<(Option<u64>, Option<u64>)> {
+        let mut limit_val = None;
+        let mut offset_val = None;
+        if let Some(ref lc) = limit_clause {
+            match lc {
+                sp::LimitClause::LimitOffset { limit, offset, .. } => {
+                    if let Some(sp::Expr::Value(ref val_with_span)) = limit {
+                        if let sp::Value::Number(ref n, _) = val_with_span.value {
+                            limit_val = Some(n.parse().map_err(|_| {
+                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
+                            })?);
+                        }
+                    }
+                    if let Some(ref off) = offset {
+                        if let sp::Expr::Value(ref val_with_span) = off.value {
+                            if let sp::Value::Number(ref n, _) = val_with_span.value {
+                                offset_val = Some(n.parse().map_err(|_| {
+                                    SqlError::InvalidOperation(format!(
+                                        "Invalid OFFSET value: '{}'",
+                                        n
+                                    ))
+                                })?);
+                            }
+                        }
+                    }
                 }
-                Ok(())
-            }
-            _ => {
-                // Leaf SELECT
-                leaves.push(self.resolve_select_body(expr)?);
-                Ok(())
+                sp::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    if let sp::Expr::Value(ref val_with_span) = limit {
+                        if let sp::Value::Number(ref n, _) = val_with_span.value {
+                            limit_val = Some(n.parse().map_err(|_| {
+                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
+                            })?);
+                        }
+                    }
+                    if let sp::Expr::Value(ref val_with_span) = offset {
+                        if let sp::Value::Number(ref n, _) = val_with_span.value {
+                            offset_val = Some(n.parse().map_err(|_| {
+                                SqlError::InvalidOperation(format!("Invalid OFFSET value: '{}'", n))
+                            })?);
+                        }
+                    }
+                }
             }
         }
+        Ok((limit_val, offset_val))
+    }
+
+    /// Resolve trailing ORDER BY, LIMIT/OFFSET, and FOR UPDATE/FOR SHARE clauses on a UNION.
+    fn resolve_union_order_limit(
+        &self,
+        union: &mut ResolvedUnion,
+        query: &sp::Query,
+    ) -> SqlResult<()> {
+        if let Some(order_by) = &query.order_by {
+            let mut merged = union.left.output_columns_meta(self.connection_collation);
+            let right_meta = union.right.output_columns_meta(self.connection_collation);
+            for (l, r) in merged.iter_mut().zip(right_meta) {
+                l.1 = crate::planner::logical::widen_union_data_type(&l.1, &r.1);
+                l.2 = l.2 || r.2;
+            }
+            let mut scope = Scope::new();
+            scope.add_derived_table("", &merged);
+
+            let col_count = merged.len();
+            if let sp::OrderByKind::Expressions(exprs) = &order_by.kind {
+                for item in exprs {
+                    if let sp::Expr::Value(val_with_span) = &item.expr {
+                        if let sp::Value::Number(n, _) = &val_with_span.value {
+                            if let Ok(ordinal) = n.parse::<usize>() {
+                                if ordinal >= 1 && ordinal <= col_count {
+                                    let idx = ordinal - 1;
+                                    let (ref name, ref dt, nullable, collation) = merged[idx];
+                                    union.order_by.push(ResolvedOrderByItem {
+                                        expr: ResolvedExpr::Column(ResolvedColumn {
+                                            table: String::new(),
+                                            name: name.clone(),
+                                            index: idx,
+                                            data_type: dt.clone(),
+                                            nullable,
+                                            default_value: None,
+                                            is_outer_ref: false,
+                                            collation,
+                                            type_meta: Default::default(),
+                                        }),
+                                        ascending: item.options.asc.unwrap_or(true),
+                                    });
+                                    continue;
+                                }
+                                return Err(SqlError::InvalidOperation(format!(
+                                    "Unknown column '{}' in 'order clause'",
+                                    ordinal
+                                )));
+                            }
+                        }
+                    }
+                    let resolved = self.resolve_expr(&item.expr, &scope)?;
+                    union.order_by.push(ResolvedOrderByItem {
+                        expr: resolved,
+                        ascending: item.options.asc.unwrap_or(true),
+                    });
+                }
+            }
+        }
+
+        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        if lim.is_some() {
+            union.limit = lim;
+        }
+        if off.is_some() {
+            union.offset = off;
+        }
+
+        if !query.locks.is_empty() {
+            Self::apply_union_locks(union, &query.locks)?;
+        }
+        Ok(())
     }
 
     /// Apply ORDER BY and LIMIT/OFFSET from a parsed Query onto a ResolvedSelect.
@@ -3523,46 +3598,12 @@ impl<'a> Resolver<'a> {
         }
 
         // Handle LIMIT/OFFSET
-        if let Some(ref limit_clause) = query.limit_clause {
-            match limit_clause {
-                sp::LimitClause::LimitOffset { limit, offset, .. } => {
-                    if let Some(sp::Expr::Value(ref val_with_span)) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            result.limit = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
-                    }
-                    if let Some(ref off) = offset {
-                        if let sp::Expr::Value(ref val_with_span) = off.value {
-                            if let sp::Value::Number(ref n, _) = val_with_span.value {
-                                result.offset = Some(n.parse().map_err(|_| {
-                                    SqlError::InvalidOperation(format!(
-                                        "Invalid OFFSET value: '{}'",
-                                        n
-                                    ))
-                                })?);
-                            }
-                        }
-                    }
-                }
-                sp::LimitClause::OffsetCommaLimit { offset, limit } => {
-                    if let sp::Expr::Value(ref val_with_span) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            result.limit = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
-                    }
-                    if let sp::Expr::Value(ref val_with_span) = offset {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            result.offset = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid OFFSET value: '{}'", n))
-                            })?);
-                        }
-                    }
-                }
-            }
+        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        if lim.is_some() {
+            result.limit = lim;
+        }
+        if off.is_some() {
+            result.offset = off;
         }
 
         Self::apply_select_locks(result, &query.locks)?;
@@ -3629,6 +3670,91 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    /// Apply `FOR UPDATE` / `FOR SHARE` clauses to all branches of a `ResolvedUnion`,
+    /// checking that any `OF <name>` clause matches at least one branch.
+    fn apply_union_locks(union: &mut ResolvedUnion, locks: &[sp::LockClause]) -> SqlResult<()> {
+        use crate::executor::context::{LockWait, ScanLock};
+        use crate::txn::LockMode;
+
+        fn apply_named_to_query(q: &mut ResolvedQuery, target: &str, scan_lock: ScanLock) -> bool {
+            match q {
+                ResolvedQuery::Select(select) => {
+                    let mut matched = false;
+                    for t in select
+                        .from
+                        .iter_mut()
+                        .chain(select.joins.iter_mut().map(|j| &mut j.table))
+                    {
+                        let known_as = t.alias.as_deref().unwrap_or(&t.name);
+                        if known_as.eq_ignore_ascii_case(target) {
+                            Resolver::apply_scan_lock_to_table_ref(t, scan_lock);
+                            matched = true;
+                        }
+                    }
+                    matched
+                }
+                ResolvedQuery::Union(u) => {
+                    let l = apply_named_to_query(&mut u.left, target, scan_lock);
+                    let r = apply_named_to_query(&mut u.right, target, scan_lock);
+                    l || r
+                }
+            }
+        }
+
+        for lock in locks {
+            let mode = match lock.lock_type {
+                sp::LockType::Update => LockMode::Exclusive,
+                sp::LockType::Share => LockMode::Shared,
+            };
+            let wait = match lock.nonblock {
+                None => LockWait::Wait,
+                Some(sp::NonBlock::Nowait) => LockWait::NoWait,
+                Some(sp::NonBlock::SkipLocked) => LockWait::SkipLocked,
+            };
+            let scan_lock = ScanLock { mode, wait };
+            match &lock.of {
+                Some(of_name) => {
+                    let target = of_name.to_string().trim_matches('`').to_string();
+                    let l = apply_named_to_query(&mut union.left, &target, scan_lock);
+                    let r = apply_named_to_query(&mut union.right, &target, scan_lock);
+                    if !l && !r {
+                        return Err(SqlError::mysql(
+                            3568,
+                            "HY000",
+                            format!("Unresolved table name `{target}` in locking clause."),
+                        ));
+                    }
+                }
+                None => {
+                    Self::apply_scan_lock_to_query(&mut union.left, scan_lock);
+                    Self::apply_scan_lock_to_query(&mut union.right, scan_lock);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply `lock` to every table reference in a `ResolvedQuery` (used for views and UNIONs).
+    fn apply_scan_lock_to_query(
+        query: &mut ResolvedQuery,
+        lock: crate::executor::context::ScanLock,
+    ) {
+        match query {
+            ResolvedQuery::Select(inner) => {
+                for t in &mut inner.from {
+                    Self::apply_scan_lock_to_table_ref(t, lock);
+                }
+                for j in &mut inner.joins {
+                    Self::apply_scan_lock_to_table_ref(&mut j.table, lock);
+                }
+            }
+            ResolvedQuery::Union(u) => {
+                Self::apply_scan_lock_to_query(&mut u.left, lock);
+                Self::apply_scan_lock_to_query(&mut u.right, lock);
+            }
+        }
+    }
+
     /// Apply `lock` to a table reference, propagating into expanded views
     /// (`view_security.is_some()`) without crossing into derived tables or
     /// nested subqueries.
@@ -3642,12 +3768,7 @@ impl<'a> Resolver<'a> {
         });
         if tbl.view_security.is_some() {
             if let Some(ref mut inner) = tbl.inner_query {
-                for t in &mut inner.from {
-                    Self::apply_scan_lock_to_table_ref(t, lock);
-                }
-                for j in &mut inner.joins {
-                    Self::apply_scan_lock_to_table_ref(&mut j.table, lock);
-                }
+                Self::apply_scan_lock_to_query(inner, lock);
             }
         }
     }
@@ -3694,11 +3815,6 @@ impl<'a> Resolver<'a> {
                 ResolvedSelectItem::Columns(cols) => cols.len(),
             })
             .sum()
-    }
-
-    /// Resolve SELECT body
-    fn resolve_select_body(&self, body: &sp::SetExpr) -> SqlResult<ResolvedSelect> {
-        self.resolve_select_body_inner(body, None)
     }
 
     /// Resolve SELECT body with optional outer scope (for correlated subqueries)
@@ -3894,25 +4010,12 @@ impl<'a> Resolver<'a> {
                 })
             }
             sp::SetExpr::Query(inner_query) => {
-                // Parenthesized query: (SELECT ... LIMIT ...) ORDER BY ... LIMIT ...
-                // Resolve the inner query fully (including its own ORDER BY/LIMIT).
-                let inner = self.resolve_query(inner_query)?;
+                // Parenthesized query: (SELECT ... LIMIT ...)
+                let inner = self.resolve_query_inner(inner_query, outer_scope)?;
                 match inner {
-                    ResolvedStatement::Select(resolved) => Ok(resolved),
-                    ResolvedStatement::Union { ref left, .. } => {
-                        // For parenthesized UNIONs used in contexts that need a
-                        // ResolvedSelect (e.g., derived tables), use the left branch
-                        // metadata for column types. The actual UNION execution is
-                        // handled by collect_union_parts when this appears inside
-                        // a larger UNION chain, or by resolve_query at top level.
-                        // When used standalone as a derived table, we need the union
-                        // wrapped as a derived query — use left's columns as schema.
-                        let mut select = (**left).clone();
-                        select.distinct = false; // UNION handles distinctness itself
-                        Ok(select)
-                    }
-                    _ => Err(SqlError::Unsupported(
-                        "Parenthesized non-SELECT query".to_string(),
+                    ResolvedQuery::Select(resolved) => Ok(*resolved),
+                    ResolvedQuery::Union(_) => Err(SqlError::Unsupported(
+                        "Unexpected UNION inside single-SELECT body".to_string(),
                     )),
                 }
             }
@@ -4064,47 +4167,18 @@ impl<'a> Resolver<'a> {
                 // Check CTE definitions
                 {
                     let ctes = self.ctes.borrow();
-                    let cte_select = written
+                    let cte_query = written
                         .as_ref()
                         .and_then(|w| ctes.get(&w.to_lowercase()).or_else(|| ctes.get(w)));
-                    if let (Some(cte_select), Some(written)) = (cte_select, written.as_ref()) {
+                    if let (Some(cte_query), Some(written)) = (cte_query, written.as_ref()) {
                         self.reject_index_hints_on_non_table(written, index_hints)?;
-                        let columns: Vec<_> = cte_select
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(i, item)| match item {
-                                ResolvedSelectItem::Expr { expr, alias } => {
-                                    let col_name = alias.clone().unwrap_or_else(|| match expr {
-                                        ResolvedExpr::Column(c) => c.name.clone(),
-                                        _ => format!("col_{}", i),
-                                    });
-                                    vec![(
-                                        col_name,
-                                        expr.data_type(),
-                                        true,
-                                        expr.expr_collation(self.connection_collation),
-                                    )]
-                                }
-                                ResolvedSelectItem::Columns(cols) => cols
-                                    .iter()
-                                    .map(|c| {
-                                        (
-                                            c.name.clone(),
-                                            c.data_type.clone(),
-                                            c.nullable,
-                                            c.collation,
-                                        )
-                                    })
-                                    .collect(),
-                            })
-                            .collect();
+                        let columns = cte_query.output_columns_meta(self.connection_collation);
                         return Ok(ResolvedTableRef {
                             name: alias_name.clone().unwrap_or_else(|| written.clone()),
                             table: None,
                             alias: alias_name,
                             columns,
-                            inner_query: Some(Box::new(cte_select.clone())),
+                            inner_query: Some(Box::new(cte_query.clone())),
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
@@ -4266,41 +4340,13 @@ impl<'a> Resolver<'a> {
                             ),
                             other => other,
                         };
-                        let mut inner_select = within
-                            .resolve_select_body(query.body.as_ref())
-                            .map_err(invalid)?;
-                        // Apply ORDER BY and LIMIT/OFFSET from the view's query
-                        within
-                            .resolve_query_order_limit(&mut inner_select, &query)
-                            .map_err(invalid)?;
+                        let inner_query =
+                            within.resolve_query_inner(&query, None).map_err(invalid)?;
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
                         if within.used_info_schema() {
                             self.used_info_schema.set(true);
                         }
-                        let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> = inner_select
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(idx, item)| match item {
-                                ResolvedSelectItem::Columns(cols) => cols
-                                    .iter()
-                                    .map(|c| {
-                                        (c.name.clone(), c.data_type.clone(), c.nullable, c.collation)
-                                    })
-                                    .collect::<Vec<_>>(),
-                                ResolvedSelectItem::Expr { expr, alias: a } => {
-                                    let name = a.clone().unwrap_or_else(|| {
-                                        crate::planner::logical::builder::LogicalPlanBuilder::expr_name(expr, idx)
-                                    });
-                                    vec![(
-                                        name,
-                                        expr.data_type(),
-                                        expr.is_nullable(),
-                                        expr.expr_collation(within.connection_collation),
-                                    )]
-                                }
-                            })
-                            .collect();
+                        let columns = inner_query.output_columns_meta(within.connection_collation);
                         let effective_alias =
                             alias_name.unwrap_or_else(|| table_name.table.clone());
                         let view_security = crate::planner::logical::ViewSecurity {
@@ -4315,7 +4361,7 @@ impl<'a> Resolver<'a> {
                             table: Some(table_name),
                             alias: Some(effective_alias),
                             columns,
-                            inner_query: Some(Box::new(inner_select)),
+                            inner_query: Some(Box::new(inner_query)),
                             index_hints: Vec::new(),
                             view_security: Some(view_security),
                             include_storage_key: false,
@@ -4337,43 +4383,14 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| {
                         SqlError::Parse("Derived table must have an alias".to_string())
                     })?;
-                let mut inner_select = self.resolve_select_body(subquery.body.as_ref())?;
-                // Apply ORDER BY and LIMIT/OFFSET from the subquery
-                self.resolve_query_order_limit(&mut inner_select, subquery)?;
-                // Derive columns from the inner query's SELECT list
-                let columns: Vec<(String, DataType, bool, crate::collation::CollationId)> =
-                    inner_select
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(idx, item)| match item {
-                            ResolvedSelectItem::Columns(cols) => cols
-                                .iter()
-                                .map(|c| {
-                                    (c.name.clone(), c.data_type.clone(), c.nullable, c.collation)
-                                })
-                                .collect::<Vec<_>>(),
-                            ResolvedSelectItem::Expr { expr, alias } => {
-                                let name = alias.clone().unwrap_or_else(|| {
-                                    crate::planner::logical::builder::LogicalPlanBuilder::expr_name(
-                                        expr, idx,
-                                    )
-                                });
-                                vec![(
-                                    name,
-                                    expr.data_type(),
-                                    expr.is_nullable(),
-                                    expr.expr_collation(self.connection_collation),
-                                )]
-                            }
-                        })
-                        .collect();
+                let inner_query = self.resolve_query_inner(subquery, None)?;
+                let columns = inner_query.output_columns_meta(self.connection_collation);
                 Ok(ResolvedTableRef {
                     name: alias_name.clone(),
                     table: None,
                     alias: Some(alias_name),
                     columns,
-                    inner_query: Some(Box::new(inner_select)),
+                    inner_query: Some(Box::new(inner_query)),
                     index_hints: Vec::new(),
                     view_security: None,
                     include_storage_key: false,
@@ -5252,12 +5269,10 @@ impl<'a> Resolver<'a> {
             // Subquery: (SELECT ...) — resolve as scalar subquery
             // Pass outer scope for correlated subquery support
             sp::Expr::Subquery(query) => {
-                let mut inner_select =
-                    self.resolve_select_body_inner(query.body.as_ref(), Some(scope))?;
-                self.resolve_query_order_limit(&mut inner_select, query)?;
-                let result_type = Self::scalar_subquery_result_type(&inner_select)?;
+                let inner_query = self.resolve_query_inner(query, Some(scope))?;
+                let result_type = self.scalar_subquery_result_type(&inner_query)?;
                 Ok(ResolvedExpr::ScalarSubquery {
-                    query: Box::new(inner_select),
+                    query: Box::new(inner_query),
                     result_type,
                 })
             }
@@ -5269,31 +5284,19 @@ impl<'a> Resolver<'a> {
                 negated,
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
-                // Use resolve_query to handle UNION subqueries properly
-                let inner = self.resolve_query(subquery)?;
-                let inner_select = match inner {
-                    ResolvedStatement::Select(s) => s,
-                    ResolvedStatement::Union { left, .. } => *left, // Use left metadata
-                    _ => {
-                        return Err(SqlError::Unsupported(
-                            "IN subquery must be SELECT or UNION".to_string(),
-                        ))
-                    }
-                };
+                let inner_query = self.resolve_query_inner(subquery, None)?;
                 Ok(ResolvedExpr::InSubquery {
                     expr: Box::new(resolved_expr),
-                    query: Box::new(inner_select),
+                    query: Box::new(inner_query),
                     negated: *negated,
                 })
             }
 
             // EXISTS / NOT EXISTS subquery
             sp::Expr::Exists { subquery, negated } => {
-                let mut inner_select =
-                    self.resolve_select_body_inner(subquery.body.as_ref(), Some(scope))?;
-                self.resolve_query_order_limit(&mut inner_select, subquery)?;
+                let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
                 Ok(ResolvedExpr::ExistsSubquery {
-                    query: Box::new(inner_select),
+                    query: Box::new(inner_query),
                     negated: *negated,
                 })
             }
@@ -5833,24 +5836,21 @@ impl<'a> Resolver<'a> {
         Ok(combined)
     }
 
-    /// Determine the result type of a scalar subquery from its SELECT list.
+    /// Determine the result type of a scalar subquery from its output columns.
     /// Scalar subqueries must produce exactly one column.
-    fn scalar_subquery_result_type(select: &ResolvedSelect) -> SqlResult<DataType> {
-        let col_count = Self::select_column_count(&select.columns);
+    fn scalar_subquery_result_type(&self, query: &ResolvedQuery) -> SqlResult<DataType> {
+        let col_count = query.output_column_count();
         if col_count != 1 {
             return Err(SqlError::InvalidOperation(format!(
                 "Scalar subquery must return exactly one column, got {}",
                 col_count
             )));
         }
-        // Get the data type of the single output column
-        match select.columns.first() {
-            Some(ResolvedSelectItem::Expr { expr, .. }) => Ok(expr.data_type()),
-            Some(ResolvedSelectItem::Columns(cols)) if cols.len() == 1 => {
-                Ok(cols[0].data_type.clone())
-            }
-            _ => Ok(DataType::Text), // fallback
-        }
+        let meta = query.output_columns_meta(self.connection_collation);
+        Ok(meta
+            .into_iter()
+            .next()
+            .map_or(DataType::Text, |(_, dt, _, _)| dt))
     }
 
     // ============ Auth statement resolution ============
@@ -7771,11 +7771,11 @@ fn expr_has_aggregate_or_window(expr: &ResolvedExpr) -> bool {
 fn check_target_not_in_subqueries(targets: &[TableName], expr: &ResolvedExpr) -> SqlResult<()> {
     match expr {
         ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
-            check_select_for_target_1093(targets, query)
+            check_query_for_target_1093(targets, query)
         }
         ResolvedExpr::InSubquery { expr, query, .. } => {
             check_target_not_in_subqueries(targets, expr)?;
-            check_select_for_target_1093(targets, query)
+            check_query_for_target_1093(targets, query)
         }
         ResolvedExpr::BinaryOp { left, right, .. } => {
             check_target_not_in_subqueries(targets, left)?;
@@ -7839,6 +7839,16 @@ fn check_target_not_in_subqueries(targets: &[TableName], expr: &ResolvedExpr) ->
             check_target_not_in_subqueries(targets, high)
         }
         _ => Ok(()),
+    }
+}
+
+fn check_query_for_target_1093(targets: &[TableName], query: &ResolvedQuery) -> SqlResult<()> {
+    match query {
+        ResolvedQuery::Select(select) => check_select_for_target_1093(targets, select),
+        ResolvedQuery::Union(u) => {
+            check_query_for_target_1093(targets, &u.left)?;
+            check_query_for_target_1093(targets, &u.right)
+        }
     }
 }
 
