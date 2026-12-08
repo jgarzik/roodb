@@ -639,11 +639,15 @@ pub async fn find_unique_conflicts(
 ///
 /// Unchanged secondary index entries (`old_idx_key == new_idx_key`) emit no
 /// changes. Every inserted secondary index entry has an empty payload (`vec![]`).
-pub fn maintain_indexes(
+///
+/// Gated by [`super::row_mutator::DmlWriteProof`] so secondary-index writes
+/// are only emitted by [`super::row_mutator::RowMutator`].
+pub(crate) fn maintain_indexes(
     indexes: &TableIndexes,
     old: Option<(&[u8], &Row)>,
     new: Option<(&[u8], &Row)>,
     ctx: &mut TransactionContext,
+    proof: super::row_mutator::DmlWriteProof,
 ) {
     if indexes.is_empty() {
         return;
@@ -655,10 +659,10 @@ pub fn maintain_indexes(
             continue;
         }
         if let Some(ok) = old_key {
-            ctx.add_change(RowChange::delete(ok.clone()));
+            ctx.add_dml_change(RowChange::delete(ok.clone()), proof);
         }
         if let Some(nk) = new_key {
-            ctx.add_change(RowChange::insert(nk.clone(), Vec::new()));
+            ctx.add_dml_change(RowChange::insert(nk.clone(), Vec::new()), proof);
         }
     }
 }
@@ -728,8 +732,10 @@ mod tests {
             Datum::Int(50),
         ]);
 
+        let proof = super::super::row_mutator::test_dml_write_proof();
+
         // INSERT emits one empty-payload put.
-        maintain_indexes(&indexes, None, Some((&rk1, &row1)), &mut ctx);
+        maintain_indexes(&indexes, None, Some((&rk1, &row1)), &mut ctx, proof);
         let changes = ctx.take_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].op, ChangeOp::Insert);
@@ -748,6 +754,7 @@ mod tests {
             Some((&rk1, &row1)),
             Some((&rk1, &row1_same_prefix)),
             &mut ctx,
+            proof,
         );
         assert!(ctx.take_changes().is_empty());
 
@@ -762,6 +769,7 @@ mod tests {
             Some((&rk1, &row1_same_prefix)),
             Some((&rk1, &row2)),
             &mut ctx,
+            proof,
         );
         let changes = ctx.take_changes();
         assert_eq!(changes.len(), 2);
@@ -775,7 +783,7 @@ mod tests {
         assert!(expected_key2 < expected_key1);
 
         // DELETE emits one delete.
-        maintain_indexes(&indexes, Some((&rk1, &row2)), None, &mut ctx);
+        maintain_indexes(&indexes, Some((&rk1, &row2)), None, &mut ctx, proof);
         let changes = ctx.take_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].op, ChangeOp::Delete);

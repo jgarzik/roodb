@@ -79,6 +79,7 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
                 ..
             } => {
                 let assigns = assignments
@@ -92,6 +93,7 @@ impl LogicalPlanBuilder {
                     order_by,
                     limit,
                     index_hints,
+                    ignore,
                 })
             }
             ResolvedStatement::Delete {
@@ -100,6 +102,7 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
                 ..
             } => Ok(LogicalPlan::Delete {
                 table,
@@ -107,7 +110,38 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             }),
+            ResolvedStatement::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => {
+                let source_plan = Self::build_select_source(&source)?;
+                Ok(LogicalPlan::MultiDelete {
+                    source: Box::new(source_plan),
+                    targets,
+                    non_target_tables,
+                    ignore,
+                })
+            }
+            ResolvedStatement::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => {
+                let source_plan = Self::build_select_source(&source)?;
+                Ok(LogicalPlan::MultiUpdate {
+                    source: Box::new(source_plan),
+                    targets,
+                    assign_order,
+                    non_target_tables,
+                    ignore,
+                })
+            }
             ResolvedStatement::CreateTable {
                 name,
                 columns,
@@ -313,14 +347,13 @@ impl LogicalPlanBuilder {
         }
     }
 
-    /// Build logical plan for SELECT statement
-    fn build_select(mut select: ResolvedSelect) -> PlannerResult<LogicalPlan> {
-        // 1. Build scan for each table in FROM
+    /// Build the FROM + JOIN + WHERE driving plan shared by `SELECT` and
+    /// join-driven multi-table `DELETE`/`UPDATE`.
+    fn build_select_source(select: &ResolvedSelect) -> PlannerResult<LogicalPlan> {
         let mut plan = Self::build_from(&select.from)?;
 
-        // 1b. Apply JOINs
         for join in &select.joins {
-            let right = Self::table_scan(&join.table);
+            let right = Self::build_table_source(&join.table)?;
             plan = LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(right),
@@ -329,13 +362,19 @@ impl LogicalPlanBuilder {
             };
         }
 
-        // 2. Apply WHERE filter
         if let Some(ref filter) = select.filter {
             plan = LogicalPlan::Filter {
                 input: Box::new(plan),
                 predicate: filter.clone(),
             };
         }
+
+        Ok(plan)
+    }
+
+    /// Build logical plan for SELECT statement
+    fn build_select(mut select: ResolvedSelect) -> PlannerResult<LogicalPlan> {
+        let mut plan = Self::build_select_source(&select)?;
 
         // 3. Apply GROUP BY / aggregates
         let has_aggregates = Self::has_aggregates(&select.columns);
@@ -557,7 +596,7 @@ impl LogicalPlanBuilder {
 
     /// Create a table scan node
     fn table_scan(table: &ResolvedTableRef) -> LogicalPlan {
-        let columns = table
+        let mut columns: Vec<OutputColumn> = table
             .columns
             .iter()
             .enumerate()
@@ -570,6 +609,16 @@ impl LogicalPlanBuilder {
             })
             .collect();
 
+        if table.include_storage_key {
+            columns.push(OutputColumn {
+                id: columns.len(),
+                name: "__roodb_key__".to_string(),
+                data_type: DataType::Blob,
+                nullable: true,
+                collation: crate::collation::CollationId::Binary,
+            });
+        }
+
         LogicalPlan::Scan {
             // A stored table by its catalog name; anything else (there is
             // nothing else that is scanned by name today) by the name the
@@ -581,6 +630,7 @@ impl LogicalPlanBuilder {
             columns,
             filter: None,
             index_hints: table.index_hints.clone(),
+            include_storage_key: table.include_storage_key,
         }
     }
 

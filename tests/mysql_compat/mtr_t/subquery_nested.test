@@ -149,7 +149,9 @@ DROP TABLE t4;
 
 --echo # --- UPDATE with scalar subquery ---
 
+--error 1093
 UPDATE t1 SET val = 99 WHERE id = (SELECT MAX(id) FROM t1);
+UPDATE t1 SET val = 99 WHERE id = (SELECT max_id FROM (SELECT MAX(id) AS max_id FROM t1) AS sub);
 SELECT * FROM t1 ORDER BY id;
 
 --echo # --- DELETE with IN subquery ---

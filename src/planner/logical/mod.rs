@@ -581,6 +581,11 @@ pub struct ResolvedTableRef {
     pub index_hints: Vec<ResolvedIndexHint>,
     /// Set when this table ref came from expanding a view (for DEFINER/INVOKER checks)
     pub view_security: Option<ViewSecurity>,
+    /// When true (multi-table DML targets only), the driving scan appends a
+    /// trailing `Datum::Bytes(storage_key)` column to each emitted row so the
+    /// multi-table executor can identify, lock, deduplicate, and mutate exact
+    /// physical rows (including keyless tables and outer-join NULL rows).
+    pub include_storage_key: bool,
 }
 
 /// Resolved ORDER BY item
@@ -596,6 +601,53 @@ pub struct ResolvedJoin {
     pub table: ResolvedTableRef,
     pub join_type: JoinType,
     pub condition: Option<ResolvedExpr>,
+}
+
+/// Unified read-vs-write table access descriptor derived from a resolved DML statement.
+///
+/// ACL authorization, MDL lock acquisition, `LOCK TABLES` checks, and trigger
+/// active-table tracking (1442) all consume this descriptor so they never
+/// disagree on which tables a statement writes vs reads.
+#[derive(Debug, Clone, Default)]
+pub struct DmlTableAccess {
+    /// Distinct base tables mutated by this statement.
+    pub write_targets: Vec<TableName>,
+    /// Distinct base tables read by this statement (may overlap `write_targets`).
+    pub read_tables: Vec<TableName>,
+}
+
+/// One target table reference in a join-driven multi-table `DELETE`.
+#[derive(Debug, Clone)]
+pub struct ResolvedMultiDeleteTarget {
+    /// Canonical base table to delete from (unwrapped if targeted via an updatable view).
+    pub table: TableName,
+    /// Effective table/alias name in the driving join.
+    pub alias: String,
+    /// Column index in the driving join row holding `Datum::Bytes(storage_key)`
+    /// (or `Datum::Null` if NULL-extended by an outer join).
+    pub key_col_index: usize,
+    /// Optional view security boundary when deleting through an updatable view.
+    pub view_security: Option<ViewSecurity>,
+}
+
+/// One target table reference in a join-driven multi-table `UPDATE`.
+#[derive(Debug, Clone)]
+pub struct ResolvedMultiUpdateTarget {
+    /// Canonical base table to update (unwrapped if targeted via an updatable view).
+    pub table: TableName,
+    /// Effective table/alias name in the driving join.
+    pub alias: String,
+    /// Column offset of this target's base columns inside the driving join row
+    /// (so left-to-right assignments update the working join row in place).
+    pub col_offset: usize,
+    /// Column index in the driving join row holding `Datum::Bytes(storage_key)`
+    /// (or `Datum::Null` if NULL-extended by an outer join).
+    pub key_col_index: usize,
+    /// Assignments targeting this table: `column.index` is the column's index
+    /// within the base table; `value` references columns in the full join row.
+    pub assignments: Vec<ResolvedAssignment>,
+    /// Optional view security boundary when updating through an updatable view.
+    pub view_security: Option<ViewSecurity>,
 }
 
 /// Resolved assignment for UPDATE
@@ -618,6 +670,10 @@ pub struct ResolvedSelect {
     pub order_by: Vec<ResolvedOrderByItem>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// Global column indices suppressed by `JOIN ... USING` / `NATURAL JOIN`
+    /// so `ORDER BY` (resolved against a fresh scope) applies the same
+    /// unqualified column deduplication as the `SELECT` body.
+    pub suppressed_cols: Vec<usize>,
 }
 
 /// Resolved statement
@@ -843,6 +899,9 @@ pub enum ResolvedStatement {
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
+        /// Optional view security boundary when updating through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -852,6 +911,34 @@ pub enum ResolvedStatement {
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
+        /// Optional view security boundary when deleting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
+    },
+    /// Multi-table join-driven DELETE (`DELETE t1, t2 FROM ...` / `DELETE FROM t1 USING ...`)
+    MultiDelete {
+        /// Driving join + filter query (`from`, `joins`, `filter`) with
+        /// `include_storage_key = true` on target table references.
+        source: ResolvedSelect,
+        /// Target table references to delete from (1 or more).
+        targets: Vec<ResolvedMultiDeleteTarget>,
+        /// Non-target base tables read by the driving join (for InnoDB S-locking under RR).
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
+    },
+    /// Multi-table join-driven UPDATE (`UPDATE t1, t2 SET ...` / `UPDATE t1 JOIN t2 SET ...`)
+    MultiUpdate {
+        /// Driving join + filter query (`from`, `joins`, `filter`) with
+        /// `include_storage_key = true` on target table references.
+        source: ResolvedSelect,
+        /// Target table references to update (1 or more).
+        targets: Vec<ResolvedMultiUpdateTarget>,
+        /// Textual left-to-right assignment order as `(target_idx, assign_idx)`
+        /// so interleaved multi-table `SET` clauses evaluate in exact MySQL order.
+        assign_order: Vec<(usize, usize)>,
+        /// Non-target base tables read by the driving join (for InnoDB S-locking under RR).
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
     },
     /// SELECT with resolved references
     Select(ResolvedSelect),
@@ -953,6 +1040,9 @@ pub enum LogicalPlan {
         filter: Option<ResolvedExpr>,
         /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints for this scan
         index_hints: Vec<ResolvedIndexHint>,
+        /// When true (multi-table DML target scan), append `Datum::Bytes(storage_key)`
+        /// as the trailing column of every emitted row.
+        include_storage_key: bool,
     },
 
     /// Filter rows based on a predicate
@@ -1056,6 +1146,7 @@ pub enum LogicalPlan {
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
     },
 
     /// DELETE rows from a table
@@ -1065,6 +1156,24 @@ pub enum LogicalPlan {
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
+    },
+
+    /// Multi-table join-driven DELETE
+    MultiDelete {
+        source: Box<LogicalPlan>,
+        targets: Vec<ResolvedMultiDeleteTarget>,
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
+    },
+
+    /// Multi-table join-driven UPDATE
+    MultiUpdate {
+        source: Box<LogicalPlan>,
+        targets: Vec<ResolvedMultiUpdateTarget>,
+        assign_order: Vec<(usize, usize)>,
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
     },
 
     // ============ DDL Operations (passthrough) ============
@@ -1309,7 +1418,9 @@ impl LogicalPlan {
             LogicalPlan::Insert { .. }
             | LogicalPlan::InsertSelect { .. }
             | LogicalPlan::Update { .. }
-            | LogicalPlan::Delete { .. } => vec![],
+            | LogicalPlan::Delete { .. }
+            | LogicalPlan::MultiDelete { .. }
+            | LogicalPlan::MultiUpdate { .. } => vec![],
 
             // DDL operations don't produce output columns
             LogicalPlan::CreateTable { .. }
@@ -1376,6 +1487,8 @@ impl LogicalPlan {
                 | LogicalPlan::InsertSelect { .. }
                 | LogicalPlan::Update { .. }
                 | LogicalPlan::Delete { .. }
+                | LogicalPlan::MultiDelete { .. }
+                | LogicalPlan::MultiUpdate { .. }
         )
     }
 }

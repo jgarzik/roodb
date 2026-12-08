@@ -271,8 +271,12 @@ DROP VIEW [IF EXISTS] name [, name ...]
 
 A view stores its query text (`mysql.views`) and is expanded when used in
 `FROM`; it survives restarts. Views can be queried, joined, and defined on
-other views. They are read-only: `INSERT`, `UPDATE` and `DELETE` on a view
-fail. The query is only checked for syntax at creation, so a view on a
+other views. Simple single-table views (no `DISTINCT`, `GROUP BY`, `HAVING`,
+aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `UPDATE`
+and `DELETE` (preserving the view's `WHERE` predicate and `DEFINER`/`INVOKER`
+security); updating or deleting through a non-updatable view or derived table
+returns error 1288. `INSERT` on a view is not yet supported. The query is only
+checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
 temporary table (error 1352). A column list
 (`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE VIEW [db.]view`
@@ -333,26 +337,29 @@ belongs to its table's database and is named within it (`DROP TRIGGER
 is refused. Its body runs in that database.
 The table must exist, and cannot be a `mysql.*` table or a temporary table.
 
-What actually runs:
+All six timing/event combinations (`BEFORE`/`AFTER` `INSERT`, `UPDATE`,
+`DELETE`) fire at the row-mutation point across every DML path
+(`INSERT ... VALUES`, `INSERT ... SELECT`, `REPLACE`, `ON DUPLICATE KEY
+UPDATE`, `LOAD DATA`, single- and multi-table `UPDATE`, and single- and
+multi-table `DELETE`):
 
-| Trigger | Fires? |
-|---------|--------|
-| `BEFORE INSERT`, `AFTER INSERT` | Yes, for `INSERT ... VALUES` (including `ON DUPLICATE KEY UPDATE`, and inserts through prepared statements). Both run **after** the row has been inserted, `BEFORE` triggers first. |
-| `INSERT` triggers, for rows added by `INSERT ... SELECT`, `REPLACE` or `LOAD DATA` | **No.** |
-| `BEFORE/AFTER UPDATE`, `BEFORE/AFTER DELETE` | **No.** They are stored but never fire. |
-
-The body is a single statement (no `BEGIN ... END` block). `NEW.column` is
-replaced by the inserted value; `OLD` is not available. A trigger cannot
-change the row (`SET NEW.col = ...` makes the insert fail). A trigger's
-changes are part of the statement that fired it: if the trigger statement
-fails, the `INSERT` fails and nothing either of them did is kept. Under
-autocommit the statement and its triggers commit together; inside a
-transaction they commit or roll back with it. So a trigger may not start or
-end a transaction (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) or
-change the schema of anything lasting, which commits: `CREATE TRIGGER`
-refuses such a body with error 1422, as MySQL does (a temporary table and a
-savepoint are allowed). There is no `SHOW TRIGGERS` or
-`SHOW CREATE TRIGGER`; query `mysql.triggers`.
+- Single-statement and compound `BEGIN ... END` trigger bodies are supported.
+- `BEFORE INSERT` and `BEFORE UPDATE` triggers may modify `NEW.col` (`SET
+  NEW.col = expr`), before `NOT NULL` validation, index maintenance, and
+  storage writes. `OLD.col` is available in `UPDATE` and `DELETE` triggers.
+  Writing `OLD.col` or `NEW.col` in an `AFTER` trigger fails with error 1362;
+  referencing `NEW` in a `DELETE` trigger or `OLD` in an `INSERT` trigger
+  fails with error 1363.
+- Trigger bodies run under the trigger's `DEFINER` privileges, with exact
+  MySQL error-code propagation, trigger-local savepoints (error 1305 for
+  unknown/outer savepoints), and error 1442 if a trigger attempts to write a
+  table already used by the invoking statement.
+- A trigger's changes are part of the statement that fired it: if the trigger
+  fails, the statement rolls back atomically. Under autocommit the statement
+  and its triggers commit together; inside a transaction they commit or roll
+  back with it. Explicit or implicit commits inside a trigger are refused
+  with error 1422 (temporary tables and trigger-local savepoints are allowed).
+  There is no `SHOW TRIGGERS` or `SHOW CREATE TRIGGER`; query `mysql.triggers`.
 
 ### Stored procedures
 
@@ -463,9 +470,11 @@ SELECT [DISTINCT] select_list
 - `CROSS JOIN table`, and comma-separated tables
 
 Equality joins are executed as hash joins, others as nested loops. `NULL`
-join keys never match. `JOIN ... USING (...)` and `NATURAL JOIN` are parsed
-but the join condition is **dropped**, giving a cross join; write the
-condition with `ON`.
+join keys never match. `JOIN ... USING (col, ...)` and `NATURAL [LEFT | RIGHT]
+JOIN` join on the matching columns and deduplicate/coalesce the join columns
+in `SELECT *` and unqualified column references (preferring the right table
+on `RIGHT JOIN`, the left table otherwise). Duplicate unaliased table names
+in a `FROM` / `JOIN` clause return error 1066.
 
 **Subqueries:** scalar subqueries, `[NOT] IN (select)` and
 `[NOT] EXISTS (select)` in the select list and in `WHERE`; derived tables
@@ -570,28 +579,56 @@ REPLACE [INTO] [db.]table [(column, ...)] SELECT ...
 ### UPDATE
 
 ```
-UPDATE table [index_hint ...] SET column = expr [, ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
+UPDATE [LOW_PRIORITY] [IGNORE] table [[AS] alias] [index_hint ...]
+    SET column = expr [, ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
+
+UPDATE [LOW_PRIORITY] [IGNORE] table_references
+    SET target.column = expr [, ...] [WHERE condition]
 ```
 
-One table, no alias. Expressions and the condition may use subqueries. The
-primary key may be updated. `UPDATE` uses the primary key and any `VISIBLE`
-secondary index (honouring `USE`/`FORCE`/`IGNORE INDEX` hints) for point,
-`IN`, range, prefix `LIKE`, `IS [NOT] NULL`, and index-ordered `ORDER BY`
-scans (forward or reverse), locking secondary index gaps and entries before
-clustered rows. `UPDATE IGNORE`, `SET col = DEFAULT` and multi-table updates
-are not supported.
+Single-table `UPDATE` supports table aliases, simple single-table updatable
+views, subqueries, primary-key updates, and primary/secondary index scans
+(honouring `USE`/`FORCE`/`IGNORE INDEX` hints) for point, `IN`, range, prefix
+`LIKE`, `IS [NOT] NULL`, and index-ordered `ORDER BY` scans (forward or
+reverse), locking secondary index gaps and entries before clustered rows.
+
+Multi-table `UPDATE` joins `table_references` (comma joins, `INNER`/`LEFT`/
+`RIGHT`/`CROSS`/`NATURAL` joins, `ON`/`USING`, derived tables, and
+simple updatable views), updates one or more target tables with expressions
+referencing any joined table, deduplicates target updates per target alias,
+maintains all secondary indexes, and fires `BEFORE`/`AFTER UPDATE` triggers.
+Non-target joined tables take InnoDB `S`-locks under `REPEATABLE READ` (and
+snapshot reads under `READ COMMITTED`). MySQL errors are enforced: `ORDER BY`
+/ `LIMIT` on multi-table `UPDATE` (1221), duplicate table/alias (1066),
+target table referenced directly in a subquery (1093), non-updatable target
+view or derived table (1288), and primary-key updates on a base table
+referenced under multiple target aliases (1706). `SET col = DEFAULT` is not
+yet supported.
 
 ### DELETE
 
 ```
-DELETE FROM table [index_hint ...] [WHERE condition] [ORDER BY ...] [LIMIT count]
+DELETE [LOW_PRIORITY] [QUICK] [IGNORE] FROM table [[AS] alias] [index_hint ...]
+    [WHERE condition] [ORDER BY ...] [LIMIT count]
+
+DELETE [LOW_PRIORITY] [QUICK] [IGNORE] tbl_name[.*] [, tbl_name[.*] ...]
+    FROM table_references [WHERE condition]
+
+DELETE [LOW_PRIORITY] [QUICK] [IGNORE] FROM tbl_name[.*] [, tbl_name[.*] ...]
+    USING table_references [WHERE condition]
 ```
 
-One table, no alias. The condition may use subqueries. `DELETE` uses the
-primary key and any `VISIBLE` secondary index (honouring
-`USE`/`FORCE`/`IGNORE INDEX` hints) for narrowed predicates and index-ordered
-`ORDER BY` scans (forward or reverse). `DELETE IGNORE`, `DELETE QUICK` and
-multi-table deletes are not supported.
+Single-table `DELETE` supports simple single-table updatable views,
+subqueries, and primary/secondary index scans (honouring `USE`/`FORCE`/
+`IGNORE INDEX` hints) for narrowed predicates and index-ordered `ORDER BY`
+scans (forward or reverse).
+
+Multi-table `DELETE` supports both `DELETE t1, t2 FROM ...` and `DELETE FROM
+t1, t2 USING ...` (with optional `.*` suffixes), joins `table_references`
+arbitrarily (including outer joins, self-joins, keyless tables, and simple
+updatable views), deduplicates matched target rows, maintains secondary
+indexes, fires `BEFORE`/`AFTER DELETE` triggers, and enforces MySQL errors
+1066, 1093, 1109, 1221 (`ORDER BY`/`LIMIT`), and 1288.
 
 ### LOAD DATA
 

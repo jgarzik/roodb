@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::planner::logical::ResolvedExpr;
-use crate::raft::RowChange;
+use crate::planner::logical::{ResolvedColumn, ResolvedExpr};
 use crate::txn::{LockMode, MvccStorage};
 
 use crate::server::session::UserVariables;
@@ -20,9 +19,11 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::index_maint::{maintain_indexes, TableIndexes};
+use super::index_maint::TableIndexes;
 use super::index_scan::{scan_index_for_dml, CompiledDmlIndexScan};
 use super::row::Row;
+use super::row_mutator::RowMutator;
+use super::trigger::TriggerHost;
 use super::Executor;
 
 /// Parameters for creating a Delete executor.
@@ -61,6 +62,7 @@ pub struct CompiledDeleteParams {
 
 /// Delete executor
 pub struct Delete {
+    table: crate::catalog::TableName,
     layout: TableLayout,
     /// Optional compiled filter predicate
     filter: Option<Arc<ExecExpr>>,
@@ -90,6 +92,10 @@ pub struct Delete {
     user_variables: UserVariables,
     /// Maintained secondary indexes on this table
     indexes: TableIndexes,
+    /// Full table columns (for trigger OLD mapping)
+    columns: Vec<ResolvedColumn>,
+    /// Optional trigger host for BEFORE/AFTER DELETE triggers
+    trigger_host: Option<Arc<dyn TriggerHost>>,
 }
 
 impl Delete {
@@ -124,8 +130,8 @@ impl Delete {
     }
 
     pub fn from_compiled(p: CompiledDeleteParams) -> Self {
-        let _ = p.table;
         Delete {
+            table: p.table,
             layout: p.layout,
             filter: p.filter,
             key_value: p.key_value,
@@ -142,6 +148,8 @@ impl Delete {
             done: false,
             user_variables: p.user_variables,
             indexes: TableIndexes::default(),
+            columns: Vec::new(),
+            trigger_host: None,
         }
     }
 
@@ -150,6 +158,32 @@ impl Delete {
     pub fn with_indexes(mut self, indexes: TableIndexes) -> Self {
         self.indexes = indexes;
         self
+    }
+
+    /// Attach the table's full column descriptors (for triggers).
+    #[must_use]
+    pub fn with_columns(mut self, columns: Vec<ResolvedColumn>) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    /// Attach a runtime trigger host so BEFORE/AFTER DELETE triggers fire per row.
+    #[must_use]
+    pub fn with_trigger_host(mut self, host: Option<Arc<dyn TriggerHost>>) -> Self {
+        self.trigger_host = host;
+        self
+    }
+
+    fn mutator(&self) -> RowMutator<'_> {
+        RowMutator::new(
+            &self.table,
+            &self.layout,
+            &self.columns,
+            &[],
+            &self.indexes,
+            Some(self.mvcc.as_ref()),
+            self.trigger_host.as_ref(),
+        )
     }
 }
 
@@ -216,7 +250,8 @@ impl Delete {
         let result = ctx.with_own_change(&storage_key, result);
 
         if let Some((data, row_version)) = result {
-            let decoded_row = if self.filter.is_some() || !self.indexes.is_empty() {
+            let needs_row = self.filter.is_some() || self.mutator().needs_row_for_delete();
+            let decoded_row = if needs_row {
                 Some(self.layout.decode(&data)?)
             } else {
                 None
@@ -232,15 +267,19 @@ impl Delete {
                     return Ok(());
                 }
             }
+            let mutator = RowMutator::new(
+                &self.table,
+                &self.layout,
+                &self.columns,
+                &[],
+                &self.indexes,
+                Some(self.mvcc.as_ref()),
+                self.trigger_host.as_ref(),
+            );
             let ctx = self.txn_context.as_mut().unwrap();
-            let del = match row_version {
-                Some(v) => RowChange::delete_with_version(storage_key.clone(), v),
-                None => RowChange::delete(storage_key.clone()),
-            };
-            ctx.add_change(del);
-            if let Some(ref row) = decoded_row {
-                maintain_indexes(&self.indexes, Some((&storage_key, row)), None, ctx);
-            }
+            mutator
+                .delete_row(storage_key, decoded_row.as_ref(), row_version, ctx)
+                .await?;
             self.rows_deleted += 1;
         }
 
@@ -285,9 +324,10 @@ impl Delete {
             .locked_multi_get_dml(&self.mvcc, &storage_keys, &prefix, &end)
             .await?;
 
+        let needs_row = self.filter.is_some() || self.mutator().needs_row_for_delete();
         let mut to_delete = Vec::with_capacity(fetched.len());
         for (storage_key, data, row_version, new_lock) in fetched {
-            let decoded_row = if self.filter.is_some() || !self.indexes.is_empty() {
+            let decoded_row = if needs_row {
                 Some(self.layout.decode(&data)?)
             } else {
                 None
@@ -307,16 +347,20 @@ impl Delete {
             to_delete.push((storage_key, row_version, decoded_row));
         }
 
+        let mutator = RowMutator::new(
+            &self.table,
+            &self.layout,
+            &self.columns,
+            &[],
+            &self.indexes,
+            Some(self.mvcc.as_ref()),
+            self.trigger_host.as_ref(),
+        );
         let ctx = self.txn_context.as_mut().unwrap();
         for (key, row_version, decoded_row) in to_delete {
-            let del = match row_version {
-                Some(v) => RowChange::delete_with_version(key.clone(), v),
-                None => RowChange::delete(key.clone()),
-            };
-            ctx.add_change(del);
-            if let Some(ref row) = decoded_row {
-                maintain_indexes(&self.indexes, Some((&key, row)), None, ctx);
-            }
+            mutator
+                .delete_row(key, decoded_row.as_ref(), row_version, ctx)
+                .await?;
             self.rows_deleted += 1;
         }
         Ok(())
@@ -691,16 +735,22 @@ impl Delete {
             matching.truncate(limit);
         }
 
+        let mutator = RowMutator::new(
+            &self.table,
+            &self.layout,
+            &self.columns,
+            &[],
+            &self.indexes,
+            Some(self.mvcc.as_ref()),
+            self.trigger_host.as_ref(),
+        );
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
         })?;
         for (key, row_version, row) in matching {
-            let del = match row_version {
-                Some(v) => RowChange::delete_with_version(key.clone(), v),
-                None => RowChange::delete(key.clone()),
-            };
-            ctx.add_change(del);
-            maintain_indexes(&self.indexes, Some((&key, &row)), None, ctx);
+            mutator
+                .delete_row(key, Some(&row), row_version, ctx)
+                .await?;
             self.rows_deleted += 1;
         }
 

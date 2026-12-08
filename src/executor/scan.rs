@@ -41,8 +41,13 @@ pub struct TableScan {
     stream: Option<RowStream>,
     /// Current chunk of raw values (decoded lazily in next())
     raw_pairs: Vec<Vec<u8>>,
+    /// Parallel storage keys (populated only when `include_storage_key` is true)
+    raw_keys: Vec<Vec<u8>>,
     /// Current position in raw_pairs
     position: usize,
+    /// When true (multi-table DML target scan), append `Datum::Bytes(storage_key)`
+    /// as the trailing column of each emitted row.
+    include_storage_key: bool,
     /// User variables
     user_variables: UserVariables,
     /// Expected column types from current schema (for lazy row padding after ALTER TABLE ADD COLUMN)
@@ -123,13 +128,22 @@ impl TableScan {
             txn_context,
             stream: None,
             raw_pairs: Vec::new(),
+            raw_keys: Vec::new(),
             position: 0,
+            include_storage_key: false,
             user_variables,
             schema_column_types,
             required_cols,
             decoder: None,
             scratch: Row::empty(),
         }
+    }
+
+    /// Append `Datum::Bytes(storage_key)` as a trailing column on each emitted row.
+    #[must_use]
+    pub fn with_storage_key(mut self, include: bool) -> Self {
+        self.include_storage_key = include;
+        self
     }
 }
 
@@ -173,6 +187,7 @@ impl Executor for TableScan {
 
         self.stream = Some(stream);
         self.raw_pairs.clear();
+        self.raw_keys.clear();
         self.position = 0;
         Ok(())
     }
@@ -191,10 +206,11 @@ impl Executor for TableScan {
                 }
                 scanned += 1;
 
-                let raw = &self.raw_pairs[self.position];
+                let idx = self.position;
+                let raw = &self.raw_pairs[idx];
                 self.position += 1;
 
-                let row = match (self.decoder.as_ref(), self.filter.as_ref()) {
+                let mut row = match (self.decoder.as_ref(), self.filter.as_ref()) {
                     (Some(decoder), Some(filter))
                         if matches!(decoder.mode(), DecodeMode::FilterBeforeDecode { .. }) =>
                     {
@@ -260,6 +276,10 @@ impl Executor for TableScan {
                     }
                 };
 
+                if self.include_storage_key {
+                    let key = std::mem::take(&mut self.raw_keys[idx]);
+                    row.push(Datum::Bytes(key));
+                }
                 out.push(row);
                 if out.len() >= super::DEFAULT_BATCH_SIZE {
                     return Ok(());
@@ -280,10 +300,22 @@ impl Executor for TableScan {
             if chunk.is_empty() {
                 self.stream = None;
                 self.raw_pairs.clear();
+                self.raw_keys.clear();
                 self.position = 0;
                 return Ok(());
             }
-            self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            if self.include_storage_key {
+                self.raw_keys.clear();
+                self.raw_pairs.clear();
+                self.raw_keys.reserve(chunk.len());
+                self.raw_pairs.reserve(chunk.len());
+                for (k, v) in chunk {
+                    self.raw_keys.push(k);
+                    self.raw_pairs.push(v);
+                }
+            } else {
+                self.raw_pairs = chunk.into_iter().map(|(_, v)| v).collect();
+            }
             self.position = 0;
         }
     }
@@ -291,6 +323,7 @@ impl Executor for TableScan {
     async fn close(&mut self) -> ExecutorResult<()> {
         self.stream = None;
         self.raw_pairs.clear();
+        self.raw_keys.clear();
         self.position = 0;
         Ok(())
     }

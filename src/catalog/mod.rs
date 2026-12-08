@@ -1217,15 +1217,17 @@ pub enum TriggerEvent {
     Delete,
 }
 
-/// Trigger definition — stores the parsed body as an AST statement
+/// Trigger definition — stores the parsed body as AST statement(s)
 #[derive(Debug, Clone)]
 pub struct TriggerDef {
     pub name: String,
     pub table_name: TableName,
     pub timing: TriggerTiming,
     pub event: TriggerEvent,
-    /// The trigger body as a parsed sqlparser Statement
+    /// First statement in the trigger body (kept for single-statement convenience)
     pub body: sqlparser::ast::Statement,
+    /// All statements in the trigger body (1 for single-statement bodies, N for `BEGIN ... END`)
+    pub body_stmts: Vec<sqlparser::ast::Statement>,
     /// Original SQL for SHOW CREATE TRIGGER
     pub create_sql: String,
     /// Account that defined this trigger (triggers execute with DEFINER privileges).
@@ -1233,6 +1235,11 @@ pub struct TriggerDef {
 }
 
 impl TriggerDef {
+    /// All parsed statements in this trigger's body.
+    pub fn statements(&self) -> &[sqlparser::ast::Statement] {
+        &self.body_stmts
+    }
+
     /// Build a trigger from its `CREATE TRIGGER` statement:
     /// `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON table
     /// FOR EACH ROW body`. The statement is what is stored; this is how it
@@ -1269,8 +1276,8 @@ impl TriggerDef {
             "DELETE" => TriggerEvent::Delete,
             other => return Err(format!("Expected INSERT, UPDATE, or DELETE, got '{other}'")),
         };
-        let body = crate::sql::Parser::parse_one(body_sql)
-            .map_err(|e| format!("Parse error in trigger body: {e}"))?;
+        let body_stmts = parse_trigger_body(body_sql)?;
+        let body = body_stmts[0].clone();
 
         Ok(Self {
             name,
@@ -1278,10 +1285,106 @@ impl TriggerDef {
             timing,
             event,
             body,
+            body_stmts,
             create_sql: sql.to_string(),
             definer: crate::sql::AccountId::root(),
         })
     }
+}
+
+/// Parse a trigger body: either a single SQL statement or a `BEGIN stmt1; stmt2; END` block.
+fn parse_trigger_body(body_sql: &str) -> Result<Vec<sqlparser::ast::Statement>, String> {
+    let trimmed = body_sql.trim();
+    let upper = trimmed.to_uppercase();
+    if upper.starts_with("BEGIN")
+        && trimmed
+            .as_bytes()
+            .get(5)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        && upper.ends_with("END")
+        && trimmed.len() >= 9
+        && trimmed
+            .as_bytes()
+            .get(trimmed.len() - 4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b';')
+    {
+        let inner = trimmed[5..trimmed.len() - 3].trim();
+        let parts = split_trigger_statements(inner);
+        if parts.is_empty() {
+            return Err("Empty BEGIN ... END block in trigger body".to_string());
+        }
+        let mut stmts = Vec::with_capacity(parts.len());
+        for part in parts {
+            let stmt = crate::sql::Parser::parse_one(&part)
+                .map_err(|e| format!("Parse error in trigger body: {e}"))?;
+            stmts.push(stmt);
+        }
+        return Ok(stmts);
+    }
+
+    let stmt = crate::sql::Parser::parse_one(trimmed)
+        .map_err(|e| format!("Parse error in trigger body: {e}"))?;
+    Ok(vec![stmt])
+}
+
+/// Split `;`-delimited SQL statements in a trigger `BEGIN ... END` block,
+/// respecting string literals and backtick-quoted identifiers.
+fn split_trigger_statements(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b';' => {
+                    let piece = sql[start..i].trim();
+                    if !piece.is_empty() {
+                        out.push(piece.to_string());
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
 }
 
 /// Catalog error

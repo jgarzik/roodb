@@ -56,11 +56,13 @@ impl PredicatePushdown {
                         columns,
                         filter: None,
                         index_hints,
+                        include_storage_key,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(predicate),
                         index_hints,
+                        include_storage_key,
                     },
                     // Merge filter into scan if scan already has filter (AND them)
                     LogicalPlan::Scan {
@@ -68,6 +70,7 @@ impl PredicatePushdown {
                         columns,
                         filter: Some(existing),
                         index_hints,
+                        include_storage_key,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
@@ -78,6 +81,7 @@ impl PredicatePushdown {
                             result_type: DataType::Boolean,
                         }),
                         index_hints,
+                        include_storage_key,
                     },
                     // Otherwise keep the filter
                     other => LogicalPlan::Filter {
@@ -189,6 +193,32 @@ impl PredicatePushdown {
                 if_not_exists,
                 default_collation,
                 source: Box::new(self.transform(*source)),
+            },
+
+            LogicalPlan::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiDelete {
+                source: Box::new(self.transform(*source)),
+                targets,
+                non_target_tables,
+                ignore,
+            },
+
+            LogicalPlan::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiUpdate {
+                source: Box::new(self.transform(*source)),
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
             },
 
             LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
@@ -353,6 +383,32 @@ impl FilterMerge {
                 format,
             },
 
+            LogicalPlan::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiDelete {
+                source: Box::new(self.transform(*source)),
+                targets,
+                non_target_tables,
+                ignore,
+            },
+
+            LogicalPlan::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiUpdate {
+                source: Box::new(self.transform(*source)),
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            },
+
             // Leaf nodes and other DML/DDL pass through unchanged
             other => other,
         }
@@ -409,11 +465,13 @@ impl PredicateNormalize {
                 columns,
                 filter,
                 index_hints,
+                include_storage_key,
             } => LogicalPlan::Scan {
                 table,
                 columns,
                 filter: filter.map(|p| normalize_filter_predicate_with_collation(p, cc)),
                 index_hints,
+                include_storage_key,
             },
 
             LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
@@ -538,6 +596,7 @@ impl PredicateNormalize {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => LogicalPlan::Update {
                 table,
                 assignments,
@@ -545,6 +604,7 @@ impl PredicateNormalize {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             },
 
             LogicalPlan::Delete {
@@ -553,12 +613,40 @@ impl PredicateNormalize {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => LogicalPlan::Delete {
                 table,
                 filter: filter.map(normalize_filter_predicate),
                 order_by,
                 limit,
                 index_hints,
+                ignore,
+            },
+
+            LogicalPlan::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiDelete {
+                source: Box::new(self.transform(*source)),
+                targets,
+                non_target_tables,
+                ignore,
+            },
+
+            LogicalPlan::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => LogicalPlan::MultiUpdate {
+                source: Box::new(self.transform(*source)),
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
             },
 
             LogicalPlan::Explain { inner, format } => LogicalPlan::Explain {
@@ -2245,6 +2333,7 @@ mod tests {
             }],
             filter: None,
             index_hints: Vec::new(),
+            include_storage_key: false,
         }
     }
 

@@ -2573,6 +2573,19 @@ fn compile_plan_exprs(
                 push_compiled(o, conn_col, out, has_subqueries, has_param_in);
             }
         }
+        PhysicalPlan::MultiDelete { source, .. } => {
+            compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
+        }
+        PhysicalPlan::MultiUpdate {
+            source, targets, ..
+        } => {
+            compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
+            for target in targets {
+                for (_, expr) in &target.assignments {
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                }
+            }
+        }
         PhysicalPlan::SingleRow
         | PhysicalPlan::Empty { .. }
         | PhysicalPlan::Explain { .. }

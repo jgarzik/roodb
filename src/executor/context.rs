@@ -33,8 +33,13 @@ pub struct LockHandle {
 pub struct ReadLock {
     pub mode: LockMode,
     pub wait: LockWait,
-    /// Tables named after `OF`, lower-cased; empty means every table read.
+    /// Tables named after `OF`, lower-cased; empty means every table read
+    /// (unless `of_tables` is non-empty).
     pub of: Vec<String>,
+    /// Fully qualified tables (`database` + `table`) to lock (used by
+    /// multi-table DML so cross-database tables with identical names don't
+    /// collide with target tables).
+    pub of_tables: Vec<crate::catalog::TableName>,
 }
 
 /// What a locking read does about a row another transaction has locked.
@@ -161,9 +166,39 @@ impl TransactionContext {
         self.reads_at.unwrap_or(0)
     }
 
+    /// Current mark in the transaction's write set (for trigger-local savepoints).
+    pub fn write_set_mark(&self) -> Mark {
+        self.writes.lock().mark()
+    }
+
+    /// Return a context that reads buffered writes up to `mark` (used by nested
+    /// trigger statements so each statement sees writes made before it began,
+    /// including the triggering row in `AFTER` triggers, without seeing its own
+    /// in-progress writes).
+    pub fn with_reads_at(&self, mark: Mark) -> Self {
+        let mut ctx = self.clone();
+        ctx.reads_at = Some(mark);
+        ctx
+    }
+
+    /// Truncate the transaction's write set back to `mark` (for trigger-local `ROLLBACK TO SAVEPOINT`).
+    pub fn truncate_write_set(&mut self, mark: Mark) {
+        self.writes.lock().truncate(mark);
+    }
+
     /// Take row locks through `locks` for the rest of this statement.
     pub fn with_locks(mut self, locks: LockHandle) -> Self {
         self.locks = Some(locks);
+        self
+    }
+
+    /// Attach a [`ReadLock`] onto an existing `LockHandle` (used by join-driven
+    /// multi-table DML to take InnoDB `S` locks on non-target joined tables under
+    /// `REPEATABLE READ`).
+    pub fn with_read_lock(mut self, read: ReadLock) -> Self {
+        if let Some(ref mut locks) = self.locks {
+            locks.read = Some(read);
+        }
         self
     }
 
@@ -192,9 +227,11 @@ impl TransactionContext {
             .as_ref()
             .and_then(|locks| locks.read.as_ref())
             .is_some_and(|read| {
+                if !read.of_tables.is_empty() {
+                    return read.of_tables.iter().any(|t| t == table);
+                }
                 // `OF` names tables as the query wrote them; `table` is the
                 // catalog's name, with its database.
-                // (by the table's own name, or the name it has in the query).
                 read.of.is_empty() || read.of.iter().any(|t| t.eq_ignore_ascii_case(&table.table))
             })
     }
@@ -415,8 +452,16 @@ impl TransactionContext {
         }
     }
 
-    /// Add a row change to the write set.
-    pub fn add_change(&mut self, change: RowChange) {
+    /// Add a user-table DML row or secondary-index change to the write set.
+    ///
+    /// Gated by [`super::row_mutator::DmlWriteProof`] so that no DML executor
+    /// can emit row or index writes without passing through
+    /// [`super::row_mutator::RowMutator`].
+    pub(crate) fn add_dml_change(
+        &mut self,
+        change: RowChange,
+        _proof: super::row_mutator::DmlWriteProof,
+    ) {
         self.writes.lock().push(change);
     }
 
@@ -631,7 +676,7 @@ impl TransactionContext {
                 mvcc.inner().open_scan(Some(start), Some(end)).await?
             };
             Ok(RowStream {
-                source: RowStreamSource::Locking(LockingScanState {
+                source: RowStreamSource::Locking(Box::new(LockingScanState {
                     mvcc: Arc::clone(mvcc),
                     ctx: self.clone(),
                     raw_scan,
@@ -639,7 +684,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
-                }),
+                })),
                 buffered,
                 source_done: false,
                 reverse,
@@ -1139,7 +1184,7 @@ impl TransactionContext {
                 mvcc.inner().open_multi_range(merged).await?
             };
             Ok(RowStream {
-                source: RowStreamSource::Locking(LockingScanState {
+                source: RowStreamSource::Locking(Box::new(LockingScanState {
                     mvcc: Arc::clone(mvcc),
                     ctx: self.clone(),
                     raw_scan,
@@ -1147,7 +1192,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
-                }),
+                })),
                 buffered,
                 source_done: false,
                 reverse,
@@ -1183,7 +1228,7 @@ pub struct RowStream {
 enum RowStreamSource {
     Raw(Box<dyn StorageScan>),
     Mvcc(MvccScan),
-    Locking(LockingScanState),
+    Locking(Box<LockingScanState>),
 }
 
 struct LockingScanState {
@@ -1522,6 +1567,7 @@ mod tests {
                     mode: LockMode::Exclusive,
                     wait: LockWait::Wait,
                     of: Vec::new(),
+                    of_tables: Vec::new(),
                 }),
             })
         };
@@ -1595,8 +1641,15 @@ mod tests {
         // BEGIN; INSERT (5, 0), (9, 0): an earlier statement of the
         // transaction left the rows in its write set.
         let mut earlier = TransactionContext::new(42, view());
-        earlier.add_change(RowChange::insert(b"k\x05".to_vec(), b"row5".to_vec()));
-        earlier.add_change(RowChange::insert(b"k\x09".to_vec(), b"row9".to_vec()));
+        let proof = super::super::row_mutator::test_dml_write_proof();
+        earlier.add_dml_change(
+            RowChange::insert(b"k\x05".to_vec(), b"row5".to_vec()),
+            proof,
+        );
+        earlier.add_dml_change(
+            RowChange::insert(b"k\x09".to_vec(), b"row9".to_vec()),
+            proof,
+        );
         let ctx = TransactionContext::in_write_set(42, view(), earlier.writes.clone()).with_locks(
             LockHandle {
                 manager: Arc::clone(&lock_mgr),

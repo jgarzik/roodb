@@ -862,6 +862,10 @@ fn collect_explain_rows(
             collect_explain_rows(input, ctx, rows, extra);
         }
 
+        PhysicalPlan::MultiDelete { source, .. } | PhysicalPlan::MultiUpdate { source, .. } => {
+            collect_explain_rows(source, ctx, rows, extra);
+        }
+
         // DDL, Auth, Analyze — no EXPLAIN rows
         PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateTableAs { .. }
@@ -1267,6 +1271,22 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
 
         PhysicalPlan::InsertSelect { table, source, .. } => {
             let _ = writeln!(out, "{pad}-> Insert into {}", table.table);
+            format_tree_node(source, view, indent + 1, out);
+        }
+
+        PhysicalPlan::MultiDelete {
+            source, targets, ..
+        } => {
+            let names: Vec<&str> = targets.iter().map(|t| t.table.table.as_str()).collect();
+            let _ = writeln!(out, "{pad}-> Multi-table delete ({})", names.join(", "));
+            format_tree_node(source, view, indent + 1, out);
+        }
+
+        PhysicalPlan::MultiUpdate {
+            source, targets, ..
+        } => {
+            let names: Vec<&str> = targets.iter().map(|t| t.table.table.as_str()).collect();
+            let _ = writeln!(out, "{pad}-> Multi-table update ({})", names.join(", "));
             format_tree_node(source, view, indent + 1, out);
         }
 

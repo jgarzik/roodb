@@ -16,8 +16,8 @@ use crate::executor::encoding::ROWS;
 use crate::planner::logical::{
     BinaryOp, BooleanTestType, IndexHintKind, IndexHintScope, JoinType, Literal,
     ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
-    ResolvedOrderByItem, ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef,
-    UnaryOp,
+    ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedSelect,
+    ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, UnaryOp, ViewSecurity,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -315,9 +315,14 @@ impl<'a> Resolver<'a> {
             sp::Statement::Insert(insert) => self.resolve_insert(&insert),
             sp::Statement::Update(update) => {
                 let mut order_by = Vec::new();
+                let mut ignore = false;
                 if let Some(ref returning) = update.returning {
                     for item in returning {
                         if let sp::SelectItem::ExprWithAlias { expr, alias } = item {
+                            if alias.value == crate::sql::parser::DML_IGNORE_SENTINEL {
+                                ignore = true;
+                                continue;
+                            }
                             let asc = if alias.value
                                 == crate::sql::parser::UPDATE_ORDER_ASC_SENTINEL
                             {
@@ -347,9 +352,21 @@ impl<'a> Resolver<'a> {
                     &update.selection,
                     &order_by,
                     &update.limit,
+                    ignore,
                 )
             }
-            sp::Statement::Delete(delete) => self.resolve_delete(&delete),
+            sp::Statement::Delete(delete) => {
+                let ignore = delete.returning.as_ref().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        matches!(
+                            item,
+                            sp::SelectItem::ExprWithAlias { alias, .. }
+                                if alias.value == crate::sql::parser::DML_IGNORE_SENTINEL
+                        )
+                    })
+                });
+                self.resolve_delete(&delete, ignore)
+            }
             sp::Statement::Query(query) => self.resolve_query(&query),
 
             // CREATE VIEW
@@ -1359,6 +1376,17 @@ impl<'a> Resolver<'a> {
 
             // Fill in the specified values at their correct positions
             let is_multi_row = values_rows_ref.len() > 1;
+            let is_temp = self.temp_tables.is_some_and(|m| m.contains_key(&table));
+            let defer_not_null = insert.ignore
+                || (!is_temp
+                    && !self
+                        .catalog
+                        .get_triggers(
+                            &table,
+                            crate::catalog::TriggerTiming::Before,
+                            crate::catalog::TriggerEvent::Insert,
+                        )
+                        .is_empty());
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
 
@@ -1380,8 +1408,10 @@ impl<'a> Resolver<'a> {
                 };
 
                 // Check NOT NULL constraint for explicitly specified NULL values.
-                // MySQL: single-row INSERT → error 1048; multi-row → convert to default.
+                // MySQL: single-row INSERT → error 1048; multi-row → convert to default;
+                // BEFORE INSERT triggers and INSERT IGNORE defer to RowMutator::enforce_not_null.
                 if !is_multi_row
+                    && !defer_not_null
                     && !nullable
                     && matches!(resolved_expr, ResolvedExpr::Literal(Literal::Null))
                 {
@@ -1411,7 +1441,7 @@ impl<'a> Resolver<'a> {
                         // Apply column DEFAULT for unspecified columns
                         let default_literal = parse_default_value(default_expr);
                         full_row[idx] = ResolvedExpr::Literal(default_literal);
-                    } else if !col_def.nullable {
+                    } else if !col_def.nullable && !defer_not_null {
                         return Err(SqlError::InvalidOperation(format!(
                             "Column '{}' cannot be NULL and was not specified",
                             col_def.name
@@ -1691,7 +1721,183 @@ impl<'a> Resolver<'a> {
         self.resolve_expr(&expr, &scope)
     }
 
-    /// Resolve UPDATE statement
+    /// Resolve a DML target name to its underlying base table, unwrapping simple
+    /// single-table updatable views and refusing non-updatable views with MySQL 1288.
+    #[allow(clippy::type_complexity)]
+    fn resolve_updatable_target(
+        &self,
+        target_name: &TableName,
+        verb: &str,
+    ) -> SqlResult<(
+        TableName,
+        &'a crate::catalog::TableDef,
+        Option<ViewSecurity>,
+        Option<ResolvedExpr>,
+        Option<HashMap<String, Option<usize>>>,
+    )> {
+        if let Some(def) = self.table(target_name) {
+            return Ok((target_name.clone(), def, None, None, None));
+        }
+
+        if let Some(view_def) = self.catalog.get_view(target_name) {
+            self.used.borrow_mut().push(target_name.clone());
+            let depth = self.view_depth.get();
+            if depth >= 32 {
+                return Err(SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the {} is not updatable",
+                        target_name.table, verb
+                    ),
+                ));
+            }
+            let view_sql = view_def.query_sql.clone();
+            let view_db = view_def.name.database.clone();
+            let view_security = ViewSecurity {
+                view: view_def.name.clone(),
+                definer: view_def.definer.clone(),
+                sql_security: view_def.sql_security,
+            };
+
+            let non_updatable = || {
+                SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the {} is not updatable",
+                        target_name.table, verb
+                    ),
+                )
+            };
+
+            let parsed = crate::sql::Parser::parse_one(&view_sql).map_err(|_| non_updatable())?;
+            let sp::Statement::Query(query) = parsed else {
+                return Err(non_updatable());
+            };
+            if query.limit_clause.is_some() || query.with.is_some() {
+                return Err(non_updatable());
+            }
+            let sp::SetExpr::Select(select) = query.body.as_ref() else {
+                return Err(non_updatable());
+            };
+            if select.distinct.is_some()
+                || select.having.is_some()
+                || !matches!(&select.group_by, sp::GroupByExpr::Expressions(v, _) if v.is_empty())
+                || select.from.len() != 1
+                || !select.from[0].joins.is_empty()
+            {
+                return Err(non_updatable());
+            }
+            let sp::TableFactor::Table {
+                name: inner_name,
+                alias: inner_alias,
+                ..
+            } = &select.from[0].relation
+            else {
+                return Err(non_updatable());
+            };
+
+            let view_resolver = Resolver {
+                catalog: self.catalog,
+                placeholder_mode: false,
+                placeholder_counter: Cell::new(0),
+                view_depth: Cell::new(depth + 1),
+                ctes: std::cell::RefCell::new(HashMap::new()),
+                for_session: self.for_session,
+                temp_tables: self.temp_tables,
+                used_temp: RefCell::new(None),
+                used_info_schema: Cell::new(false),
+                database: Some(view_db),
+                used: Default::default(),
+                connection_collation: self.connection_collation,
+            };
+            let canonical_inner = view_resolver.canonical(inner_name)?;
+            let (base_name, base_def, _inner_sec, inner_filter, inner_map) =
+                view_resolver.resolve_updatable_target(&canonical_inner, verb)?;
+            for u in view_resolver.used.borrow().iter() {
+                self.used.borrow_mut().push(u.clone());
+            }
+
+            let inner_table_alias = inner_alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_else(|| canonical_inner.table.clone());
+            let mut scope = Scope::new();
+            if let Some(ref m) = inner_map {
+                scope.add_view_over_table(&inner_table_alias, base_def, m);
+            } else {
+                scope.add_table(&inner_table_alias, &base_name.table, base_def);
+            }
+
+            // Check projection items: no aggregates/window functions; map column names.
+            let mut col_map: HashMap<String, Option<usize>> = HashMap::new();
+            for item in &select.projection {
+                match item {
+                    sp::SelectItem::Wildcard(_) | sp::SelectItem::QualifiedWildcard(_, _) => {
+                        if let Some(ref m) = inner_map {
+                            for (k, v) in m {
+                                col_map.insert(k.clone(), *v);
+                            }
+                        } else {
+                            for (idx, col) in base_def.columns.iter().enumerate() {
+                                col_map.insert(col.name.to_lowercase(), Some(idx));
+                            }
+                        }
+                    }
+                    sp::SelectItem::UnnamedExpr(expr) => {
+                        let resolved = view_resolver.resolve_expr(expr, &scope)?;
+                        if expr_has_aggregate_or_window(&resolved) {
+                            return Err(non_updatable());
+                        }
+                        if let ResolvedExpr::Column(c) = resolved {
+                            col_map.insert(c.name.to_lowercase(), Some(c.index));
+                        }
+                    }
+                    sp::SelectItem::ExprWithAlias { expr, alias } => {
+                        let resolved = view_resolver.resolve_expr(expr, &scope)?;
+                        if expr_has_aggregate_or_window(&resolved) {
+                            return Err(non_updatable());
+                        }
+                        let mapped = if let ResolvedExpr::Column(c) = resolved {
+                            Some(c.index)
+                        } else {
+                            None
+                        };
+                        col_map.insert(alias.value.to_lowercase(), mapped);
+                    }
+                }
+            }
+
+            let this_filter = select
+                .selection
+                .as_ref()
+                .map(|e| view_resolver.resolve_expr(e, &scope))
+                .transpose()?;
+            let combined_filter = match (inner_filter, this_filter) {
+                (Some(a), Some(b)) => Some(ResolvedExpr::BinaryOp {
+                    op: BinaryOp::And,
+                    left: Box::new(a),
+                    right: Box::new(b),
+                    result_type: DataType::Boolean,
+                }),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+
+            return Ok((
+                base_name,
+                base_def,
+                Some(view_security),
+                combined_filter,
+                Some(col_map),
+            ));
+        }
+
+        Err(SqlError::TableNotFound(target_name.to_string()))
+    }
+
+    /// Resolve UPDATE statement (single-table or join-driven multi-table).
     fn resolve_update(
         &self,
         table: &sp::TableWithJoins,
@@ -1699,128 +1905,57 @@ impl<'a> Resolver<'a> {
         selection: &Option<sp::Expr>,
         order_by: &[sp::OrderByExpr],
         limit: &Option<sp::Expr>,
+        ignore: bool,
     ) -> SqlResult<ResolvedStatement> {
-        let (table_name, target_hints) = match &table.relation {
+        if !table.joins.is_empty() {
+            return self.resolve_multi_update(
+                table,
+                assignments,
+                selection,
+                order_by,
+                limit,
+                ignore,
+            );
+        }
+
+        let (raw_table_name, target_alias, target_hints) = match &table.relation {
             sp::TableFactor::Table {
-                name, index_hints, ..
-            } => (self.canonical(name)?, index_hints.as_slice()),
+                name,
+                alias,
+                index_hints,
+                ..
+            } => (
+                self.canonical(name)?,
+                alias.as_ref().map(|a| a.name.value.clone()),
+                index_hints.as_slice(),
+            ),
+            sp::TableFactor::Derived { alias, .. } => {
+                let name = alias
+                    .as_ref()
+                    .map(|a| a.name.value.as_str())
+                    .unwrap_or("derived");
+                return Err(SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!("The target table {} of the UPDATE is not updatable", name),
+                ));
+            }
             _ => return Err(SqlError::Unsupported("Complex UPDATE table".to_string())),
         };
-        reject_info_schema_write(&table_name)?;
+        reject_info_schema_write(&raw_table_name)?;
 
-        let table_def = self
-            .table(&table_name)
-            .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+        let (table_name, table_def, view_security, view_filter, view_col_map) =
+            self.resolve_updatable_target(&raw_table_name, "UPDATE")?;
+        reject_info_schema_write(&table_name)?;
         let resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
 
-        // Handle UPDATE with JOIN: rewrite JOIN ON condition to IN-subquery filter
-        let join_filter = if !table.joins.is_empty() {
-            let mut combined_filter: Option<ResolvedExpr> = None;
-            for join in &table.joins {
-                let joined_table_name = match &join.relation {
-                    sp::TableFactor::Table { name, .. } => self.canonical(name)?,
-                    _ => continue,
-                };
-                let joined_def = self
-                    .table(&joined_table_name)
-                    .ok_or_else(|| SqlError::TableNotFound(joined_table_name.to_string()))?;
-                if let Some(on_expr) = extract_join_condition(&join.join_operator) {
-                    let pairs = extract_equijoin_pairs(
-                        on_expr,
-                        &table_name.table,
-                        &joined_table_name.table,
-                    );
-                    let joined_cols: Vec<_> = joined_def
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                c.data_type.clone(),
-                                c.nullable,
-                                c.effective_collation(),
-                            )
-                        })
-                        .collect();
-                    for (target_col, joined_col) in &pairs {
-                        let tc = table_def
-                            .get_column(target_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(target_col.clone()))?;
-                        let ti = table_def
-                            .get_column_index(target_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(target_col.clone()))?;
-                        let jc = joined_def
-                            .get_column(joined_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(joined_col.clone()))?;
-                        let ji = joined_def
-                            .get_column_index(joined_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(joined_col.clone()))?;
-                        let target_ref = ResolvedExpr::Column(ResolvedColumn {
-                            table: table_name.table.clone(),
-                            name: target_col.clone(),
-                            index: ti,
-                            data_type: tc.data_type.clone(),
-                            nullable: tc.nullable,
-                            default_value: None,
-                            is_outer_ref: false,
-                            collation: tc.effective_collation(),
-                        });
-                        let subquery_col = ResolvedExpr::Column(ResolvedColumn {
-                            table: joined_table_name.table.clone(),
-                            name: joined_col.clone(),
-                            index: ji,
-                            data_type: jc.data_type.clone(),
-                            nullable: jc.nullable,
-                            default_value: None,
-                            is_outer_ref: false,
-                            collation: jc.effective_collation(),
-                        });
-                        let subquery = ResolvedSelect {
-                            distinct: false,
-                            columns: vec![ResolvedSelectItem::Expr {
-                                expr: subquery_col,
-                                alias: Some(joined_col.clone()),
-                            }],
-                            from: vec![ResolvedTableRef {
-                                name: joined_table_name.table.clone(),
-                                table: Some(joined_table_name.clone()),
-                                alias: None,
-                                columns: joined_cols.clone(),
-                                inner_query: None,
-                                index_hints: Vec::new(),
-                                view_security: None,
-                            }],
-                            joins: vec![],
-                            filter: None,
-                            group_by: vec![],
-                            having: None,
-                            order_by: vec![],
-                            limit: None,
-                            offset: None,
-                        };
-                        let in_filter = ResolvedExpr::InSubquery {
-                            expr: Box::new(target_ref),
-                            query: Box::new(subquery),
-                            negated: false,
-                        };
-                        combined_filter = Some(match combined_filter {
-                            Some(prev) => ResolvedExpr::BinaryOp {
-                                op: BinaryOp::And,
-                                left: Box::new(prev),
-                                right: Box::new(in_filter),
-                                result_type: DataType::Boolean,
-                            },
-                            None => in_filter,
-                        });
-                    }
-                }
-            }
-            combined_filter
+        let effective_alias = target_alias.as_deref().unwrap_or(&raw_table_name.table);
+        let mut scope = Scope::new();
+        if let Some(ref map) = view_col_map {
+            scope.add_view_over_table(effective_alias, table_def, map);
         } else {
-            None
-        };
-
-        let scope = Scope::single_table(&table_name.table, table_def);
+            scope.add_table(effective_alias, &table_name.table, table_def);
+        }
 
         // Get table column info
         let table_columns: Vec<_> = table_def
@@ -1829,35 +1964,55 @@ impl<'a> Resolver<'a> {
             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
             .collect();
 
-        // Resolve assignments (use multi-table scope if JOINs present)
-        let assign_scope = if !table.joins.is_empty() {
-            let mut ms = Scope::single_table(&table_name.table, table_def);
-            for join in &table.joins {
-                if let sp::TableFactor::Table { name, .. } = &join.relation {
-                    let jt = self.canonical(name)?;
-                    if let Some(jd) = self.table(&jt) {
-                        ms.add_table(&jt.table, &jt.table, jd);
-                    }
-                }
-            }
-            ms
-        } else {
-            Scope::single_table(&table_name.table, table_def)
-        };
-
+        let target_tables = vec![table_name.clone()];
         let mut resolved_assignments = Vec::new();
         for assign in assignments {
-            let col_name = extract_assignment_target(&assign.target)?;
-            let col_def = table_def
-                .get_column(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            let idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let (db_qual, qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
+            if let Some(ref db) = db_qual {
+                if !db.eq_ignore_ascii_case(&raw_table_name.database) {
+                    return Err(SqlError::mysql(
+                        1054,
+                        "42S22",
+                        format!(
+                            "Unknown column '{}.{}.{}' in 'field list'",
+                            db,
+                            qual.as_deref().unwrap_or(""),
+                            col_name
+                        ),
+                    ));
+                }
+            }
+            if let Some(ref q) = qual {
+                if !q.eq_ignore_ascii_case(effective_alias) {
+                    return Err(SqlError::mysql(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}.{}' in 'field list'", q, col_name),
+                    ));
+                }
+            }
+            let idx = if let Some(ref map) = view_col_map {
+                match map.get(&col_name.to_lowercase()) {
+                    Some(Some(base_idx)) => *base_idx,
+                    Some(None) => {
+                        return Err(SqlError::mysql(
+                            1348,
+                            "HY000",
+                            format!("Column '{}' is not updatable", col_name),
+                        ));
+                    }
+                    None => return Err(SqlError::ColumnNotFound(col_name.clone())),
+                }
+            } else {
+                table_def
+                    .get_column_index(&col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
+            let col_def = &table_def.columns[idx];
 
             let column = ResolvedColumn {
                 table: table_name.table.clone(),
-                name: col_name,
+                name: col_def.name.clone(),
                 index: idx,
                 data_type: col_def.data_type.clone(),
                 nullable: col_def.nullable,
@@ -1865,31 +2020,39 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
             };
-            let value = self.resolve_expr(&assign.value, &assign_scope)?;
+            let value = self.resolve_expr(&assign.value, &scope)?;
+            check_target_not_in_subqueries(&target_tables, &value)?;
 
             resolved_assignments.push(ResolvedAssignment { column, value });
         }
 
-        // Combine JOIN filter with WHERE clause
-        let resolved_filter = match (join_filter, selection) {
-            (Some(jf), Some(wh)) => {
+        // Combine view WHERE predicate and statement WHERE clause
+        let user_where = selection
+            .as_ref()
+            .map(|wh| {
                 let rw = self.resolve_expr(wh, &scope)?;
-                Some(ResolvedExpr::BinaryOp {
+                check_target_not_in_subqueries(&target_tables, &rw)?;
+                Ok::<_, SqlError>(rw)
+            })
+            .transpose()?;
+        let mut resolved_filter: Option<ResolvedExpr> = None;
+        for f in [view_filter, user_where].into_iter().flatten() {
+            resolved_filter = Some(match resolved_filter {
+                Some(prev) => ResolvedExpr::BinaryOp {
                     op: BinaryOp::And,
-                    left: Box::new(jf),
-                    right: Box::new(rw),
+                    left: Box::new(prev),
+                    right: Box::new(f),
                     result_type: DataType::Boolean,
-                })
-            }
-            (Some(jf), None) => Some(jf),
-            (None, Some(wh)) => Some(self.resolve_expr(wh, &scope)?),
-            (None, None) => None,
-        };
+                },
+                None => f,
+            });
+        }
 
         // Resolve ORDER BY
         let mut resolved_order_by = Vec::new();
         for ob in order_by {
             let expr = self.resolve_expr(&ob.expr, &scope)?;
+            check_target_not_in_subqueries(&target_tables, &expr)?;
             let asc = ob.options.asc.unwrap_or(true);
             resolved_order_by.push((expr, asc));
         }
@@ -1918,176 +2081,601 @@ impl<'a> Resolver<'a> {
             order_by: resolved_order_by,
             limit: resolved_limit,
             index_hints: resolved_hints,
+            ignore,
+            view_security,
         })
     }
 
-    /// Resolve DELETE statement
-    fn resolve_delete(&self, delete: &sp::Delete) -> SqlResult<ResolvedStatement> {
-        // Extract FROM clause tables and detect multi-table DELETE
+    /// Resolve join-driven multi-table UPDATE (`UPDATE t1, t2 SET ...` / `UPDATE t1 JOIN t2 ...`).
+    fn resolve_multi_update(
+        &self,
+        table: &sp::TableWithJoins,
+        assignments: &[sp::Assignment],
+        selection: &Option<sp::Expr>,
+        order_by: &[sp::OrderByExpr],
+        limit: &Option<sp::Expr>,
+        ignore: bool,
+    ) -> SqlResult<ResolvedStatement> {
+        if !order_by.is_empty() {
+            return Err(SqlError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of UPDATE and ORDER BY",
+            ));
+        }
+        if limit.is_some() {
+            return Err(SqlError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of UPDATE and LIMIT",
+            ));
+        }
+
+        // Collect all table factors in the driving join along with their join operators.
+        let mut factors: Vec<(&sp::TableFactor, Option<&sp::JoinOperator>)> =
+            Vec::with_capacity(1 + table.joins.len());
+        factors.push((&table.relation, None));
+        for j in &table.joins {
+            factors.push((&j.relation, Some(&j.join_operator)));
+        }
+
+        // First pass: resolve each factor's identity (checking 1066 duplicate aliases)
+        // and columns so we can classify which factors are updated targets.
+        struct FactorMeta<'b> {
+            effective_alias: String,
+            raw_table_name: Option<TableName>,
+            explicit_alias: Option<String>,
+            is_derived: bool,
+            resolved_ref: ResolvedTableRef,
+            join_op: Option<&'b sp::JoinOperator>,
+        }
+
+        let saved_placeholders = self.placeholder_counter.get();
+        let mut metas: Vec<FactorMeta<'_>> = Vec::with_capacity(factors.len());
+        let mut seen_aliases: HashSet<String> = HashSet::new();
+        for (factor, join_op) in &factors {
+            let (raw_table_name, explicit_alias, is_derived) = match factor {
+                sp::TableFactor::Table { name, alias, .. } => (
+                    Some(self.canonical(name)?),
+                    alias.as_ref().map(|a| a.name.value.clone()),
+                    false,
+                ),
+                sp::TableFactor::Derived { alias, .. } => {
+                    (None, alias.as_ref().map(|a| a.name.value.clone()), true)
+                }
+                _ => {
+                    return Err(SqlError::Unsupported(
+                        "Complex table reference in multi-table UPDATE".to_string(),
+                    ));
+                }
+            };
+            let resolved_ref = self.resolve_table_factor(factor)?;
+            let effective_alias = explicit_alias
+                .clone()
+                .unwrap_or_else(|| resolved_ref.name.clone());
+            let alias_lc = effective_alias.to_lowercase();
+            if !seen_aliases.insert(alias_lc) {
+                return Err(SqlError::mysql(
+                    1066,
+                    "42000",
+                    format!("Not unique table/alias: '{}'", effective_alias),
+                ));
+            }
+            metas.push(FactorMeta {
+                effective_alias,
+                raw_table_name,
+                explicit_alias,
+                is_derived,
+                resolved_ref,
+                join_op: *join_op,
+            });
+        }
+
+        // Determine which factor index each assignment targets, validating 1288 / 1348.
+        // Build a preliminary scope just for unqualified assignment-target disambiguation
+        // (applying USING/NATURAL coalescing only — skip ON so placeholders aren't double-counted).
+        let mut prelim_scope = Scope::new();
+        for meta in &metas {
+            let left_aliases: Vec<String> = prelim_scope
+                .table_order
+                .iter()
+                .map(|(a, _)| a.clone())
+                .collect();
+            prelim_scope.add_derived_table(&meta.effective_alias, &meta.resolved_ref.columns);
+            if let Some(op) = meta.join_op {
+                let is_using_or_natural = matches!(
+                    op,
+                    sp::JoinOperator::Join(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Inner(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Left(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::LeftOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Right(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::RightOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::FullOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::CrossJoin(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    )
+                );
+                if is_using_or_natural {
+                    let jt = convert_join_type(op)?;
+                    let _ = self.resolve_join_constraint(
+                        op,
+                        jt,
+                        &left_aliases,
+                        &meta.effective_alias.to_lowercase(),
+                        &mut prelim_scope,
+                    )?;
+                }
+            }
+        }
+
+        let mut assign_targets: Vec<(usize, String)> = Vec::with_capacity(assignments.len());
+        let mut target_factor_indices: Vec<usize> = Vec::new();
+        let mut target_factor_set: HashSet<usize> = HashSet::new();
+
+        for assign in assignments {
+            let (db_qual, qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
+            let f_idx = if let Some(ref q) = qual {
+                let q_lc = q.to_lowercase();
+                let idx = metas
+                    .iter()
+                    .position(|m| m.effective_alias.to_lowercase() == q_lc)
+                    .ok_or_else(|| {
+                        SqlError::mysql(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{}.{}' in 'field list'", q, col_name),
+                        )
+                    })?;
+                if let Some(ref db) = db_qual {
+                    if metas[idx]
+                        .raw_table_name
+                        .as_ref()
+                        .is_none_or(|tn| !tn.database.eq_ignore_ascii_case(db))
+                    {
+                        return Err(SqlError::mysql(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{}.{}.{}' in 'field list'", db, q, col_name),
+                        ));
+                    }
+                }
+                idx
+            } else {
+                // Unqualified column: locate across factors respecting coalesced columns.
+                let mut found_idx: Option<usize> = None;
+                for (fi, m) in metas.iter().enumerate() {
+                    let tinfo = &prelim_scope.tables[&m.effective_alias.to_lowercase()];
+                    if let Some((local_idx, _)) = tinfo
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(&col_name))
+                    {
+                        if prelim_scope
+                            .suppressed_cols
+                            .contains(&tinfo.global_index(local_idx))
+                        {
+                            continue;
+                        }
+                        if found_idx.is_some() {
+                            return Err(SqlError::mysql(
+                                1052,
+                                "23000",
+                                format!("Column '{}' in field list is ambiguous", col_name),
+                            ));
+                        }
+                        found_idx = Some(fi);
+                    }
+                }
+                found_idx.ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
+
+            if target_factor_set.insert(f_idx) {
+                target_factor_indices.push(f_idx);
+            }
+            assign_targets.push((f_idx, col_name));
+        }
+
+        // Validate every targeted factor is updatable (unwrapping simple single-table views).
+        #[allow(clippy::type_complexity)]
+        let mut unwrapped: HashMap<
+            usize,
+            (
+                TableName,
+                &'a crate::catalog::TableDef,
+                Option<ViewSecurity>,
+                Option<ResolvedExpr>,
+                Option<HashMap<String, Option<usize>>>,
+            ),
+        > = HashMap::new();
+        for &f_idx in &target_factor_indices {
+            let meta = &metas[f_idx];
+            if meta.is_derived {
+                return Err(SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the UPDATE is not updatable",
+                        meta.effective_alias
+                    ),
+                ));
+            }
+            let raw_name = meta.raw_table_name.as_ref().ok_or_else(|| {
+                SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the UPDATE is not updatable",
+                        meta.effective_alias
+                    ),
+                )
+            })?;
+            reject_info_schema_write(raw_name)?;
+            let res = self.resolve_updatable_target(raw_name, "UPDATE")?;
+            reject_info_schema_write(&res.0)?;
+            unwrapped.insert(f_idx, res);
+        }
+
+        // Enforce MySQL 1706 (ER_MULTI_UPDATE_KEY_CONFLICT):
+        // if the same base table is updated under two distinct aliases and either
+        // modifies a primary key column, refuse the statement.
+        for (pos_a, &fi_a) in target_factor_indices.iter().enumerate() {
+            let (base_a, def_a, _, _, map_a) = &unwrapped[&fi_a];
+            let pk_indices: HashSet<usize> = def_a
+                .primary_key()
+                .map(|pk_cols| {
+                    pk_cols
+                        .iter()
+                        .filter_map(|pk_name| def_a.get_column_index(pk_name))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if pk_indices.is_empty() {
+                continue;
+            }
+            for &fi_b in &target_factor_indices[pos_a + 1..] {
+                let (base_b, _, _, _, map_b) = &unwrapped[&fi_b];
+                if base_a != base_b {
+                    continue;
+                }
+                let modifies_pk = assign_targets.iter().any(|(fi, col_name)| {
+                    if *fi != fi_a && *fi != fi_b {
+                        return false;
+                    }
+                    let col_map = if *fi == fi_a { map_a } else { map_b };
+                    let idx_opt = match col_map {
+                        Some(m) => m.get(&col_name.to_lowercase()).copied().flatten(),
+                        None => def_a.get_column_index(col_name),
+                    };
+                    idx_opt.is_some_and(|idx| pk_indices.contains(&idx))
+                });
+                if modifies_pk {
+                    return Err(SqlError::mysql(
+                        1706,
+                        "HY000",
+                        format!(
+                            "Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'.",
+                            metas[fi_a].effective_alias, metas[fi_b].effective_alias
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Second pass: build the real driving Scope and ResolvedSelect with
+        // `include_storage_key = true` on every targeted factor!
+        let mut scope = Scope::new();
+        let mut resolved_from = Vec::with_capacity(1);
+        let mut resolved_joins = Vec::with_capacity(table.joins.len());
+        let mut target_offsets: HashMap<usize, (usize, usize)> = HashMap::new(); // f_idx -> (col_offset, key_col_index)
+        let mut extra_filters: Vec<ResolvedExpr> = Vec::new();
+        let target_base_set: HashSet<TableName> = unwrapped
+            .values()
+            .map(|(b, _, _, _, _)| b.clone())
+            .collect();
+        let mut non_target_tables: Vec<TableName> = Vec::new();
+
+        // Reset placeholder counter before Pass 2 so derived tables and JOIN ON
+        // clauses receive exact left-to-right textual placeholder indices.
+        self.placeholder_counter.set(saved_placeholders);
+
+        for (f_idx, meta) in metas.iter().enumerate() {
+            let left_aliases: Vec<String> =
+                scope.table_order.iter().map(|(a, _)| a.clone()).collect();
+
+            let mut pending_join_view_filter: Option<ResolvedExpr> = None;
+            let table_ref = if let Some((base_name, base_def, vs, view_filter, view_col_map)) =
+                unwrapped.get(&f_idx)
+            {
+                let col_offset = scope.total_columns;
+                let cols: Vec<_> = base_def
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.effective_collation(),
+                        )
+                    })
+                    .collect();
+                if let Some(ref map) = view_col_map {
+                    scope.add_view_over_table(&meta.effective_alias, base_def, map);
+                } else {
+                    scope.add_table(&meta.effective_alias, &base_name.table, base_def);
+                }
+                let key_col_index = scope.total_columns;
+                scope.total_columns += 1; // Reserve trailing `__roodb_key__` slot!
+                target_offsets.insert(f_idx, (col_offset, key_col_index));
+
+                if let Some(vf) = view_filter {
+                    let mut shifted = vf.clone();
+                    if col_offset > 0 {
+                        shift_expr_columns(&mut shifted, col_offset);
+                    }
+                    let is_left_or_full_join = meta.join_op.is_some_and(|op| {
+                        matches!(convert_join_type(op), Ok(JoinType::Left | JoinType::Full))
+                    });
+                    if is_left_or_full_join {
+                        pending_join_view_filter = Some(shifted);
+                    } else {
+                        extra_filters.push(shifted);
+                    }
+                }
+
+                // Preserve base index hints only if not an unwrapped view.
+                let hints = if vs.is_none() {
+                    meta.resolved_ref.index_hints.clone()
+                } else {
+                    Vec::new()
+                };
+                ResolvedTableRef {
+                    name: base_name.table.clone(),
+                    table: Some(base_name.clone()),
+                    alias: meta
+                        .explicit_alias
+                        .clone()
+                        .or_else(|| Some(meta.effective_alias.clone())),
+                    columns: cols,
+                    inner_query: None,
+                    index_hints: hints,
+                    view_security: vs.clone(),
+                    include_storage_key: true,
+                }
+            } else {
+                let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
+                    self.resolve_table_factor(factors[f_idx].0)?
+                } else {
+                    meta.resolved_ref.clone()
+                };
+                if tr.inner_query.is_some()
+                    || tr.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
+                    scope.add_derived_table(&meta.effective_alias, &tr.columns);
+                } else if let Some(tdef) = self.table_of(&tr) {
+                    scope.add_table(&meta.effective_alias, &tr.name, tdef);
+                    if let Some(ref tn) = tr.table {
+                        if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
+                            non_target_tables.push(tn.clone());
+                        }
+                    }
+                }
+                tr
+            };
+
+            if let Some(op) = meta.join_op {
+                let join_type = convert_join_type(op)?;
+                let mut condition = self.resolve_join_constraint(
+                    op,
+                    join_type,
+                    &left_aliases,
+                    &meta.effective_alias.to_lowercase(),
+                    &mut scope,
+                )?;
+                if let Some(vf) = pending_join_view_filter {
+                    condition = Some(match condition {
+                        Some(prev) => ResolvedExpr::BinaryOp {
+                            op: BinaryOp::And,
+                            left: Box::new(prev),
+                            right: Box::new(vf),
+                            result_type: DataType::Boolean,
+                        },
+                        None => vf,
+                    });
+                }
+                resolved_joins.push(ResolvedJoin {
+                    table: table_ref,
+                    join_type,
+                    condition,
+                });
+            } else {
+                resolved_from.push(table_ref);
+            }
+        }
+
+        let target_base_vec: Vec<TableName> = target_base_set.into_iter().collect();
+
+        // Check JOIN ON conditions for 1093.
+        for j in &resolved_joins {
+            if let Some(ref cond) = j.condition {
+                check_target_not_in_subqueries(&target_base_vec, cond)?;
+            }
+        }
+
+        // Resolve all SET assignments against the full driving join scope,
+        // recording exact textual left-to-right `assign_order`.
+        let mut per_target_assigns: HashMap<usize, Vec<ResolvedAssignment>> = HashMap::new();
+        let mut assign_order: Vec<(usize, usize)> = Vec::with_capacity(assignments.len());
+        for (assign, (f_idx, col_name)) in assignments.iter().zip(assign_targets.iter()) {
+            let (base_name, base_def, _, _, col_map) = &unwrapped[f_idx];
+            let idx = if let Some(ref map) = col_map {
+                match map.get(&col_name.to_lowercase()) {
+                    Some(Some(base_idx)) => *base_idx,
+                    Some(None) => {
+                        return Err(SqlError::mysql(
+                            1348,
+                            "HY000",
+                            format!("Column '{}' is not updatable", col_name),
+                        ));
+                    }
+                    None => return Err(SqlError::ColumnNotFound(col_name.clone())),
+                }
+            } else {
+                base_def
+                    .get_column_index(col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
+            let col_def = &base_def.columns[idx];
+            let column = ResolvedColumn {
+                table: base_name.table.clone(),
+                name: col_def.name.clone(),
+                index: idx,
+                data_type: col_def.data_type.clone(),
+                nullable: col_def.nullable,
+                default_value: None,
+                is_outer_ref: false,
+                collation: col_def.effective_collation(),
+            };
+            let value = self.resolve_expr(&assign.value, &scope)?;
+            check_target_not_in_subqueries(&target_base_vec, &value)?;
+            let target_pos = target_factor_indices
+                .iter()
+                .position(|&fi| fi == *f_idx)
+                .unwrap_or(0);
+            let list = per_target_assigns.entry(*f_idx).or_default();
+            let assign_pos = list.len();
+            list.push(ResolvedAssignment { column, value });
+            assign_order.push((target_pos, assign_pos));
+        }
+
+        // Resolve WHERE against the full driving join scope and check 1093.
+        if let Some(wh) = selection {
+            let rw = self.resolve_expr(wh, &scope)?;
+            check_target_not_in_subqueries(&target_base_vec, &rw)?;
+            extra_filters.push(rw);
+        }
+        let mut resolved_filter: Option<ResolvedExpr> = None;
+        for f in extra_filters {
+            resolved_filter = Some(match resolved_filter {
+                Some(prev) => ResolvedExpr::BinaryOp {
+                    op: BinaryOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(f),
+                    result_type: DataType::Boolean,
+                },
+                None => f,
+            });
+        }
+
+        let mut resolved_targets = Vec::with_capacity(target_factor_indices.len());
+        for &f_idx in &target_factor_indices {
+            let (base_name, _, vs, _, _) = &unwrapped[&f_idx];
+            let (col_offset, key_col_index) = target_offsets[&f_idx];
+            resolved_targets.push(ResolvedMultiUpdateTarget {
+                table: base_name.clone(),
+                alias: metas[f_idx].effective_alias.clone(),
+                col_offset,
+                key_col_index,
+                assignments: per_target_assigns.remove(&f_idx).unwrap_or_default(),
+                view_security: vs.clone(),
+            });
+        }
+
+        let source = ResolvedSelect {
+            distinct: false,
+            columns: Vec::new(),
+            from: resolved_from,
+            joins: resolved_joins,
+            filter: resolved_filter,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            suppressed_cols: scope.suppressed_cols.iter().copied().collect(),
+        };
+
+        Ok(ResolvedStatement::MultiUpdate {
+            source,
+            targets: resolved_targets,
+            assign_order,
+            non_target_tables,
+            ignore,
+        })
+    }
+
+    /// Resolve DELETE statement (single-table or join-driven multi-table).
+    fn resolve_delete(&self, delete: &sp::Delete, ignore: bool) -> SqlResult<ResolvedStatement> {
         let from_tables = match &delete.from {
             sp::FromTable::WithFromKeyword(tables) if !tables.is_empty() => tables,
             sp::FromTable::WithoutKeyword(tables) if !tables.is_empty() => tables,
             _ => return Err(SqlError::Parse("DELETE requires a table".to_string())),
         };
 
-        let (table_name, from_hints) = match &from_tables[0].relation {
+        if !delete.tables.is_empty() || delete.using.is_some() {
+            return self.resolve_multi_delete(delete, from_tables, ignore);
+        }
+
+        if from_tables.len() > 1 || !from_tables[0].joins.is_empty() {
+            return Err(SqlError::Parse(
+                "Multi-table DELETE requires target table list before FROM or USING clause"
+                    .to_string(),
+            ));
+        }
+
+        let (raw_target, target_alias, from_hints) = match &from_tables[0].relation {
             sp::TableFactor::Table {
-                name, index_hints, ..
-            } => (self.canonical(name)?, index_hints.as_slice()),
+                name,
+                alias,
+                index_hints,
+                ..
+            } => (
+                self.canonical(name)?,
+                alias.as_ref().map(|a| a.name.value.clone()),
+                index_hints.as_slice(),
+            ),
+            sp::TableFactor::Derived { alias, .. } => {
+                let name = alias
+                    .as_ref()
+                    .map(|a| a.name.value.as_str())
+                    .unwrap_or("derived");
+                return Err(SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!("The target table {} of the DELETE is not updatable", name),
+                ));
+            }
             _ => return Err(SqlError::Unsupported("Complex DELETE table".to_string())),
         };
-        reject_info_schema_write(&table_name)?;
+        reject_info_schema_write(&raw_target)?;
 
-        // Multi-table DELETE: DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a
-        // Rewrite join condition into an IN-subquery filter that only references
-        // the target table: WHERE t1.a IN (SELECT t2.a FROM t2)
-        let join_filter = if !delete.tables.is_empty() && !from_tables[0].joins.is_empty() {
-            let target = self.canonical(&delete.tables[0])?;
-            let mut combined_filter: Option<ResolvedExpr> = None;
-
-            for join in &from_tables[0].joins {
-                let joined_table_name = match &join.relation {
-                    sp::TableFactor::Table { name, .. } => self.canonical(name)?,
-                    _ => continue,
-                };
-                let joined_def = self
-                    .table(&joined_table_name)
-                    .ok_or_else(|| SqlError::TableNotFound(joined_table_name.to_string()))?;
-
-                if let Some(on_expr) = extract_join_condition(&join.join_operator) {
-                    let target_def = self
-                        .table(&target)
-                        .ok_or_else(|| SqlError::TableNotFound(target.to_string()))?;
-                    let mut multi_scope = Scope::single_table(&target.table, target_def);
-                    multi_scope.add_table(
-                        &joined_table_name.table,
-                        &joined_table_name.table,
-                        joined_def,
-                    );
-
-                    // Extract equi-join pairs from the ON condition
-                    let pairs =
-                        extract_equijoin_pairs(on_expr, &target.table, &joined_table_name.table);
-
-                    let joined_cols: Vec<_> = joined_def
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                c.data_type.clone(),
-                                c.nullable,
-                                c.effective_collation(),
-                            )
-                        })
-                        .collect();
-
-                    for (target_col, joined_col) in &pairs {
-                        let target_col_def = target_def
-                            .get_column(target_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(target_col.clone()))?;
-                        let target_col_idx = target_def
-                            .get_column_index(target_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(target_col.clone()))?;
-                        let joined_col_def = joined_def
-                            .get_column(joined_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(joined_col.clone()))?;
-                        let joined_col_idx = joined_def
-                            .get_column_index(joined_col)
-                            .ok_or_else(|| SqlError::ColumnNotFound(joined_col.clone()))?;
-
-                        let target_ref = ResolvedExpr::Column(ResolvedColumn {
-                            table: target.table.clone(),
-                            name: target_col.clone(),
-                            index: target_col_idx,
-                            data_type: target_col_def.data_type.clone(),
-                            nullable: target_col_def.nullable,
-                            default_value: None,
-                            is_outer_ref: false,
-                            collation: target_col_def.effective_collation(),
-                        });
-                        let subquery_col = ResolvedExpr::Column(ResolvedColumn {
-                            table: joined_table_name.table.clone(),
-                            name: joined_col.clone(),
-                            index: joined_col_idx,
-                            data_type: joined_col_def.data_type.clone(),
-                            nullable: joined_col_def.nullable,
-                            default_value: None,
-                            is_outer_ref: false,
-                            collation: joined_col_def.effective_collation(),
-                        });
-
-                        let subquery = ResolvedSelect {
-                            distinct: false,
-                            columns: vec![ResolvedSelectItem::Expr {
-                                expr: subquery_col,
-                                alias: Some(joined_col.clone()),
-                            }],
-                            from: vec![ResolvedTableRef {
-                                name: joined_table_name.table.clone(),
-                                table: Some(joined_table_name.clone()),
-                                alias: None,
-                                columns: joined_cols.clone(),
-                                inner_query: None,
-                                index_hints: Vec::new(),
-                                view_security: None,
-                            }],
-                            joins: vec![],
-                            filter: None,
-                            group_by: vec![],
-                            having: None,
-                            order_by: vec![],
-                            limit: None,
-                            offset: None,
-                        };
-
-                        let in_filter = ResolvedExpr::InSubquery {
-                            expr: Box::new(target_ref),
-                            query: Box::new(subquery),
-                            negated: false,
-                        };
-                        combined_filter = Some(match combined_filter {
-                            Some(prev) => ResolvedExpr::BinaryOp {
-                                op: BinaryOp::And,
-                                left: Box::new(prev),
-                                right: Box::new(in_filter),
-                                result_type: DataType::Boolean,
-                            },
-                            None => in_filter,
-                        });
-                    }
-                }
-            }
-            combined_filter
-        } else {
-            None
-        };
-
-        // For multi-table DELETE, target is delete.tables[0]; else use FROM table
-        let target_table = if !delete.tables.is_empty() {
-            self.canonical(&delete.tables[0])?
-        } else {
-            table_name.clone()
-        };
-
-        let table_def = self
-            .table(&target_table)
-            .ok_or_else(|| SqlError::TableNotFound(target_table.to_string()))?;
-        let resolved_hints = if !from_hints.is_empty() {
-            let from_def = self
-                .table(&table_name)
-                .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
-            let hints = self.resolve_index_hints(from_def, from_hints)?;
-            if target_table == table_name {
-                hints
-            } else {
-                Vec::new()
-            }
+        let (target_table, table_def, view_security, view_filter, view_col_map) =
+            self.resolve_updatable_target(&raw_target, "DELETE")?;
+        reject_info_schema_write(&target_table)?;
+        let resolved_hints = if !from_hints.is_empty() && view_security.is_none() {
+            self.resolve_index_hints(table_def, from_hints)?
         } else {
             Vec::new()
         };
 
-        let scope = Scope::single_table(&target_table.table, table_def);
+        let effective_alias = target_alias.as_deref().unwrap_or(&raw_target.table);
+        let mut scope = Scope::new();
+        if let Some(ref map) = view_col_map {
+            scope.add_view_over_table(effective_alias, table_def, map);
+        } else {
+            scope.add_table(effective_alias, &target_table.table, table_def);
+        }
 
         // Get table column info
         let table_columns: Vec<_> = table_def
@@ -2096,26 +2684,36 @@ impl<'a> Resolver<'a> {
             .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable))
             .collect();
 
-        // Resolve filter: combine join filter with WHERE clause
-        let resolved_filter = match (join_filter, &delete.selection) {
-            (Some(jf), Some(wh)) => {
-                let resolved_where = self.resolve_expr(wh, &scope)?;
-                Some(ResolvedExpr::BinaryOp {
+        let target_tables = vec![target_table.clone()];
+        let user_where = delete
+            .selection
+            .as_ref()
+            .map(|wh| {
+                let rw = self.resolve_expr(wh, &scope)?;
+                check_target_not_in_subqueries(&target_tables, &rw)?;
+                Ok::<_, SqlError>(rw)
+            })
+            .transpose()?;
+
+        // Combine view filter and WHERE clause
+        let mut resolved_filter: Option<ResolvedExpr> = None;
+        for f in [view_filter, user_where].into_iter().flatten() {
+            resolved_filter = Some(match resolved_filter {
+                Some(prev) => ResolvedExpr::BinaryOp {
                     op: BinaryOp::And,
-                    left: Box::new(jf),
-                    right: Box::new(resolved_where),
+                    left: Box::new(prev),
+                    right: Box::new(f),
                     result_type: DataType::Boolean,
-                })
-            }
-            (Some(jf), None) => Some(jf),
-            (None, Some(wh)) => Some(self.resolve_expr(wh, &scope)?),
-            (None, None) => None,
-        };
+                },
+                None => f,
+            });
+        }
 
         // Resolve ORDER BY
         let mut resolved_order_by = Vec::new();
         for ob in &delete.order_by {
             let expr = self.resolve_expr(&ob.expr, &scope)?;
+            check_target_not_in_subqueries(&target_tables, &expr)?;
             let asc = ob.options.asc.unwrap_or(true);
             resolved_order_by.push((expr, asc));
         }
@@ -2143,6 +2741,419 @@ impl<'a> Resolver<'a> {
             order_by: resolved_order_by,
             limit: resolved_limit,
             index_hints: resolved_hints,
+            ignore,
+            view_security,
+        })
+    }
+
+    /// Resolve join-driven multi-table DELETE:
+    /// - Form 1: `DELETE t1 [, t2 ...] FROM <table_refs> [WHERE ...]`
+    /// - Form 2: `DELETE FROM t1 [, t2 ...] USING <table_refs> [WHERE ...]`
+    fn resolve_multi_delete(
+        &self,
+        delete: &sp::Delete,
+        from_tables: &[sp::TableWithJoins],
+        ignore: bool,
+    ) -> SqlResult<ResolvedStatement> {
+        if !delete.order_by.is_empty() {
+            return Err(SqlError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of DELETE and ORDER BY",
+            ));
+        }
+        if delete.limit.is_some() {
+            return Err(SqlError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of DELETE and LIMIT",
+            ));
+        }
+
+        // Determine raw target names and driving TableWithJoins list.
+        let (target_names, driving_tables): (Vec<&sp::ObjectName>, &[sp::TableWithJoins]) =
+            if let Some(ref using_tables) = delete.using {
+                if !delete.tables.is_empty() {
+                    return Err(SqlError::Parse(
+                        "Cannot specify target tables both before FROM and with USING".to_string(),
+                    ));
+                }
+                let mut names = Vec::with_capacity(from_tables.len());
+                for twj in from_tables {
+                    if !twj.joins.is_empty() {
+                        return Err(SqlError::Parse(
+                            "Invalid JOIN in DELETE target list before USING".to_string(),
+                        ));
+                    }
+                    match &twj.relation {
+                        sp::TableFactor::Table { name, .. } => names.push(name),
+                        _ => {
+                            return Err(SqlError::Parse(
+                                "DELETE target list must contain table names".to_string(),
+                            ));
+                        }
+                    }
+                }
+                (names, using_tables.as_slice())
+            } else {
+                (delete.tables.iter().collect(), from_tables)
+            };
+
+        if target_names.is_empty() || driving_tables.is_empty() {
+            return Err(SqlError::Parse(
+                "Multi-table DELETE requires at least one target and one source table".to_string(),
+            ));
+        }
+
+        // Flatten driving TableWithJoins: comma-separated TableWithJoins become CROSS JOINs
+        // after the first factor so one uniform join pipeline drives execution.
+        enum DrivingStep<'b> {
+            First(&'b sp::TableFactor),
+            Comma(&'b sp::TableFactor),
+            Join(&'b sp::TableFactor, &'b sp::JoinOperator),
+        }
+        let mut steps: Vec<DrivingStep<'_>> = Vec::new();
+        for (twj_idx, twj) in driving_tables.iter().enumerate() {
+            if twj_idx == 0 {
+                steps.push(DrivingStep::First(&twj.relation));
+            } else {
+                steps.push(DrivingStep::Comma(&twj.relation));
+            }
+            for j in &twj.joins {
+                steps.push(DrivingStep::Join(&j.relation, &j.join_operator));
+            }
+        }
+
+        // First pass: check 1066 duplicate aliases and capture metadata for every driving factor.
+        struct DelFactorMeta {
+            effective_alias: String,
+            raw_table_name: Option<TableName>,
+            explicit_alias: Option<String>,
+            is_derived: bool,
+            resolved_ref: ResolvedTableRef,
+        }
+        let saved_placeholders = self.placeholder_counter.get();
+        let mut metas: Vec<DelFactorMeta> = Vec::with_capacity(steps.len());
+        let mut seen_aliases: HashSet<String> = HashSet::new();
+        for step in &steps {
+            let factor = match step {
+                DrivingStep::First(f) | DrivingStep::Comma(f) | DrivingStep::Join(f, _) => *f,
+            };
+            let (raw_table_name, explicit_alias, is_derived) = match factor {
+                sp::TableFactor::Table { name, alias, .. } => (
+                    Some(self.canonical(name)?),
+                    alias.as_ref().map(|a| a.name.value.clone()),
+                    false,
+                ),
+                sp::TableFactor::Derived { alias, .. } => {
+                    (None, alias.as_ref().map(|a| a.name.value.clone()), true)
+                }
+                _ => {
+                    return Err(SqlError::Unsupported(
+                        "Complex table reference in multi-table DELETE".to_string(),
+                    ));
+                }
+            };
+            let resolved_ref = self.resolve_table_factor(factor)?;
+            let effective_alias = explicit_alias
+                .clone()
+                .unwrap_or_else(|| resolved_ref.name.clone());
+            if !seen_aliases.insert(effective_alias.to_lowercase()) {
+                return Err(SqlError::mysql(
+                    1066,
+                    "42000",
+                    format!("Not unique table/alias: '{}'", effective_alias),
+                ));
+            }
+            metas.push(DelFactorMeta {
+                effective_alias,
+                raw_table_name,
+                explicit_alias,
+                is_derived,
+                resolved_ref,
+            });
+        }
+
+        // Match each target name against driving factors (MySQL 1109 if unknown).
+        let mut target_factor_indices: Vec<usize> = Vec::new();
+        let mut target_factor_set: HashSet<usize> = HashSet::new();
+        for target_obj in &target_names {
+            let parts: Vec<String> = target_obj
+                .0
+                .iter()
+                .map(|p| match p.as_ident() {
+                    Some(id) => id.value.clone(),
+                    None => p.to_string(),
+                })
+                .collect();
+            let matched = match parts.as_slice() {
+                [bare] => {
+                    let bare_lc = bare.to_lowercase();
+                    metas
+                        .iter()
+                        .position(|m| m.effective_alias.to_lowercase() == bare_lc)
+                }
+                [db, tbl] => {
+                    let canonical = self.in_database(db, tbl)?;
+                    metas.iter().position(|m| {
+                        m.explicit_alias.is_none() && m.raw_table_name.as_ref() == Some(&canonical)
+                    })
+                }
+                _ => None,
+            };
+            let Some(f_idx) = matched else {
+                return Err(SqlError::mysql(
+                    1109,
+                    "42S02",
+                    format!("Unknown table '{}' in MULTI DELETE", target_obj),
+                ));
+            };
+            if target_factor_set.insert(f_idx) {
+                target_factor_indices.push(f_idx);
+            }
+        }
+
+        // Validate each target factor is updatable (unwrap simple single-table views; 1288 otherwise).
+        #[allow(clippy::type_complexity)]
+        let mut unwrapped: HashMap<
+            usize,
+            (
+                TableName,
+                &'a crate::catalog::TableDef,
+                Option<ViewSecurity>,
+                Option<ResolvedExpr>,
+                Option<HashMap<String, Option<usize>>>,
+            ),
+        > = HashMap::new();
+        for &f_idx in &target_factor_indices {
+            let meta = &metas[f_idx];
+            if meta.is_derived {
+                return Err(SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the DELETE is not updatable",
+                        meta.effective_alias
+                    ),
+                ));
+            }
+            let raw_name = meta.raw_table_name.as_ref().ok_or_else(|| {
+                SqlError::mysql(
+                    1288,
+                    "HY000",
+                    format!(
+                        "The target table {} of the DELETE is not updatable",
+                        meta.effective_alias
+                    ),
+                )
+            })?;
+            reject_info_schema_write(raw_name)?;
+            let (base_name, base_def, vs, vf, vmap) =
+                self.resolve_updatable_target(raw_name, "DELETE")?;
+            reject_info_schema_write(&base_name)?;
+            unwrapped.insert(f_idx, (base_name, base_def, vs, vf, vmap));
+        }
+
+        // Second pass: build Scope and ResolvedSelect with `include_storage_key = true` on targets.
+        // Reset placeholder counter so derived tables and JOIN ON clauses get textual order.
+        self.placeholder_counter.set(saved_placeholders);
+        let mut scope = Scope::new();
+        let mut resolved_from = Vec::with_capacity(1);
+        let mut resolved_joins = Vec::with_capacity(steps.len().saturating_sub(1));
+        let mut target_key_cols: HashMap<usize, usize> = HashMap::new();
+        let mut extra_filters: Vec<ResolvedExpr> = Vec::new();
+        let target_base_set: HashSet<TableName> = unwrapped
+            .values()
+            .map(|(b, _, _, _, _)| b.clone())
+            .collect();
+        let mut non_target_tables: Vec<TableName> = Vec::new();
+
+        for (f_idx, (step, meta)) in steps.iter().zip(metas.iter()).enumerate() {
+            let left_aliases: Vec<String> =
+                scope.table_order.iter().map(|(a, _)| a.clone()).collect();
+
+            let mut pending_join_view_filter: Option<ResolvedExpr> = None;
+            let table_ref = if let Some((base_name, base_def, vs, view_filter, view_col_map)) =
+                unwrapped.get(&f_idx)
+            {
+                let col_offset = scope.total_columns;
+                let cols: Vec<_> = base_def
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.effective_collation(),
+                        )
+                    })
+                    .collect();
+                if let Some(ref map) = view_col_map {
+                    scope.add_view_over_table(&meta.effective_alias, base_def, map);
+                } else {
+                    scope.add_table(&meta.effective_alias, &base_name.table, base_def);
+                }
+                let key_col_index = scope.total_columns;
+                scope.total_columns += 1;
+                target_key_cols.insert(f_idx, key_col_index);
+
+                if let Some(vf) = view_filter {
+                    let mut shifted = vf.clone();
+                    if col_offset > 0 {
+                        shift_expr_columns(&mut shifted, col_offset);
+                    }
+                    let is_left_or_full_join = matches!(step, DrivingStep::Join(_, op) if matches!(
+                        convert_join_type(op),
+                        Ok(JoinType::Left | JoinType::Full)
+                    ));
+                    if is_left_or_full_join {
+                        pending_join_view_filter = Some(shifted);
+                    } else {
+                        extra_filters.push(shifted);
+                    }
+                }
+
+                let hints = if vs.is_none() {
+                    meta.resolved_ref.index_hints.clone()
+                } else {
+                    Vec::new()
+                };
+                ResolvedTableRef {
+                    name: base_name.table.clone(),
+                    table: Some(base_name.clone()),
+                    alias: meta
+                        .explicit_alias
+                        .clone()
+                        .or_else(|| Some(meta.effective_alias.clone())),
+                    columns: cols,
+                    inner_query: None,
+                    index_hints: hints,
+                    view_security: vs.clone(),
+                    include_storage_key: true,
+                }
+            } else {
+                let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
+                    let factor = match step {
+                        DrivingStep::First(f) | DrivingStep::Comma(f) | DrivingStep::Join(f, _) => {
+                            f
+                        }
+                    };
+                    self.resolve_table_factor(factor)?
+                } else {
+                    meta.resolved_ref.clone()
+                };
+                if tr.inner_query.is_some()
+                    || tr.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
+                    scope.add_derived_table(&meta.effective_alias, &tr.columns);
+                } else if let Some(tdef) = self.table_of(&tr) {
+                    scope.add_table(&meta.effective_alias, &tr.name, tdef);
+                    if let Some(ref tn) = tr.table {
+                        if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
+                            non_target_tables.push(tn.clone());
+                        }
+                    }
+                }
+                tr
+            };
+
+            match step {
+                DrivingStep::First(_) => resolved_from.push(table_ref),
+                DrivingStep::Comma(_) => resolved_joins.push(ResolvedJoin {
+                    table: table_ref,
+                    join_type: JoinType::Cross,
+                    condition: None,
+                }),
+                DrivingStep::Join(_, op) => {
+                    let join_type = convert_join_type(op)?;
+                    let mut condition = self.resolve_join_constraint(
+                        op,
+                        join_type,
+                        &left_aliases,
+                        &meta.effective_alias.to_lowercase(),
+                        &mut scope,
+                    )?;
+                    if let Some(vf) = pending_join_view_filter {
+                        condition = Some(match condition {
+                            Some(prev) => ResolvedExpr::BinaryOp {
+                                op: BinaryOp::And,
+                                left: Box::new(prev),
+                                right: Box::new(vf),
+                                result_type: DataType::Boolean,
+                            },
+                            None => vf,
+                        });
+                    }
+                    resolved_joins.push(ResolvedJoin {
+                        table: table_ref,
+                        join_type,
+                        condition,
+                    });
+                }
+            }
+        }
+
+        let target_base_vec: Vec<TableName> = target_base_set.into_iter().collect();
+
+        // Check JOIN ON conditions for 1093.
+        for j in &resolved_joins {
+            if let Some(ref cond) = j.condition {
+                check_target_not_in_subqueries(&target_base_vec, cond)?;
+            }
+        }
+
+        // Resolve WHERE against the full driving join scope and check 1093.
+        if let Some(ref wh) = delete.selection {
+            let rw = self.resolve_expr(wh, &scope)?;
+            check_target_not_in_subqueries(&target_base_vec, &rw)?;
+            extra_filters.push(rw);
+        }
+        let mut resolved_filter: Option<ResolvedExpr> = None;
+        for f in extra_filters {
+            resolved_filter = Some(match resolved_filter {
+                Some(prev) => ResolvedExpr::BinaryOp {
+                    op: BinaryOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(f),
+                    result_type: DataType::Boolean,
+                },
+                None => f,
+            });
+        }
+
+        let mut resolved_targets = Vec::with_capacity(target_factor_indices.len());
+        for &f_idx in &target_factor_indices {
+            let (base_name, _, vs, _, _) = &unwrapped[&f_idx];
+            resolved_targets.push(ResolvedMultiDeleteTarget {
+                table: base_name.clone(),
+                alias: metas[f_idx].effective_alias.clone(),
+                key_col_index: target_key_cols[&f_idx],
+                view_security: vs.clone(),
+            });
+        }
+
+        let source = ResolvedSelect {
+            distinct: false,
+            columns: Vec::new(),
+            from: resolved_from,
+            joins: resolved_joins,
+            filter: resolved_filter,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            suppressed_cols: scope.suppressed_cols.iter().copied().collect(),
+        };
+
+        Ok(ResolvedStatement::MultiDelete {
+            source,
+            targets: resolved_targets,
+            non_target_tables,
+            ignore,
         })
     }
 
@@ -2311,6 +3322,9 @@ impl<'a> Resolver<'a> {
                     scope.add_table(&alias, &join.table.name, table_def);
                 }
             }
+            scope
+                .suppressed_cols
+                .extend(result.suppressed_cols.iter().copied());
 
             let order_col_count = Self::select_column_count(&result.columns);
             if let sp::OrderByKind::Expressions(exprs) = &order_by.kind {
@@ -2481,6 +3495,7 @@ impl<'a> Resolver<'a> {
                     Scope::new()
                 };
 
+                let mut resolved_from = Vec::with_capacity(select.from.len());
                 for table in &select.from {
                     let table_ref = self.resolve_table_factor(&table.relation)?;
                     let alias = table_ref
@@ -2501,29 +3516,22 @@ impl<'a> Resolver<'a> {
                         })
                     {
                         // Derived table, view, or virtual information_schema table
-                        scope.add_derived_table(&alias, &table_ref.columns);
+                        scope.add_derived_table_unique(&alias, &table_ref.columns)?;
                     } else {
                         let table_def = self
                             .table_of(&table_ref)
                             .ok_or_else(|| SqlError::TableNotFound(table_ref.name.clone()))?;
-                        scope.add_table(&alias, &table_ref.name, table_def);
+                        scope.add_table_unique(&alias, &table_ref.name, table_def)?;
                     }
+                    resolved_from.push(table_ref);
                 }
 
-                // Build resolved from list first (skip DUAL pseudo-table)
-                let resolved_from: Vec<ResolvedTableRef> = select
-                    .from
-                    .iter()
-                    .map(|t| self.resolve_table_factor(&t.relation))
-                    .collect::<SqlResult<Vec<_>>>()?
-                    .into_iter()
-                    .filter(|t| !t.name.eq_ignore_ascii_case("dual") || t.inner_query.is_some())
-                    .collect();
-
-                // Add joined tables to scope
+                // Add joined tables to scope (supporting ON, USING, and NATURAL JOIN)
                 let mut resolved_joins = Vec::new();
                 for table_with_joins in &select.from {
                     for join in &table_with_joins.joins {
+                        let left_aliases: Vec<String> =
+                            scope.table_order.iter().map(|(a, _)| a.clone()).collect();
                         let table_ref = self.resolve_table_factor(&join.relation)?;
 
                         let alias = table_ref
@@ -2537,18 +3545,22 @@ impl<'a> Resolver<'a> {
                                 crate::catalog::info_schema::is_info_schema_db(&t.database)
                             })
                         {
-                            scope.add_derived_table(&alias, &table_ref.columns);
+                            scope.add_derived_table_unique(&alias, &table_ref.columns)?;
                         } else {
                             let table_def = self
                                 .table_of(&table_ref)
                                 .ok_or_else(|| SqlError::TableNotFound(table_ref.name.clone()))?;
-                            scope.add_table(&alias, &table_ref.name, table_def);
+                            scope.add_table_unique(&alias, &table_ref.name, table_def)?;
                         }
 
                         let join_type = convert_join_type(&join.join_operator)?;
-                        let condition = extract_join_condition(&join.join_operator)
-                            .map(|c| self.resolve_expr(c, &scope))
-                            .transpose()?;
+                        let condition = self.resolve_join_constraint(
+                            &join.join_operator,
+                            join_type,
+                            &left_aliases,
+                            &alias.to_lowercase(),
+                            &mut scope,
+                        )?;
 
                         resolved_joins.push(ResolvedJoin {
                             table: table_ref,
@@ -2657,6 +3669,7 @@ impl<'a> Resolver<'a> {
                     order_by: Vec::new(), // Filled in by resolve_query
                     limit: None,
                     offset: None,
+                    suppressed_cols: scope.suppressed_cols.into_iter().collect(),
                 })
             }
             sp::SetExpr::Query(inner_query) => {
@@ -2821,6 +3834,7 @@ impl<'a> Resolver<'a> {
                         inner_query: None,
                         index_hints: Vec::new(),
                         view_security: None,
+                        include_storage_key: false,
                     });
                 }
 
@@ -2870,6 +3884,7 @@ impl<'a> Resolver<'a> {
                             inner_query: Some(Box::new(cte_select.clone())),
                             index_hints: Vec::new(),
                             view_security: None,
+                            include_storage_key: false,
                         });
                     }
                 }
@@ -2897,6 +3912,7 @@ impl<'a> Resolver<'a> {
                             inner_query: None,
                             index_hints: Vec::new(),
                             view_security: None,
+                            include_storage_key: false,
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -2924,6 +3940,7 @@ impl<'a> Resolver<'a> {
                         inner_query: None,
                         index_hints: resolved_hints,
                         view_security: None,
+                        include_storage_key: false,
                     });
                 }
 
@@ -3034,6 +4051,7 @@ impl<'a> Resolver<'a> {
                             inner_query: Some(Box::new(inner_select)),
                             index_hints: Vec::new(),
                             view_security: Some(view_security),
+                            include_storage_key: false,
                         });
                     }
                 }
@@ -3089,6 +4107,7 @@ impl<'a> Resolver<'a> {
                     inner_query: Some(Box::new(inner_select)),
                     index_hints: Vec::new(),
                     view_security: None,
+                    include_storage_key: false,
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),
@@ -3122,6 +4141,9 @@ impl<'a> Resolver<'a> {
                         table_info.columns.iter().enumerate()
                     {
                         let global_idx = table_info.column_offset + local_idx;
+                        if scope.suppressed_cols.contains(&global_idx) {
+                            continue;
+                        }
                         columns.push(ResolvedColumn {
                             table: table_alias.clone(),
                             name: name.clone(),
@@ -4177,7 +5199,7 @@ impl<'a> Resolver<'a> {
                 .enumerate()
                 .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
-            let global_idx = table_info.column_offset + local_idx;
+            let global_idx = table_info.global_index(local_idx);
             Ok(ResolvedExpr::Column(ResolvedColumn {
                 table: table_name.to_string(),
                 name: col_info.0.clone(),
@@ -4198,10 +5220,13 @@ impl<'a> Resolver<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 {
+                    let global_idx = table_info.global_index(local_idx);
+                    if scope.suppressed_cols.contains(&global_idx) {
+                        continue;
+                    }
                     if found.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
                     }
-                    let global_idx = table_info.column_offset + local_idx;
                     found = Some((
                         table_alias.clone(),
                         global_idx,
@@ -4261,6 +5286,194 @@ impl<'a> Resolver<'a> {
             expr: Box::new(self.resolve_expr(inner, scope)?),
             test,
         })
+    }
+
+    /// Resolve a `JOIN`'s constraint (`ON`, `USING(...)`, `NATURAL`, or none),
+    /// synthesizing equi-join predicates and recording coalesced columns in `scope`.
+    fn resolve_join_constraint(
+        &self,
+        join_op: &sp::JoinOperator,
+        join_type: JoinType,
+        left_aliases: &[String],
+        right_alias: &str,
+        scope: &mut Scope,
+    ) -> SqlResult<Option<ResolvedExpr>> {
+        let constraint = match join_op {
+            sp::JoinOperator::Join(c)
+            | sp::JoinOperator::Inner(c)
+            | sp::JoinOperator::Left(c)
+            | sp::JoinOperator::LeftOuter(c)
+            | sp::JoinOperator::Right(c)
+            | sp::JoinOperator::RightOuter(c)
+            | sp::JoinOperator::FullOuter(c)
+            | sp::JoinOperator::CrossJoin(c)
+            | sp::JoinOperator::StraightJoin(c) => c,
+            _ => return Ok(None),
+        };
+
+        match constraint {
+            sp::JoinConstraint::On(expr) => Ok(Some(self.resolve_expr(expr, scope)?)),
+            sp::JoinConstraint::None => Ok(None),
+            sp::JoinConstraint::Using(cols) => {
+                let col_names: Vec<String> = cols
+                    .iter()
+                    .map(|name| {
+                        name.0
+                            .last()
+                            .and_then(|p| p.as_ident())
+                            .map(|id| id.value.clone())
+                            .unwrap_or_else(|| name.to_string())
+                    })
+                    .collect();
+                self.synthesize_using_join(&col_names, join_type, left_aliases, right_alias, scope)
+            }
+            sp::JoinConstraint::Natural => {
+                // Collect distinct column names common to the left side (in left-to-right order)
+                // and the right table (case-insensitive).
+                let right_info = scope
+                    .tables
+                    .get(right_alias)
+                    .ok_or_else(|| SqlError::TableNotFound(right_alias.to_string()))?;
+                let right_names: std::collections::HashSet<String> = right_info
+                    .columns
+                    .iter()
+                    .map(|(n, _, _, _)| n.to_lowercase())
+                    .collect();
+
+                let mut seen = std::collections::HashSet::new();
+                let mut common = Vec::new();
+                for la in left_aliases {
+                    if let Some(linfo) = scope.tables.get(la) {
+                        for (local_idx, (cname, _, _, _)) in linfo.columns.iter().enumerate() {
+                            let global_idx = linfo.global_index(local_idx);
+                            if scope.suppressed_cols.contains(&global_idx) {
+                                continue;
+                            }
+                            let lc = cname.to_lowercase();
+                            if right_names.contains(&lc) && seen.insert(lc) {
+                                common.push(cname.clone());
+                            }
+                        }
+                    }
+                }
+                if common.is_empty() {
+                    return Ok(None);
+                }
+                self.synthesize_using_join(&common, join_type, left_aliases, right_alias, scope)
+            }
+        }
+    }
+
+    fn synthesize_using_join(
+        &self,
+        col_names: &[String],
+        join_type: JoinType,
+        left_aliases: &[String],
+        right_alias: &str,
+        scope: &mut Scope,
+    ) -> SqlResult<Option<ResolvedExpr>> {
+        let mut combined: Option<ResolvedExpr> = None;
+        let mut seen_using: HashSet<String> = HashSet::new();
+        for col_name in col_names {
+            if !seen_using.insert(col_name.to_lowercase()) {
+                continue;
+            }
+            // Locate in left tables (ignoring already-suppressed duplicate columns).
+            let mut left_match: Option<ResolvedColumn> = None;
+            for la in left_aliases {
+                if let Some(linfo) = scope.tables.get(la) {
+                    if let Some((local_idx, col_info)) = linfo
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(col_name))
+                    {
+                        let global_idx = linfo.global_index(local_idx);
+                        if scope.suppressed_cols.contains(&global_idx) {
+                            continue;
+                        }
+                        if left_match.is_some() {
+                            return Err(SqlError::mysql(
+                                1052,
+                                "23000",
+                                format!("Column '{}' in from clause is ambiguous", col_name),
+                            ));
+                        }
+                        left_match = Some(ResolvedColumn {
+                            table: la.clone(),
+                            name: col_info.0.clone(),
+                            index: global_idx,
+                            data_type: col_info.1.clone(),
+                            nullable: col_info.2,
+                            default_value: None,
+                            is_outer_ref: false,
+                            collation: col_info.3,
+                        });
+                    }
+                }
+            }
+            let left_col = left_match.ok_or_else(|| {
+                SqlError::mysql(
+                    1054,
+                    "42S22",
+                    format!("Unknown column '{}' in 'from clause'", col_name),
+                )
+            })?;
+
+            // Locate in right table.
+            let right_info = scope
+                .tables
+                .get(right_alias)
+                .ok_or_else(|| SqlError::TableNotFound(right_alias.to_string()))?;
+            let (r_local, r_col_info) = right_info
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(col_name))
+                .ok_or_else(|| {
+                    SqlError::mysql(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}' in 'from clause'", col_name),
+                    )
+                })?;
+            let right_col = ResolvedColumn {
+                table: right_alias.to_string(),
+                name: r_col_info.0.clone(),
+                index: right_info.global_index(r_local),
+                data_type: r_col_info.1.clone(),
+                nullable: r_col_info.2,
+                default_value: None,
+                is_outer_ref: false,
+                collation: r_col_info.3,
+            };
+
+            // Suppress the shadowed side from `SELECT *` and unqualified lookups.
+            // For RIGHT JOIN, the right column is the non-null coalesced one;
+            // for INNER / LEFT / CROSS, the left column is preferred.
+            if join_type == JoinType::Right {
+                scope.suppressed_cols.insert(left_col.index);
+            } else {
+                scope.suppressed_cols.insert(right_col.index);
+            }
+
+            let eq = ResolvedExpr::BinaryOp {
+                op: BinaryOp::Eq,
+                left: Box::new(ResolvedExpr::Column(left_col)),
+                right: Box::new(ResolvedExpr::Column(right_col)),
+                result_type: DataType::Boolean,
+            };
+            combined = Some(match combined {
+                Some(prev) => ResolvedExpr::BinaryOp {
+                    op: BinaryOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(eq),
+                    result_type: DataType::Boolean,
+                },
+                None => eq,
+            });
+        }
+        Ok(combined)
     }
 
     /// Determine the result type of a scalar subquery from its SELECT list.
@@ -4544,10 +5757,15 @@ struct OdkuNewRow {
     values_cols: HashMap<String, (String, usize, DataType, bool, crate::collation::CollationId)>,
 }
 
+#[derive(Clone)]
 struct Scope {
     tables: HashMap<String, TableInfo>,
     table_order: Vec<(String, usize)>, // (alias, column_offset)
     total_columns: usize,
+    /// Global column indices coalesced/shadowed by `JOIN ... USING` or `NATURAL JOIN`.
+    /// Omitted from `SELECT *` and skipped during unqualified column lookup while
+    /// remaining accessible via qualified `table.col`.
+    suppressed_cols: std::collections::HashSet<usize>,
     /// Outer scope for correlated subquery column resolution
     outer: Option<Box<Scope>>,
     /// Candidate ("new") row binding for `ON DUPLICATE KEY UPDATE`
@@ -4558,6 +5776,21 @@ struct Scope {
 struct TableInfo {
     columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
     column_offset: usize,
+    /// Optional mapping from exposed column index (e.g. aliased/subset view
+    /// projection) to the physical column index in the underlying base table.
+    col_indices: Option<Vec<usize>>,
+}
+
+impl TableInfo {
+    #[inline]
+    fn global_index(&self, local_idx: usize) -> usize {
+        self.column_offset
+            + self
+                .col_indices
+                .as_ref()
+                .and_then(|m| m.get(local_idx).copied())
+                .unwrap_or(local_idx)
+    }
 }
 
 impl Scope {
@@ -4566,6 +5799,7 @@ impl Scope {
             tables: HashMap::new(),
             table_order: Vec::new(),
             total_columns: 0,
+            suppressed_cols: std::collections::HashSet::new(),
             outer: None,
             odku_new: None,
         }
@@ -4583,15 +5817,52 @@ impl Scope {
             tables: HashMap::new(),
             table_order: Vec::new(),
             total_columns: 0,
+            suppressed_cols: std::collections::HashSet::new(),
             outer: Some(Box::new(Scope {
                 tables: outer.tables.clone(),
                 table_order: outer.table_order.clone(),
                 total_columns: outer.total_columns,
+                suppressed_cols: outer.suppressed_cols.clone(),
                 outer: None, // Only one level of nesting for now
                 odku_new: outer.odku_new.clone(),
             })),
             odku_new: None,
         }
+    }
+
+    fn add_table_unique(
+        &mut self,
+        alias: &str,
+        real_name: &str,
+        table_def: &crate::catalog::TableDef,
+    ) -> SqlResult<()> {
+        let key = alias.to_lowercase();
+        if self.tables.contains_key(&key) {
+            return Err(SqlError::mysql(
+                1066,
+                "42000",
+                format!("Not unique table/alias: '{}'", alias),
+            ));
+        }
+        self.add_table(alias, real_name, table_def);
+        Ok(())
+    }
+
+    fn add_derived_table_unique(
+        &mut self,
+        alias: &str,
+        columns: &[(String, DataType, bool, crate::collation::CollationId)],
+    ) -> SqlResult<()> {
+        let key = alias.to_lowercase();
+        if self.tables.contains_key(&key) {
+            return Err(SqlError::mysql(
+                1066,
+                "42000",
+                format!("Not unique table/alias: '{}'", alias),
+            ));
+        }
+        self.add_derived_table(alias, columns);
+        Ok(())
     }
 
     fn add_table(&mut self, alias: &str, _real_name: &str, table_def: &crate::catalog::TableDef) {
@@ -4616,11 +5887,55 @@ impl Scope {
                     })
                     .collect(),
                 column_offset,
+                col_indices: None,
             },
         );
 
         self.table_order.push((alias.to_lowercase(), column_offset));
         self.total_columns += num_columns;
+    }
+
+    /// Add an unwrapped single-table updatable view to scope, exposing ONLY the
+    /// view's projected/aliased column names mapped to their underlying base
+    /// table column indices (while advancing `total_columns` by the full base
+    /// table width so downstream scans keep aligned column offsets).
+    fn add_view_over_table(
+        &mut self,
+        alias: &str,
+        base_def: &crate::catalog::TableDef,
+        view_col_map: &HashMap<String, Option<usize>>,
+    ) {
+        let column_offset = self.total_columns;
+        let mut entries: Vec<(usize, String)> = view_col_map
+            .iter()
+            .filter_map(|(name, idx)| idx.map(|i| (i, name.clone())))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut columns = Vec::with_capacity(entries.len());
+        let mut col_indices = Vec::with_capacity(entries.len());
+        for (base_idx, view_col_name) in entries {
+            if let Some(c) = base_def.columns.get(base_idx) {
+                columns.push((
+                    view_col_name,
+                    c.data_type.clone(),
+                    c.nullable,
+                    c.effective_collation(),
+                ));
+                col_indices.push(base_idx);
+            }
+        }
+
+        self.tables.insert(
+            alias.to_lowercase(),
+            TableInfo {
+                columns,
+                column_offset,
+                col_indices: Some(col_indices),
+            },
+        );
+        self.table_order.push((alias.to_lowercase(), column_offset));
+        self.total_columns += base_def.columns.len();
     }
 
     /// Add a derived table (subquery or view) to scope using pre-computed columns
@@ -4637,6 +5952,7 @@ impl Scope {
             TableInfo {
                 columns: columns.to_vec(),
                 column_offset,
+                col_indices: None,
             },
         );
 
@@ -5860,69 +7176,290 @@ fn convert_join_type(join_op: &sp::JoinOperator) -> SqlResult<JoinType> {
     }
 }
 
-/// Extract JOIN condition
-fn extract_join_condition(join_op: &sp::JoinOperator) -> Option<&sp::Expr> {
-    match join_op {
-        sp::JoinOperator::Join(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::Inner(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::Left(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::LeftOuter(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::Right(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::RightOuter(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::FullOuter(sp::JoinConstraint::On(expr))
-        | sp::JoinOperator::StraightJoin(sp::JoinConstraint::On(expr)) => Some(expr),
-        _ => None,
+/// Check if a resolved expression contains any aggregate or window function
+/// (used to reject non-updatable views with MySQL error 1288).
+fn expr_has_aggregate_or_window(expr: &ResolvedExpr) -> bool {
+    match expr {
+        ResolvedExpr::WindowFunction { .. } => true,
+        ResolvedExpr::Function { name, args, .. } => {
+            matches!(
+                name.to_ascii_uppercase().as_str(),
+                "COUNT"
+                    | "SUM"
+                    | "AVG"
+                    | "MIN"
+                    | "MAX"
+                    | "GROUP_CONCAT"
+                    | "BIT_AND"
+                    | "BIT_OR"
+                    | "BIT_XOR"
+                    | "STD"
+                    | "STDDEV"
+                    | "STDDEV_POP"
+                    | "STDDEV_SAMP"
+                    | "VAR_POP"
+                    | "VAR_SAMP"
+                    | "VARIANCE"
+                    | "JSON_ARRAYAGG"
+                    | "JSON_OBJECTAGG"
+            ) || args.iter().any(expr_has_aggregate_or_window)
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            expr_has_aggregate_or_window(left) || expr_has_aggregate_or_window(right)
+        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::IsNull { expr, .. }
+        | ResolvedExpr::BooleanTest { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => expr_has_aggregate_or_window(expr),
+        ResolvedExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_has_aggregate_or_window)
+                || conditions.iter().any(expr_has_aggregate_or_window)
+                || results.iter().any(expr_has_aggregate_or_window)
+                || else_result
+                    .as_deref()
+                    .is_some_and(expr_has_aggregate_or_window)
+        }
+        ResolvedExpr::InList { expr, list, .. } => {
+            expr_has_aggregate_or_window(expr) || list.iter().any(expr_has_aggregate_or_window)
+        }
+        ResolvedExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_aggregate_or_window(expr)
+                || expr_has_aggregate_or_window(low)
+                || expr_has_aggregate_or_window(high)
+        }
+        ResolvedExpr::InSubquery { expr, .. } => expr_has_aggregate_or_window(expr),
+        _ => false,
     }
 }
 
-/// Extract equi-join column pairs from an ON condition.
-/// Given `t1.a = t2.a AND t1.b = t2.b`, returns vec of (target_col, joined_col) pairs.
-fn extract_equijoin_pairs(
-    expr: &sp::Expr,
-    target_table: &str,
-    joined_table: &str,
-) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    extract_equijoin_pairs_inner(expr, target_table, joined_table, &mut pairs);
-    pairs
+/// Enforce MySQL error 1093 (`ER_UPDATE_TABLE_USED`): a target table being modified
+/// by `UPDATE` or `DELETE` cannot be directly referenced in the `FROM`/`JOIN` clause
+/// of a subquery inside the statement (wrapping it in a derived table `FROM (SELECT ... FROM t) tmp`
+/// is allowed, matching MySQL 8.0).
+fn check_target_not_in_subqueries(targets: &[TableName], expr: &ResolvedExpr) -> SqlResult<()> {
+    match expr {
+        ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
+            check_select_for_target_1093(targets, query)
+        }
+        ResolvedExpr::InSubquery { expr, query, .. } => {
+            check_target_not_in_subqueries(targets, expr)?;
+            check_select_for_target_1093(targets, query)
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            check_target_not_in_subqueries(targets, left)?;
+            check_target_not_in_subqueries(targets, right)
+        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::IsNull { expr, .. }
+        | ResolvedExpr::BooleanTest { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => check_target_not_in_subqueries(targets, expr),
+        ResolvedExpr::Function { args, .. } => {
+            for a in args {
+                check_target_not_in_subqueries(targets, a)?;
+            }
+            Ok(())
+        }
+        ResolvedExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for a in args.iter().chain(partition_by) {
+                check_target_not_in_subqueries(targets, a)?;
+            }
+            for (o, _) in order_by {
+                check_target_not_in_subqueries(targets, o)?;
+            }
+            Ok(())
+        }
+        ResolvedExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                check_target_not_in_subqueries(targets, op)?;
+            }
+            for c in conditions.iter().chain(results) {
+                check_target_not_in_subqueries(targets, c)?;
+            }
+            if let Some(e) = else_result {
+                check_target_not_in_subqueries(targets, e)?;
+            }
+            Ok(())
+        }
+        ResolvedExpr::InList { expr, list, .. } => {
+            check_target_not_in_subqueries(targets, expr)?;
+            for item in list {
+                check_target_not_in_subqueries(targets, item)?;
+            }
+            Ok(())
+        }
+        ResolvedExpr::Between {
+            expr, low, high, ..
+        } => {
+            check_target_not_in_subqueries(targets, expr)?;
+            check_target_not_in_subqueries(targets, low)?;
+            check_target_not_in_subqueries(targets, high)
+        }
+        _ => Ok(()),
+    }
 }
 
-fn extract_equijoin_pairs_inner(
-    expr: &sp::Expr,
-    target_table: &str,
-    joined_table: &str,
-    pairs: &mut Vec<(String, String)>,
-) {
-    if let sp::Expr::BinaryOp { left, op, right } = expr {
-        if matches!(op, sp::BinaryOperator::And) {
-            extract_equijoin_pairs_inner(left, target_table, joined_table, pairs);
-            extract_equijoin_pairs_inner(right, target_table, joined_table, pairs);
-        } else if matches!(op, sp::BinaryOperator::Eq) {
-            // Try to extract table.column = table.column
-            if let (Some((lt, lc)), Some((rt, rc))) =
-                (extract_table_column(left), extract_table_column(right))
-            {
-                let lt_lower = lt.to_lowercase();
-                let rt_lower = rt.to_lowercase();
-                let target_lower = target_table.to_lowercase();
-                let joined_lower = joined_table.to_lowercase();
-                if lt_lower == target_lower && rt_lower == joined_lower {
-                    pairs.push((lc, rc));
-                } else if lt_lower == joined_lower && rt_lower == target_lower {
-                    pairs.push((rc, lc));
+fn check_select_for_target_1093(targets: &[TableName], select: &ResolvedSelect) -> SqlResult<()> {
+    for tr in select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|j| &j.table))
+    {
+        // Direct base table reference (not a derived table `FROM (SELECT ... FROM t) tmp`):
+        // derived tables materialize their rows in MySQL and are permitted.
+        if tr.inner_query.is_none() {
+            if let Some(ref tbl) = tr.table {
+                if targets.contains(tbl) {
+                    return Err(SqlError::mysql(
+                        1093,
+                        "HY000",
+                        format!(
+                            "You can't specify target table '{}' for update in FROM clause",
+                            tbl.table
+                        ),
+                    ));
                 }
             }
         }
     }
+    for j in &select.joins {
+        if let Some(ref cond) = j.condition {
+            check_target_not_in_subqueries(targets, cond)?;
+        }
+    }
+    if let Some(ref filter) = select.filter {
+        check_target_not_in_subqueries(targets, filter)?;
+    }
+    if let Some(ref having) = select.having {
+        check_target_not_in_subqueries(targets, having)?;
+    }
+    for item in &select.columns {
+        if let ResolvedSelectItem::Expr { expr, .. } = item {
+            check_target_not_in_subqueries(targets, expr)?;
+        }
+    }
+    Ok(())
 }
 
-/// Extract (table_name, column_name) from a CompoundIdentifier like `t1.a`
-fn extract_table_column(expr: &sp::Expr) -> Option<(String, String)> {
-    match expr {
-        sp::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            Some((parts[0].value.clone(), parts[1].value.clone()))
+/// Extract `(optional_db, optional_table_qualifier, column_name)` from an UPDATE assignment target.
+fn extract_qualified_assignment_target(
+    target: &sp::AssignmentTarget,
+) -> SqlResult<(Option<String>, Option<String>, String)> {
+    match target {
+        sp::AssignmentTarget::ColumnName(name) => {
+            let parts: Vec<String> = name
+                .0
+                .iter()
+                .map(|p| match p.as_ident() {
+                    Some(id) => id.value.clone(),
+                    None => p.to_string(),
+                })
+                .collect();
+            match parts.as_slice() {
+                [col] => Ok((None, None, col.clone())),
+                [tbl, col] => Ok((None, Some(tbl.clone()), col.clone())),
+                [db, tbl, col] => Ok((Some(db.clone()), Some(tbl.clone()), col.clone())),
+                _ => Err(SqlError::Parse(format!(
+                    "Invalid assignment target '{}'",
+                    name
+                ))),
+            }
         }
-        _ => None,
+        sp::AssignmentTarget::Tuple(_) => Err(SqlError::Unsupported(
+            "Tuple assignment target in UPDATE".to_string(),
+        )),
+    }
+}
+
+/// Shift non-outer column indices in `expr` by `offset` (used when embedding an
+/// unwrapped single-table view's `WHERE` predicate at a non-zero column offset
+/// in a multi-table DML driving join).
+fn shift_expr_columns(expr: &mut ResolvedExpr, offset: usize) {
+    match expr {
+        ResolvedExpr::Column(c) => {
+            if !c.is_outer_ref {
+                c.index += offset;
+            }
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            shift_expr_columns(left, offset);
+            shift_expr_columns(right, offset);
+        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::IsNull { expr, .. }
+        | ResolvedExpr::BooleanTest { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => shift_expr_columns(expr, offset),
+        ResolvedExpr::Function { args, .. } => {
+            for a in args {
+                shift_expr_columns(a, offset);
+            }
+        }
+        ResolvedExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for a in args.iter_mut().chain(partition_by) {
+                shift_expr_columns(a, offset);
+            }
+            for (o, _) in order_by {
+                shift_expr_columns(o, offset);
+            }
+        }
+        ResolvedExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                shift_expr_columns(op, offset);
+            }
+            for c in conditions.iter_mut().chain(results) {
+                shift_expr_columns(c, offset);
+            }
+            if let Some(e) = else_result {
+                shift_expr_columns(e, offset);
+            }
+        }
+        ResolvedExpr::InList { expr, list, .. } => {
+            shift_expr_columns(expr, offset);
+            for item in list {
+                shift_expr_columns(item, offset);
+            }
+        }
+        ResolvedExpr::Between {
+            expr, low, high, ..
+        } => {
+            shift_expr_columns(expr, offset);
+            shift_expr_columns(low, offset);
+            shift_expr_columns(high, offset);
+        }
+        ResolvedExpr::InSubquery { expr, .. } => shift_expr_columns(expr, offset),
+        _ => {}
     }
 }
 

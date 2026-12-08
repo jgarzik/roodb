@@ -196,7 +196,7 @@ pub fn datum_to_text_bytes(datum: &Datum) -> Vec<u8> {
 }
 
 /// Format a unix timestamp (milliseconds) as datetime string
-fn format_timestamp(ts_millis: i64) -> String {
+pub(crate) fn format_timestamp(ts_millis: i64) -> String {
     // Simple formatting - in production would use chrono
     let secs = ts_millis / 1000;
     let days_since_epoch = secs / 86400;

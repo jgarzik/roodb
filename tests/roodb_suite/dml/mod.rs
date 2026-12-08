@@ -6,4 +6,5 @@ mod atomicity;
 mod auto_increment;
 mod delete;
 mod insert;
+mod multi_dml;
 mod update;

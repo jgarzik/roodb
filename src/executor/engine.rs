@@ -40,6 +40,7 @@ use super::insert::Insert;
 use super::insert_select::InsertSelect;
 use super::join::NestedLoopJoin;
 use super::limit::Limit;
+use super::multi_dml::{MultiDelete, MultiDeleteTargetExec, MultiUpdate, MultiUpdateTargetExec};
 use super::multi_get::MultiGet;
 use super::multi_range::MultiRange;
 use super::point_get::PointGet;
@@ -135,6 +136,8 @@ pub struct ExecutorEngine {
     user_variables: UserVariables,
     /// Session connection collation (used for bare string literals)
     connection_collation: crate::collation::CollationId,
+    /// Optional runtime trigger host for row-level BEFORE/AFTER DML triggers
+    trigger_host: Option<Arc<dyn super::trigger::TriggerHost>>,
 }
 
 impl ExecutorEngine {
@@ -155,6 +158,7 @@ impl ExecutorEngine {
             raft_node: None,
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
     }
 
@@ -176,6 +180,7 @@ impl ExecutorEngine {
             raft_node: Some(raft_node),
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
     }
 
@@ -196,7 +201,15 @@ impl ExecutorEngine {
             raft_node: None,
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
+    }
+
+    /// Attach a runtime trigger host for row-level DML triggers.
+    #[must_use]
+    pub fn with_trigger_host(mut self, host: Arc<dyn super::trigger::TriggerHost>) -> Self {
+        self.trigger_host = Some(host);
+        self
     }
 
     /// Attach the session's `collation_connection`.
@@ -804,6 +817,38 @@ impl ExecutorEngine {
         Ok(super::index_maint::TableIndexes::from_table_def(def))
     }
 
+    fn table_resolved_columns(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> ExecutorResult<Vec<crate::planner::logical::ResolvedColumn>> {
+        let map_def = |def: &crate::catalog::TableDef| {
+            def.columns
+                .iter()
+                .enumerate()
+                .map(|(index, c)| crate::planner::logical::ResolvedColumn {
+                    table: table.table.clone(),
+                    name: c.name.clone(),
+                    index,
+                    data_type: c.data_type.clone(),
+                    nullable: c.nullable,
+                    default_value: c.default.clone(),
+                    is_outer_ref: false,
+                    collation: c.effective_collation(),
+                })
+                .collect()
+        };
+        if let Some(ref temp) = self.temp {
+            if let Some(def) = temp.get_table(table) {
+                return Ok(map_def(&def));
+            }
+        }
+        let catalog = self.catalog.read();
+        let def = catalog
+            .get_table(table)
+            .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+        Ok(map_def(def))
+    }
+
     fn take_expr(exprs: &[Arc<ExecExpr>], cursor: &mut usize) -> Arc<ExecExpr> {
         let e = Arc::clone(&exprs[*cursor]);
         *cursor += 1;
@@ -827,6 +872,7 @@ impl ExecutorEngine {
                 columns,
                 filter,
                 required_cols,
+                include_storage_key,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 if crate::catalog::info_schema::is_info_schema_db(&table.database) {
@@ -844,18 +890,26 @@ impl ExecutorEngine {
                         )));
                     }
                 }
-                let schema_types: Vec<_> = columns.iter().map(|c| c.data_type.clone()).collect();
-                Ok(Box::new(TableScan::from_compiled(
-                    table.clone(),
-                    self.table_layout(table)?,
-                    compiled_filter,
-                    Arc::clone(params),
-                    self.mvcc.clone(),
-                    self.txn_context.clone(),
-                    self.user_variables.clone(),
-                    schema_types,
-                    required_cols.clone(),
-                )))
+                let real_cols = if *include_storage_key {
+                    &columns[..columns.len().saturating_sub(1)]
+                } else {
+                    columns.as_slice()
+                };
+                let schema_types: Vec<_> = real_cols.iter().map(|c| c.data_type.clone()).collect();
+                Ok(Box::new(
+                    TableScan::from_compiled(
+                        table.clone(),
+                        self.table_layout(table)?,
+                        compiled_filter,
+                        Arc::clone(params),
+                        self.mvcc.clone(),
+                        self.txn_context.clone(),
+                        self.user_variables.clone(),
+                        schema_types,
+                        required_cols.clone(),
+                    )
+                    .with_storage_key(*include_storage_key),
+                ))
             }
 
             PhysicalPlan::PointGet {
@@ -1357,7 +1411,8 @@ impl ExecutorEngine {
                         Some(self.mvcc.clone()),
                     )
                     .with_replace(*replace)
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1396,7 +1451,8 @@ impl ExecutorEngine {
                         Arc::clone(params),
                         self.user_variables.clone(),
                     )
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1412,6 +1468,7 @@ impl ExecutorEngine {
                 order_by,
                 limit,
                 pk_column_indices,
+                ignore,
             } => {
                 let mut compiled_assigns = Vec::with_capacity(assignments.len());
                 for (col, _) in assignments {
@@ -1464,7 +1521,10 @@ impl ExecutorEngine {
                         txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_columns(self.table_resolved_columns(table)?)
+                    .with_ignore(*ignore)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1478,6 +1538,7 @@ impl ExecutorEngine {
                 index_scan,
                 order_by,
                 limit,
+                ignore: _,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
@@ -1524,8 +1585,110 @@ impl ExecutorEngine {
                         txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_columns(self.table_resolved_columns(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
+            }
+
+            PhysicalPlan::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => {
+                let mut source_engine = self.clone();
+                if !non_target_tables.is_empty() {
+                    if let Some(ctx) = source_engine.txn_context.take() {
+                        let ctx = if ctx.locks_gaps() {
+                            ctx.with_read_lock(super::context::ReadLock {
+                                mode: crate::txn::LockMode::Shared,
+                                wait: super::context::LockWait::Wait,
+                                of: Vec::new(),
+                                of_tables: non_target_tables.clone(),
+                            })
+                        } else {
+                            ctx
+                        };
+                        source_engine.txn_context = Some(ctx);
+                    }
+                }
+                let source_exec =
+                    source_engine.build_compiled_node(source, exprs, cursor, params)?;
+                let mut exec_targets = Vec::with_capacity(targets.len());
+                for t in targets {
+                    exec_targets.push(MultiDeleteTargetExec {
+                        table: t.table.clone(),
+                        layout: self.table_layout(&t.table)?,
+                        columns: self.table_resolved_columns(&t.table)?,
+                        indexes: self.table_indexes(&t.table)?,
+                        key_col_index: t.key_col_index,
+                    });
+                }
+                Ok(Box::new(MultiDelete::new(
+                    source_exec,
+                    exec_targets,
+                    self.mvcc.clone(),
+                    self.writer_context(),
+                    self.user_variables.clone(),
+                    self.trigger_host.clone(),
+                    *ignore,
+                )))
+            }
+
+            PhysicalPlan::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => {
+                let mut source_engine = self.clone();
+                if !non_target_tables.is_empty() {
+                    if let Some(ctx) = source_engine.txn_context.take() {
+                        let ctx = if ctx.locks_gaps() {
+                            ctx.with_read_lock(super::context::ReadLock {
+                                mode: crate::txn::LockMode::Shared,
+                                wait: super::context::LockWait::Wait,
+                                of: Vec::new(),
+                                of_tables: non_target_tables.clone(),
+                            })
+                        } else {
+                            ctx
+                        };
+                        source_engine.txn_context = Some(ctx);
+                    }
+                }
+                let source_exec =
+                    source_engine.build_compiled_node(source, exprs, cursor, params)?;
+                let mut exec_targets = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let mut compiled_assigns = Vec::with_capacity(t.assignments.len());
+                    for (col, _) in &t.assignments {
+                        compiled_assigns.push((col.clone(), Self::take_expr(exprs, cursor)));
+                    }
+                    exec_targets.push(MultiUpdateTargetExec {
+                        table: t.table.clone(),
+                        layout: self.table_layout(&t.table)?,
+                        columns: self.table_resolved_columns(&t.table)?,
+                        pk_column_indices: t.pk_column_indices.clone(),
+                        indexes: self.table_indexes(&t.table)?,
+                        col_offset: t.col_offset,
+                        key_col_index: t.key_col_index,
+                        assignments: compiled_assigns,
+                    });
+                }
+                Ok(Box::new(MultiUpdate::new(
+                    source_exec,
+                    exec_targets,
+                    assign_order.clone(),
+                    Arc::clone(params),
+                    self.mvcc.clone(),
+                    self.writer_context(),
+                    self.user_variables.clone(),
+                    self.trigger_host.clone(),
+                    *ignore,
+                )))
             }
 
             PhysicalPlan::CreateTable {
@@ -2075,6 +2238,7 @@ mod tests {
             ],
             filter: None,
             required_cols: None,
+            include_storage_key: false,
         };
 
         let mut exec = engine.build(plan).unwrap();
@@ -2128,6 +2292,7 @@ mod tests {
                 result_type: DataType::Boolean,
             }),
             required_cols: Some(vec![0]),
+            include_storage_key: false,
         };
 
         let project = PhysicalPlan::Project {
@@ -2177,6 +2342,7 @@ mod tests {
             }],
             filter: None,
             required_cols: None,
+            include_storage_key: false,
         };
 
         let limit = PhysicalPlan::Limit {

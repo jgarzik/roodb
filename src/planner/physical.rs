@@ -63,6 +63,25 @@ struct OrderedAccessRequest<'a> {
     limit_hint: Option<usize>,
 }
 
+/// Physical descriptor for one target table in a join-driven multi-table `DELETE`.
+#[derive(Debug, Clone)]
+pub struct PhysicalMultiDeleteTarget {
+    pub table: TableName,
+    pub alias: String,
+    pub key_col_index: usize,
+}
+
+/// Physical descriptor for one target table in a join-driven multi-table `UPDATE`.
+#[derive(Debug, Clone)]
+pub struct PhysicalMultiUpdateTarget {
+    pub table: TableName,
+    pub alias: String,
+    pub col_offset: usize,
+    pub key_col_index: usize,
+    pub pk_column_indices: Vec<usize>,
+    pub assignments: Vec<(ResolvedColumn, ResolvedExpr)>,
+}
+
 /// Physical plan node
 #[derive(Debug, Clone)]
 pub enum PhysicalPlan {
@@ -74,6 +93,9 @@ pub enum PhysicalPlan {
         filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
+        /// When true (multi-table DML target scan), append `Datum::Bytes(storage_key)`
+        /// as the trailing column of every emitted row.
+        include_storage_key: bool,
     },
 
     /// Point lookup by primary key or unique secondary index
@@ -311,6 +333,7 @@ pub enum PhysicalPlan {
         limit: Option<usize>,
         /// Primary key column indices (positions in the full table row)
         pk_column_indices: Vec<usize>,
+        ignore: bool,
     },
 
     /// DELETE rows from a table
@@ -329,6 +352,24 @@ pub enum PhysicalPlan {
         index_scan: Option<DmlIndexScan>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        ignore: bool,
+    },
+
+    /// Join-driven multi-table DELETE
+    MultiDelete {
+        source: Box<PhysicalPlan>,
+        targets: Vec<PhysicalMultiDeleteTarget>,
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
+    },
+
+    /// Join-driven multi-table UPDATE
+    MultiUpdate {
+        source: Box<PhysicalPlan>,
+        targets: Vec<PhysicalMultiUpdateTarget>,
+        assign_order: Vec<(usize, usize)>,
+        non_target_tables: Vec<TableName>,
+        ignore: bool,
     },
 
     // ============ DDL Operations ============
@@ -610,6 +651,8 @@ impl PhysicalPlan {
             | PhysicalPlan::InsertSelect { .. }
             | PhysicalPlan::Update { .. }
             | PhysicalPlan::Delete { .. }
+            | PhysicalPlan::MultiDelete { .. }
+            | PhysicalPlan::MultiUpdate { .. }
             | PhysicalPlan::CreateTable { .. }
             | PhysicalPlan::CreateTableAs { .. }
             | PhysicalPlan::AlterTable { .. }
@@ -893,7 +936,32 @@ impl PhysicalPlan {
                 | PhysicalPlan::InsertSelect { .. }
                 | PhysicalPlan::Update { .. }
                 | PhysicalPlan::Delete { .. }
+                | PhysicalPlan::MultiDelete { .. }
+                | PhysicalPlan::MultiUpdate { .. }
         )
+    }
+
+    /// Distinct target base tables written by this DML plan (empty for non-DML).
+    pub fn write_targets(&self) -> Vec<TableName> {
+        match self {
+            PhysicalPlan::Insert { table, .. }
+            | PhysicalPlan::InsertSelect { table, .. }
+            | PhysicalPlan::Update { table, .. }
+            | PhysicalPlan::Delete { table, .. } => vec![table.clone()],
+            PhysicalPlan::MultiDelete { targets, .. } => {
+                let mut out: Vec<TableName> = targets.iter().map(|t| t.table.clone()).collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+            PhysicalPlan::MultiUpdate { targets, .. } => {
+                let mut out: Vec<TableName> = targets.iter().map(|t| t.table.clone()).collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -1733,6 +1801,7 @@ impl PhysicalPlanner {
             columns,
             filter,
             index_hints,
+            include_storage_key: false,
         } = input
         else {
             return None;
@@ -2273,7 +2342,23 @@ impl PhysicalPlanner {
                 columns,
                 filter,
                 index_hints,
+                include_storage_key,
             } => {
+                if include_storage_key {
+                    if let Some(ref f) = filter {
+                        if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
+                            return Ok(PhysicalPlan::Empty { columns });
+                        }
+                    }
+                    return Ok(PhysicalPlan::TableScan {
+                        table,
+                        columns,
+                        filter,
+                        required_cols: None,
+                        include_storage_key: true,
+                    });
+                }
+
                 let required_cols = needed.and_then(|set| {
                     let cols: Vec<usize> =
                         set.into_iter().filter(|&idx| idx < columns.len()).collect();
@@ -2312,6 +2397,7 @@ impl PhysicalPlanner {
                     columns,
                     filter,
                     required_cols,
+                    include_storage_key: false,
                 })
             }
 
@@ -2453,6 +2539,7 @@ impl PhysicalPlanner {
                     columns,
                     filter,
                     index_hints,
+                    include_storage_key: false,
                 } = *input
                 {
                     if let Some(ref f) = filter {
@@ -2504,6 +2591,7 @@ impl PhysicalPlanner {
                             columns,
                             filter,
                             index_hints,
+                            include_storage_key: false,
                         },
                         catalog,
                         child_needed,
@@ -2658,6 +2746,7 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -2702,6 +2791,7 @@ impl PhysicalPlanner {
                     order_by: final_order_by,
                     limit,
                     pk_column_indices,
+                    ignore,
                 })
             }
 
@@ -2711,6 +2801,7 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -2735,6 +2826,83 @@ impl PhysicalPlanner {
                     index_scan: access.index_scan,
                     order_by: final_order_by,
                     limit,
+                    ignore,
+                })
+            }
+
+            LogicalPlan::MultiDelete {
+                source,
+                targets,
+                non_target_tables,
+                ignore,
+            } => {
+                let source_phys = Self::plan_node(*source, catalog, None, None)?;
+                let phys_targets = targets
+                    .into_iter()
+                    .map(|t| PhysicalMultiDeleteTarget {
+                        table: t.table,
+                        alias: t.alias,
+                        key_col_index: t.key_col_index,
+                    })
+                    .collect();
+                Ok(PhysicalPlan::MultiDelete {
+                    source: Box::new(source_phys),
+                    targets: phys_targets,
+                    non_target_tables,
+                    ignore,
+                })
+            }
+
+            LogicalPlan::MultiUpdate {
+                source,
+                targets,
+                assign_order,
+                non_target_tables,
+                ignore,
+            } => {
+                let source_phys = Self::plan_node(*source, catalog, None, None)?;
+                let phys_targets = targets
+                    .into_iter()
+                    .map(|t| {
+                        let pk_column_indices = if let Some(table_def) = catalog.get_table(&t.table)
+                        {
+                            if let Some(pk_cols) = table_def.primary_key() {
+                                pk_cols
+                                    .iter()
+                                    .filter_map(|pk_name| {
+                                        table_def
+                                            .columns
+                                            .iter()
+                                            .position(|c| c.name.eq_ignore_ascii_case(pk_name))
+                                    })
+                                    .collect()
+                            } else {
+                                vec![]
+                            }
+                        } else {
+                            vec![]
+                        };
+                        let assignments = t
+                            .assignments
+                            .into_iter()
+                            .map(|a| (a.column, a.value))
+                            .collect();
+                        PhysicalMultiUpdateTarget {
+                            table: t.table,
+                            alias: t.alias,
+                            col_offset: t.col_offset,
+                            key_col_index: t.key_col_index,
+                            pk_column_indices,
+                            assignments,
+                        }
+                    })
+                    .collect();
+                Ok(PhysicalPlan::MultiUpdate {
+                    source: Box::new(source_phys),
+                    targets: phys_targets,
+                    assign_order,
+                    non_target_tables,
+                    ignore,
                 })
             }
 
@@ -3295,6 +3463,7 @@ mod tests {
             columns: vec![],
             filter: Some(filter),
             index_hints: Vec::new(),
+            include_storage_key: false,
         };
         let plan = PhysicalPlanner::plan(logical, &catalog).unwrap();
         match plan {
