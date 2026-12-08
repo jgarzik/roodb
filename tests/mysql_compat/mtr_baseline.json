@@ -1,10 +1,10 @@
 {
   "suite": "curated",
   "summary": {
-    "total": 200,
-    "pass": 190,
+    "total": 203,
+    "pass": 193,
     "xfail": 10,
-    "pass_pct": 95.0
+    "pass_pct": 95.07
   },
   "tests": {
     "aggregate_expressions": "pass",
@@ -124,7 +124,10 @@
     "lpad": "pass",
     "mts_autoinc_group_by": "pass",
     "mts_diagnostics_sysvars": "pass",
+    "mts_locking_reads": "pass",
     "mts_strict_mode": "pass",
+    "mts_union_subquery": "pass",
+    "mts_window_agg": "pass",
     "multi_column_orderby": "pass",
     "multi_table_delete": "pass",
     "multi_update": "pass",

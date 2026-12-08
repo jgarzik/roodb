@@ -1,0 +1,74 @@
+# MTS Pillar 2: per-scan locking reads (ScanLock)
+DROP VIEW IF EXISTS v_lr;
+DROP TABLE IF EXISTS t1, t2;
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT);
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT);
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO t2 VALUES (1, 100), (2, 200), (3, 300);
+CREATE VIEW v_lr AS SELECT id, v FROM t1;
+# --- Error 3568 on unknown OF table name ---
+SELECT * FROM t1 FOR UPDATE OF no_such_table;
+ERROR HY000: Unresolved table name `no_such_table` in locking clause.
+# --- Subquery FOR UPDATE locks only inner table (t2), not outer table (t1) ---
+BEGIN;
+SELECT id, v FROM t1 WHERE id IN (SELECT id FROM t2 WHERE id = 1 FOR UPDATE);
+id	v
+1	10
+BEGIN;
+SELECT id, v FROM t2 WHERE id = 1 FOR UPDATE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+SELECT id, v FROM t1 WHERE id = 1 FOR UPDATE NOWAIT;
+id	v
+1	10
+ROLLBACK;
+ROLLBACK;
+# --- Outer FOR UPDATE does not over-lock non-locking subquery on t2 ---
+BEGIN;
+SELECT id, v FROM t1 WHERE id IN (SELECT id FROM t2 WHERE id = 1) FOR UPDATE;
+id	v
+1	10
+BEGIN;
+SELECT id, v FROM t1 WHERE id = 1 FOR UPDATE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+SELECT id, v FROM t2 WHERE id = 1 FOR UPDATE NOWAIT;
+id	v
+1	100
+ROLLBACK;
+ROLLBACK;
+# --- Mixed FOR UPDATE OF t1 FOR SHARE OF t2 ---
+BEGIN;
+SELECT t1.id, t1.v, t2.v FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id = 2 FOR UPDATE OF t1 FOR SHARE OF t2;
+id	v	v
+2	20	200
+BEGIN;
+SELECT id, v FROM t1 WHERE id = 2 FOR SHARE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+SELECT id, v FROM t2 WHERE id = 2 FOR SHARE NOWAIT;
+id	v
+2	200
+SELECT id, v FROM t2 WHERE id = 2 FOR UPDATE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+ROLLBACK;
+ROLLBACK;
+# --- View propagation: FOR UPDATE on v_lr locks t1 ---
+BEGIN;
+SELECT id, v FROM v_lr WHERE id = 3 FOR UPDATE;
+id	v
+3	30
+BEGIN;
+SELECT id, v FROM t1 WHERE id = 3 FOR UPDATE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+ROLLBACK;
+ROLLBACK;
+# --- Derived table FOR UPDATE locks inner t2 ---
+BEGIN;
+SELECT id, v FROM (SELECT id, v FROM t2 WHERE id = 3 FOR UPDATE) d;
+id	v
+3	300
+BEGIN;
+SELECT id, v FROM t2 WHERE id = 3 FOR UPDATE NOWAIT;
+ERROR HY000: Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.
+ROLLBACK;
+ROLLBACK;
+DROP VIEW v_lr;
+DROP TABLE t1, t2;

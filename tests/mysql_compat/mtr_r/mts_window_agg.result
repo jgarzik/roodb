@@ -1,0 +1,81 @@
+# MTS Pillar 2: GROUP_CONCAT ORDER BY/DISTINCT, JSON_OBJECTAGG, O(N) window frames, statement NOW(), LIMIT projection
+DROP TABLE IF EXISTS gc, jo, w, lim;
+# --- GROUP_CONCAT(DISTINCT ... ORDER BY ... SEPARATOR ...) and multi-arg ---
+CREATE TABLE gc (grp INT, ord INT, tag VARCHAR(10));
+INSERT INTO gc VALUES
+(1, 3, 'b'), (1, 1, 'a'), (1, 2, 'b'), (1, 4, 'c'), (1, 5, NULL),
+(2, 1, NULL);
+SELECT grp, GROUP_CONCAT(DISTINCT tag ORDER BY tag DESC SEPARATOR ' | ') AS tags
+FROM gc GROUP BY grp ORDER BY grp;
+grp	tags
+1	c | b | a
+2	NULL
+SELECT GROUP_CONCAT(ord, ':', tag ORDER BY ord ASC SEPARATOR ',') AS pairs
+FROM gc WHERE grp = 1;
+pairs
+1:a,2:b,3:b,4:c
+# --- JSON_OBJECTAGG(k, v) and error 3158 on NULL key ---
+CREATE TABLE jo (grp INT, k VARCHAR(10), v INT);
+SELECT JSON_OBJECTAGG(k, v) AS empty_obj FROM jo;
+empty_obj
+NULL
+INSERT INTO jo VALUES (1, 'a', 10), (1, 'b', NULL), (2, 'x', 42);
+SELECT grp, JSON_OBJECTAGG(k, v) AS obj FROM jo GROUP BY grp ORDER BY grp;
+grp	obj
+1	{"a":10,"b":null}
+2	{"x":42}
+INSERT INTO jo VALUES (3, NULL, 1);
+SELECT JSON_OBJECTAGG(k, v) FROM jo WHERE grp = 3;
+ERROR 22032: JSON documents may not contain NULL member names.
+# --- Window frames (default running RANGE, sliding ROWS, numeric RANGE) + PERCENT_RANK / CUME_DIST / NTH_VALUE ---
+CREATE TABLE w (id INT PRIMARY KEY, v INT);
+INSERT INTO w VALUES (1, 10), (2, 20), (3, 20), (4, 50);
+SELECT id,
+SUM(v) OVER (ORDER BY v) AS run_range_sum,
+SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_sum,
+MIN(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_min,
+MAX(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS slide_max,
+FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS fv,
+LAST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS lv,
+NTH_VALUE(v, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nv2
+FROM w ORDER BY id;
+id	run_range_sum	slide_sum	slide_min	slide_max	fv	lv	nv2
+1	10	30	10	20	10	20	NULL
+2	50	50	10	20	10	20	20
+3	50	90	20	50	20	50	20
+4	100	70	20	50	20	50	20
+SELECT id,
+SUM(v) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS range_sum,
+ROUND(PERCENT_RANK() OVER (ORDER BY v), 4) AS pct_rnk,
+CUME_DIST() OVER (ORDER BY v) AS cume
+FROM w ORDER BY id;
+id	range_sum	pct_rnk	cume
+1	50	0	0.25
+2	50	0.3333	0.75
+3	50	0.3333	0.75
+4	50	1	1
+SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM w;
+ERROR HY000: Window frame start cannot be UNBOUNDED FOLLOWING
+# --- Statement-fixed NOW() vs SET timestamp ---
+SET timestamp = 1700000000;
+SELECT NOW(), UNIX_TIMESTAMP();
+NOW()	UNIX_TIMESTAMP()
+2023-11-14 22:13:20	1700000000
+SET timestamp = DEFAULT;
+# --- LIMIT does not evaluate projections for skipped OFFSET or past LIMIT ---
+CREATE TABLE lim (id INT PRIMARY KEY);
+INSERT INTO lim VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);
+SET @n = 0;
+SELECT @n := @n + 1 AS seq, id FROM lim ORDER BY id LIMIT 2 OFFSET 3;
+seq	id
+1	4
+2	5
+SELECT @n AS eval_count;
+eval_count
+2
+SELECT @n := @n + 100 AS seq, id FROM lim LIMIT 0;
+seq	id
+SELECT @n AS eval_count_after_zero;
+eval_count_after_zero
+2
+DROP TABLE gc, jo, w, lim;
