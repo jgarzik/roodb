@@ -3204,14 +3204,24 @@ pub(crate) fn eval_function_upper(
         "LAST_INSERT_ID" => {
             if !args.is_empty() {
                 // LAST_INSERT_ID(expr) — set the value and return it
-                let val = args[0].as_int().unwrap_or(0);
+                let datum = match &args[0] {
+                    Datum::UnsignedInt(u) => Datum::UnsignedInt(*u),
+                    other => Datum::Int(other.as_int().unwrap_or(0)),
+                };
                 if let Some(v) = vars {
                     let mut w = v.write();
-                    w.insert("__sys_last_insert_id".to_string(), Datum::Int(val));
+                    w.insert("__sys_last_insert_id".to_string(), datum.clone());
                 }
-                Ok(Datum::Int(val))
+                Ok(datum)
+            } else if let Some(v) = vars {
+                let r = v.read();
+                match r.get("__sys_last_insert_id") {
+                    Some(Datum::UnsignedInt(u)) => Ok(Datum::UnsignedInt(*u)),
+                    Some(Datum::Int(i)) => Ok(Datum::Int(*i)),
+                    _ => Ok(Datum::Int(0)),
+                }
             } else {
-                Ok(Datum::Int(get_sys_var_int(vars, "__sys_last_insert_id")))
+                Ok(Datum::Int(0))
             }
         }
 
@@ -3603,15 +3613,19 @@ pub(crate) fn eval_function_upper(
         }
 
         "CURDATE" | "CURRENT_DATE" => {
-            let p = system_now_parts();
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
-        "NOW" | "CURRENT_TIMESTAMP" | "SYSDATE" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+        "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+            let p = session_now_parts(vars);
+            Ok(Datum::String(p.format_datetime()))
+        }
+        "SYSDATE" => {
             let p = system_now_parts();
             Ok(Datum::String(p.format_datetime()))
         }
         "CURTIME" | "CURRENT_TIME" => {
-            let p = system_now_parts();
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_time()))
         }
         "UTC_DATE" => {
@@ -4028,7 +4042,10 @@ pub(crate) fn eval_function_upper(
         // ── Conversion/constructor functions ──
         "UNIX_TIMESTAMP" => {
             if args.is_empty() {
-                // 0-arg: current Unix timestamp
+                // 0-arg: current Unix timestamp (respects SET timestamp)
+                if let Some(secs) = session_override_unix_secs(vars) {
+                    return Ok(Datum::Int(secs));
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -5856,6 +5873,61 @@ fn parse_time_parts(s: &str) -> Option<DateTimeParts> {
 }
 
 /// Get system time as DateTimeParts
+fn session_override_unix_secs(vars: Option<&UserVariables>) -> Option<i64> {
+    let r = vars?.read();
+    match r.get("__sys_timestamp") {
+        Some(Datum::Float(f)) if f.is_finite() => Some(f.trunc() as i64),
+        Some(Datum::Int(i)) => Some(*i),
+        Some(Datum::UnsignedInt(u)) => Some(*u as i64),
+        _ => None,
+    }
+}
+
+fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
+    if let Some(secs) = session_override_unix_secs(vars) {
+        return DateTimeParts::from_unix_seconds(secs);
+    }
+    system_now_parts()
+}
+
+/// Evaluate a stored column DEFAULT string at runtime, resolving dynamic
+/// expressions like `CURRENT_TIMESTAMP` / `NOW()` / `CURDATE()` / `CURTIME()`.
+pub fn eval_default_datum(default_expr: &str, vars: Option<&UserVariables>) -> Datum {
+    let trimmed = default_expr.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if is_current_timestamp_expr(&upper) {
+        return Datum::String(session_now_parts(vars).format_datetime());
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_DATE" | "CURRENT_DATE()" | "CURDATE" | "CURDATE()"
+    ) {
+        return Datum::String(session_now_parts(vars).format_date());
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIME()" | "CURTIME" | "CURTIME()"
+    ) {
+        return Datum::String(session_now_parts(vars).format_time());
+    }
+    Datum::from_literal(&crate::sql::resolver::parse_default_value(trimmed))
+}
+
+fn is_current_timestamp_expr(upper: &str) -> bool {
+    matches!(
+        upper,
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIME()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+    ) || (upper.starts_with("CURRENT_TIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIME(") && upper.ends_with(')'))
+}
+
 fn system_now_parts() -> DateTimeParts {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

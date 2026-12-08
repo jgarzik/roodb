@@ -665,6 +665,7 @@ impl QueryEngine {
                     self.global_sysvars.write().auto_increment_increment = v;
                 } else {
                     self.session.auto_increment_increment = v;
+                    self.session.sync_auto_inc_vars();
                 }
                 Ok(())
             }
@@ -686,6 +687,7 @@ impl QueryEngine {
                     self.global_sysvars.write().auto_increment_offset = v;
                 } else {
                     self.session.auto_increment_offset = v;
+                    self.session.sync_auto_inc_vars();
                 }
                 Ok(())
             }

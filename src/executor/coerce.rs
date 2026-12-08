@@ -13,6 +13,22 @@ use crate::sql::{DiagnosticCondition, DiagnosticLevel, SqlMode};
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
 
+/// Read `(auto_increment_increment, auto_increment_offset)` from `UserVariables`.
+pub fn auto_inc_params_from_vars(vars: &UserVariables) -> (u64, u64) {
+    let r = vars.read();
+    let inc = match r.get("__sys_auto_inc_increment") {
+        Some(Datum::UnsignedInt(v)) => (*v).max(1),
+        Some(Datum::Int(v)) if *v > 0 => *v as u64,
+        _ => 1,
+    };
+    let off = match r.get("__sys_auto_inc_offset") {
+        Some(Datum::UnsignedInt(v)) => (*v).max(1),
+        Some(Datum::Int(v)) if *v > 0 => *v as u64,
+        _ => 1,
+    };
+    (inc, off)
+}
+
 /// Read the active session [`SqlMode`] from `UserVariables`.
 ///
 /// Live sessions always mirror the full bitmask under `"__sys_sql_mode_bits"`.

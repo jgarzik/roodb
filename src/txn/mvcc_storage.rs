@@ -35,6 +35,21 @@ impl MvccStorage {
             .await
     }
 
+    /// Take the next AUTO_INCREMENT value of `table` honouring
+    /// `auto_increment_increment`, `auto_increment_offset`, and `max_value`.
+    pub async fn take_auto_increment_step(
+        &self,
+        table: crate::executor::encoding::TableId,
+        increment: u64,
+        offset: u64,
+        max_value: u64,
+    ) -> StorageResult<Result<u64, crate::txn::auto_inc::AutoIncExhausted>> {
+        self.txn_manager
+            .auto_increment()
+            .take_with_step(self.inner.as_ref(), table, increment, offset, max_value)
+            .await
+    }
+
     /// A row of `table` was given `value` for its AUTO_INCREMENT column
     /// explicitly: later generated values are greater.
     pub async fn observe_auto_increment(

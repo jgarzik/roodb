@@ -17,7 +17,6 @@ use crate::server::session::UserVariables;
 use crate::sql::load_data::{
     LoadDataDuplicate, LoadDataReader, LoadDataStmt, LoadDataTarget, LoadField,
 };
-use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::txn::MvccStorage;
 
@@ -127,7 +126,7 @@ pub async fn execute_load_data(
         .columns
         .iter()
         .map(|c| match c.default {
-            Some(ref d) => Datum::from_literal(&parse_default_value(d)),
+            Some(ref d) => super::eval::eval_default_datum(d, Some(user_variables)),
             None => Datum::Null,
         })
         .collect();
@@ -303,7 +302,11 @@ pub async fn execute_load_data(
                 0
             };
 
-            // AUTO_INCREMENT: NULL and 0 draw from the table counter.
+            // AUTO_INCREMENT: NULL (and 0 unless NO_AUTO_VALUE_ON_ZERO) draws from
+            // the stepped counter with column bounds (MySQL 1467).
+            let sql_mode = super::coerce::sql_mode_from_vars(user_variables);
+            let no_auto_on_zero = sql_mode.contains(crate::sql::SqlMode::NO_AUTO_VALUE_ON_ZERO);
+            let (ai_inc, ai_off) = super::coerce::auto_inc_params_from_vars(user_variables);
             let mut auto_next: Option<u64> = None;
             let mut generated_auto_id: Option<u64> = None;
             for &idx in &auto_increment_indices {
@@ -311,9 +314,25 @@ pub async fn execute_load_data(
                     continue;
                 }
                 if datums[idx].is_null()
-                    || matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0))
+                    || (!no_auto_on_zero
+                        && matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0)))
                 {
-                    let value = mvcc.take_auto_increment(layout.id).await?;
+                    let max_val = table_def.columns[idx]
+                        .type_meta
+                        .auto_increment_max(&table_def.columns[idx].data_type);
+                    let value = match mvcc
+                        .take_auto_increment_step(layout.id, ai_inc, ai_off, max_val)
+                        .await?
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Err(ExecutorError::mysql(
+                                1467,
+                                "HY000",
+                                "Failed to read auto-increment value from storage engine",
+                            ));
+                        }
+                    };
                     datums[idx] = match table_def.columns[idx].data_type {
                         DataType::BigIntUnsigned => Datum::UnsignedInt(value),
                         _ => Datum::Int(value as i64),
@@ -351,7 +370,7 @@ pub async fn execute_load_data(
                                 ),
                             ));
                             *datum = if let Some(ref d) = col.default {
-                                Datum::from_literal(&parse_default_value(d))
+                                super::eval::eval_default_datum(d, Some(user_variables))
                             } else {
                                 Datum::default_for_type(&col.data_type)
                             };

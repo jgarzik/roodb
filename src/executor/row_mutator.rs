@@ -27,7 +27,6 @@ use crate::catalog::{TableName, TriggerEvent, TriggerTiming};
 use crate::planner::logical::ResolvedColumn;
 use crate::raft::RowChange;
 use crate::server::session::UserVariables;
-use crate::sql::resolver::parse_default_value;
 use crate::txn::MvccStorage;
 
 use super::constraints::{eval_check_constraint, PrefetchedParents, TableConstraints};
@@ -259,7 +258,7 @@ impl<'a> RowMutator<'a> {
             if !col.nullable && row.get(col_idx).is_ok_and(Datum::is_null) {
                 if ignore || is_multi_row {
                     let fallback = if let Some(ref default_expr) = col.default_value {
-                        Datum::from_literal(&parse_default_value(default_expr))
+                        super::eval::eval_default_datum(default_expr, None)
                     } else {
                         Datum::default_for_type(&col.data_type)
                     };
@@ -643,7 +642,7 @@ impl<'a> RowMutator<'a> {
             {
                 if opts.ignore {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
-                        Datum::from_literal(&parse_default_value(default_expr))
+                        super::eval::eval_default_datum(default_expr, None)
                     } else {
                         Datum::default_for_type(&self.columns[*col_idx].data_type)
                     };

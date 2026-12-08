@@ -749,7 +749,7 @@ impl Executor for MultiUpdate {
                                 .get(col.index)
                                 .and_then(|c| c.default_value.as_ref())
                             {
-                                Datum::from_literal(&parse_default_value(d))
+                                super::eval::eval_default_datum(d, Some(&self.user_variables))
                             } else {
                                 Datum::default_for_type(&col.data_type)
                             };

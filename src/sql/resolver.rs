@@ -1510,7 +1510,7 @@ impl<'a> Resolver<'a> {
                     if ident.value == "__ROODB_DEFAULT__" {
                         let col_def = &table_def.columns[*col_idx];
                         if let Some(ref default_expr) = col_def.default {
-                            ResolvedExpr::Literal(parse_default_value(default_expr))
+                            resolve_default_expr(default_expr)
                         } else {
                             ResolvedExpr::Literal(Literal::Null)
                         }
@@ -1553,8 +1553,7 @@ impl<'a> Resolver<'a> {
                 if !was_specified {
                     if let Some(ref default_expr) = col_def.default {
                         // Apply column DEFAULT for unspecified columns
-                        let default_literal = parse_default_value(default_expr);
-                        full_row[idx] = ResolvedExpr::Literal(default_literal);
+                        full_row[idx] = resolve_default_expr(default_expr);
                     } else if !col_def.nullable && !defer_not_null {
                         return Err(SqlError::InvalidOperation(format!(
                             "Column '{}' cannot be NULL and was not specified",
@@ -1776,7 +1775,7 @@ impl<'a> Resolver<'a> {
         for (idx, col_def) in table_def.columns.iter().enumerate() {
             if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if let Some(ref default_expr) = col_def.default {
-                    full_row[idx] = ResolvedExpr::Literal(parse_default_value(default_expr));
+                    full_row[idx] = resolve_default_expr(default_expr);
                 }
             }
         }
@@ -1804,7 +1803,7 @@ impl<'a> Resolver<'a> {
         if raw_expr.trim().eq_ignore_ascii_case("DEFAULT") {
             let col_def = &table_def.columns[target_col_idx];
             return Ok(match col_def.default {
-                Some(ref d) => ResolvedExpr::Literal(parse_default_value(d)),
+                Some(ref d) => resolve_default_expr(d),
                 None => ResolvedExpr::Literal(Literal::Null),
             });
         }
@@ -7114,12 +7113,9 @@ fn encode_missing_default(col: &ColumnDef) -> SqlResult<Option<Vec<u8>>> {
     use crate::executor::Datum;
     let datum = match &col.default {
         Some(default) => {
-            let literal = parse_default_value(default);
-            crate::executor::eval::coerce_to_column_type(
-                Datum::from_literal(&literal),
-                &col.data_type,
-            )
-            .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
+            let raw = crate::executor::eval::eval_default_datum(default, None);
+            crate::executor::eval::coerce_to_column_type(raw, &col.data_type)
+                .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
         }
         None if col.nullable => Datum::Null,
         None => Datum::default_for_type(&col.data_type),
@@ -7856,6 +7852,63 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Resolve a stored column `DEFAULT` expression string into a [`ResolvedExpr`].
+///
+/// Dynamic temporal defaults (`CURRENT_TIMESTAMP`, `CURRENT_TIMESTAMP(N)`,
+/// `NOW()`, `LOCALTIME`, `LOCALTIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`)
+/// resolve to function calls so they evaluate at insert time and type-check
+/// cleanly against `TIMESTAMP`/`DATETIME`/`DATE` columns.
+pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
+    let trimmed = expr.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let is_current_ts = matches!(
+        upper.as_str(),
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIME()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+    ) || (upper.starts_with("CURRENT_TIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIME(") && upper.ends_with(')'));
+    if is_current_ts {
+        return ResolvedExpr::Function {
+            name: "CURRENT_TIMESTAMP".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Timestamp,
+            separator: None,
+        };
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_DATE" | "CURRENT_DATE()" | "CURDATE" | "CURDATE()"
+    ) {
+        return ResolvedExpr::Function {
+            name: "CURDATE".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Timestamp,
+            separator: None,
+        };
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIME()" | "CURTIME" | "CURTIME()"
+    ) {
+        return ResolvedExpr::Function {
+            name: "CURTIME".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Text,
+            separator: None,
+        };
+    }
+    ResolvedExpr::Literal(parse_default_value(trimmed))
 }
 
 /// Parse a static default value expression string into a Literal.

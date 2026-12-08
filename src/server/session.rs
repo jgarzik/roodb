@@ -299,6 +299,7 @@ impl Session {
     /// Call after creating a session to sync UserVariables with sql_mode.
     pub fn init_eval_flags(&self) {
         self.sync_sql_mode_flags();
+        self.sync_auto_inc_vars();
         // Store connection_id for advisory lock ownership
         {
             use crate::executor::datum::Datum;
@@ -355,6 +356,7 @@ impl Session {
         self.time_zone = global.time_zone.clone();
         self.compat_sysvars = global.compat.clone();
         self.sync_sql_mode_flags();
+        self.sync_auto_inc_vars();
     }
 
     /// Return the session to its state at login: variables, SQL modes,
@@ -720,6 +722,20 @@ impl Session {
     pub fn set_sql_mode_flags(&mut self, mode: SqlMode) {
         self.sql_mode = mode;
         self.sync_sql_mode_flags();
+    }
+
+    /// Sync `auto_increment_increment` and `auto_increment_offset` to `user_variables`
+    /// so DML executors read them without lock contention on session state.
+    pub fn sync_auto_inc_vars(&self) {
+        let mut w = self.user_variables.write();
+        w.insert(
+            "__sys_auto_inc_increment".to_string(),
+            Datum::UnsignedInt(self.auto_increment_increment),
+        );
+        w.insert(
+            "__sys_auto_inc_offset".to_string(),
+            Datum::UnsignedInt(self.auto_increment_offset),
+        );
     }
 
     /// Sync evaluator user-variable mirrors from `self.sql_mode`.

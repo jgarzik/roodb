@@ -2232,8 +2232,13 @@ impl QueryEngine {
             // A statement that generated no value leaves LAST_INSERT_ID()
             // as it was.
             if last_insert_id != 0 {
+                let id_datum = if last_insert_id > i64::MAX as u64 {
+                    Datum::UnsignedInt(last_insert_id)
+                } else {
+                    Datum::Int(last_insert_id as i64)
+                };
                 self.session
-                    .set_user_variable("__sys_last_insert_id", Datum::Int(last_insert_id as i64));
+                    .set_user_variable("__sys_last_insert_id", id_datum);
             }
             self.session
                 .set_user_variable("__sys_row_count", Datum::Int(affected as i64));
