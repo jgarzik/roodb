@@ -84,27 +84,13 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `UNION DISTINCT` drops its right-hand side.
 - `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
   `UNION` uses only its first `SELECT`.
-- A decimal inserted into an integer column is stored as 0.
-- A `DECIMAL(p,s)` value is shown without its trailing zeros (`100.55` in
-  `DECIMAL(6,3)`; MySQL shows `100.550`).
-- No range or length checks on any type, strict mode or not.
-- System variables (`@@var`) inside general expressions (e.g. `SELECT @@var != 'x'`
-  or mixed with other expressions) are not resolved by the SQL expression evaluator.
-- `CAST(X'6869' AS CHAR)` gives the text `0x6869`, not the string `hi`.
 - `GROUP_CONCAT` ignores `ORDER BY` and `DISTINCT`; `JSON_OBJECTAGG` returns
   nulls; `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` return NULL; a running
   `SUM() OVER (ORDER BY ...)` returns the partition total.
-- A column that is neither grouped nor aggregated returns garbage, or fails
-  with an index out of bounds.
 
 **Statements**
-- `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
-  `auto_increment_increment` and `auto_increment_offset` are not honoured;
-  unsigned columns above `BIGINT`'s positive range.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
-- An integer display width (`INT(11)`) and `ZEROFILL` give no deprecation
-  warning 1681; `ZEROFILL` is dropped (no zero padding).
 - A temporary table used twice in one query (`FROM tt a, tt b`, or in a
   subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
 - `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
@@ -116,7 +102,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   table.
 - A write prepared in a `READ ONLY` transaction is refused (1792) when it
   is executed; MySQL refuses the `PREPARE`.
-- `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
 - Not parsed (found by implicit_commit.test): `SHOW TRIGGERS`,
   `SHOW OPEN TABLES`, `SHOW ENGINE ...`,
   `SHOW CREATE TRIGGER`, `SHOW PROFILE`, `SHOW EVENTS`,
@@ -124,8 +109,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
   Those that change something commit implicitly in MySQL, before and
   after (`commits_around` in the engine).
-- `INSERT ... SET a = ((1) IN (SELECT ...))`: a comparison stored into an
-  integer column is a type error (1105); MySQL stores 0 or 1.
 
 **Stored routines**
 - Every error a procedure body raises is reported as 1105
@@ -143,15 +126,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
   offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
   gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
-- No statement that can be prepared raises a warning, so a prepared
-  statement's own warning count is untested.
-- An error is not put in the diagnostics area: after a failed statement
-  `SHOW WARNINGS` / `SHOW ERRORS` do not list it (after a refused
-  `COM_STMT_PREPARE` they list the statement before's warnings); MySQL
-  lists the error (`Error 1295 ...` after a refused prepare).
-- `SHOW COUNT(*) ERRORS` sent as text has no handler; `SHOW WARNINGS
-  LIMIT n` ignores the limit; `SHOW COUNT(*) WARNINGS` returns its count as
-  a VARCHAR column (MySQL: BIGINT `@@session.warning_count`).
 - In a procedure, `ORDER BY a` / `GROUP BY a` where `a` is a local becomes
   `ORDER BY 5`, read as a column position ("Unknown column '5'"); MySQL
   uses the local's value as a constant.
@@ -176,13 +150,10 @@ finds. Known already, from an audit of SQL.md against a running server:
   tables of the stored functions they call (MySQL's prelocking).
 
 **Session and metadata**
-- Almost no statement raises a warning (MySQL's truncation and conversion
-  warnings: 1265, 1292, 1366, ...), so `SHOW WARNINGS` is mostly empty;
-  `SHOW VARIABLES` lists only charset/collation variables.
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).
 - An unaliased expression is labelled with its parsed form, not its text:
-  `GET_LOCK('t',0)` for `GET_LOCK('t', 0)`, `CAST(2 AS CHAR(1))`.
+  `GET_LOCK('t',0)` for `GET_LOCK('t', 0)`.
 - A duplicate key is named `db.table.key` in 1062's message; MySQL says
   `table.key`.
 - An unknown column in `ORDER BY` is `Column 'x' not found`; MySQL says
@@ -192,7 +163,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   nullable).
 - `INSERT ... SELECT` evaluates every source row before a duplicate key
   stops it (MySQL stops evaluating at the failing row).
-- `SET` of an unknown variable is accepted silently.
 
 **Protocol and interruption**
 - `LOAD DATA LOCAL INFILE` (`0xFB` client file request and `local_infile`).
@@ -202,7 +172,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `XA` transactions.
 - `FLUSH TABLES WITH READ LOCK`.
 - A projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
-  fixed for a statement; every error of `DO` is reported as out of range.
+  fixed for a statement.
 
 ## OPT — Deep CPU and adaptive performance
 
