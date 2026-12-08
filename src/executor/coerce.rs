@@ -321,9 +321,51 @@ pub(crate) fn parse_exact_decimal_prefix(prefix: &str) -> Option<(i128, u8)> {
     Some((unscaled, scale))
 }
 
-fn make_int_datum(val: i128, data_type: &DataType) -> Datum {
+/// Extract the leading decimal prefix (`[+-]?(\d+(\.\d*)?|\.\d+)`) from a
+/// string that has trailing non-numeric characters (e.g. `"12.34abc"` -> `"12.34"`).
+fn extract_leading_decimal_prefix(s: &str) -> Option<(i128, u8)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits || i <= start_digits {
+        return None;
+    }
+    parse_exact_decimal_prefix(&s[..i])
+}
+
+/// True if `trimmed` is a finite decimal/scientific numeric string (rejecting
+/// Rust's `f64::from_str` spellings `"nan"`, `"inf"`, `"-inf"`, `"infinity"`).
+fn parse_finite_f64_strict(trimmed: &str) -> Option<f64> {
+    let first = trimmed.as_bytes().first().copied()?;
+    if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("inf") || lower.contains("nan") {
+        return None;
+    }
+    trimmed.parse::<f64>().ok()
+}
+
+fn make_int_datum(val: i128, data_type: &DataType, meta: &ColumnTypeMeta) -> Datum {
     match data_type {
         DataType::BigIntUnsigned => Datum::UnsignedInt(val as u64),
+        DataType::BigInt if meta.unsigned => Datum::UnsignedInt(val as u64),
         _ => Datum::Int(val as i64),
     }
 }
@@ -356,9 +398,15 @@ fn coerce_integer(
                         ),
                     ));
                 }
-                let clamped = if f.is_sign_negative() { min } else { max };
+                let clamped = if f.is_nan() {
+                    0
+                } else if f.is_sign_negative() {
+                    min
+                } else {
+                    max
+                };
                 return Ok(CoercionOutcome::with_diag(
-                    make_int_datum(clamped, data_type),
+                    make_int_datum(clamped, data_type, meta),
                     DiagnosticLevel::Warning,
                     1264,
                     format!(
@@ -425,7 +473,7 @@ fn coerce_integer(
                     return Err(ExecutorError::mysql(1366, "HY000", msg));
                 }
                 return Ok(CoercionOutcome::with_diag(
-                    make_int_datum(0i128.clamp(min, max), data_type),
+                    make_int_datum(0i128.clamp(min, max), data_type, meta),
                     DiagnosticLevel::Warning,
                     1366,
                     msg,
@@ -463,13 +511,13 @@ fn coerce_integer(
             message: msg,
         });
         return Ok(CoercionOutcome {
-            value: make_int_datum(clamped, data_type),
+            value: make_int_datum(clamped, data_type, meta),
             diagnostics: diags,
         });
     }
 
     Ok(CoercionOutcome {
-        value: make_int_datum(raw_val, data_type),
+        value: make_int_datum(raw_val, data_type, meta),
         diagnostics: diags,
     })
 }
@@ -588,14 +636,35 @@ fn coerce_decimal(
             Ok((i128::from(v), 0))
         }
         Datum::Float(f) => {
+            if f.is_nan() {
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(
+                        1264,
+                        "22003",
+                        format!(
+                            "Out of range value for column '{}' at row {}",
+                            ctx.col_name, ctx.row_num
+                        ),
+                    ));
+                }
+                return Ok(CoercionOutcome::with_diag(
+                    Datum::Decimal { value: 0, scale },
+                    DiagnosticLevel::Warning,
+                    1264,
+                    format!(
+                        "Out of range value for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ));
+            }
             if !f.is_finite() {
                 Err(f.is_sign_negative())
             } else {
                 let factor = 10f64.powi(i32::from(scale));
                 let scaled = (f * factor).round();
-                if scaled < min_unscaled as f64 {
+                if !scaled.is_finite() || scaled < min_unscaled as f64 {
                     Err(true)
-                } else if scaled > max_unscaled as f64 {
+                } else if scaled >= (i128::MAX as f64) || scaled > max_unscaled as f64 {
                     Err(false)
                 } else {
                     Ok((scaled as i128, scale))
@@ -621,22 +690,40 @@ fn coerce_decimal(
             }
             if let Some((u, sc)) = parse_exact_decimal_prefix(trimmed) {
                 Ok((u, sc))
-            } else if let Ok(f) = trimmed.parse::<f64>() {
+            } else if let Some(f) = parse_finite_f64_strict(trimmed) {
                 if !f.is_finite() {
                     Err(f.is_sign_negative())
                 } else {
                     let factor = 10f64.powi(i32::from(scale));
                     let scaled = (f * factor).round();
-                    if scaled < min_unscaled as f64 {
+                    if !scaled.is_finite() || scaled < min_unscaled as f64 {
                         Err(true)
-                    } else if scaled > max_unscaled as f64 {
+                    } else if scaled >= (i128::MAX as f64) || scaled > max_unscaled as f64 {
                         Err(false)
                     } else {
                         Ok((scaled as i128, scale))
                     }
                 }
+            } else if let Some((u, sc)) = extract_leading_decimal_prefix(trimmed) {
+                let msg = format!(
+                    "Incorrect decimal value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                diags.push(DiagnosticCondition {
+                    level: DiagnosticLevel::Warning,
+                    code: 1265,
+                    sqlstate: "01000".to_string(),
+                    message: format!(
+                        "Data truncated for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                });
+                Ok((u, sc))
             } else {
-                // Check leading numeric prefix
+                // Check leading numeric prefix (handles integer overflow too)
                 match parse_string_to_i128(trimmed) {
                     ParsedNum::Exact(v) => Ok((v, 0)),
                     ParsedNum::Truncated(v) => {
@@ -788,7 +875,7 @@ fn coerce_float(
         Datum::Bit { value, .. } => value as f64,
         Datum::String(ref s) => {
             let trimmed = s.trim();
-            if let Ok(f) = trimmed.parse::<f64>() {
+            if let Some(f) = parse_finite_f64_strict(trimmed) {
                 f
             } else {
                 let msg = format!(
@@ -823,7 +910,7 @@ fn coerce_float(
         if ctx.is_strict() {
             return Err(ExecutorError::mysql(1264, "22003", msg));
         }
-        let clamped = if meta.unsigned && val < 0.0 {
+        let clamped = if val.is_nan() || (meta.unsigned && val < 0.0) {
             0.0
         } else if val.is_sign_negative() {
             -max_abs
@@ -1102,18 +1189,12 @@ fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
     if s.is_empty() {
         return false;
     }
-    // Zero date check
-    let is_zero_date =
-        s == "0000-00-00" || s == "0000-00-00 00:00:00" || s.starts_with("0000-00-00 00:00:00.");
-    if is_zero_date {
-        return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
-    }
     // Must start with ASCII digits (YYYY-MM-DD, YYYYMMDD, YY-MM-DD, etc.)
     let bytes = s.as_bytes();
     if bytes.len() < 6 || !bytes[0].is_ascii_digit() {
         return false;
     }
-    // Check YYYY-MM-DD [HH:MM:SS[.fff]] calendar and clock bounds when hyphenated
+    // Check YYYY-MM-DD [HH:MM:SS[.fff]] calendar and clock bounds when separated
     let mut split_dt = s.splitn(2, [' ', 'T']);
     let date_part = split_dt.next().unwrap_or(s);
     let time_part = split_dt.next();
@@ -1128,18 +1209,6 @@ fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
         let Ok(day) = parts[2].parse::<u32>() else {
             return false;
         };
-        if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
-            return false;
-        }
-        if month > 12 || day > 31 {
-            return false;
-        }
-        if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
-            let max_day = days_in_month(year, month);
-            if day > max_day {
-                return false;
-            }
-        }
         if let Some(tp) = time_part {
             let tp = tp.trim();
             if !tp.is_empty() {
@@ -1162,10 +1231,78 @@ fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
                 }
             }
         }
+        if year == 0 && month == 0 && day == 0 {
+            return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
+        }
+        if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
+            return false;
+        }
+        if month > 12 || day > 31 {
+            return false;
+        }
+        if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
+            let max_day = days_in_month(year, month);
+            if day > max_day {
+                return false;
+            }
+        }
         return true;
     }
-    // Compact numeric YYYYMMDD / YYYYMMDDHHMMSS
-    s.bytes().all(|b| b.is_ascii_digit())
+    // Compact numeric YYMMDD / YYYYMMDD / YYYYMMDDHHMMSS
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let (year, month, day, time_digits) = match s.len() {
+        6 => (
+            s[0..2].parse::<u32>().unwrap_or(0),
+            s[2..4].parse::<u32>().unwrap_or(99),
+            s[4..6].parse::<u32>().unwrap_or(99),
+            "",
+        ),
+        8 => (
+            s[0..4].parse::<u32>().unwrap_or(0),
+            s[4..6].parse::<u32>().unwrap_or(99),
+            s[6..8].parse::<u32>().unwrap_or(99),
+            "",
+        ),
+        12 => (
+            s[0..2].parse::<u32>().unwrap_or(0),
+            s[2..4].parse::<u32>().unwrap_or(99),
+            s[4..6].parse::<u32>().unwrap_or(99),
+            &s[6..12],
+        ),
+        14 => (
+            s[0..4].parse::<u32>().unwrap_or(0),
+            s[4..6].parse::<u32>().unwrap_or(99),
+            s[6..8].parse::<u32>().unwrap_or(99),
+            &s[8..14],
+        ),
+        _ => return false,
+    };
+    if !time_digits.is_empty() {
+        let h = time_digits[0..2].parse::<u32>().unwrap_or(99);
+        let m = time_digits[2..4].parse::<u32>().unwrap_or(99);
+        let sec = time_digits[4..6].parse::<u32>().unwrap_or(99);
+        if h > 23 || m > 59 || sec > 59 {
+            return false;
+        }
+    }
+    if year == 0 && month == 0 && day == 0 {
+        return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
+    }
+    if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
+        return false;
+    }
+    if month > 12 || day > 31 {
+        return false;
+    }
+    if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
+        let max_day = days_in_month(year, month);
+        if day > max_day {
+            return false;
+        }
+    }
+    true
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {

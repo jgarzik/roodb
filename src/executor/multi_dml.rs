@@ -346,6 +346,7 @@ impl MultiUpdate {
         live_rows_cache: &mut HashMap<(TableId, Vec<u8>), Row>,
         eval_join_row: &mut Row,
         rows_updated: &mut u64,
+        diagnostics: &mut Vec<crate::sql::DiagnosticCondition>,
     ) -> ExecutorResult<()> {
         if staged.skipped {
             if staged.new_lock && !ctx.locks_gaps() {
@@ -386,6 +387,15 @@ impl MultiUpdate {
                 return Err(e);
             }
         };
+
+        for (code, message) in outcome.warnings {
+            diagnostics.push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Warning,
+                code,
+                sqlstate: "01000".to_string(),
+                message,
+            });
+        }
 
         if outcome.skipped {
             if staged.new_lock && !ctx.locks_gaps() {
@@ -479,6 +489,7 @@ impl Executor for MultiUpdate {
         // earlier target is deduplicated still see its updated column values.
         let mut live_rows_cache: HashMap<(TableId, Vec<u8>), Row> = HashMap::new();
 
+        let mut matched_row_num: u64 = 0;
         let mut batch = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         loop {
             batch.clear();
@@ -489,6 +500,7 @@ impl Executor for MultiUpdate {
             super::cancel::yield_checkpoint().await?;
 
             for join_row in &batch {
+                matched_row_num += 1;
                 // Working copy of the join row updated left-to-right as assignments
                 // execute, matching MySQL's left-to-right SET evaluation semantics.
                 let mut eval_join_row = join_row.clone();
@@ -588,6 +600,7 @@ impl Executor for MultiUpdate {
                                 &mut live_rows_cache,
                                 &mut eval_join_row,
                                 &mut self.rows_updated,
+                                &mut self.diagnostics,
                             )
                             .await
                             {
@@ -725,7 +738,7 @@ impl Executor for MultiUpdate {
                         &col.type_meta,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
-                            row_num: self.rows_updated + 1,
+                            row_num: matched_row_num,
                             sql_mode,
                             ignore: self.ignore,
                         },
@@ -743,7 +756,13 @@ impl Executor for MultiUpdate {
                     };
 
                     if !col.nullable && new_val.is_null() && !has_before_update {
-                        if self.ignore || !strict.strict_trans_tables {
+                        if self.ignore || !sql_mode.is_strict() {
+                            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                                level: crate::sql::DiagnosticLevel::Warning,
+                                code: 1048,
+                                sqlstate: "23000".to_string(),
+                                message: format!("Column '{}' cannot be null", col.name),
+                            });
                             new_val = if let Some(d) = target
                                 .columns
                                 .get(col.index)
@@ -792,6 +811,7 @@ impl Executor for MultiUpdate {
                             &mut live_rows_cache,
                             &mut eval_join_row,
                             &mut self.rows_updated,
+                            &mut self.diagnostics,
                         )
                         .await
                         {

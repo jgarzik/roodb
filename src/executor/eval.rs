@@ -1543,7 +1543,16 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             Datum::Bool(b) => Ok(Datum::UnsignedInt(if *b { 1 } else { 0 })),
             Datum::Decimal { value, scale } => {
                 let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
-                Ok(Datum::UnsignedInt(rounded as i64 as u64))
+                if rounded > i128::from(u64::MAX) || rounded < i128::from(i64::MIN) {
+                    return Err(ExecutorError::DataOutOfRange(
+                        "BIGINT UNSIGNED value is out of range".to_string(),
+                    ));
+                }
+                if rounded < 0 {
+                    Ok(Datum::UnsignedInt(rounded as i64 as u64))
+                } else {
+                    Ok(Datum::UnsignedInt(rounded as u64))
+                }
             }
             Datum::String(s) => {
                 let trimmed = s.trim();
@@ -2417,6 +2426,15 @@ pub(crate) fn eval_function_upper(
             let chars: Vec<char> = s.chars().collect();
             let start = chars.len().saturating_sub(n);
             Ok(Datum::String(chars[start..].iter().collect()))
+        }
+
+        "ANY_VALUE" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "ANY_VALUE requires 1 argument".to_string(),
+                ));
+            }
+            Ok(args[0].clone())
         }
 
         "REVERSE" => {

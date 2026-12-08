@@ -24,7 +24,7 @@ use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
-use super::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictDmlGuard, StrictFlags};
+use super::eval::{StrictDmlGuard, StrictFlags};
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
 use super::index_maint::TableIndexes;
@@ -231,23 +231,20 @@ pub async fn execute_load_data(
                     }
                     ResolvedTarget::Column(col_idx) => {
                         let col = &table_def.columns[*col_idx];
+                        let sql_mode = super::coerce::sql_mode_from_vars(user_variables);
                         let datum = match field {
                             None => default_datums[*col_idx].clone(),
                             Some(LoadField::Null) => Datum::Null,
-                            Some(LoadField::Value(bytes)) => {
-                                match field_bytes_to_datum(
-                                    bytes,
-                                    &col.data_type,
-                                    &col.name,
-                                    row_num,
-                                    strict,
-                                    is_ignore,
-                                    &mut report.warnings,
-                                ) {
-                                    Ok(d) => d,
-                                    Err(e) => return Err(e),
-                                }
-                            }
+                            Some(LoadField::Value(bytes)) => field_bytes_to_datum(
+                                bytes,
+                                &col.data_type,
+                                &col.type_meta,
+                                &col.name,
+                                row_num,
+                                sql_mode,
+                                is_ignore,
+                                &mut report.warnings,
+                            )?,
                         };
                         datums[*col_idx] = datum;
                     }
@@ -419,96 +416,35 @@ pub async fn execute_load_data(
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn field_bytes_to_datum(
     bytes: &[u8],
     target: &DataType,
+    meta: &crate::catalog::ColumnTypeMeta,
     col_name: &str,
     row_num: u64,
-    strict: StrictFlags,
+    sql_mode: crate::sql::SqlMode,
     is_ignore: bool,
     warnings: &mut Vec<(u16, String)>,
 ) -> ExecutorResult<Datum> {
-    if matches!(target, DataType::Blob) {
-        return Ok(Datum::Bytes(bytes.to_vec()));
+    let raw = if matches!(target, DataType::Blob) {
+        Datum::Bytes(bytes.to_vec())
+    } else {
+        Datum::String(String::from_utf8_lossy(bytes).into_owned())
+    };
+    let outcome = super::coerce::coerce_for_column(
+        raw,
+        target,
+        meta,
+        super::coerce::CoerceContext {
+            col_name,
+            row_num,
+            sql_mode,
+            ignore: is_ignore,
+        },
+    )?;
+    for d in outcome.diagnostics {
+        warnings.push((d.code, d.message));
     }
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    let raw = Datum::String(text.clone());
-
-    // Check strict numeric parsing for integer/float/decimal columns so garbage
-    // input reports warning 1366 under IGNORE / non-strict or errors in strict mode.
-    match target {
-        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
-            let trimmed = text.trim();
-            if trimmed.parse::<i64>().is_err() {
-                if is_ignore || !strict.strict_trans_tables {
-                    warnings.push((
-                        1366,
-                        format!(
-                            "Incorrect integer value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    ));
-                } else {
-                    return Err(ExecutorError::Mysql {
-                        code: 1366,
-                        state: "HY000",
-                        message: format!(
-                            "Incorrect integer value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    });
-                }
-            }
-        }
-        DataType::BigIntUnsigned => {
-            let trimmed = text.trim();
-            if trimmed.parse::<u64>().is_err() {
-                if is_ignore || !strict.strict_trans_tables {
-                    warnings.push((
-                        1366,
-                        format!(
-                            "Incorrect integer value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    ));
-                } else {
-                    return Err(ExecutorError::Mysql {
-                        code: 1366,
-                        state: "HY000",
-                        message: format!(
-                            "Incorrect integer value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    });
-                }
-            }
-        }
-        DataType::Float | DataType::Double => {
-            let trimmed = text.trim();
-            if trimmed.parse::<f64>().is_err() {
-                if is_ignore || !strict.strict_trans_tables {
-                    warnings.push((
-                        1366,
-                        format!(
-                            "Incorrect double value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    ));
-                } else {
-                    return Err(ExecutorError::Mysql {
-                        code: 1366,
-                        state: "HY000",
-                        message: format!(
-                            "Incorrect double value: '{text}' for column '{col_name}' at row {row_num}"
-                        ),
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-
-    match coerce_to_column_type(raw.clone(), target) {
-        Ok(d) => Ok(d),
-        Err(ExecutorError::DataOutOfRange(msg)) if is_ignore || !strict.strict_trans_tables => {
-            warnings.push((1264, msg));
-            Ok(clamp_to_type_boundary(&raw, target))
-        }
-        Err(e) => Err(e),
-    }
+    Ok(outcome.value)
 }

@@ -389,8 +389,12 @@ impl LogicalPlanBuilder {
     fn build_select(mut select: ResolvedSelect) -> PlannerResult<LogicalPlan> {
         let mut plan = Self::build_select_source(&select)?;
 
-        // 3. Apply GROUP BY / aggregates
-        let has_aggregates = Self::has_aggregates(&select.columns);
+        // 3. Apply GROUP BY / aggregates (`ANY_VALUE` alone does not collapse rows)
+        let has_aggregates = Self::has_true_aggregates(&select.columns)
+            || select
+                .having
+                .as_ref()
+                .is_some_and(Self::expr_has_true_aggregate);
         let mut all_aggs: Vec<(AggregateFunc, String)> = Vec::new();
         if !select.group_by.is_empty() || has_aggregates {
             all_aggs = Self::collect_all_aggregates(
@@ -689,9 +693,9 @@ impl LogicalPlanBuilder {
         result
     }
 
-    fn has_aggregates(columns: &[ResolvedSelectItem]) -> bool {
+    fn has_true_aggregates(columns: &[ResolvedSelectItem]) -> bool {
         columns.iter().any(|item| match item {
-            ResolvedSelectItem::Expr { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedSelectItem::Expr { expr, .. } => Self::expr_has_true_aggregate(expr),
             ResolvedSelectItem::Columns(_) => false,
         })
     }
@@ -722,23 +726,42 @@ impl LogicalPlanBuilder {
         )
     }
 
-    /// Check if expression contains aggregate functions
+    /// Check if expression contains any aggregate function (including `ANY_VALUE`)
     fn expr_has_aggregate(expr: &ResolvedExpr) -> bool {
+        Self::expr_has_aggregate_inner(expr, true)
+    }
+
+    /// Check if expression contains a true aggregate function (excluding `ANY_VALUE`,
+    /// which acts as a scalar passthrough when no `GROUP BY` or real aggregate is present).
+    fn expr_has_true_aggregate(expr: &ResolvedExpr) -> bool {
+        Self::expr_has_aggregate_inner(expr, false)
+    }
+
+    fn expr_has_aggregate_inner(expr: &ResolvedExpr, include_any_value: bool) -> bool {
         match expr {
             ResolvedExpr::Function { name, args, .. } => {
                 let upper = name.to_uppercase();
-                if Self::is_aggregate_name(&upper) {
+                let is_agg =
+                    Self::is_aggregate_name(&upper) && (include_any_value || upper != "ANY_VALUE");
+                if is_agg {
                     true
                 } else {
-                    args.iter().any(Self::expr_has_aggregate)
+                    args.iter()
+                        .any(|a| Self::expr_has_aggregate_inner(a, include_any_value))
                 }
             }
             ResolvedExpr::BinaryOp { left, right, .. } => {
-                Self::expr_has_aggregate(left) || Self::expr_has_aggregate(right)
+                Self::expr_has_aggregate_inner(left, include_any_value)
+                    || Self::expr_has_aggregate_inner(right, include_any_value)
             }
-            ResolvedExpr::UnaryOp { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::IsNull { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::Cast { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. }
+            | ResolvedExpr::InSubquery { expr, .. } => {
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+            }
             ResolvedExpr::Case {
                 operand,
                 conditions,
@@ -748,30 +771,46 @@ impl LogicalPlanBuilder {
             } => {
                 operand
                     .as_ref()
-                    .is_some_and(|e| Self::expr_has_aggregate(e))
-                    || conditions.iter().any(Self::expr_has_aggregate)
-                    || results.iter().any(Self::expr_has_aggregate)
+                    .is_some_and(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || conditions
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || results
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
                     || else_result
                         .as_ref()
-                        .is_some_and(|e| Self::expr_has_aggregate(e))
+                        .is_some_and(|e| Self::expr_has_aggregate_inner(e, include_any_value))
             }
             ResolvedExpr::InList { expr, list, .. } => {
-                Self::expr_has_aggregate(expr) || list.iter().any(Self::expr_has_aggregate)
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+                    || list
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
             }
             ResolvedExpr::Between {
                 expr, low, high, ..
             } => {
-                Self::expr_has_aggregate(expr)
-                    || Self::expr_has_aggregate(low)
-                    || Self::expr_has_aggregate(high)
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+                    || Self::expr_has_aggregate_inner(low, include_any_value)
+                    || Self::expr_has_aggregate_inner(high, include_any_value)
             }
-            ResolvedExpr::BooleanTest { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::Collate { expr, .. } => Self::expr_has_aggregate(expr),
-            // Scalar subqueries are self-contained; aggregates inside don't affect the outer query
-            ResolvedExpr::ScalarSubquery { .. } => false,
-            ResolvedExpr::InSubquery { expr, .. } => Self::expr_has_aggregate(expr),
-            // EXISTS subqueries are self-contained
-            ResolvedExpr::ExistsSubquery { .. } => false,
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter()
+                    .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || partition_by
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || order_by
+                        .iter()
+                        .any(|(e, _)| Self::expr_has_aggregate_inner(e, include_any_value))
+            }
+            // ScalarSubquery and ExistsSubquery are self-contained
             _ => false,
         }
     }

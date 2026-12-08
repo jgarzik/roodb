@@ -591,11 +591,14 @@ impl<'a> RowMutator<'a> {
         }
         let mut eval_row = Row::new(eval_datums);
 
-        let prev_last_id = opts
-            .user_variables
-            .read()
-            .get("__sys_last_insert_id")
-            .and_then(|d| d.as_int());
+        let read_last_id = |vars: &UserVariables| -> Option<u64> {
+            match vars.read().get("__sys_last_insert_id") {
+                Some(Datum::UnsignedInt(u)) => Some(*u),
+                Some(Datum::Int(i)) if *i > 0 => Some(*i as u64),
+                _ => None,
+            }
+        };
+        let prev_last_id = read_last_id(opts.user_variables);
 
         let sql_mode = super::coerce::sql_mode_from_vars(opts.user_variables);
         let mut odku_warnings: Vec<(u16, String)> = Vec::new();
@@ -642,7 +645,7 @@ impl<'a> RowMutator<'a> {
             {
                 if opts.ignore {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
-                        super::eval::eval_default_datum(default_expr, None)
+                        super::eval::eval_default_datum(default_expr, Some(opts.user_variables))
                     } else {
                         Datum::default_for_type(&self.columns[*col_idx].data_type)
                     };
@@ -658,13 +661,9 @@ impl<'a> RowMutator<'a> {
             }
         }
 
-        let new_last_id = opts
-            .user_variables
-            .read()
-            .get("__sys_last_insert_id")
-            .and_then(|d| d.as_int());
+        let new_last_id = read_last_id(opts.user_variables);
         let explicit_last_insert_id = if new_last_id != prev_last_id {
-            new_last_id.filter(|&v| v > 0).map(|v| v as u64)
+            new_last_id.filter(|&v| v > 0)
         } else {
             None
         };

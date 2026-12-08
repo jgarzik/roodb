@@ -312,4 +312,72 @@ async fn test_mts_autoinc_defaults_and_only_full_group_by_prepared_cache() {
             (3, 20, "three".to_string()),
         ]
     );
+
+    // Ungrouped aggregate with PK equality in WHERE is functionally dependent (allowed!)
+    let (id_val, label_val, cnt_val): (i32, String, i64) = c
+        .query_first("SELECT id, label, COUNT(*) FROM gb_t WHERE id = 2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((id_val, label_val, cnt_val), (2, "two".to_string(), 1));
+
+    // ANY_VALUE without GROUP BY or real aggregate acts as scalar passthrough (does not collapse rows)
+    let av_rows: Vec<(i32, String)> = c
+        .query("SELECT id, ANY_VALUE(label) FROM gb_t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(av_rows.len(), 3);
+}
+
+#[tokio::test]
+async fn test_mts_self_review_regressions() {
+    let server = TestServer::start("mts_review").await;
+    let mut c = server.connect().await;
+    use_fresh_db(&mut c, "mts_review_db").await;
+
+    // 1. SET @w = @@warning_count must NOT double-clear diagnostics
+    c.query_drop("CREATE TABLE r_t (a TINYINT, d DECIMAL(6,2), f DOUBLE)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT IGNORE INTO r_t (a) VALUES (200), (300)")
+        .await
+        .unwrap();
+    c.query_drop("SET @w = @@warning_count").await.unwrap();
+    let w: u64 = c.query_first("SELECT @w").await.unwrap().unwrap();
+    assert_eq!(w, 2);
+
+    // 2. UTF-8 backslash escape in SET literal must not panic
+    let _ = c.query_drop("SET SESSION sql_mode = '\\é'").await;
+
+    // 3. "nan" / "inf" string into DECIMAL/DOUBLE returns 1366 (not 1264 / +max)
+    assert_eq!(
+        err_code(&mut c, "INSERT INTO r_t (d) VALUES ('nan')").await,
+        1366
+    );
+    assert_eq!(
+        err_code(&mut c, "INSERT INTO r_t (f) VALUES ('inf')").await,
+        1366
+    );
+
+    // 4. Trailing-garbage decimal string in IGNORE preserves fractional digits ('12.34abc' -> 12.34)
+    c.query_drop("INSERT IGNORE INTO r_t (a, d, f) VALUES (1, '12.34abc', 'nan')")
+        .await
+        .unwrap();
+    let (d_str, f_val): (String, f64) = c
+        .query_first("SELECT d, f FROM r_t WHERE a = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_str, "12.34");
+    assert_eq!(f_val, 0.0);
+
+    // 5. @@var inside UNION evaluates live values (populate_plan_sysvars wired)
+    c.query_drop("SET SESSION transaction_read_only = 0")
+        .await
+        .unwrap();
+    let u_vals: Vec<i64> = c
+        .query("SELECT @@transaction_read_only UNION ALL SELECT @@transaction_read_only + 5")
+        .await
+        .unwrap();
+    assert_eq!(u_vals, vec![0, 5]);
 }

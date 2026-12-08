@@ -380,10 +380,7 @@ impl TypeChecker {
             if !has_aggregate {
                 return Ok(());
             }
-            let mut determined = HashSet::new();
-            if let Some(filter) = &select.filter {
-                Self::collect_where_constant_cols(filter, &mut determined);
-            }
+            let determined = Self::compute_determined_columns(select);
             let mut pos = 0usize;
             for item in &select.columns {
                 match item {
@@ -681,6 +678,16 @@ impl TypeChecker {
                     || Self::expr_has_aggregate(high)
             }
             ResolvedExpr::InSubquery { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter().any(Self::expr_has_aggregate)
+                    || partition_by.iter().any(Self::expr_has_aggregate)
+                    || order_by.iter().any(|(o, _)| Self::expr_has_aggregate(o))
+            }
             _ => false,
         }
     }

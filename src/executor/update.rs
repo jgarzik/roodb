@@ -457,6 +457,7 @@ impl Update {
             .locked_multi_get_dml(&self.mvcc, &storage_keys, &prefix, &end)
             .await?;
 
+        let mut matched_row_num: u64 = 0;
         for (storage_key, data, row_version, new_lock) in fetched {
             let mut row = self.layout.decode(&data)?;
             if let Some(filter) = &self.filter {
@@ -471,6 +472,7 @@ impl Update {
                     continue;
                 }
             }
+            matched_row_num += 1;
             let old_row = if self.needs_old_row() {
                 row.clone()
             } else {
@@ -503,7 +505,7 @@ impl Update {
                     &col.type_meta,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
-                        row_num: self.rows_updated + 1,
+                        row_num: matched_row_num,
                         sql_mode,
                         ignore: self.ignore,
                     },

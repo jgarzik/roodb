@@ -1210,6 +1210,15 @@ impl QueryEngine {
     /// body needs.)
     pub(crate) async fn handle_statement(&mut self, sql: &str) -> ProtocolResult<()> {
         self.start_statement();
+        // Each top-level statement starts with a fresh diagnostics area,
+        // except diagnostic statements (`SHOW WARNINGS/ERRORS/COUNT`) which
+        // inspect the previous statement's diagnostics untouched. Clearing
+        // here (rather than inside recursive `handle_query_inner`) preserves
+        // `@@warning_count`/`@@error_count` across `SET @w = @@warning_count`,
+        // `DO`, SQL `EXECUTE`, and `Ran::Stale` replans.
+        if !is_diagnostic(sql) {
+            self.session.clear_warnings();
+        }
         self.registration.begin(
             "Query",
             stage_of(sql),
@@ -1269,11 +1278,6 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
-        // Each statement starts with no warnings, except the diagnostic
-        // ones that show the last statement's.
-        if !is_diagnostic(sql) {
-            self.session.clear_warnings();
-        }
         self.sync_functions();
         self.read_lock = None;
 
@@ -5934,6 +5938,11 @@ impl QueryEngine {
         let mut txn_context = Some(txn_context);
 
         // Execute first query
+        let compiled_first = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
+        self.populate_plan_sysvars(&compiled_first);
         let engine = ExecutorEngine::with_raft(
             mvcc.clone(),
             self.catalog.clone(),
@@ -5945,7 +5954,9 @@ impl QueryEngine {
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection);
-        let mut executor = engine.build_async(plan).await?;
+        let mut executor = engine
+            .build_compiled_async(&compiled_first, Arc::from([] as [Datum; 0]))
+            .await?;
         executor.open().await?;
         let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
         executor.close().await?;
@@ -6051,6 +6062,11 @@ impl QueryEngine {
                     .map(|_| Some(()));
             }
 
+            let compiled_part = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+                plan,
+                self.session.collation_connection,
+            );
+            self.populate_plan_sysvars(&compiled_part);
             let engine = ExecutorEngine::with_raft(
                 mvcc.clone(),
                 self.catalog.clone(),
@@ -6062,7 +6078,9 @@ impl QueryEngine {
             .with_processes(self.process_list_for(&part_plan_use))
             .with_privileges(self.info_schema_privileges(&part_plan_use))
             .with_collation(self.session.collation_connection);
-            let mut executor = engine.build_async(plan).await?;
+            let mut executor = engine
+                .build_compiled_async(&compiled_part, Arc::from([] as [Datum; 0]))
+                .await?;
             executor.open().await?;
             all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
             executor.close().await?;
@@ -6473,6 +6491,7 @@ impl QueryEngine {
                 physical,
                 self.session.collation_connection,
             );
+            self.populate_plan_sysvars(&compiled);
             // The source query reads in the session's transaction; the rows
             // it gives go to the session's own storage, not through Raft.
             let (txn_ctx, implicit_txn_id) = self.begin_statement(false, None)?;
@@ -10324,7 +10343,15 @@ impl QueryEngine {
         .with_foreign_key_checks(self.session.foreign_key_checks);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
-        let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
+        let compiled_silent = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
+        self.populate_plan_sysvars(&compiled_silent);
+        let mut executor = engine
+            .build_compiled_async(&compiled_silent, Arc::from([] as [Datum; 0]))
+            .await
+            .map_err(|e| e.to_string())?;
 
         executor.open().await.map_err(|e| e.to_string())?;
         let mut affected = 0u64;

@@ -204,6 +204,8 @@ impl Insert {
 impl Executor for Insert {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
+        self.last_insert_id = 0;
+        self.diagnostics.clear();
         self.done = false;
         self.row_id_batch = None;
         self.next_local_id = 0;

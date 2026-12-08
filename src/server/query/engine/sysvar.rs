@@ -447,6 +447,42 @@ impl QueryEngine {
             return self.handle_set_user_variable(sql).await.map(Some);
         }
 
+        // Atomic pre-validation: verify every SysVar assignment's variable
+        // existence, scope, mutability, and GLOBAL privilege before mutating
+        // any session or global state.
+        for item in &items {
+            if let ParsedSetItem::SysVar {
+                explicit_scope,
+                name,
+                ..
+            } = item
+            {
+                let lower = name.trim().to_ascii_lowercase();
+                let Some(var) = SysVar::lookup(&lower) else {
+                    return self
+                        .send_error(1193, "HY000", &format!("Unknown system variable '{lower}'"))
+                        .await
+                        .map(Some);
+                };
+                let scope = match var.resolve_write_scope(*explicit_scope) {
+                    Ok(s) => s,
+                    Err((code, state, msg)) => {
+                        return self.send_error(code, state, &msg).await.map(Some);
+                    }
+                };
+                if scope == SysVarScope::Global {
+                    if let Err(e) =
+                        self.authorize_requirements(&[PrivilegeRequirement::AnyOf(vec![
+                            RequiredPrivilege::global(Privilege::Super),
+                            RequiredPrivilege::global(Privilege::SystemVariablesAdmin),
+                        ])])
+                    {
+                        return self.send_error(e.code, "42000", &e.message).await.map(Some);
+                    }
+                }
+            }
+        }
+
         for item in items {
             match item {
                 ParsedSetItem::UserVar { raw_name, expr_sql } => {
@@ -517,7 +553,8 @@ impl QueryEngine {
                 RhsValue::Default => "DEFAULT".to_string(),
                 RhsValue::Ident(id) => id.clone(),
                 RhsValue::Datum(Datum::String(s)) => {
-                    format!("'{}'", s.replace('\'', "''"))
+                    let escaped = s.replace('\\', "\\\\").replace('\'', "''");
+                    format!("'{escaped}'")
                 }
                 RhsValue::Datum(Datum::Int(i)) => i.to_string(),
                 RhsValue::Datum(Datum::UnsignedInt(u)) => u.to_string(),
@@ -526,11 +563,26 @@ impl QueryEngine {
             };
             let canonical = format!("SET {scope_prefix}{} = {rhs_rendered}", var.sql_name());
             if let Some(parsed) = crate::sql::txn_stmt::parse_set_variables(&canonical) {
-                return self
-                    .set_variables(parsed.assignments)
-                    .await
-                    .map_err(|e| (e.code, "HY000", e.message));
+                return self.set_variables(parsed.assignments).await.map_err(|e| {
+                    let state: &'static str = match e.sqlstate.as_ref() {
+                        "42000" => "42000",
+                        "25001" => "25001",
+                        "22003" => "22003",
+                        "23000" => "23000",
+                        _ => "HY000",
+                    };
+                    (e.code, state, e.message)
+                });
             }
+            return Err((
+                1231,
+                "42000",
+                format!(
+                    "Variable '{}' can't be set to the value of '{}'",
+                    var.sql_name(),
+                    rhs_rendered
+                ),
+            ));
         }
 
         match var {
@@ -697,7 +749,14 @@ impl QueryEngine {
                         if global {
                             CollationId::DEFAULT
                         } else {
-                            self.global_sysvars.read().collation_connection
+                            let g = self.global_sysvars.read();
+                            match var {
+                                SysVar::CollationConnection => g.collation_connection,
+                                SysVar::CollationServer | SysVar::CollationDatabase => {
+                                    g.collation_server
+                                }
+                                _ => unreachable!(),
+                            }
                         }
                     }
                     other => {
@@ -716,7 +775,9 @@ impl QueryEngine {
                     }
                     SysVar::CollationServer => {
                         if global {
-                            self.global_sysvars.write().collation_server = col;
+                            let mut g = self.global_sysvars.write();
+                            g.collation_server = col;
+                            g.character_set_server = col.charset();
                         }
                     }
                     SysVar::CollationDatabase => {}
@@ -729,7 +790,21 @@ impl QueryEngine {
             | SysVar::CharacterSetServer
             | SysVar::CharacterSetDatabase => {
                 let cs = match rhs {
-                    RhsValue::Default => CharsetId::Utf8mb4,
+                    RhsValue::Default => {
+                        if global {
+                            CharsetId::Utf8mb4
+                        } else {
+                            let g = self.global_sysvars.read();
+                            match var {
+                                SysVar::CharacterSetConnection => g.collation_connection.charset(),
+                                SysVar::CharacterSetClient => g.character_set_client,
+                                SysVar::CharacterSetServer | SysVar::CharacterSetDatabase => {
+                                    g.character_set_server
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
                     other => {
                         let s = rhs_to_string(var.sql_name(), other)?;
                         CharsetId::from_name(&s).ok_or_else(|| {
@@ -755,7 +830,9 @@ impl QueryEngine {
                     }
                     SysVar::CharacterSetServer => {
                         if global {
-                            self.global_sysvars.write().character_set_server = cs;
+                            let mut g = self.global_sysvars.write();
+                            g.character_set_server = cs;
+                            g.collation_server = cs.default_collation();
                         }
                     }
                     SysVar::CharacterSetDatabase => {}
@@ -967,15 +1044,15 @@ fn parse_simple_quoted_literal(s: &str) -> Option<String> {
     while i + 1 < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && i + 2 < bytes.len() {
-            let next = bytes[i + 1];
-            match next {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'0' => out.push('\0'),
-                other => out.push(other as char),
+            let escaped = s[i + 1..].chars().next()?;
+            match escaped {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                other => out.push(other),
             }
-            i += 2;
+            i += 1 + escaped.len_utf8();
             continue;
         }
         if b == q {
