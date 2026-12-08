@@ -3547,7 +3547,7 @@ impl AlterDatabase {
             use crate::catalog::system_tables::{database_to_row, SYSTEM_DATABASES};
 
             let row = database_to_row(&self.name, self.collation);
-            let change = crate::catalog::store::insert_row(SYSTEM_DATABASES, &row);
+            let change = crate::catalog::store::put_row(SYSTEM_DATABASES, &row);
             let changeset = ChangeSet::new_with_changes(vec![change]);
             raft_node
                 .propose_changes(changeset)

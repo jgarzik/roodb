@@ -7624,27 +7624,43 @@ impl QueryEngine {
 
         // DATABASE() is handled by the eval pipeline — no special intercept needed.
 
-        // Simple pattern matching for SELECT @@variable queries
+        // Only intercept pure `SELECT @@var [AS alias] [, @@var [AS alias] ...]`
+        // queries (no FROM clause, no mixed expressions, never SET/INSERT/etc.).
         if !sql.contains("@@") {
             return Ok(None);
         }
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let after_select = match trimmed.get(..6) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("SELECT") => {
+                let rest = &trimmed[6..];
+                if !rest.starts_with(char::is_whitespace) {
+                    return Ok(None);
+                }
+                rest.trim()
+            }
+            _ => return Ok(None),
+        };
 
-        // Extract variable names from the query
+        // Each comma-separated projection item must be a standalone @@[scope.]var [AS alias]
         lazy_static::lazy_static! {
-            static ref VAR_RE: Regex =
-                Regex::new(r"(?i)@@(global\.|session\.|local\.)?(\w+)").unwrap();
+            static ref SYSVAR_ITEM_RE: Regex = Regex::new(
+                r#"(?i)^@@(global\.|session\.|local\.)?(\w+)(?:\s+(?:as\s+)?(?:`[^`]+`|"[^"]+"|'[^']+'|\w+))?$"#
+            )
+            .unwrap();
         }
 
-        // (scope as written, name); GLOBAL or not.
-        let vars: Vec<(&str, &str)> = VAR_RE
-            .captures_iter(sql)
-            .map(|c| {
-                (
-                    c.get(1).map_or("", |m| m.as_str()),
-                    c.get(2).unwrap().as_str(),
-                )
-            })
-            .collect();
+        // (scope as written, name)
+        let mut vars: Vec<(&str, &str)> = Vec::new();
+        for item in after_select.split(',') {
+            let item = item.trim();
+            let Some(c) = SYSVAR_ITEM_RE.captures(item) else {
+                return Ok(None);
+            };
+            vars.push((
+                c.get(1).map_or("", |m| m.as_str()),
+                c.get(2).unwrap().as_str(),
+            ));
+        }
         let defaults = self.txn_manager.defaults();
         // Removed in MySQL 8.0.
         if let Some((_, gone)) = vars.iter().find(|(_, v)| {
