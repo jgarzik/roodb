@@ -135,6 +135,8 @@ pub struct ExecutorEngine {
     user_variables: UserVariables,
     /// Session connection collation (used for bare string literals)
     connection_collation: crate::collation::CollationId,
+    /// Optional runtime trigger host for row-level BEFORE/AFTER DML triggers
+    trigger_host: Option<Arc<dyn super::trigger::TriggerHost>>,
 }
 
 impl ExecutorEngine {
@@ -155,6 +157,7 @@ impl ExecutorEngine {
             raft_node: None,
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
     }
 
@@ -176,6 +179,7 @@ impl ExecutorEngine {
             raft_node: Some(raft_node),
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
     }
 
@@ -196,7 +200,15 @@ impl ExecutorEngine {
             raft_node: None,
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
+            trigger_host: None,
         }
+    }
+
+    /// Attach a runtime trigger host for row-level DML triggers.
+    #[must_use]
+    pub fn with_trigger_host(mut self, host: Arc<dyn super::trigger::TriggerHost>) -> Self {
+        self.trigger_host = Some(host);
+        self
     }
 
     /// Attach the session's `collation_connection`.
@@ -804,6 +816,38 @@ impl ExecutorEngine {
         Ok(super::index_maint::TableIndexes::from_table_def(def))
     }
 
+    fn table_resolved_columns(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> ExecutorResult<Vec<crate::planner::logical::ResolvedColumn>> {
+        let map_def = |def: &crate::catalog::TableDef| {
+            def.columns
+                .iter()
+                .enumerate()
+                .map(|(index, c)| crate::planner::logical::ResolvedColumn {
+                    table: table.table.clone(),
+                    name: c.name.clone(),
+                    index,
+                    data_type: c.data_type.clone(),
+                    nullable: c.nullable,
+                    default_value: c.default.clone(),
+                    is_outer_ref: false,
+                    collation: c.effective_collation(),
+                })
+                .collect()
+        };
+        if let Some(ref temp) = self.temp {
+            if let Some(def) = temp.get_table(table) {
+                return Ok(map_def(&def));
+            }
+        }
+        let catalog = self.catalog.read();
+        let def = catalog
+            .get_table(table)
+            .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+        Ok(map_def(def))
+    }
+
     fn take_expr(exprs: &[Arc<ExecExpr>], cursor: &mut usize) -> Arc<ExecExpr> {
         let e = Arc::clone(&exprs[*cursor]);
         *cursor += 1;
@@ -1357,7 +1401,8 @@ impl ExecutorEngine {
                         Some(self.mvcc.clone()),
                     )
                     .with_replace(*replace)
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1396,7 +1441,8 @@ impl ExecutorEngine {
                         Arc::clone(params),
                         self.user_variables.clone(),
                     )
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1464,7 +1510,9 @@ impl ExecutorEngine {
                         txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_columns(self.table_resolved_columns(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 
@@ -1524,7 +1572,9 @@ impl ExecutorEngine {
                         txn_context: self.writer_context(),
                         user_variables: self.user_variables.clone(),
                     })
-                    .with_indexes(self.table_indexes(table)?),
+                    .with_indexes(self.table_indexes(table)?)
+                    .with_columns(self.table_resolved_columns(table)?)
+                    .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
 

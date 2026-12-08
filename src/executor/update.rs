@@ -8,7 +8,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::planner::logical::{ResolvedColumn, ResolvedExpr};
-use crate::raft::RowChange;
 use crate::txn::{LockMode, MvccStorage};
 
 use crate::server::session::UserVariables;
@@ -20,12 +19,11 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::index_maint::{
-    format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes, TableIndexes,
-    UniqueCheckOutcome,
-};
+use super::index_maint::TableIndexes;
 use super::index_scan::{scan_index_for_dml, CompiledDmlIndexScan, MatchedDmlRow};
 use super::row::Row;
+use super::row_mutator::RowMutator;
+use super::trigger::TriggerHost;
 use super::Executor;
 
 /// Update executor
@@ -65,6 +63,12 @@ pub struct Update {
     user_variables: UserVariables,
     /// Maintained secondary indexes on this table
     indexes: TableIndexes,
+    /// Full table columns (for trigger OLD/NEW mapping and NOT NULL re-validation)
+    columns: Vec<ResolvedColumn>,
+    /// IGNORE modifier — skip rows hitting duplicate-key / conversion errors
+    ignore: bool,
+    /// Optional trigger host for BEFORE/AFTER UPDATE triggers
+    trigger_host: Option<Arc<dyn TriggerHost>>,
 }
 
 /// Parameters for creating an Update executor.
@@ -163,6 +167,9 @@ impl Update {
             done: false,
             user_variables: p.user_variables,
             indexes: TableIndexes::default(),
+            columns: Vec::new(),
+            ignore: false,
+            trigger_host: None,
         }
     }
 
@@ -172,14 +179,32 @@ impl Update {
         self.indexes = indexes;
         self
     }
+
+    /// Attach the table's full column descriptors (for triggers and NOT NULL checks).
+    #[must_use]
+    pub fn with_columns(mut self, columns: Vec<ResolvedColumn>) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    /// Enable `UPDATE IGNORE` error suppression.
+    #[must_use]
+    pub fn with_ignore(mut self, ignore: bool) -> Self {
+        self.ignore = ignore;
+        self
+    }
+
+    /// Attach a runtime trigger host so BEFORE/AFTER UPDATE triggers fire per row.
+    #[must_use]
+    pub fn with_trigger_host(mut self, host: Option<Arc<dyn TriggerHost>>) -> Self {
+        self.trigger_host = host;
+        self
+    }
 }
 
 impl Update {
-    /// Emit the correct Raft changes for an updated row.
-    ///
-    /// If a PK column was modified, the storage key changes:
-    /// we must delete the old key and insert at the new key.
-    /// Otherwise, emit a normal update at the same key.
+    /// Emit the row mutation through [`RowMutator`] (triggers, PK/secondary-index
+    /// locking & duplicate checks, constraints, and write-set emission).
     async fn emit_row_change(
         &mut self,
         old_key: Vec<u8>,
@@ -187,112 +212,32 @@ impl Update {
         row: &Row,
         row_version: Option<u64>,
     ) -> ExecutorResult<()> {
-        let new_value = self.layout.encode(row)?;
-
-        // Compute new PK-based key from updated row values
-        let new_key = if !self.pk_column_indices.is_empty() {
-            let pk_values: Vec<_> = self
-                .pk_column_indices
-                .iter()
-                .map(|&idx| row.get(idx).unwrap().clone())
-                .collect();
-            self.layout.encode_pk(&pk_values)
-        } else {
-            old_key.clone()
-        };
-
+        let mutator = RowMutator::new(
+            &self.table,
+            &self.layout,
+            &self.columns,
+            &self.pk_column_indices,
+            &self.indexes,
+            Some(self.mvcc.as_ref()),
+            self.trigger_host.as_ref(),
+        );
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("UPDATE requires transaction context".to_string())
         })?;
-
-        if new_key != old_key {
-            // PK changed: the row moves to a new key, which is an insert
-            // there. Lock the place as an insert does, then see whether it
-            // is taken.
-            let locked = ctx.locks_rows();
-            let new_pk_lock = if locked {
-                ctx.lock_for_insert(&new_key, true).await?
-            } else {
-                false
-            };
-            let taken = ctx.has_buffered_key(&new_key)
-                || (locked
-                    && !ctx.is_buffered_deleted(&new_key)
-                    && self.mvcc.get_current(&new_key).await?.is_some());
-            if taken {
-                if new_pk_lock {
-                    ctx.unlock_record(&new_key);
-                }
-                return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry '{}' for key '{}.PRIMARY'",
-                    format_pk_duplicate_values(&self.pk_column_indices, row),
-                    self.table
-                )));
-            }
-            match lock_and_check_indexes(
-                &self.indexes,
-                Some((&old_key, old_row)),
-                (&new_key, row),
-                Some(self.mvcc.as_ref()),
+        let outcome = mutator
+            .update_row(
+                old_key,
+                old_row,
+                row.clone(),
+                row_version,
+                None,
+                self.ignore,
                 ctx,
             )
-            .await
-            {
-                Ok(UniqueCheckOutcome::Ok) => {}
-                Ok(UniqueCheckOutcome::Duplicate(msg)) => {
-                    if new_pk_lock {
-                        ctx.unlock_record(&new_key);
-                    }
-                    return Err(super::error::ExecutorError::DuplicateKey(msg));
-                }
-                Err(e) => {
-                    if new_pk_lock {
-                        ctx.unlock_record(&new_key);
-                    }
-                    return Err(e);
-                }
-            }
-            // Delete old key, insert at new key
-            let del = match row_version {
-                Some(v) => RowChange::delete_with_version(old_key.clone(), v),
-                None => RowChange::delete(old_key.clone()),
-            };
-            ctx.add_change(del);
-            ctx.add_change(RowChange::insert(new_key.clone(), new_value));
-            maintain_indexes(
-                &self.indexes,
-                Some((&old_key, old_row)),
-                Some((&new_key, row)),
-                ctx,
-            );
-        } else {
-            // Same key: lock/check all moved secondary index entries before emitting changes.
-            if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
-                &self.indexes,
-                Some((&old_key, old_row)),
-                (&old_key, row),
-                Some(self.mvcc.as_ref()),
-                ctx,
-            )
-            .await?
-            {
-                return Err(super::error::ExecutorError::DuplicateKey(msg));
-            }
-            // Normal update
-            let upd = match row_version {
-                Some(v) => RowChange::update_with_version(old_key.clone(), new_value, v),
-                None => RowChange::update(old_key.clone(), new_value),
-            };
-            ctx.add_change(upd);
-            maintain_indexes(
-                &self.indexes,
-                Some((&old_key, old_row)),
-                Some((&old_key, row)),
-                ctx,
-            );
+            .await?;
+        if outcome.updated {
+            self.rows_updated += 1;
         }
-
-        self.rows_updated += 1;
         Ok(())
     }
 

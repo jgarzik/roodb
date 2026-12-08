@@ -520,16 +520,18 @@ impl QueryEngine {
             if events.is_some_and(|events| !events.contains(&trigger.event)) {
                 continue;
             }
-            for u in uses_of(&trigger.body) {
-                let Some(name) = self.canonical_in(&u.name, Some(&table.database)) else {
-                    continue;
-                };
-                if name == *table || self.temp.is_temp_table(&name) {
-                    continue;
-                }
-                match tables.iter_mut().find(|(t, _)| *t == name) {
-                    Some((_, write)) => *write |= u.write,
-                    None => tables.push((name, u.write)),
+            for stmt in trigger.statements() {
+                for u in uses_of(stmt) {
+                    let Some(name) = self.canonical_in(&u.name, Some(&table.database)) else {
+                        continue;
+                    };
+                    if name == *table || self.temp.is_temp_table(&name) {
+                        continue;
+                    }
+                    match tables.iter_mut().find(|(t, _)| *t == name) {
+                        Some((_, write)) => *write |= u.write,
+                        None => tables.push((name, u.write)),
+                    }
                 }
             }
         }

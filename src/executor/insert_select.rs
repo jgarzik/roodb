@@ -8,23 +8,19 @@ use super::rowcodec::TableLayout;
 use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedColumn;
-use crate::raft::RowChange;
 use crate::server::session::UserVariables;
 use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 
 use super::context::TransactionContext;
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, encode_row_key};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::{empty_params, ExecExpr};
-use super::index_maint::{
-    find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
-    TableIndexes, UniqueCheckOutcome,
-};
-use super::insert::execute_odku;
+use super::index_maint::TableIndexes;
 use super::row::Row;
+use super::row_mutator::{InsertRowOpts, RowMutator};
+use super::trigger::TriggerHost;
 use super::Executor;
 
 /// INSERT ... SELECT executor
@@ -70,6 +66,8 @@ pub struct InsertSelect {
     mvcc: Option<std::sync::Arc<crate::txn::MvccStorage>>,
     /// Maintained secondary indexes on this table
     indexes: TableIndexes,
+    /// Optional trigger host for BEFORE/AFTER INSERT (and REPLACE/ODKU) triggers
+    trigger_host: Option<Arc<dyn TriggerHost>>,
 }
 
 impl InsertSelect {
@@ -113,7 +111,15 @@ impl InsertSelect {
             )),
             mvcc,
             indexes: TableIndexes::default(),
+            trigger_host: None,
         }
+    }
+
+    /// Attach a runtime trigger host so BEFORE/AFTER triggers fire per row.
+    #[must_use]
+    pub fn with_trigger_host(mut self, host: Option<Arc<dyn TriggerHost>>) -> Self {
+        self.trigger_host = host;
+        self
     }
 
     /// Enable REPLACE semantics (delete conflicting PK and UNIQUE rows before insert).
@@ -244,176 +250,72 @@ impl InsertSelect {
             }
         }
 
-        // Validate NOT NULL constraints
-        for (col_idx, datum) in datums.iter_mut().enumerate() {
-            if col_idx < self.columns.len() && !self.columns[col_idx].nullable && datum.is_null() {
-                if self.ignore {
-                    *datum = if let Some(ref default_expr) = self.columns[col_idx].default_value {
-                        Datum::from_literal(&parse_default_value(default_expr))
+        let mutator = RowMutator::new(
+            &self.table,
+            &self.layout,
+            &self.columns,
+            &self.pk_column_indices,
+            &self.indexes,
+            self.mvcc.as_deref(),
+            self.trigger_host.as_ref(),
+        );
+
+        // Validate NOT NULL constraints (when BEFORE INSERT triggers exist,
+        // RowMutator enforces NOT NULL after the trigger populates NEW.col).
+        if !mutator.has_before_insert() {
+            for (col_idx, datum) in datums.iter_mut().enumerate() {
+                if col_idx < self.columns.len()
+                    && !self.columns[col_idx].nullable
+                    && datum.is_null()
+                {
+                    if self.ignore {
+                        *datum = if let Some(ref default_expr) = self.columns[col_idx].default_value
+                        {
+                            Datum::from_literal(&parse_default_value(default_expr))
+                        } else {
+                            Datum::default_for_type(&self.columns[col_idx].data_type)
+                        };
                     } else {
-                        Datum::default_for_type(&self.columns[col_idx].data_type)
-                    };
-                } else {
-                    return Err(super::error::ExecutorError::NullValue(format!(
-                        "Column '{}' cannot be null",
-                        self.columns[col_idx].name
-                    )));
+                        return Err(super::error::ExecutorError::NullValue(format!(
+                            "Column '{}' cannot be null",
+                            self.columns[col_idx].name
+                        )));
+                    }
                 }
             }
         }
 
         let row = Row::new(datums);
-
-        // Build storage key
-        let key = if !self.pk_column_indices.is_empty() {
-            let pk_values: Vec<_> = self
-                .pk_column_indices
-                .iter()
-                .map(|&idx| row.get(idx).unwrap().clone())
-                .collect();
-            encode_pk_key(self.layout.id, &pk_values)
-        } else {
-            encode_row_key(self.layout.id, row_id)
-        };
-        let value = self.layout.encode(&row)?;
-
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("INSERT requires transaction context".to_string())
         })?;
 
-        let locked = !self.pk_column_indices.is_empty() && ctx.locks_rows();
-        let pk_new_lock = if ctx.locks_rows() {
-            ctx.lock_for_insert(&key, locked).await?
-        } else {
-            false
+        let opts = InsertRowOpts {
+            replace: self.replace,
+            ignore: self.ignore,
+            is_multi_row: false,
+            on_duplicate: &self.on_duplicate,
+            auto_increment_indices: &self.auto_increment_indices,
+            params: &self.params,
+            user_variables: &self.user_variables,
+            strict,
+            check_storage_when_unlocked: false,
+            collect_warnings: false,
         };
 
-        if self.replace {
-            let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
-            let conflicts = find_unique_conflicts(
-                pk_key_opt,
-                &self.indexes,
-                &self.layout,
-                &row,
-                self.mvcc.as_deref(),
-                ctx,
-                false,
-            )
+        let outcome = mutator
+            .insert_row(row, row_id, auto_next, &opts, ctx)
             .await?;
-            for conflict in conflicts {
-                ctx.add_change(RowChange::delete(conflict.row_key.clone()));
-                maintain_indexes(
-                    &self.indexes,
-                    Some((&conflict.row_key, &conflict.row)),
-                    None,
-                    ctx,
-                );
-                self.rows_inserted += 1;
-            }
-        } else if !self.on_duplicate.is_empty() {
-            let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
-            let conflicts = find_unique_conflicts(
-                pk_key_opt,
-                &self.indexes,
-                &self.layout,
-                &row,
-                self.mvcc.as_deref(),
-                ctx,
-                true,
-            )
-            .await?;
-            if let Some(conflict) = conflicts.into_iter().next() {
-                let outcome = execute_odku(
-                    &self.table,
-                    &self.layout,
-                    &self.columns,
-                    &self.pk_column_indices,
-                    &self.auto_increment_indices,
-                    &self.indexes,
-                    &self.on_duplicate,
-                    &self.params,
-                    &self.user_variables,
-                    strict,
-                    self.ignore,
-                    conflict,
-                    &row,
-                    pk_key_opt,
-                    self.mvcc.as_deref(),
-                    ctx,
-                )
-                .await?;
-                if pk_new_lock && !ctx.locks_gaps() && !ctx.has_buffered_key(&key) {
-                    ctx.unlock_record(&key);
+        if let Some(explicit_id) = outcome.explicit_last_insert_id {
+            self.last_insert_id = explicit_id;
+        } else if outcome.inserted {
+            if let Some(id) = generated_auto_id {
+                if self.last_insert_id == 0 {
+                    self.last_insert_id = id;
                 }
-                if let Some(explicit_id) = outcome.explicit_last_insert_id {
-                    self.last_insert_id = explicit_id;
-                }
-                self.rows_inserted += outcome.affected_rows;
-                return Ok(());
-            }
-        } else {
-            // Duplicate check against intra-batch buffer and existing storage
-            // (prevents INSERT IGNORE from emitting orphan secondary index entries).
-            let is_duplicate = if !self.pk_column_indices.is_empty() {
-                if ctx.has_buffered_key(&key) {
-                    true
-                } else if ctx.is_buffered_deleted(&key) {
-                    false
-                } else if locked || self.ignore {
-                    match &self.mvcc {
-                        Some(mvcc) => mvcc.get_current(&key).await?.is_some(),
-                        None => false,
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_duplicate {
-                if pk_new_lock {
-                    ctx.unlock_record(&key);
-                }
-                if self.ignore {
-                    return Ok(());
-                }
-                return Err(super::error::ExecutorError::DuplicateKey(format!(
-                    "Duplicate entry '{}' for key '{}.PRIMARY'",
-                    format_pk_duplicate_values(&self.pk_column_indices, &row),
-                    self.table
-                )));
             }
         }
-
-        match lock_and_check_indexes(&self.indexes, None, (&key, &row), self.mvcc.as_deref(), ctx)
-            .await
-        {
-            Ok(UniqueCheckOutcome::Ok) => {}
-            Ok(UniqueCheckOutcome::Duplicate(msg)) => {
-                if pk_new_lock {
-                    ctx.unlock_record(&key);
-                }
-                if self.ignore {
-                    return Ok(());
-                }
-                return Err(super::error::ExecutorError::DuplicateKey(msg));
-            }
-            Err(e) => {
-                if pk_new_lock {
-                    ctx.unlock_record(&key);
-                }
-                return Err(e);
-            }
-        }
-
-        ctx.add_change(RowChange::insert(key.clone(), value).with_auto_inc(auto_next));
-        maintain_indexes(&self.indexes, None, Some((&key, &row)), ctx);
-        if let Some(id) = generated_auto_id {
-            if self.last_insert_id == 0 {
-                self.last_insert_id = id;
-            }
-        }
-        self.rows_inserted += 1;
+        self.rows_inserted += outcome.affected_rows;
         Ok(())
     }
 }

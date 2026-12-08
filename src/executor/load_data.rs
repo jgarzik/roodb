@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::{DataType, TableDef, TableName};
-use crate::raft::RowChange;
+use crate::planner::logical::ResolvedColumn;
 use crate::server::session::UserVariables;
 use crate::sql::load_data::{
     LoadDataDuplicate, LoadDataReader, LoadDataStmt, LoadDataTarget, LoadField,
@@ -23,17 +23,15 @@ use crate::txn::MvccStorage;
 
 use super::context::TransactionContext;
 use super::datum::Datum;
-use super::encoding::encode_row_key;
 use super::error::{ExecutorError, ExecutorResult};
 use super::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictDmlGuard, StrictFlags};
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::index_maint::{
-    find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
-    TableIndexes, UniqueCheckOutcome,
-};
+use super::index_maint::TableIndexes;
 use super::row::Row;
+use super::row_mutator::{InsertRowOpts, RowMutator};
 use super::rowcodec::TableLayout;
+use super::trigger::TriggerHost;
 
 /// Number of input records decoded per chunk before yielding cooperatively.
 pub const LOAD_DATA_CHUNK_SIZE: usize = 512;
@@ -80,6 +78,7 @@ pub async fn execute_load_data(
     user_variables: &UserVariables,
     mvcc: &MvccStorage,
     ctx: &mut TransactionContext,
+    trigger_host: Option<&Arc<dyn TriggerHost>>,
 ) -> ExecutorResult<LoadDataReport> {
     // Resolve target columns / @user_vars from optional `(col, @v, ...)` list.
     let resolved_targets: Vec<ResolvedTarget> = if stmt.targets.is_empty() {
@@ -149,6 +148,31 @@ pub async fn execute_load_data(
     let mut report = LoadDataReport::default();
     let mut row_num = 0u64;
     let mut chunks_processed = 0usize;
+
+    let resolved_columns: Vec<ResolvedColumn> = table_def
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| ResolvedColumn {
+            table: table.table.clone(),
+            name: c.name.clone(),
+            index: idx,
+            data_type: c.data_type.clone(),
+            nullable: c.nullable,
+            default_value: c.default.clone(),
+            is_outer_ref: false,
+            collation: c.effective_collation(),
+        })
+        .collect();
+    let mutator = RowMutator::new(
+        table,
+        layout,
+        &resolved_columns,
+        &pk_column_indices,
+        indexes,
+        Some(mvcc),
+        trigger_host,
+    );
 
     loop {
         if chunks_processed > 0 {
@@ -303,127 +327,63 @@ pub async fn execute_load_data(
             }
 
             // NOT NULL validation (warning 1263 under IGNORE / non-strict).
-            for (col_idx, datum) in datums.iter_mut().enumerate() {
-                let col = &table_def.columns[col_idx];
-                if !col.nullable && !col.auto_increment && datum.is_null() {
-                    if is_ignore || !strict.strict_trans_tables {
-                        report.warnings.push((
-                            1263,
-                            format!(
-                                "Column set to default value; NULL supplied to NOT NULL column '{}' at row {row_num}",
-                                col.name
-                            ),
-                        ));
-                        *datum = if let Some(ref d) = col.default {
-                            Datum::from_literal(&parse_default_value(d))
+            // When BEFORE INSERT triggers exist, RowMutator enforces NOT NULL after
+            // BEFORE INSERT has had a chance to populate NEW.col.
+            if !mutator.has_before_insert() {
+                for (col_idx, datum) in datums.iter_mut().enumerate() {
+                    let col = &table_def.columns[col_idx];
+                    if !col.nullable && !col.auto_increment && datum.is_null() {
+                        if is_ignore || !strict.strict_trans_tables {
+                            report.warnings.push((
+                                1263,
+                                format!(
+                                    "Column set to default value; NULL supplied to NOT NULL column '{}' at row {row_num}",
+                                    col.name
+                                ),
+                            ));
+                            *datum = if let Some(ref d) = col.default {
+                                Datum::from_literal(&parse_default_value(d))
+                            } else {
+                                Datum::default_for_type(&col.data_type)
+                            };
                         } else {
-                            Datum::default_for_type(&col.data_type)
-                        };
-                    } else {
-                        return Err(ExecutorError::NullValue(format!(
-                            "Column '{}' cannot be null",
-                            col.name
-                        )));
+                            return Err(ExecutorError::NullValue(format!(
+                                "Column '{}' cannot be null",
+                                col.name
+                            )));
+                        }
                     }
                 }
             }
 
             let row = Row::new(datums);
-            let key = if !pk_column_indices.is_empty() {
-                let pk_values: Vec<_> = pk_column_indices
-                    .iter()
-                    .map(|&idx| row.get(idx).unwrap().clone())
-                    .collect();
-                layout.encode_pk(&pk_values)
-            } else {
-                encode_row_key(layout.id, row_id)
+            let opts = InsertRowOpts {
+                replace: is_replace,
+                ignore: is_ignore,
+                is_multi_row: true,
+                on_duplicate: &[],
+                auto_increment_indices: &auto_increment_indices,
+                params: &params,
+                user_variables,
+                strict,
+                check_storage_when_unlocked: true,
+                collect_warnings: true,
             };
-            let value = layout.encode(&row)?;
-
-            let locked = !pk_column_indices.is_empty() && ctx.locks_rows();
-            let pk_new_lock = if ctx.locks_rows() {
-                ctx.lock_for_insert(&key, locked).await?
-            } else {
-                false
-            };
-
-            if is_replace {
-                let pk_key_opt = (!pk_column_indices.is_empty()).then_some(key.as_slice());
-                let conflicts = find_unique_conflicts(
-                    pk_key_opt,
-                    indexes,
-                    layout,
-                    &row,
-                    Some(mvcc),
-                    ctx,
-                    false,
-                )
+            let outcome = mutator
+                .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
-                for conflict in conflicts {
-                    ctx.add_change(RowChange::delete(conflict.row_key.clone()));
-                    maintain_indexes(indexes, Some((&conflict.row_key, &conflict.row)), None, ctx);
-                    report.deleted += 1;
-                    report.affected_rows += 1;
-                }
-            } else {
-                let is_duplicate = if !pk_column_indices.is_empty() {
-                    if ctx.has_buffered_key(&key) {
-                        true
-                    } else if ctx.is_buffered_deleted(&key) {
-                        false
-                    } else {
-                        mvcc.get_current(&key).await?.is_some()
-                    }
-                } else {
-                    false
-                };
-                if is_duplicate {
-                    if pk_new_lock {
-                        ctx.unlock_record(&key);
-                    }
-                    let msg = format!(
-                        "Duplicate entry '{}' for key '{}.PRIMARY'",
-                        format_pk_duplicate_values(&pk_column_indices, &row),
-                        table
-                    );
-                    if is_ignore {
-                        report.skipped += 1;
-                        report.warnings.push((1062, msg));
-                        continue 'row_loop;
-                    }
-                    return Err(ExecutorError::DuplicateKey(msg));
-                }
+            report.warnings.extend(outcome.warnings);
+            if outcome.skipped {
+                report.skipped += 1;
+                continue 'row_loop;
             }
-
-            match lock_and_check_indexes(indexes, None, (&key, &row), Some(mvcc), ctx).await {
-                Ok(UniqueCheckOutcome::Ok) => {}
-                Ok(UniqueCheckOutcome::Duplicate(msg)) => {
-                    if pk_new_lock {
-                        ctx.unlock_record(&key);
-                    }
-                    if is_ignore {
-                        report.skipped += 1;
-                        report.warnings.push((1062, msg));
-                        continue 'row_loop;
-                    }
-                    return Err(ExecutorError::DuplicateKey(msg));
-                }
-                Err(e) => {
-                    if pk_new_lock {
-                        ctx.unlock_record(&key);
-                    }
-                    return Err(e);
-                }
-            }
-
-            ctx.add_change(RowChange::insert(key.clone(), value).with_auto_inc(auto_next));
-            maintain_indexes(indexes, None, Some((&key, &row)), ctx);
+            report.deleted += outcome.deleted_conflicts;
             if let Some(id) = generated_auto_id {
                 if report.last_insert_id == 0 {
                     report.last_insert_id = id;
                 }
             }
-            report.affected_rows += 1;
+            report.affected_rows += outcome.affected_rows;
         }
     }
 

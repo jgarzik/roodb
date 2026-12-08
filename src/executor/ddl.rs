@@ -21,7 +21,7 @@ use crate::catalog::{
     TableName, TriggerDef, ViewDef,
 };
 use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
-use crate::raft::{ChangeSet, RaftNode, RowChange};
+use crate::raft::{ChangeSet, RaftNode};
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::storage::StorageEngine;
 
@@ -3928,29 +3928,19 @@ impl Executor for CreateTableAs {
                 };
                 let value = layout.encode(&row)?;
 
-                // Buffer the row change and secondary index entries for Raft replication
+                // Buffer the row change and secondary index entries through the
+                // sealed RowMutator write gate for Raft replication.
                 if let Some(ref mut ctx) = self.txn_context {
-                    if !pk_indices.is_empty() && ctx.has_buffered_key(&key) {
-                        return Err(ExecutorError::DuplicateKey(format!(
-                            "Duplicate entry '{}' for key '{}.PRIMARY'",
-                            super::index_maint::format_pk_duplicate_values(&pk_indices, &row),
-                            self.name.table
-                        )));
-                    }
-                    if let super::index_maint::UniqueCheckOutcome::Duplicate(msg) =
-                        super::index_maint::lock_and_check_indexes(
-                            &indexes,
-                            None,
-                            (&key, &row),
-                            None,
-                            ctx,
-                        )
-                        .await?
-                    {
-                        return Err(ExecutorError::DuplicateKey(msg));
-                    }
-                    ctx.add_change(RowChange::insert(key.clone(), value));
-                    super::index_maint::maintain_indexes(&indexes, None, Some((&key, &row)), ctx);
+                    let mutator = super::row_mutator::RowMutator::new(
+                        &self.name,
+                        &layout,
+                        &[],
+                        &pk_indices,
+                        &indexes,
+                        None,
+                        None,
+                    );
+                    mutator.insert_row_ctas(key, value, &row, ctx).await?;
                 }
                 self.rows_inserted += 1;
             }

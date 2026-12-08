@@ -40,14 +40,6 @@ enum PlanError {
     Planner(crate::planner::PlannerError),
 }
 
-/// Info extracted from INSERT plans for trigger firing
-struct InsertTriggerInfo {
-    table_name: TableName,
-    column_names: Vec<String>,
-    values: Vec<Vec<Arc<crate::executor::exec_expr::ExecExpr>>>,
-    params: Arc<[Datum]>,
-}
-
 /// Protocol-neutral statement execution for one client session.
 ///
 /// Owns the session state and reports every result through its
@@ -342,6 +334,7 @@ use crate::raft::NOT_PRIMARY;
 
 mod acl;
 mod lock_tables;
+mod trigger_host;
 
 /// A transaction variable's value, checked.
 #[derive(Debug, Clone, Copy)]
@@ -2016,307 +2009,28 @@ impl QueryEngine {
         catalog: &Catalog,
         locking_read: bool,
     ) -> Vec<crate::sql::PrivilegeRequirement> {
-        use crate::planner::logical::ResolvedStatement;
-        use crate::sql::PrivilegeRequirement as PR;
-
         let db = self.session.database.as_deref().unwrap_or("");
-        let select_from = |select: &crate::planner::logical::ResolvedSelect, locking: bool| {
-            let mut required = Vec::new();
-            select_privileges(select, &self.temp, catalog, db, locking, &mut required);
-            required
-        };
+        required_privileges_for_stmt(stmt, &self.temp, catalog, db, locking_read)
+    }
 
-        match stmt {
-            ResolvedStatement::Select(select) => select_from(select, locking_read),
-            ResolvedStatement::Insert {
-                table,
-                replace,
-                on_duplicate,
-                values,
-                ..
-            } => {
-                let mut privs: Vec<PR> = Vec::new();
-                if !self.temp.is_temp_table(table) {
-                    privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
-                    if *replace {
-                        privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
-                    }
-                    if !on_duplicate.is_empty() {
-                        privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
-                    }
-                }
-                for expr in values
-                    .iter()
-                    .flatten()
-                    .chain(on_duplicate.iter().map(|(_, e)| e))
-                {
-                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
-                }
-                privs
-            }
-            ResolvedStatement::InsertSelect {
-                table,
-                source,
-                replace,
-                on_duplicate,
-                ..
-            } => {
-                let mut privs: Vec<PR> = Vec::new();
-                if !self.temp.is_temp_table(table) {
-                    privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
-                    if *replace {
-                        privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
-                    }
-                    if !on_duplicate.is_empty() {
-                        privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
-                    }
-                }
-                for (_, expr) in on_duplicate {
-                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
-                }
-                privs.extend(self.extract_required_privileges(source, catalog, false));
-                privs
-            }
-            ResolvedStatement::Update {
-                table,
-                assignments,
-                filter,
-                order_by,
-                ..
-            } => {
-                let mut privs: Vec<PR> = Vec::new();
-                if !self.temp.is_temp_table(table) {
-                    privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
-                }
-                for expr in assignments
-                    .iter()
-                    .map(|a| &a.value)
-                    .chain(filter)
-                    .chain(order_by.iter().map(|(e, _)| e))
-                {
-                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
-                }
-                privs
-            }
-            ResolvedStatement::Delete {
-                table,
-                filter,
-                order_by,
-                ..
-            } => {
-                let mut privs: Vec<PR> = Vec::new();
-                if !self.temp.is_temp_table(table) {
-                    privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
-                }
-                for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
-                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
-                }
-                privs
-            }
-            ResolvedStatement::CreateTableAs { name, source, .. } => {
-                let mut privs: Vec<PR> =
-                    vec![RequiredPrivilege::create_table(&name.database).into()];
-                privs.extend(self.extract_required_privileges(source, catalog, false));
-                privs
-            }
-            ResolvedStatement::CreateTable { name, .. } => {
-                vec![RequiredPrivilege::create_table(&name.database).into()]
-            }
-            ResolvedStatement::CreateView { name, .. } => {
-                vec![RequiredPrivilege::create_view(&name.database, &name.table).into()]
-            }
-            ResolvedStatement::AlterTable { table, ops, .. } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else {
-                    let mut privs: Vec<PR> =
-                        vec![RequiredPrivilege::alter_table(&table.database, &table.table).into()];
-                    for op in ops {
-                        if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op
-                        {
-                            privs.push(
-                                RequiredPrivilege::drop_table(&table.database, &table.table).into(),
-                            );
-                            privs.push(
-                                RequiredPrivilege::new(
-                                    Privilege::Create,
-                                    PrivilegeObject::Table {
-                                        database: new_name.database.clone(),
-                                        table: new_name.table.clone(),
-                                    },
-                                )
-                                .into(),
-                            );
-                            privs.push(
-                                RequiredPrivilege::insert(&new_name.database, &new_name.table)
-                                    .into(),
-                            );
-                        }
-                    }
-                    privs
-                }
-            }
-            ResolvedStatement::RenameTable { pairs } => {
-                let mut privs = Vec::with_capacity(pairs.len() * 4);
-                for (old_name, new_name) in pairs {
-                    privs.push(
-                        RequiredPrivilege::alter_table(&old_name.database, &old_name.table).into(),
-                    );
-                    privs.push(
-                        RequiredPrivilege::drop_table(&old_name.database, &old_name.table).into(),
-                    );
-                    privs.push(
-                        RequiredPrivilege::new(
-                            Privilege::Create,
-                            PrivilegeObject::Table {
-                                database: new_name.database.clone(),
-                                table: new_name.table.clone(),
-                            },
-                        )
-                        .into(),
-                    );
-                    privs.push(
-                        RequiredPrivilege::insert(&new_name.database, &new_name.table).into(),
-                    );
-                }
-                privs
-            }
-            ResolvedStatement::DropView { name, .. } => {
-                vec![RequiredPrivilege::drop_table(&name.database, &name.table).into()]
-            }
-            ResolvedStatement::DropTable { name, .. } => {
-                if self.temp.is_temp_table(name) {
-                    vec![]
-                } else {
-                    vec![RequiredPrivilege::drop_table(&name.database, &name.table).into()]
-                }
-            }
-            ResolvedStatement::TruncateTable { table } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else {
-                    vec![RequiredPrivilege::drop_table(&table.database, &table.table).into()]
-                }
-            }
-            ResolvedStatement::DropMultipleTables { names, .. } => names
-                .iter()
-                .filter(|name| !self.temp.is_temp_table(name))
-                .map(|name| RequiredPrivilege::drop_table(&name.database, &name.table).into())
-                .collect(),
-            ResolvedStatement::CreateIndex { table, .. } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else {
-                    vec![RequiredPrivilege::create_index(&table.database, &table.table).into()]
-                }
-            }
-            ResolvedStatement::DropIndex { name, table, .. } => {
-                if let Some(table) = table {
-                    if self.temp.is_temp_table(table) {
-                        return vec![];
-                    }
-                    return vec![
-                        RequiredPrivilege::create_index(&table.database, &table.table).into(),
-                    ];
-                }
-                if self.temp.find_index_by_name(name).is_some() {
-                    return vec![];
-                }
-                let table = catalog
-                    .find_index_by_name(name)
-                    .map(|(table, _)| table.clone());
-                match table {
-                    Some(table) => {
-                        vec![RequiredPrivilege::create_index(&table.database, &table.table).into()]
-                    }
-                    None => vec![RequiredPrivilege::new(
-                        Privilege::Index,
-                        PrivilegeObject::Database(db.to_string()),
-                    )
-                    .into()],
-                }
-            }
-            // Legacy auth AST variants are unreachable through normal paths (all ACL
-            // statements run via acl_stmt); require SUPER as defense-in-depth.
-            ResolvedStatement::CreateUser { .. }
-            | ResolvedStatement::AlterUser { .. }
-            | ResolvedStatement::DropUser { .. }
-            | ResolvedStatement::SetPassword { .. }
-            | ResolvedStatement::Grant { .. }
-            | ResolvedStatement::Revoke { .. }
-            | ResolvedStatement::ShowGrants { .. } => {
-                vec![RequiredPrivilege::global(Privilege::Super).into()]
-            }
-            ResolvedStatement::ShowIndex { table } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else {
-                    vec![PR::AnyOnTable {
-                        database: table.database.clone(),
-                        table: table.table.clone(),
-                    }]
-                }
-            }
-            ResolvedStatement::ShowCreateTable { table, is_view } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else if *is_view || catalog.view_exists(table) {
-                    vec![
-                        RequiredPrivilege::show_view(&table.database, &table.table).into(),
-                        RequiredPrivilege::select(&table.database, &table.table).into(),
-                    ]
-                } else {
-                    vec![PR::AnyOnTable {
-                        database: table.database.clone(),
-                        table: table.table.clone(),
-                    }]
-                }
-            }
-            ResolvedStatement::CreateDatabase { name, .. } => {
-                vec![RequiredPrivilege::new(
-                    Privilege::Create,
-                    PrivilegeObject::Database(name.clone()),
-                )
-                .into()]
-            }
-            ResolvedStatement::AlterDatabase { name, .. } => {
-                vec![RequiredPrivilege::new(
-                    Privilege::Alter,
-                    PrivilegeObject::Database(name.clone()),
-                )
-                .into()]
-            }
-            ResolvedStatement::DropDatabase { name, .. } => {
-                vec![RequiredPrivilege::new(
-                    Privilege::Drop,
-                    PrivilegeObject::Database(name.clone()),
-                )
-                .into()]
-            }
-            ResolvedStatement::AnalyzeTable { table } => {
-                if self.temp.is_temp_table(table) {
-                    vec![]
-                } else {
-                    vec![
-                        RequiredPrivilege::select(&table.database, &table.table).into(),
-                        RequiredPrivilege::insert(&table.database, &table.table).into(),
-                    ]
-                }
-            }
-            ResolvedStatement::CheckTable { tables } => tables
-                .iter()
-                .filter(|table| !self.temp.is_temp_table(table))
-                .map(|table| RequiredPrivilege::select(&table.database, &table.table).into())
-                .collect(),
-            ResolvedStatement::Union { left, right, .. } => {
-                let mut privs = select_from(left, locking_read);
-                privs.extend(self.extract_required_privileges(right, catalog, locking_read));
-                privs
-            }
-            ResolvedStatement::Explain { inner, .. } => {
-                self.extract_required_privileges(inner, catalog, false)
-            }
-        }
+    /// Build a runtime [`TriggerHost`] for a DML statement whose tables are `active_tables`.
+    fn make_trigger_host(
+        &self,
+        active_tables: std::collections::HashSet<TableName>,
+    ) -> Arc<dyn crate::executor::trigger::TriggerHost> {
+        Arc::new(trigger_host::EngineTriggerHost {
+            catalog: Arc::clone(&self.catalog),
+            mvcc: Arc::clone(&self.mvcc),
+            raft_node: Arc::clone(&self.raft_node),
+            acl_store: Arc::clone(&self.acl_store),
+            temp: Arc::clone(&self.temp),
+            user_variables: self.session.user_variables(),
+            connection_collation: self.session.collation_connection,
+            client_host: self.client_ip.to_string(),
+            trigger_depth: self.trigger_depth + 1,
+            active_tables: Arc::new(active_tables),
+            read_only_txn: self.session.active.read_only,
+        })
     }
 
     /// Execute a compiled physical plan and send results.
@@ -2565,8 +2279,6 @@ impl QueryEngine {
             }
             Ok(())
         } else {
-            // Extract trigger info from INSERT plans before building executor
-            let insert_trigger_info = self.extract_insert_trigger_info(compiled, &params);
             // DDL runs here too, but only DML counts rows
             let command = match plan {
                 PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. } => {
@@ -2576,6 +2288,10 @@ impl QueryEngine {
                 PhysicalPlan::Delete { .. } => OkCommand::Delete,
                 _ => OkCommand::None,
             };
+
+            let active_tables: std::collections::HashSet<TableName> =
+                plan_use.used.iter().map(|(name, _)| name.clone()).collect();
+            let trigger_host = self.make_trigger_host(active_tables);
 
             // DML/DDL - execute and count affected rows
             let engine = ExecutorEngine::with_raft(
@@ -2588,7 +2304,8 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
-            .with_collation(self.session.collation_connection);
+            .with_collation(self.session.collation_connection)
+            .with_trigger_host(trigger_host);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -2622,18 +2339,21 @@ impl QueryEngine {
                 self.after_locked_schema_change(plan).await;
             }
 
-            // Fire triggers for INSERT operations
-            if let Some(ref trigger_info) = insert_trigger_info {
-                self.fire_insert_triggers(trigger_info).await?;
-            }
-
             // The statement's changes, and its triggers', are in the
             // session's write set. Under autocommit they commit now, in one
             // proposal; in a transaction, at COMMIT. Duplicates found when
             // the proposal is applied are skipped only for the statement's
-            // own rows (INSERT IGNORE), never for a trigger's.
+            // own rows (INSERT IGNORE) when no triggers fired on the table.
             if let Some(txn_id) = implicit_txn_id {
-                let ignore_dups = executor.is_ignore_duplicates() && insert_trigger_info.is_none();
+                let target_has_triggers = match plan {
+                    PhysicalPlan::Insert { table, .. }
+                    | PhysicalPlan::InsertSelect { table, .. } => {
+                        !self.temp.is_temp_table(table)
+                            && !self.catalog.read().triggers_on_table(table).is_empty()
+                    }
+                    _ => false,
+                };
+                let ignore_dups = executor.is_ignore_duplicates() && !target_has_triggers;
                 self.end_implicit_txn(txn_id, ignore_dups).await?;
             }
 
@@ -8610,7 +8330,11 @@ impl QueryEngine {
         // A trigger runs inside the statement that fires it: it may not end
         // or start a transaction, nor change the schema, which commits
         // (MySQL 1422).
-        if ends_transaction(&def.body.to_string()) || commits_implicitly(&def.body) {
+        if def
+            .statements()
+            .iter()
+            .any(|s| ends_transaction(&s.to_string()) || commits_implicitly(s))
+        {
             return self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await;
         }
         // The table as the catalog knows it: in the session's database
@@ -8835,158 +8559,6 @@ impl QueryEngine {
                 .await
             }
         }
-    }
-
-    /// Extract trigger-relevant info from an INSERT physical plan.
-    /// Returns (table_name, column_names, compiled_row_values, params) if triggers exist.
-    fn extract_insert_trigger_info(
-        &self,
-        compiled: &crate::executor::exec_expr::CompiledPlan,
-        params: &Arc<[Datum]>,
-    ) -> Option<InsertTriggerInfo> {
-        if let PhysicalPlan::Insert {
-            table,
-            columns,
-            values,
-            replace: false,
-            ..
-        } = &compiled.physical
-        {
-            // Stored triggers belong to stored tables, never to a session's
-            // temporary one.
-            if self.temp.is_temp_table(table) {
-                return None;
-            }
-            // Check if any triggers exist for this table
-            let catalog = self.catalog.read();
-            let has_before = !catalog
-                .get_triggers(
-                    table,
-                    crate::catalog::TriggerTiming::Before,
-                    crate::catalog::TriggerEvent::Insert,
-                )
-                .is_empty();
-            let has_after = !catalog
-                .get_triggers(
-                    table,
-                    crate::catalog::TriggerTiming::After,
-                    crate::catalog::TriggerEvent::Insert,
-                )
-                .is_empty();
-
-            if has_before || has_after {
-                let mut cursor = 0usize;
-                let mut compiled_values = Vec::with_capacity(values.len());
-                for row in values {
-                    let mut c_row = Vec::with_capacity(row.len());
-                    for _ in row {
-                        c_row.push(Arc::clone(&compiled.exprs[cursor]));
-                        cursor += 1;
-                    }
-                    compiled_values.push(c_row);
-                }
-                Some(InsertTriggerInfo {
-                    table_name: table.clone(),
-                    column_names: columns.iter().map(|c| c.name.clone()).collect(),
-                    values: compiled_values,
-                    params: Arc::clone(params),
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Fire INSERT triggers for each row that was inserted.
-    /// Resolves the trigger body with NEW bindings and executes through the full pipeline.
-    async fn fire_insert_triggers(&mut self, info: &InsertTriggerInfo) -> ProtocolResult<()> {
-        use crate::catalog::{TriggerEvent, TriggerTiming};
-        use crate::executor::exec_expr::{evaluate, EvalCtx};
-        use crate::executor::row::Row;
-        use crate::executor::trigger::{datum_to_sp_value, substitute_new_refs};
-
-        // Get triggers (both BEFORE and AFTER — for now we fire both post-execution)
-        let triggers: Vec<crate::catalog::TriggerDef> = {
-            let catalog = self.catalog.read();
-            let mut trigs = Vec::new();
-            trigs.extend(
-                catalog
-                    .get_triggers(
-                        &info.table_name,
-                        TriggerTiming::Before,
-                        TriggerEvent::Insert,
-                    )
-                    .into_iter()
-                    .cloned(),
-            );
-            trigs.extend(
-                catalog
-                    .get_triggers(&info.table_name, TriggerTiming::After, TriggerEvent::Insert)
-                    .into_iter()
-                    .cloned(),
-            );
-            trigs
-        };
-
-        if triggers.is_empty() {
-            return Ok(());
-        }
-
-        let empty_row = Row::empty();
-        let user_vars = self.session.user_variables();
-
-        // For each inserted row, fire all triggers
-        for value_row in &info.values {
-            let eval_ctx = EvalCtx::new(&empty_row, &info.params, &user_vars);
-            // Evaluate the row expressions to get actual values
-            let mut new_values = std::collections::HashMap::new();
-            for (col_idx, expr) in value_row.iter().enumerate() {
-                if col_idx < info.column_names.len() {
-                    let datum =
-                        evaluate(expr, &eval_ctx).unwrap_or(crate::executor::datum::Datum::Null);
-                    let sp_val = datum_to_sp_value(&datum);
-                    new_values.insert(info.column_names[col_idx].clone(), sp_val);
-                }
-            }
-
-            // Fire each trigger
-            for trigger in &triggers {
-                // Substitute NEW.col references in the trigger body
-                let substituted = substitute_new_refs(&trigger.body, &new_values);
-
-                // Execute the substituted statement through the full pipeline
-                // (in the trigger's database and with the trigger's DEFINER
-                // security context, as MySQL triggers always run as DEFINER).
-                let sql = substituted.to_string();
-                let callers = self.session.database.clone();
-                if let Err(err) = self
-                    .session
-                    .push_definer_context(&self.acl_store, &trigger.definer)
-                {
-                    return Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
-                        err.code,
-                        err.sql_state,
-                        err.message,
-                    )));
-                }
-                self.session
-                    .set_database(Some(trigger.table_name.database.clone()));
-                self.trigger_depth += 1;
-                let result = self.execute_sql_silent(&sql).await;
-                self.trigger_depth -= 1;
-                // The trigger's savepoints end with it.
-                let depth = self.trigger_depth;
-                self.session.savepoints.retain(|s| s.level <= depth);
-                self.session.set_database(callers);
-                self.session.pop_security_context();
-                result
-                    .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::InvalidOperation(e)))?;
-            }
-        }
-
-        Ok(())
     }
 
     /// Find the matching closing paren for an opening paren at `start`,
@@ -9332,6 +8904,9 @@ impl QueryEngine {
 
         let mvcc = self.mvcc.clone();
         let user_vars = self.session.user_variables();
+        let mut active = std::collections::HashSet::new();
+        active.insert(table.clone());
+        let trigger_host = self.make_trigger_host(active);
         let exec_res = execute_load_data(
             &stmt,
             &resolved_path,
@@ -9343,6 +8918,7 @@ impl QueryEngine {
             &user_vars,
             &mvcc,
             &mut txn_context,
+            Some(&trigger_host),
         )
         .await;
 
@@ -11437,6 +11013,317 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
         DdlJobError::Executor(err) => err,
         DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
     })
+}
+
+/// Extract all privileges required to execute `stmt` (shared between
+/// [`QueryEngine`] and [`trigger_host::EngineTriggerHost`]).
+pub(super) fn required_privileges_for_stmt(
+    stmt: &crate::planner::logical::ResolvedStatement,
+    temp: &SessionStorage,
+    catalog: &Catalog,
+    db: &str,
+    locking_read: bool,
+) -> Vec<crate::sql::PrivilegeRequirement> {
+    use crate::planner::logical::ResolvedStatement;
+    use crate::sql::PrivilegeRequirement as PR;
+
+    let select_from = |select: &crate::planner::logical::ResolvedSelect, locking: bool| {
+        let mut required = Vec::new();
+        select_privileges(select, temp, catalog, db, locking, &mut required);
+        required
+    };
+
+    match stmt {
+        ResolvedStatement::Select(select) => select_from(select, locking_read),
+        ResolvedStatement::Insert {
+            table,
+            replace,
+            on_duplicate,
+            values,
+            ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            if !temp.is_temp_table(table) {
+                privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
+                }
+            }
+            for expr in values
+                .iter()
+                .flatten()
+                .chain(on_duplicate.iter().map(|(_, e)| e))
+            {
+                expr_privileges(expr, temp, catalog, db, &mut privs);
+            }
+            privs
+        }
+        ResolvedStatement::InsertSelect {
+            table,
+            source,
+            replace,
+            on_duplicate,
+            ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            if !temp.is_temp_table(table) {
+                privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
+                }
+            }
+            for (_, expr) in on_duplicate {
+                expr_privileges(expr, temp, catalog, db, &mut privs);
+            }
+            privs.extend(required_privileges_for_stmt(
+                source, temp, catalog, db, false,
+            ));
+            privs
+        }
+        ResolvedStatement::Update {
+            table,
+            assignments,
+            filter,
+            order_by,
+            ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            if !temp.is_temp_table(table) {
+                privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
+            }
+            for expr in assignments
+                .iter()
+                .map(|a| &a.value)
+                .chain(filter)
+                .chain(order_by.iter().map(|(e, _)| e))
+            {
+                expr_privileges(expr, temp, catalog, db, &mut privs);
+            }
+            privs
+        }
+        ResolvedStatement::Delete {
+            table,
+            filter,
+            order_by,
+            ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            if !temp.is_temp_table(table) {
+                privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+            }
+            for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
+                expr_privileges(expr, temp, catalog, db, &mut privs);
+            }
+            privs
+        }
+        ResolvedStatement::CreateTableAs { name, source, .. } => {
+            let mut privs: Vec<PR> = vec![RequiredPrivilege::create_table(&name.database).into()];
+            privs.extend(required_privileges_for_stmt(
+                source, temp, catalog, db, false,
+            ));
+            privs
+        }
+        ResolvedStatement::CreateTable { name, .. } => {
+            vec![RequiredPrivilege::create_table(&name.database).into()]
+        }
+        ResolvedStatement::CreateView { name, .. } => {
+            vec![RequiredPrivilege::create_view(&name.database, &name.table).into()]
+        }
+        ResolvedStatement::AlterTable { table, ops, .. } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else {
+                let mut privs: Vec<PR> =
+                    vec![RequiredPrivilege::alter_table(&table.database, &table.table).into()];
+                for op in ops {
+                    if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
+                        privs.push(
+                            RequiredPrivilege::drop_table(&table.database, &table.table).into(),
+                        );
+                        privs.push(
+                            RequiredPrivilege::new(
+                                Privilege::Create,
+                                PrivilegeObject::Table {
+                                    database: new_name.database.clone(),
+                                    table: new_name.table.clone(),
+                                },
+                            )
+                            .into(),
+                        );
+                        privs.push(
+                            RequiredPrivilege::insert(&new_name.database, &new_name.table).into(),
+                        );
+                    }
+                }
+                privs
+            }
+        }
+        ResolvedStatement::RenameTable { pairs } => {
+            let mut privs = Vec::with_capacity(pairs.len() * 4);
+            for (old_name, new_name) in pairs {
+                privs.push(
+                    RequiredPrivilege::alter_table(&old_name.database, &old_name.table).into(),
+                );
+                privs.push(
+                    RequiredPrivilege::drop_table(&old_name.database, &old_name.table).into(),
+                );
+                privs.push(
+                    RequiredPrivilege::new(
+                        Privilege::Create,
+                        PrivilegeObject::Table {
+                            database: new_name.database.clone(),
+                            table: new_name.table.clone(),
+                        },
+                    )
+                    .into(),
+                );
+                privs.push(RequiredPrivilege::insert(&new_name.database, &new_name.table).into());
+            }
+            privs
+        }
+        ResolvedStatement::DropView { name, .. } => {
+            vec![RequiredPrivilege::drop_table(&name.database, &name.table).into()]
+        }
+        ResolvedStatement::DropTable { name, .. } => {
+            if temp.is_temp_table(name) {
+                vec![]
+            } else {
+                vec![RequiredPrivilege::drop_table(&name.database, &name.table).into()]
+            }
+        }
+        ResolvedStatement::TruncateTable { table } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else {
+                vec![RequiredPrivilege::drop_table(&table.database, &table.table).into()]
+            }
+        }
+        ResolvedStatement::DropMultipleTables { names, .. } => names
+            .iter()
+            .filter(|name| !temp.is_temp_table(name))
+            .map(|name| RequiredPrivilege::drop_table(&name.database, &name.table).into())
+            .collect(),
+        ResolvedStatement::CreateIndex { table, .. } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else {
+                vec![RequiredPrivilege::create_index(&table.database, &table.table).into()]
+            }
+        }
+        ResolvedStatement::DropIndex { name, table, .. } => {
+            if let Some(table) = table {
+                if temp.is_temp_table(table) {
+                    return vec![];
+                }
+                return vec![RequiredPrivilege::create_index(&table.database, &table.table).into()];
+            }
+            if temp.find_index_by_name(name).is_some() {
+                return vec![];
+            }
+            let table = catalog
+                .find_index_by_name(name)
+                .map(|(table, _)| table.clone());
+            match table {
+                Some(table) => {
+                    vec![RequiredPrivilege::create_index(&table.database, &table.table).into()]
+                }
+                None => vec![RequiredPrivilege::new(
+                    Privilege::Index,
+                    PrivilegeObject::Database(db.to_string()),
+                )
+                .into()],
+            }
+        }
+        // Legacy auth AST variants are unreachable through normal paths (all ACL
+        // statements run via acl_stmt); require SUPER as defense-in-depth.
+        ResolvedStatement::CreateUser { .. }
+        | ResolvedStatement::AlterUser { .. }
+        | ResolvedStatement::DropUser { .. }
+        | ResolvedStatement::SetPassword { .. }
+        | ResolvedStatement::Grant { .. }
+        | ResolvedStatement::Revoke { .. }
+        | ResolvedStatement::ShowGrants { .. } => {
+            vec![RequiredPrivilege::global(Privilege::Super).into()]
+        }
+        ResolvedStatement::ShowIndex { table } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else {
+                vec![PR::AnyOnTable {
+                    database: table.database.clone(),
+                    table: table.table.clone(),
+                }]
+            }
+        }
+        ResolvedStatement::ShowCreateTable { table, is_view } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else if *is_view || catalog.view_exists(table) {
+                vec![
+                    RequiredPrivilege::show_view(&table.database, &table.table).into(),
+                    RequiredPrivilege::select(&table.database, &table.table).into(),
+                ]
+            } else {
+                vec![PR::AnyOnTable {
+                    database: table.database.clone(),
+                    table: table.table.clone(),
+                }]
+            }
+        }
+        ResolvedStatement::CreateDatabase { name, .. } => {
+            vec![
+                RequiredPrivilege::new(Privilege::Create, PrivilegeObject::Database(name.clone()))
+                    .into(),
+            ]
+        }
+        ResolvedStatement::AlterDatabase { name, .. } => {
+            vec![
+                RequiredPrivilege::new(Privilege::Alter, PrivilegeObject::Database(name.clone()))
+                    .into(),
+            ]
+        }
+        ResolvedStatement::DropDatabase { name, .. } => {
+            vec![
+                RequiredPrivilege::new(Privilege::Drop, PrivilegeObject::Database(name.clone()))
+                    .into(),
+            ]
+        }
+        ResolvedStatement::AnalyzeTable { table } => {
+            if temp.is_temp_table(table) {
+                vec![]
+            } else {
+                vec![
+                    RequiredPrivilege::select(&table.database, &table.table).into(),
+                    RequiredPrivilege::insert(&table.database, &table.table).into(),
+                ]
+            }
+        }
+        ResolvedStatement::CheckTable { tables } => tables
+            .iter()
+            .filter(|table| !temp.is_temp_table(table))
+            .map(|table| RequiredPrivilege::select(&table.database, &table.table).into())
+            .collect(),
+        ResolvedStatement::Union { left, right, .. } => {
+            let mut privs = select_from(left, locking_read);
+            privs.extend(required_privileges_for_stmt(
+                right,
+                temp,
+                catalog,
+                db,
+                locking_read,
+            ));
+            privs
+        }
+        ResolvedStatement::Explain { inner, .. } => {
+            required_privileges_for_stmt(inner, temp, catalog, db, false)
+        }
+    }
 }
 
 /// SELECT (and locking-read UPDATE|DELETE|LOCK TABLES when `locking_read`)

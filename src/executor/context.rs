@@ -161,6 +161,16 @@ impl TransactionContext {
         self.reads_at.unwrap_or(0)
     }
 
+    /// Current mark in the transaction's write set (for trigger-local savepoints).
+    pub fn write_set_mark(&self) -> Mark {
+        self.writes.lock().mark()
+    }
+
+    /// Truncate the transaction's write set back to `mark` (for trigger-local `ROLLBACK TO SAVEPOINT`).
+    pub fn truncate_write_set(&mut self, mark: Mark) {
+        self.writes.lock().truncate(mark);
+    }
+
     /// Take row locks through `locks` for the rest of this statement.
     pub fn with_locks(mut self, locks: LockHandle) -> Self {
         self.locks = Some(locks);
@@ -415,8 +425,16 @@ impl TransactionContext {
         }
     }
 
-    /// Add a row change to the write set.
-    pub fn add_change(&mut self, change: RowChange) {
+    /// Add a user-table DML row or secondary-index change to the write set.
+    ///
+    /// Gated by [`super::row_mutator::DmlWriteProof`] so that no DML executor
+    /// can emit row or index writes without passing through
+    /// [`super::row_mutator::RowMutator`].
+    pub(crate) fn add_dml_change(
+        &mut self,
+        change: RowChange,
+        _proof: super::row_mutator::DmlWriteProof,
+    ) {
         self.writes.lock().push(change);
     }
 
@@ -1595,8 +1613,15 @@ mod tests {
         // BEGIN; INSERT (5, 0), (9, 0): an earlier statement of the
         // transaction left the rows in its write set.
         let mut earlier = TransactionContext::new(42, view());
-        earlier.add_change(RowChange::insert(b"k\x05".to_vec(), b"row5".to_vec()));
-        earlier.add_change(RowChange::insert(b"k\x09".to_vec(), b"row9".to_vec()));
+        let proof = super::super::row_mutator::test_dml_write_proof();
+        earlier.add_dml_change(
+            RowChange::insert(b"k\x05".to_vec(), b"row5".to_vec()),
+            proof,
+        );
+        earlier.add_dml_change(
+            RowChange::insert(b"k\x09".to_vec(), b"row9".to_vec()),
+            proof,
+        );
         let ctx = TransactionContext::in_write_set(42, view(), earlier.writes.clone()).with_locks(
             LockHandle {
                 manager: Arc::clone(&lock_mgr),
