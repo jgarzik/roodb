@@ -10,10 +10,13 @@ use parking_lot::Mutex;
 
 use crate::executor::cancel::Interrupt;
 use crate::executor::context::SharedWriteSet;
+use crate::sql::AccountId;
 
 /// What a connection is doing, as its session last recorded it.
 #[derive(Debug, Clone)]
 pub struct Activity {
+    /// The authenticated account (`user@host`) owning this connection, if logged in.
+    pub account: Option<AccountId>,
     /// The user the connection logged in as (empty before login).
     pub user: String,
     /// Where the client connects from: `ip:port`.
@@ -47,6 +50,11 @@ impl ConnectionEntry {
     /// The user the connection logged in as (empty before login).
     pub fn user(&self) -> String {
         self.activity.lock().user.clone()
+    }
+
+    /// The authenticated account (`user@host`) owning this connection.
+    pub fn account(&self) -> Option<AccountId> {
+        self.activity.lock().account.clone()
     }
 }
 
@@ -91,20 +99,30 @@ impl Process {
 #[derive(Clone)]
 pub struct ProcessList {
     connections: Arc<Connections>,
-    /// The session's user: a user sees their own connections, `root` (in
-    /// place of MySQL's PROCESS privilege) every one.
-    user: String,
+    /// The session's authenticated account (`user@host`): without `PROCESS`,
+    /// an account sees only connections owned by the same account.
+    account: Option<AccountId>,
+    /// Whether the caller holds `PROCESS` (or `SUPER`) and sees all connections.
+    can_see_all: bool,
 }
 
 impl ProcessList {
-    pub fn new(connections: Arc<Connections>, user: String) -> Self {
-        Self { connections, user }
+    pub fn new(
+        connections: Arc<Connections>,
+        account: Option<AccountId>,
+        can_see_all: bool,
+    ) -> Self {
+        Self {
+            connections,
+            account,
+            can_see_all,
+        }
     }
 
     /// The rows, statements in full.
     pub fn rows(&self) -> Vec<crate::executor::row::Row> {
         self.connections
-            .processes(&self.user, self.user == "root")
+            .processes(self.account.as_ref(), self.can_see_all)
             .iter()
             .map(|p| p.row(str::to_string))
             .collect()
@@ -129,6 +147,7 @@ impl Connections {
         writes: SharedWriteSet,
     ) -> Registration {
         let activity = Arc::new(Mutex::new(Activity {
+            account: None,
             user: String::new(),
             host,
             db: None,
@@ -175,8 +194,8 @@ impl Connections {
             .collect()
     }
 
-    /// The open connections, by ID; only those of `user` unless `all`.
-    pub fn processes(&self, user: &str, all: bool) -> Vec<Process> {
+    /// The open connections, by ID; only those owned by `caller_account` unless `all`.
+    pub fn processes(&self, caller_account: Option<&AccountId>, all: bool) -> Vec<Process> {
         let entries: Vec<(u32, ConnectionEntry)> = self
             .open
             .lock()
@@ -188,8 +207,12 @@ impl Connections {
             .into_iter()
             .filter_map(|(id, entry)| {
                 let activity = entry.activity.lock().clone();
-                if !all && activity.user != user {
-                    return None;
+                if !all {
+                    let same_owner = caller_account
+                        .is_some_and(|caller| activity.account.as_ref() == Some(caller));
+                    if !same_owner {
+                        return None;
+                    }
                 }
                 let state = entry.interrupt.wait_state().unwrap_or(activity.state);
                 Some(Process {
@@ -335,9 +358,16 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// Record the user the connection logged in as.
+    /// Record the authenticated account (`user@host`) owning the connection.
+    pub fn set_account(&self, account: &AccountId) {
+        let mut a = self.activity.lock();
+        a.user = account.user.clone();
+        a.account = Some(account.clone());
+    }
+
+    /// Record the user the connection logged in as (defaults host to `%`).
     pub fn set_user(&self, user: &str) {
-        self.activity.lock().user = user.to_string();
+        self.set_account(&AccountId::with_any_host(user));
     }
 
     /// A request begins: `command` running `info` in stage `state`. Any
@@ -454,7 +484,7 @@ mod tests {
             Interrupt::new(),
             SharedWriteSet::default(),
         );
-        mine.set_user("alice");
+        mine.set_account(&AccountId::new("alice", "localhost"));
         mine.begin("Query", "executing", "SELECT 1", Some("db1"));
         let other = connections.register(
             2,
@@ -462,10 +492,11 @@ mod tests {
             Interrupt::new(),
             SharedWriteSet::default(),
         );
-        other.set_user("bob");
+        other.set_account(&AccountId::new("alice", "%"));
         other.idle(None);
 
-        let all = connections.processes("alice", true);
+        let alice_local = AccountId::new("alice", "localhost");
+        let all = connections.processes(Some(&alice_local), true);
         assert_eq!(all.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(all[0].command, "Sleep");
         assert_eq!(all[0].info, None);
@@ -475,7 +506,8 @@ mod tests {
         assert_eq!(all[1].db.as_deref(), Some("db1"));
         assert_eq!(all[1].host, "10.0.0.1:5000");
 
-        let own = connections.processes("alice", false);
+        // Same username at different host pattern is a distinct account owner.
+        let own = connections.processes(Some(&alice_local), false);
         assert_eq!(own.iter().map(|p| p.id).collect::<Vec<_>>(), [3]);
     }
 }

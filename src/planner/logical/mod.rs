@@ -293,8 +293,8 @@ impl ResolvedExpr {
             } => {
                 let upper = name.to_ascii_uppercase();
                 match upper.as_str() {
-                    "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
-                    | "SCHEMA" | "VERSION" | "CHARSET" | "COLLATION" => {
+                    "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "SYSTEM_USER"
+                    | "DATABASE" | "SCHEMA" | "VERSION" | "CHARSET" | "COLLATION" => {
                         CollationAttr::sysconst(CollationId::Utf8mb3GeneralCi)
                     }
                     "WEIGHT_STRING" | "UNHEX" | "AES_ENCRYPT" | "AES_DECRYPT" | "COMPRESS"

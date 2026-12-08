@@ -69,6 +69,10 @@ pub struct QueryEngine {
     txn_manager: Arc<TransactionManager>,
     /// Raft node for consensus
     raft_node: Arc<RaftNode>,
+    /// Raft-synchronized, lock-free-read ACL store
+    pub(crate) acl_store: Arc<crate::sql::AclStore>,
+    /// Global `activate_all_roles_on_login` flag
+    pub(crate) activate_all_roles_on_login: Arc<std::sync::atomic::AtomicBool>,
     /// Prepared statement manager (per-connection)
     pub(crate) prepared_stmts: PreparedStatementManager,
     /// Per-connection MVCC storage (avoids Arc::new per query)
@@ -707,6 +711,8 @@ impl QueryEngine {
             session,
             txn_manager: ctx.txn_manager.clone(),
             raft_node: ctx.raft_node.clone(),
+            acl_store: ctx.acl_store.clone(),
+            activate_all_roles_on_login: ctx.activate_all_roles_on_login.clone(),
             prepared_stmts: PreparedStatementManager::new(),
             mvcc,
             temp,
@@ -736,17 +742,39 @@ impl QueryEngine {
         self.interrupt.clone()
     }
 
-    /// The user the session logged in as.
+    /// Record the authenticated account (`user@host`) and initial active roles.
+    pub fn set_authenticated(&mut self, auth: crate::server::auth::AuthenticatedAccount) {
+        self.registration.set_account(&auth.account);
+        self.session.set_authenticated(auth);
+        self.registration.idle(self.session.database.as_deref());
+    }
+
+    /// The user the session logged in as (test helper; defaults host to `%`).
     pub fn set_user(&mut self, user: &str) {
         self.session.set_user(user.to_string());
         self.registration.set_user(user);
         self.registration.idle(self.session.database.as_deref());
     }
 
+    /// Authorize `USE db` / initial database selection. Returns `Ok(())` if the
+    /// account holds any privilege on `db` (or `db` is `information_schema`),
+    /// otherwise `Err(AuthzError)` (1044).
+    pub fn authorize_database_access(&mut self, db: &str) -> Result<(), crate::sql::AuthzError> {
+        let client_host = self.session.client_host.clone();
+        let eff = self.session.effective_privileges(&self.acl_store);
+        eff.authorize(
+            &[crate::sql::PrivilegeRequirement::AnyOnDatabase(
+                db.to_string(),
+            )],
+            &client_host,
+        )
+        .map(|_| ())
+    }
+
     /// `KILL [CONNECTION | QUERY] id`, also `COM_PROCESS_KILL`: interrupt
-    /// another connection's statement, or end the connection. A user may
-    /// kill their own connections; `root` (in place of MySQL's
-    /// CONNECTION_ADMIN or SUPER) any.
+    /// another connection's statement, or end the connection. An account may
+    /// kill its own connections (`user@host`); `CONNECTION_ADMIN` or `SUPER`
+    /// may kill any.
     pub fn kill(&mut self, id: u64, query_only: bool) -> Result<(), QueryError> {
         let Some(target) = self.connections.get(id) else {
             return Err(QueryError::new(
@@ -755,7 +783,12 @@ impl QueryEngine {
                 format!("Unknown thread id: {id}"),
             ));
         };
-        if target.user() != self.session.user && self.session.user != "root" {
+        let same_owner = self.session.account.is_some() && target.account() == self.session.account;
+        let can_kill_other = self
+            .session
+            .effective_privileges(&self.acl_store)
+            .can_kill_other();
+        if !same_owner && !can_kill_other {
             return Err(QueryError::new(
                 codes::ER_KILL_DENIED_ERROR,
                 states::GENERAL_ERROR,
@@ -6674,6 +6707,14 @@ impl QueryEngine {
             return self.send_ok().await.map(Some);
         }
 
+        // Check privilege before revealing whether the database exists (MySQL 1044).
+        if let Err(err) = self.authorize_database_access(&db_name) {
+            return self
+                .send_error(err.code, err.sql_state, &err.message)
+                .await
+                .map(|_| Some(()));
+        }
+
         // Check if database exists in the catalog
         let exists = {
             let catalog = self.catalog.read();
@@ -6694,15 +6735,21 @@ impl QueryEngine {
         self.send_ok().await.map(Some)
     }
 
-    /// Send a result set from in-memory column names and rows
     /// The open connections this session may see, as rows of
-    /// `SHOW PROCESSLIST`, with `info` shaping each statement's text. A
-    /// user sees their own connections; `root` (in place of MySQL's PROCESS
-    /// privilege) every one.
-    fn processlist_rows(&self, info: impl Fn(&str) -> String) -> Vec<crate::executor::row::Row> {
-        let user = &self.session.user;
+    /// `SHOW PROCESSLIST`, with `info` shaping each statement's text. An
+    /// account sees its own connections (`user@host`); `PROCESS` or `SUPER`
+    /// sees every connection.
+    fn processlist_rows(
+        &mut self,
+        info: impl Fn(&str) -> String,
+    ) -> Vec<crate::executor::row::Row> {
+        let can_see_all = self
+            .session
+            .effective_privileges(&self.acl_store)
+            .can_see_all_processes();
+        let account = self.session.account.clone();
         self.connections
-            .processes(user, user == "root")
+            .processes(account.as_ref(), can_see_all)
             .iter()
             .map(|p| p.row(&info))
             .collect()
@@ -6710,10 +6757,15 @@ impl QueryEngine {
 
     /// The connections this session may see, for
     /// `information_schema.PROCESSLIST`.
-    fn process_list(&self) -> crate::server::connections::ProcessList {
+    fn process_list(&mut self) -> crate::server::connections::ProcessList {
+        let can_see_all = self
+            .session
+            .effective_privileges(&self.acl_store)
+            .can_see_all_processes();
         crate::server::connections::ProcessList::new(
             self.connections.clone(),
-            self.session.user.clone(),
+            self.session.account.clone(),
+            can_see_all,
         )
     }
 

@@ -1,11 +1,13 @@
 //! Client authentication shared by all wire protocols.
 //!
-//! Accounts live in `system.users`. The stored credential is the
-//! mysql_native_password hash, hex(SHA1(SHA1(password))), which can be
-//! checked against either a native challenge response or a cleartext
-//! password received over TLS. Each protocol supplies the check for the
-//! credential form it receives; everything else is common.
+//! Accounts live in `mysql.users` and are mirrored in the Raft-synced
+//! [`AclStore`]. The stored credential is the `mysql_native_password` hash,
+//! `hex(SHA1(SHA1(password)))`, which can be checked against either a native
+//! challenge response or a cleartext password received over TLS. Each protocol
+//! supplies the check for the credential form it receives; everything else is
+//! common.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -15,7 +17,7 @@ use tracing::warn;
 
 use crate::catalog::system_tables::SYSTEM_USERS;
 use crate::executor::Datum;
-use crate::sql::privileges::HostPattern;
+use crate::sql::privileges::{AccountId, AclStore, AclUser, HostPattern};
 use crate::storage::StorageEngine;
 
 /// Why authentication did not succeed.
@@ -29,9 +31,25 @@ pub enum AuthError {
     Internal(String),
 }
 
-/// An account row from `system.users`.
+/// Successful authentication result carrying the matched grant account and
+/// initial session role state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedAccount {
+    /// The matched `mysql.users` account (`user@host_pattern`), used for
+    /// `CURRENT_USER()`, privilege evaluation, and connection ownership.
+    pub account: AccountId,
+    /// The client's connecting host string (for `USER()`).
+    pub client_host: String,
+    /// Roles active immediately upon login (from `default_roles` or
+    /// `activate_all_roles_on_login`).
+    pub initial_roles: BTreeSet<AccountId>,
+}
+
+/// An account row from `mysql.users`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRecord {
+    /// Matched host pattern from `mysql.users`
+    pub host: String,
     /// hex(SHA1(SHA1(password))), or empty for an empty password
     pub password_hash: String,
     /// Account is administratively locked
@@ -40,26 +58,84 @@ pub struct UserRecord {
     pub password_expired: bool,
 }
 
+impl From<&AclUser> for UserRecord {
+    fn from(user: &AclUser) -> Self {
+        Self {
+            host: user.account.host.clone(),
+            password_hash: user.password_hash.clone(),
+            account_locked: user.account_locked,
+            password_expired: user.password_expired,
+        }
+    }
+}
+
 /// Hash checked when the account does not exist, so that an unknown user
 /// costs the same work as a wrong password.
 const DUMMY_PASSWORD_HASH: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
-/// Authenticate `username` connecting from `client_ip`.
-///
-/// `verify` checks the client's credential against a stored password hash
-/// (hex(SHA1(SHA1(password))), empty for an empty password).
+/// Canonical client host string for `USER()` and error messages.
+/// Loopback connections report `localhost`, matching MySQL.
+pub fn client_host_string(ip: IpAddr) -> String {
+    if ip.is_loopback() {
+        "localhost".to_string()
+    } else {
+        ip.to_string()
+    }
+}
+
+/// Authenticate `username` connecting from `client_ip` using the Raft-synced
+/// in-memory [`AclStore`] (zero storage I/O).
+pub fn authenticate_with_acl(
+    acl_store: &AclStore,
+    username: &str,
+    client_ip: IpAddr,
+    activate_all_roles: bool,
+    verify: impl Fn(&str) -> bool,
+) -> Result<AuthenticatedAccount, AuthError> {
+    let client_host = client_host_string(client_ip);
+    let snap = acl_store.snapshot();
+    let matched = snap.find_user(username, &client_host, Some(&client_ip));
+    let record = matched.map(UserRecord::from);
+
+    match check(record.as_ref(), verify) {
+        Ok(()) => {
+            let user = matched.expect("check succeeded with Some(record)");
+            let initial_roles = snap.login_roles(user, activate_all_roles);
+            Ok(AuthenticatedAccount {
+                account: user.account.clone(),
+                client_host,
+                initial_roles,
+            })
+        }
+        Err(reason) => {
+            warn!(username, %client_ip, reason, "Authentication failed");
+            Err(AuthError::Denied)
+        }
+    }
+}
+
+/// Authenticate `username` connecting from `client_ip` by scanning storage
+/// directly (used by standalone callers and unit tests without an `AclStore`).
 pub async fn authenticate(
     storage: &Arc<dyn StorageEngine>,
     username: &str,
     client_ip: IpAddr,
     verify: impl Fn(&str) -> bool,
-) -> Result<(), AuthError> {
-    let record = lookup_user(storage, username, &client_ip.to_string())
+) -> Result<AuthenticatedAccount, AuthError> {
+    let client_host = client_host_string(client_ip);
+    let record = lookup_user(storage, username, &client_host, Some(&client_ip))
         .await
         .map_err(AuthError::Internal)?;
 
     match check(record.as_ref(), verify) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let rec = record.expect("check succeeded with Some(record)");
+            Ok(AuthenticatedAccount {
+                account: AccountId::new(username, rec.host),
+                client_host,
+                initial_roles: BTreeSet::new(),
+            })
+        }
         Err(reason) => {
             warn!(username, %client_ip, reason, "Authentication failed");
             Err(AuthError::Denied)
@@ -89,8 +165,8 @@ pub fn check(
     }
 }
 
-/// Hash a password for storage: hex(SHA1(SHA1(password))), the
-/// mysql_native_password format. An empty password hashes to "".
+/// Hash a password for storage: `hex(SHA1(SHA1(password)))`, the
+/// `mysql_native_password` format. An empty password hashes to `""`.
 pub fn compute_password_hash(password: &str) -> String {
     if password.is_empty() {
         return String::new();
@@ -100,26 +176,25 @@ pub fn compute_password_hash(password: &str) -> String {
     hex::encode(stage2)
 }
 
-/// Check a cleartext password against a stored password hash in constant
-/// time.
+/// Check a cleartext password against a stored password hash in constant time.
 pub fn verify_cleartext_password(password: &str, stored_hash_hex: &str) -> bool {
     let computed = compute_password_hash(password);
     bool::from(computed.as_bytes().ct_eq(stored_hash_hex.as_bytes()))
 }
 
-/// Find the `system.users` row for `username` whose host pattern matches
-/// `client_host`.
+/// Find the highest-specificity `mysql.users` row for `username` whose host
+/// pattern matches `client_host` / `client_ip`.
 pub async fn lookup_user(
     storage: &Arc<dyn StorageEngine>,
     username: &str,
     client_host: &str,
+    client_ip: Option<&IpAddr>,
 ) -> Result<Option<UserRecord>, String> {
     let rows = crate::catalog::store::scan_rows(storage.as_ref(), SYSTEM_USERS)
         .await
         .map_err(|e| format!("Storage error: {}", e))?;
 
-    // system.users schema: username, host, password_hash, auth_plugin,
-    //   ssl_subject, ssl_issuer, account_locked, password_expired, created_at, updated_at
+    let mut best: Option<((u8, usize), UserRecord)> = None;
     for stored in rows {
         let row = stored.row;
 
@@ -131,7 +206,8 @@ pub async fn lookup_user(
         let Some(Datum::String(row_host)) = row.get_opt(1) else {
             continue;
         };
-        if !HostPattern::new(row_host).matches(client_host, None) {
+        let pattern = HostPattern::new(row_host);
+        if !pattern.matches(client_host, client_ip) {
             continue;
         }
 
@@ -141,15 +217,19 @@ pub async fn lookup_user(
             _ => continue,
         };
         let flag = |idx| matches!(row.get_opt(idx), Some(Datum::Bool(true)));
-
-        return Ok(Some(UserRecord {
+        let key = pattern.specificity_key();
+        let rec = UserRecord {
+            host: row_host.to_ascii_lowercase(),
             password_hash,
             account_locked: flag(6),
             password_expired: flag(7),
-        }));
+        };
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, rec));
+        }
     }
 
-    Ok(None)
+    Ok(best.map(|(_, rec)| rec))
 }
 
 #[cfg(test)]
@@ -158,6 +238,7 @@ mod tests {
 
     fn record(password: &str) -> UserRecord {
         UserRecord {
+            host: "%".to_string(),
             password_hash: compute_password_hash(password),
             account_locked: false,
             password_expired: false,

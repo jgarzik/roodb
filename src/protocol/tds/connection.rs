@@ -317,15 +317,18 @@ async fn establish(
         return Ok(None);
     }
 
-    let authenticated = auth::authenticate(
-        &ctx.storage,
+    let activate_all = ctx
+        .activate_all_roles_on_login
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let authenticated = auth::authenticate_with_acl(
+        &ctx.acl_store,
         &login.username,
         peer_addr.ip(),
+        activate_all,
         |stored_hash| auth::verify_cleartext_password(&login.password, stored_hash),
-    )
-    .await;
-    match authenticated {
-        Ok(()) => {}
+    );
+    let auth_account = match authenticated {
+        Ok(acc) => acc,
         Err(AuthError::Denied) => {
             refuse_login(&mut tls, ERROR_LOGIN_FAILED, 14, &login_failed).await?;
             return Ok(None);
@@ -335,15 +338,21 @@ async fn establish(
             refuse_login(&mut tls, ERROR_LOGIN_FAILED, 14, &login_failed).await?;
             return Ok(None);
         }
-    }
+    };
 
-    if !login.database.is_empty() && !ctx.catalog.read().database_exists(&login.database) {
-        let message = format!(
-            "Cannot open database \"{}\" requested by the login. The login failed.",
-            login.database
-        );
-        refuse_login(&mut tls, ERROR_CANNOT_OPEN_DATABASE, 11, &message).await?;
-        return Ok(None);
+    if !login.database.is_empty() {
+        let snap = ctx.acl_store.snapshot();
+        let eff = snap.compile_effective(&auth_account.account, &auth_account.initial_roles);
+        if !eff.has_any_on_database(&login.database)
+            || !ctx.catalog.read().database_exists(&login.database)
+        {
+            let message = format!(
+                "Cannot open database \"{}\" requested by the login. The login failed.",
+                login.database
+            );
+            refuse_login(&mut tls, ERROR_CANNOT_OPEN_DATABASE, 11, &message).await?;
+            return Ok(None);
+        }
     }
 
     let (read_half, write_half) = tokio::io::split(tls);
@@ -351,7 +360,7 @@ async fn establish(
     let mut engine = QueryEngine::new(connection_id, peer_addr, ctx, Box::new(sink));
     // T-SQL transactions nest; see `QueryEngine::handle_begin`.
     engine.begin_commits_open = false;
-    engine.set_user(&login.username);
+    engine.set_authenticated(auth_account);
     // A TDS session is always in some database: the one the login asks
     // for, or the server's default one.
     if login.database.is_empty() {

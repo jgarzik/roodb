@@ -6359,8 +6359,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "WEIGHT_STRING" => Ok(DataType::Blob),
         "CRC32" => Ok(DataType::BigInt),
         "CONNECTION_ID" | "LAST_INSERT_ID" => Ok(DataType::BigInt),
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "VERSION" | "DATABASE"
-        | "SCHEMA" => Ok(DataType::Text),
+        "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "SYSTEM_USER" | "VERSION"
+        | "DATABASE" | "SCHEMA" => Ok(DataType::Text),
         "SLEEP" => Ok(DataType::BigInt),
         "FOUND_ROWS" | "ROW_COUNT" => Ok(DataType::BigInt),
         "BIT_COUNT" => Ok(DataType::BigInt),
