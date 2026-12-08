@@ -39,7 +39,7 @@ async fn test_default_utf8mb4_0900_ai_ci_comparisons_and_operators() {
 
     // Table with default utf8mb4_0900_ai_ci
     conn.query_drop(
-        "CREATE TABLE col_ops (id INT PRIMARY KEY, grp VARCHAR(32), val VARCHAR(32), KEY idx_val (val))",
+        "CREATE TABLE col_ops (id INT PRIMARY KEY, grp VARCHAR(32), val VARCHAR(32), KEY idx_col_ops_val (val))",
     )
     .await
     .unwrap();
@@ -183,6 +183,10 @@ async fn test_default_utf8mb4_0900_ai_ci_comparisons_and_operators() {
         )
     );
 
+    conn.query_drop("DROP TABLE col_ops, col_join_r")
+        .await
+        .unwrap();
+
     drop(conn);
     server.shutdown().await;
 }
@@ -292,6 +296,8 @@ async fn test_collation_variants_pad_space_vs_no_pad_and_like() {
         .unwrap();
     assert_eq!(ws, (1, 0));
 
+    conn.query_drop("DROP TABLE col_mix").await.unwrap();
+
     drop(conn);
     server.shutdown().await;
 }
@@ -352,7 +358,7 @@ async fn test_ddl_inheritance_and_online_index_rebuild_on_collation_change() {
         "CREATE TABLE col_db.t_reb (
             id INT PRIMARY KEY,
             code VARCHAR(32) COLLATE utf8mb4_bin,
-            UNIQUE KEY uq_code (code)
+            UNIQUE KEY uq_col_reb_code (code)
         )",
     )
     .await
@@ -434,6 +440,8 @@ async fn test_ddl_inheritance_and_online_index_rebuild_on_collation_change() {
         .await
         .unwrap();
     assert_eq!(pk_val, Some(10));
+
+    conn.query_drop("DROP DATABASE col_db").await.unwrap();
 
     drop(conn);
     server.shutdown().await;
@@ -643,7 +651,7 @@ async fn test_metadata_show_info_schema_and_session_vars() {
         "CREATE TEMPORARY TABLE col_tmp_reb (
             id INT PRIMARY KEY,
             s VARCHAR(16) COLLATE utf8mb4_bin,
-            UNIQUE KEY uq_s (s)
+            UNIQUE KEY uq_col_tmp_s (s)
         )",
     )
     .await
@@ -702,6 +710,10 @@ async fn test_metadata_show_info_schema_and_session_vars() {
     assert_eq!(cc_back, "utf8mb4_0900_ai_ci");
     let eq_back: i64 = conn.query_first("SELECT 'a' = 'A'").await.unwrap().unwrap();
     assert_eq!(eq_back, 1);
+
+    conn.query_drop("DROP TABLE col_meta_t, col_opt_t")
+        .await
+        .unwrap();
 
     drop(conn);
     server.shutdown().await;
