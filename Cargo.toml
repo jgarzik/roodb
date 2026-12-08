@@ -114,10 +114,11 @@ path = "src/lib.rs"
 lto = true
 codegen-units = 1
 
-# For the edit-build-test loop: release optimisation and behaviour (no
-# debug assertions, no overflow checks) without the slow single-unit LTO
-# link. `cargo test --profile fast`; release remains what ships and what
-# CI runs.
+# For the edit-build-test loop and CI test suites: release optimisation and
+# behaviour (no debug assertions, no overflow checks) without fat LTO across
+# every test harness binary. `profile.release` (fat LTO, single codegen unit)
+# remains what ships and what CI builds in `build`, `odbc-sqlcmd`, containers,
+# and the Windows MSI.
 [profile.fast]
 inherits = "release"
 lto = false

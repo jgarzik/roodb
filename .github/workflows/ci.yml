@@ -59,7 +59,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run RooDB test suite
-        run: cargo test --release
+        run: cargo test --profile fast
 
   # Linux runs io_uring by default; run the suite again on the fallback backend
   roodb-tests-posix-io:
@@ -73,7 +73,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run RooDB test suite on the posix I/O backend
-        run: cargo test --release
+        run: cargo test --profile fast
 
   # Drive the TDS port with Microsoft ODBC Driver 18 and sqlcmd (which runs on it)
   odbc-sqlcmd:
