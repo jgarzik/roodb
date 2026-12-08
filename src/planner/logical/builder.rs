@@ -403,6 +403,22 @@ impl LogicalPlanBuilder {
                 };
             }
 
+            // After aggregation, apply LIMIT/OFFSET before post-aggregate projection
+            // when there are no window functions, DISTINCT, or ORDER BY, so projection
+            // expressions are not evaluated past LIMIT.
+            let agg_limit_before_project = Self::collect_window_functions(&select.columns)
+                .is_empty()
+                && !select.distinct
+                && select.order_by.is_empty()
+                && (select.limit.is_some() || select.offset.is_some());
+            if agg_limit_before_project {
+                plan = LogicalPlan::Limit {
+                    input: Box::new(plan),
+                    limit: select.limit,
+                    offset: select.offset,
+                };
+            }
+
             // After aggregation, build projection (window funcs get NULL placeholders)
             plan = Self::build_post_aggregate_project(
                 plan,
@@ -410,6 +426,9 @@ impl LogicalPlanBuilder {
                 &select.group_by,
                 &all_aggs,
             )?;
+            if agg_limit_before_project {
+                return Ok(plan);
+            }
         }
 
         // 4. Detect and apply window functions AFTER aggregation
@@ -531,6 +550,18 @@ impl LogicalPlanBuilder {
                     input: Box::new(plan),
                     order_by,
                 };
+            }
+
+            // Without DISTINCT, apply LIMIT/OFFSET before Project so SELECT-list
+            // expressions (e.g. `@x := @x + 1`, `SLEEP()`, errors) are never
+            // evaluated for rows skipped by OFFSET or past LIMIT.
+            if !select.distinct && (select.limit.is_some() || select.offset.is_some()) {
+                plan = LogicalPlan::Limit {
+                    input: Box::new(plan),
+                    limit: select.limit,
+                    offset: select.offset,
+                };
+                return Self::build_project(plan, &select.columns);
             }
 
             // Apply projection (SELECT list) — now with window exprs already rewritten

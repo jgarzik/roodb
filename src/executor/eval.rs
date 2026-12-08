@@ -3657,24 +3657,15 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::String(p.format_time()))
         }
         "UTC_DATE" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
         "UTC_TIME" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_time()))
         }
         "UTC_TIMESTAMP" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_datetime()))
         }
 
@@ -4070,15 +4061,8 @@ pub(crate) fn eval_function_upper(
         // ── Conversion/constructor functions ──
         "UNIX_TIMESTAMP" => {
             if args.is_empty() {
-                // 0-arg: current Unix timestamp (respects SET timestamp)
-                if let Some(secs) = session_override_unix_secs(vars) {
-                    return Ok(Datum::Int(secs));
-                }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                return Ok(Datum::Int(now as i64));
+                // 0-arg: current Unix timestamp (respects SET timestamp and statement-fixed clock)
+                return Ok(Datum::Int(session_now_unix_secs(vars)));
             }
             if args.len() != 1 {
                 return Err(ExecutorError::InvalidOperation(
@@ -5900,20 +5884,43 @@ fn parse_time_parts(s: &str) -> Option<DateTimeParts> {
     })
 }
 
-/// Get system time as DateTimeParts
-fn session_override_unix_secs(vars: Option<&UserVariables>) -> Option<i64> {
+/// Explicit `SET timestamp = ...` override if active, otherwise the
+/// statement-fixed start timestamp (`__sys_stmt_ts_micros`), otherwise `None`.
+fn session_fixed_unix_micros(vars: Option<&UserVariables>) -> Option<i64> {
     let r = vars?.read();
     match r.get("__sys_timestamp") {
-        Some(Datum::Float(f)) if f.is_finite() => Some(f.trunc() as i64),
-        Some(Datum::Int(i)) => Some(*i),
-        Some(Datum::UnsignedInt(u)) => Some(*u as i64),
+        Some(Datum::Float(f)) if f.is_finite() => {
+            return Some((f * 1_000_000.0).trunc() as i64);
+        }
+        Some(Datum::Int(i)) => return Some(i.saturating_mul(1_000_000)),
+        Some(Datum::UnsignedInt(u)) => {
+            return Some((*u as i64).saturating_mul(1_000_000));
+        }
+        _ => {}
+    }
+    match r.get("__sys_stmt_ts_micros") {
+        Some(Datum::Int(micros)) => Some(*micros),
         _ => None,
     }
 }
 
+fn session_now_unix_secs(vars: Option<&UserVariables>) -> i64 {
+    if let Some(micros) = session_fixed_unix_micros(vars) {
+        return micros.div_euclid(1_000_000);
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
-    if let Some(secs) = session_override_unix_secs(vars) {
-        return DateTimeParts::from_unix_seconds(secs);
+    if let Some(micros) = session_fixed_unix_micros(vars) {
+        let secs = micros.div_euclid(1_000_000);
+        let sub_micros = micros.rem_euclid(1_000_000) as u32;
+        let mut parts = DateTimeParts::from_unix_seconds(secs);
+        parts.microsecond = sub_micros;
+        return parts;
     }
     system_now_parts()
 }

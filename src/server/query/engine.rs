@@ -638,10 +638,20 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// A statement a client sent is starting: a `KILL QUERY` that came
-    /// while none was running has nothing to interrupt.
+    /// A statement a client sent is starting: clear any stale `KILL QUERY`
+    /// signal and freeze the statement start timestamp so `NOW()`,
+    /// `CURRENT_TIMESTAMP`, `UNIX_TIMESTAMP()`, etc. return a constant value
+    /// throughout the statement while `SYSDATE()` remains live.
     fn start_statement(&mut self) {
         self.interrupt.take(reason::KILL_QUERY);
+        let now_micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as i64;
+        self.session
+            .user_variables()
+            .write()
+            .insert("__sys_stmt_ts_micros".to_string(), Datum::Int(now_micros));
     }
 }
 
@@ -1177,6 +1187,10 @@ impl QueryEngine {
         if std::mem::take(&mut self.ran_as_transaction) && self.session.current_txn.is_none() {
             self.session.next_transaction = Default::default();
         }
+        self.session
+            .user_variables()
+            .write()
+            .remove("__sys_stmt_ts_micros");
         self.replans = 0;
         self.registration.idle(self.session.database.as_deref());
     }
