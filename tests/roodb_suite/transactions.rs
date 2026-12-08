@@ -994,6 +994,12 @@ async fn statements_that_commit_implicitly() {
     ] {
         conn.query_drop(sql).await.unwrap();
     }
+    for sql in [
+        "DROP USER IF EXISTS 'ic_user'@'%'",
+        "CREATE USER 'ic_user'@'%'",
+    ] {
+        conn.query_drop(sql).await.unwrap();
+    }
     for (sql, commits) in [
         ("SELECT * FROM ic_t1", false),
         (
@@ -1045,6 +1051,7 @@ async fn statements_that_commit_implicitly() {
         "SET autocommit = 1",
         "DROP TEMPORARY TABLE ic_tmp",
         "DROP PROCEDURE ic_p",
+        "DROP USER IF EXISTS 'ic_user'@'%'",
         "DROP TABLE ic_trans, ic_t1, ic_t2, ic_t3",
     ] {
         conn.query_drop(sql).await.unwrap();

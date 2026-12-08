@@ -1577,18 +1577,10 @@ impl QueryEngine {
             return self.send_ok().await;
         }
         // FLUSH requires RELOAD (or every matching granular FLUSH_* privilege),
-        // is refused under LOCK TABLES (1100), commits implicitly AFTER
-        // authorization succeeds, and reloads AclStore on FLUSH PRIVILEGES.
+        // commits implicitly AFTER authorization succeeds, and reloads AclStore
+        // on FLUSH PRIVILEGES. (LOCK TABLES rules for FLUSH — 1099/1100/1192 —
+        // are enforced earlier by `check_locked_tables`.)
         if starts_with_ci("FLUSH ") {
-            if self.session.locked_tables.is_some() {
-                return self
-                    .send_error(
-                        1100,
-                        "HY000",
-                        "Can't execute the given command because you have active locked tables or an active transaction",
-                    )
-                    .await;
-            }
             let flush_upper = trimmed.to_ascii_uppercase();
             let mut reqs: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
             if flush_upper.contains("PRIVILEGES") {
