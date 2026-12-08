@@ -72,6 +72,8 @@ pub struct Update {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     /// Compiled CHECK and FOREIGN KEY constraints for this table
     constraints: TableConstraints,
+    /// Diagnostic warnings/notes accumulated during UPDATE execution
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 /// Parameters for creating an Update executor.
@@ -174,6 +176,7 @@ impl Update {
             ignore: false,
             trigger_host: None,
             constraints: TableConstraints::empty(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -275,10 +278,18 @@ impl Update {
                 row_version,
                 None,
                 self.ignore,
-                false,
+                self.ignore,
                 ctx,
             )
             .await?;
+        for (code, msg) in outcome.warnings {
+            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Warning,
+                code,
+                sqlstate: "01000".to_string(),
+                message: msg,
+            });
+        }
         if outcome.updated {
             self.rows_updated += 1;
         }
@@ -367,15 +378,39 @@ impl Update {
                 Row::empty()
             };
             let defer_not_null = self.has_before_update_triggers();
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
+                    if sql_mode.is_strict() && !self.ignore {
+                        return Err(super::error::ExecutorError::NullValue(format!(
+                            "Column '{}' cannot be null",
+                            col.name
+                        )));
+                    }
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Warning,
+                        code: 1048,
+                        sqlstate: "23000".to_string(),
+                        message: format!("Column '{}' cannot be null", col.name),
+                    });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
-                row.set(col.index, new_value)?;
+                let coerced = super::coerce::coerce_for_column(
+                    new_value,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num: 1,
+                        sql_mode,
+                        ignore: self.ignore,
+                    },
+                )?;
+                self.diagnostics.extend(coerced.diagnostics);
+                row.set(col.index, coerced.value)?;
             }
             self.emit_row_change(storage_key, &old_row, &row, row_version)
                 .await?;
@@ -422,6 +457,7 @@ impl Update {
             .locked_multi_get_dml(&self.mvcc, &storage_keys, &prefix, &end)
             .await?;
 
+        let mut matched_row_num: u64 = 0;
         for (storage_key, data, row_version, new_lock) in fetched {
             let mut row = self.layout.decode(&data)?;
             if let Some(filter) = &self.filter {
@@ -436,21 +472,46 @@ impl Update {
                     continue;
                 }
             }
+            matched_row_num += 1;
             let old_row = if self.needs_old_row() {
                 row.clone()
             } else {
                 Row::empty()
             };
             let defer_not_null = self.has_before_update_triggers();
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
+                    if sql_mode.is_strict() && !self.ignore {
+                        return Err(super::error::ExecutorError::NullValue(format!(
+                            "Column '{}' cannot be null",
+                            col.name
+                        )));
+                    }
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Warning,
+                        code: 1048,
+                        sqlstate: "23000".to_string(),
+                        message: format!("Column '{}' cannot be null", col.name),
+                    });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
-                row.set(col.index, new_value)?;
+                let coerced = super::coerce::coerce_for_column(
+                    new_value,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num: matched_row_num,
+                        sql_mode,
+                        ignore: self.ignore,
+                    },
+                )?;
+                self.diagnostics.extend(coerced.diagnostics);
+                row.set(col.index, coerced.value)?;
             }
             self.emit_row_change(storage_key, &old_row, &row, row_version)
                 .await?;
@@ -769,7 +830,8 @@ impl Update {
         }
 
         // Perform the updates
-        for (key, _value, row_version, mut row) in matching {
+        let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
+        for (row_idx, (key, _value, row_version, mut row)) in matching.into_iter().enumerate() {
             let old_row = if self.needs_old_row() {
                 row.clone()
             } else {
@@ -781,10 +843,33 @@ impl Update {
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
+                    if sql_mode.is_strict() && !self.ignore {
+                        return Err(super::error::ExecutorError::NullValue(format!(
+                            "Column '{}' cannot be null",
+                            col.name
+                        )));
+                    }
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Warning,
+                        code: 1048,
+                        sqlstate: "23000".to_string(),
+                        message: format!("Column '{}' cannot be null", col.name),
+                    });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
-                row.set(col.index, new_value)?;
+                let coerced = super::coerce::coerce_for_column(
+                    new_value,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num: (row_idx + 1) as u64,
+                        sql_mode,
+                        ignore: self.ignore,
+                    },
+                )?;
+                self.diagnostics.extend(coerced.diagnostics);
+                row.set(col.index, coerced.value)?;
             }
             self.emit_row_change(key, &old_row, &row, row_version)
                 .await?;
@@ -798,6 +883,7 @@ impl Update {
 impl Executor for Update {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_updated = 0;
+        self.diagnostics.clear();
         self.done = false;
         Ok(())
     }
@@ -835,6 +921,10 @@ impl Executor for Update {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 
@@ -912,6 +1002,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -928,6 +1019,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
             ResolvedExpr::Literal(Literal::String("alice_updated".to_string())),
         )];
@@ -995,6 +1087,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -1011,6 +1104,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
             ResolvedExpr::Literal(Literal::Integer(10)),
         )];

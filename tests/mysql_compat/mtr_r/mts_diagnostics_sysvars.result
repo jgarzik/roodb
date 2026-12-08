@@ -1,0 +1,103 @@
+#------------------------------------------------------------------------
+# DiagnosticsArea: SHOW WARNINGS/ERRORS/COUNT, LIMIT, @@warning_count/@@error_count
+#------------------------------------------------------------------------
+CREATE TABLE t_diag (a TINYINT);
+INSERT IGNORE INTO t_diag VALUES (200), (300), (-200);
+Warnings:
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 2
+Warning	1264	Out of range value for column 'a' at row 3
+SHOW COUNT(*) WARNINGS;
+@@session.warning_count
+3
+SHOW COUNT(*) ERRORS;
+@@session.error_count
+0
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 2
+Warning	1264	Out of range value for column 'a' at row 3
+SHOW WARNINGS LIMIT 2;
+Level	Code	Message
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 2
+SHOW WARNINGS LIMIT 1, 1;
+Level	Code	Message
+Warning	1264	Out of range value for column 'a' at row 2
+SELECT @@warning_count, @@error_count;
+@@warning_count	@@error_count
+3	0
+INSERT INTO t_diag VALUES (200);
+ERROR 22003: Out of range value for column 'a' at row 1
+SHOW COUNT(*) ERRORS;
+@@session.error_count
+1
+SHOW ERRORS;
+Level	Code	Message
+Error	1264	Out of range value for column 'a' at row 1
+SHOW WARNINGS;
+Level	Code	Message
+Error	1264	Out of range value for column 'a' at row 1
+SELECT @@warning_count, @@error_count;
+@@warning_count	@@error_count
+1	1
+SET max_error_count = 1;
+INSERT IGNORE INTO t_diag VALUES (200), (300), (400);
+Warnings:
+Warning	1264	Out of range value for column 'a' at row 1
+SHOW COUNT(*) WARNINGS;
+@@session.warning_count
+3
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1264	Out of range value for column 'a' at row 1
+SELECT @@warning_count;
+@@warning_count
+3
+SET max_error_count = DEFAULT;
+DROP TABLE t_diag;
+#------------------------------------------------------------------------
+# Lossless DO error propagation
+#------------------------------------------------------------------------
+DO 1 + 1;
+DO (SELECT a FROM nonexistent_do_table);
+ERROR 42S02: Table 'test.nonexistent_do_table' not found
+#------------------------------------------------------------------------
+# Typed SysVar registry: strict SET errors (1193/1228/1229/1238)
+#------------------------------------------------------------------------
+SET @@no_such_sysvar = 1;
+ERROR HY000: Unknown system variable 'no_such_sysvar'
+SELECT @@no_such_sysvar;
+ERROR HY000: Unknown system variable 'no_such_sysvar'
+SET @@version = 'fake';
+ERROR HY000: Variable 'version' is a read only variable
+SET SESSION max_connections = 100;
+ERROR HY000: Variable 'max_connections' is a GLOBAL variable and should be set with SET GLOBAL
+SET GLOBAL timestamp = 100;
+ERROR HY000: Variable 'timestamp' is a SESSION variable and can't be used with SET GLOBAL
+#------------------------------------------------------------------------
+# General @@var evaluation inside arbitrary expressions and WHERE clauses
+#------------------------------------------------------------------------
+SET SESSION transaction_read_only = 0;
+SELECT @@transaction_read_only = 0, @@session.transaction_read_only != 1, @@global.autocommit + 10;
+@@transaction_read_only = 0	@@session.transaction_read_only <> 1	@@global.autocommit + 10
+1	1	11
+CREATE TABLE t_sv (id INT PRIMARY KEY);
+INSERT INTO t_sv VALUES (0), (1), (2);
+SELECT id FROM t_sv WHERE id = @@transaction_read_only;
+id
+0
+SET SESSION transaction_read_only = 1;
+SELECT id FROM t_sv WHERE id = @@transaction_read_only;
+id
+1
+SET SESSION transaction_read_only = 0;
+DROP TABLE t_sv;
+SHOW SESSION VARIABLES LIKE 'sql_mode';
+Variable_name	Value
+sql_mode	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+SHOW GLOBAL VARIABLES LIKE 'auto_increment_%';
+Variable_name	Value
+auto_increment_increment	1
+auto_increment_offset	1

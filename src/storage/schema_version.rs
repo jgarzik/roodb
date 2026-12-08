@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use crate::storage::{StorageEngine, StorageResult};
 
-/// Current schema version. 9: typed ID-bound `ForeignKeyDef` and
-/// `CheckConstraintDef` stored directly on `TableDef` (replacing stringly-typed
-/// `Constraint::ForeignKey` / `Constraint::Check`).
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+/// Current schema version. 10: typed [`crate::catalog::ColumnTypeMeta`] on
+/// `ColumnDef` (unsigned bounds, MEDIUMINT 24-bit bounds, YEAR, BINARY/VARBINARY
+/// byte lengths, integer display widths, and ZEROFILL).
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 /// Key for schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

@@ -9,7 +9,6 @@ use async_trait::async_trait;
 
 use crate::planner::logical::ResolvedColumn;
 use crate::server::session::UserVariables;
-use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 
 use super::constraints::TableConstraints;
@@ -71,6 +70,10 @@ pub struct InsertSelect {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     /// Compiled CHECK and FOREIGN KEY constraints for this table
     constraints: TableConstraints,
+    /// Running 1-based row number for error/warning messages
+    row_num: u64,
+    /// Diagnostic warnings/notes accumulated during INSERT ... SELECT
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 impl InsertSelect {
@@ -116,6 +119,8 @@ impl InsertSelect {
             indexes: TableIndexes::default(),
             trigger_host: None,
             constraints: TableConstraints::empty(),
+            row_num: 0,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -166,6 +171,9 @@ impl InsertSelect {
         source_row: Row,
         strict: StrictFlags,
     ) -> ExecutorResult<()> {
+        self.row_num += 1;
+        let row_num = self.row_num;
+        let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
         // Build a full-width row with NULLs for all table columns
         let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
 
@@ -177,9 +185,20 @@ impl InsertSelect {
                 } else {
                     Datum::Null
                 };
-                if target_idx < self.columns.len() {
-                    datums[target_idx] =
-                        super::eval::coerce_to_column_type(d, &self.columns[target_idx].data_type)?;
+                if let Some(col) = self.columns.get(target_idx) {
+                    let outcome = super::coerce::coerce_for_column(
+                        d,
+                        &col.data_type,
+                        &col.type_meta,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode,
+                            ignore: self.ignore,
+                        },
+                    )?;
+                    self.diagnostics.extend(outcome.diagnostics);
+                    datums[target_idx] = outcome.value;
                 }
             }
         } else {
@@ -190,7 +209,19 @@ impl InsertSelect {
                 } else {
                     Datum::Null
                 };
-                datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
+                let outcome = super::coerce::coerce_for_column(
+                    d,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num,
+                        sql_mode,
+                        ignore: self.ignore,
+                    },
+                )?;
+                self.diagnostics.extend(outcome.diagnostics);
+                datums[col_idx] = outcome.value;
             }
         }
 
@@ -202,8 +233,10 @@ impl InsertSelect {
                     && col_idx < self.columns.len()
                 {
                     if let Some(ref default_expr) = self.columns[col_idx].default_value {
-                        let lit = parse_default_value(default_expr);
-                        *datum = Datum::from_literal(&lit);
+                        *datum = super::eval::eval_default_datum(
+                            default_expr,
+                            Some(&self.user_variables),
+                        );
                     }
                 }
             }
@@ -219,18 +252,39 @@ impl InsertSelect {
             0
         };
 
-        // AUTO_INCREMENT: NULL and 0 ask for the table's next value; a value
-        // given moves the counter.
+        // AUTO_INCREMENT: NULL (and 0 unless NO_AUTO_VALUE_ON_ZERO) draws from
+        // the table's stepped counter, enforcing column bounds (MySQL 1467).
+        let no_auto_on_zero = sql_mode.contains(crate::sql::SqlMode::NO_AUTO_VALUE_ON_ZERO);
+        let (ai_inc, ai_off) = super::coerce::auto_inc_params_from_vars(&self.user_variables);
         let mut auto_next: Option<u64> = None;
         let mut generated_auto_id: Option<u64> = None;
         for &idx in &self.auto_increment_indices {
             if idx >= datums.len() {
                 continue;
             }
-            if datums[idx].is_null() || matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0))
+            if datums[idx].is_null()
+                || (!no_auto_on_zero
+                    && matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0)))
             {
+                let max_val = self
+                    .columns
+                    .get(idx)
+                    .map(|c| c.type_meta.auto_increment_max(&c.data_type))
+                    .unwrap_or(i64::MAX as u64);
                 let value = match &self.mvcc {
-                    Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
+                    Some(mvcc) => match mvcc
+                        .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
+                        .await?
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return Err(super::error::ExecutorError::mysql(
+                                1467,
+                                "HY000",
+                                "Failed to read auto-increment value from storage engine",
+                            ));
+                        }
+                    },
                     None => row_id & 0x0000_FFFF_FFFF_FFFF,
                 };
                 let is_u64 = self
@@ -283,7 +337,10 @@ impl InsertSelect {
                     if self.ignore {
                         *datum = if let Some(ref default_expr) = self.columns[col_idx].default_value
                         {
-                            Datum::from_literal(&parse_default_value(default_expr))
+                            super::eval::eval_default_datum(
+                                default_expr,
+                                Some(&self.user_variables),
+                            )
                         } else {
                             Datum::default_for_type(&self.columns[col_idx].data_type)
                         };
@@ -312,13 +369,21 @@ impl InsertSelect {
             user_variables: &self.user_variables,
             strict,
             check_storage_when_unlocked: false,
-            collect_warnings: false,
+            collect_warnings: self.ignore || !self.on_duplicate.is_empty(),
             prefetched_parents: None,
         };
 
         let outcome = mutator
             .insert_row(row, row_id, auto_next, &opts, ctx)
             .await?;
+        for (code, msg) in outcome.warnings {
+            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Warning,
+                code,
+                sqlstate: "01000".to_string(),
+                message: msg,
+            });
+        }
         if let Some(explicit_id) = outcome.explicit_last_insert_id {
             self.last_insert_id = explicit_id;
         } else if outcome.inserted {
@@ -337,6 +402,8 @@ impl InsertSelect {
 impl Executor for InsertSelect {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
+        self.row_num = 0;
+        self.diagnostics.clear();
         self.done = false;
         self.source.open().await
     }
@@ -397,7 +464,7 @@ impl Executor for InsertSelect {
 
         out.push(Row::new(vec![
             Datum::Int(self.rows_inserted as i64),
-            Datum::Int(self.last_insert_id as i64),
+            Datum::UnsignedInt(self.last_insert_id),
         ]));
         Ok(())
     }
@@ -408,5 +475,9 @@ impl Executor for InsertSelect {
 
     fn is_ignore_duplicates(&self) -> bool {
         self.ignore
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }

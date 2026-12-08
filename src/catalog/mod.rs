@@ -217,6 +217,154 @@ impl std::fmt::Display for AlterError {
     }
 }
 
+/// Fine-grained MySQL column type metadata persisted alongside [`DataType`]
+/// without altering row binary encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ColumnTypeMeta {
+    /// Column is declared `UNSIGNED` (or `ZEROFILL`, which implies `UNSIGNED`).
+    #[serde(default)]
+    pub unsigned: bool,
+    /// Column is `MEDIUMINT` (24-bit integer: `-8388608..=8388607` signed, `0..=16777215` unsigned).
+    #[serde(default)]
+    pub medium_int: bool,
+    /// Column is `YEAR` (`0` or `1901..=2155`).
+    #[serde(default)]
+    pub is_year: bool,
+    /// Max byte length for `BINARY(n)` / `VARBINARY(n)` (stored as `DataType::Blob`).
+    #[serde(default)]
+    pub binary_len: Option<u32>,
+    /// True for fixed-length `BINARY(n)` (zero-padded to `binary_len`), false for `VARBINARY(n)`.
+    #[serde(default)]
+    pub fixed_binary: bool,
+    /// Explicit display width specified on an integer column (e.g. `INT(5)` -> `Some(5)`).
+    #[serde(default)]
+    pub display_width: Option<u8>,
+    /// Column declared `ZEROFILL` (implies `unsigned` and left-pads output with `'0'`).
+    #[serde(default)]
+    pub zerofill: bool,
+}
+
+impl ColumnTypeMeta {
+    /// Inclusive `(min, max)` integer bounds for `data_type` under this metadata.
+    pub const fn int_bounds(&self, data_type: &DataType) -> Option<(i128, i128)> {
+        match data_type {
+            DataType::TinyInt => Some(if self.unsigned { (0, 255) } else { (-128, 127) }),
+            DataType::SmallInt => {
+                if self.is_year {
+                    Some((0, 2155))
+                } else if self.unsigned {
+                    Some((0, 65_535))
+                } else {
+                    Some((-32_768, 32_767))
+                }
+            }
+            DataType::Int => {
+                if self.medium_int {
+                    Some(if self.unsigned {
+                        (0, 16_777_215)
+                    } else {
+                        (-8_388_608, 8_388_607)
+                    })
+                } else if self.unsigned {
+                    Some((0, 4_294_967_295))
+                } else {
+                    Some((-2_147_483_648, 2_147_483_647))
+                }
+            }
+            DataType::BigInt => Some(if self.unsigned {
+                (0, u64::MAX as i128)
+            } else {
+                (i64::MIN as i128, i64::MAX as i128)
+            }),
+            DataType::BigIntUnsigned => Some((0, u64::MAX as i128)),
+            _ => None,
+        }
+    }
+
+    /// Maximum positive value allowed for an `AUTO_INCREMENT` column of `data_type`.
+    pub const fn auto_increment_max(&self, data_type: &DataType) -> u64 {
+        match data_type {
+            DataType::TinyInt => {
+                if self.unsigned {
+                    255
+                } else {
+                    127
+                }
+            }
+            DataType::SmallInt => {
+                if self.unsigned {
+                    65_535
+                } else {
+                    32_767
+                }
+            }
+            DataType::Int => {
+                if self.medium_int {
+                    if self.unsigned {
+                        16_777_215
+                    } else {
+                        8_388_607
+                    }
+                } else if self.unsigned {
+                    4_294_967_295
+                } else {
+                    2_147_483_647
+                }
+            }
+            DataType::BigInt => {
+                if self.unsigned {
+                    u64::MAX
+                } else {
+                    i64::MAX as u64
+                }
+            }
+            DataType::BigIntUnsigned => u64::MAX,
+            _ => i64::MAX as u64,
+        }
+    }
+
+    /// Effective zero-pad width when `ZEROFILL` is enabled, or `None`.
+    pub const fn effective_zerofill_width(&self, data_type: &DataType) -> Option<u8> {
+        if !self.zerofill {
+            return None;
+        }
+        if let Some(w) = self.display_width {
+            return Some(w);
+        }
+        Some(match data_type {
+            DataType::TinyInt => 3,
+            DataType::SmallInt => 5,
+            DataType::Int if self.medium_int => 8,
+            DataType::Int => 10,
+            DataType::BigInt | DataType::BigIntUnsigned => 20,
+            DataType::Decimal { precision, scale } => {
+                if *scale > 0 {
+                    precision.saturating_add(1)
+                } else {
+                    *precision
+                }
+            }
+            DataType::Float => 12,
+            DataType::Double => 22,
+            _ => return None,
+        })
+    }
+
+    /// Whether an explicit integer display width was declared (MySQL 8.0 warning 1681).
+    pub const fn has_deprecated_int_display_width(&self, data_type: &DataType) -> bool {
+        self.display_width.is_some()
+            && !self.is_year
+            && matches!(
+                data_type,
+                DataType::TinyInt
+                    | DataType::SmallInt
+                    | DataType::Int
+                    | DataType::BigInt
+                    | DataType::BigIntUnsigned
+            )
+    }
+}
+
 /// Column definition
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -246,6 +394,9 @@ pub struct ColumnDef {
     /// Column collation (used for string columns; `Binary` for binary/blob).
     #[serde(default = "default_schema_collation")]
     pub collation: CollationId,
+    /// Fine-grained MySQL type attributes (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
+    #[serde(default)]
+    pub type_meta: ColumnTypeMeta,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -259,6 +410,7 @@ impl ColumnDef {
             DataType::Blob | DataType::Geometry => CollationId::Binary,
             _ => DEFAULT_SCHEMA_COLLATION,
         };
+        let unsigned = matches!(data_type, DataType::BigIntUnsigned);
         Self {
             id: 0,
             missing: None,
@@ -268,7 +420,18 @@ impl ColumnDef {
             default: None,
             auto_increment: false,
             collation,
+            type_meta: ColumnTypeMeta {
+                unsigned,
+                ..Default::default()
+            },
         }
+    }
+
+    /// Set fine-grained column type metadata.
+    #[must_use]
+    pub fn type_meta(mut self, type_meta: ColumnTypeMeta) -> Self {
+        self.type_meta = type_meta;
+        self
     }
 
     /// Set column collation.

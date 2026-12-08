@@ -12,6 +12,11 @@ use super::expr::{AggregateFunc, OutputColumn};
 use super::LogicalPlan;
 use crate::planner::error::PlannerResult;
 
+/// Internal aggregate function name used to capture the first row's value of a
+/// non-grouped column (when `ONLY_FULL_GROUP_BY` is disabled or the column is
+/// functionally dependent on `GROUP BY`).
+pub(crate) const FIRST_ROW_AGG: &str = "__FIRST_ROW";
+
 /// Builder for logical query plans
 pub struct LogicalPlanBuilder;
 
@@ -384,22 +389,29 @@ impl LogicalPlanBuilder {
     fn build_select(mut select: ResolvedSelect) -> PlannerResult<LogicalPlan> {
         let mut plan = Self::build_select_source(&select)?;
 
-        // 3. Apply GROUP BY / aggregates
-        let has_aggregates = Self::has_aggregates(&select.columns);
+        // 3. Apply GROUP BY / aggregates (`ANY_VALUE` alone does not collapse rows)
+        let has_aggregates = Self::has_true_aggregates(&select.columns)
+            || select
+                .having
+                .as_ref()
+                .is_some_and(Self::expr_has_true_aggregate);
         let mut all_aggs: Vec<(AggregateFunc, String)> = Vec::new();
         if !select.group_by.is_empty() || has_aggregates {
-            all_aggs = Self::collect_all_aggregates(&select.columns, select.having.as_ref());
-
-            plan = Self::build_aggregate(
-                plan,
+            all_aggs = Self::collect_all_aggregates(
                 &select.group_by,
                 &select.columns,
                 select.having.as_ref(),
-            )?;
+            );
+
+            plan = LogicalPlan::Aggregate {
+                input: Box::new(plan),
+                group_by: select.group_by.clone(),
+                aggregates: all_aggs.clone(),
+            };
 
             if let Some(ref having) = select.having {
                 let transformed_having =
-                    Self::transform_having_expr(having, &select.group_by, &all_aggs);
+                    Self::rewrite_agg_refs(having, &select.group_by, &all_aggs);
                 plan = LogicalPlan::Filter {
                     input: Box::new(plan),
                     predicate: transformed_having,
@@ -407,7 +419,12 @@ impl LogicalPlanBuilder {
             }
 
             // After aggregation, build projection (window funcs get NULL placeholders)
-            plan = Self::build_post_aggregate_project(plan, &select.columns, &select.group_by)?;
+            plan = Self::build_post_aggregate_project(
+                plan,
+                &select.columns,
+                &select.group_by,
+                &all_aggs,
+            )?;
         }
 
         // 4. Detect and apply window functions AFTER aggregation
@@ -452,6 +469,7 @@ impl LogicalPlanBuilder {
                         default_value: None,
                         is_outer_ref: false,
                         collation: col,
+                        type_meta: Default::default(),
                     });
                 }
             }
@@ -493,6 +511,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col,
+                                        type_meta: Default::default(),
                                     }),
                                     name,
                                 ));
@@ -614,6 +633,7 @@ impl LogicalPlanBuilder {
                 data_type: data_type.clone(),
                 nullable: *nullable,
                 collation: *collation,
+                type_meta: Default::default(),
             })
             .collect();
 
@@ -624,6 +644,7 @@ impl LogicalPlanBuilder {
                 data_type: DataType::Blob,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             });
         }
 
@@ -672,9 +693,9 @@ impl LogicalPlanBuilder {
         result
     }
 
-    fn has_aggregates(columns: &[ResolvedSelectItem]) -> bool {
+    fn has_true_aggregates(columns: &[ResolvedSelectItem]) -> bool {
         columns.iter().any(|item| match item {
-            ResolvedSelectItem::Expr { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedSelectItem::Expr { expr, .. } => Self::expr_has_true_aggregate(expr),
             ResolvedSelectItem::Columns(_) => false,
         })
     }
@@ -705,23 +726,42 @@ impl LogicalPlanBuilder {
         )
     }
 
-    /// Check if expression contains aggregate functions
+    /// Check if expression contains any aggregate function (including `ANY_VALUE`)
     fn expr_has_aggregate(expr: &ResolvedExpr) -> bool {
+        Self::expr_has_aggregate_inner(expr, true)
+    }
+
+    /// Check if expression contains a true aggregate function (excluding `ANY_VALUE`,
+    /// which acts as a scalar passthrough when no `GROUP BY` or real aggregate is present).
+    fn expr_has_true_aggregate(expr: &ResolvedExpr) -> bool {
+        Self::expr_has_aggregate_inner(expr, false)
+    }
+
+    fn expr_has_aggregate_inner(expr: &ResolvedExpr, include_any_value: bool) -> bool {
         match expr {
             ResolvedExpr::Function { name, args, .. } => {
                 let upper = name.to_uppercase();
-                if Self::is_aggregate_name(&upper) {
+                let is_agg =
+                    Self::is_aggregate_name(&upper) && (include_any_value || upper != "ANY_VALUE");
+                if is_agg {
                     true
                 } else {
-                    args.iter().any(Self::expr_has_aggregate)
+                    args.iter()
+                        .any(|a| Self::expr_has_aggregate_inner(a, include_any_value))
                 }
             }
             ResolvedExpr::BinaryOp { left, right, .. } => {
-                Self::expr_has_aggregate(left) || Self::expr_has_aggregate(right)
+                Self::expr_has_aggregate_inner(left, include_any_value)
+                    || Self::expr_has_aggregate_inner(right, include_any_value)
             }
-            ResolvedExpr::UnaryOp { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::IsNull { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::Cast { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. }
+            | ResolvedExpr::InSubquery { expr, .. } => {
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+            }
             ResolvedExpr::Case {
                 operand,
                 conditions,
@@ -731,62 +771,140 @@ impl LogicalPlanBuilder {
             } => {
                 operand
                     .as_ref()
-                    .is_some_and(|e| Self::expr_has_aggregate(e))
-                    || conditions.iter().any(Self::expr_has_aggregate)
-                    || results.iter().any(Self::expr_has_aggregate)
+                    .is_some_and(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || conditions
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || results
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
                     || else_result
                         .as_ref()
-                        .is_some_and(|e| Self::expr_has_aggregate(e))
+                        .is_some_and(|e| Self::expr_has_aggregate_inner(e, include_any_value))
             }
             ResolvedExpr::InList { expr, list, .. } => {
-                Self::expr_has_aggregate(expr) || list.iter().any(Self::expr_has_aggregate)
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+                    || list
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
             }
             ResolvedExpr::Between {
                 expr, low, high, ..
             } => {
-                Self::expr_has_aggregate(expr)
-                    || Self::expr_has_aggregate(low)
-                    || Self::expr_has_aggregate(high)
+                Self::expr_has_aggregate_inner(expr, include_any_value)
+                    || Self::expr_has_aggregate_inner(low, include_any_value)
+                    || Self::expr_has_aggregate_inner(high, include_any_value)
             }
-            ResolvedExpr::BooleanTest { expr, .. } => Self::expr_has_aggregate(expr),
-            ResolvedExpr::Collate { expr, .. } => Self::expr_has_aggregate(expr),
-            // Scalar subqueries are self-contained; aggregates inside don't affect the outer query
-            ResolvedExpr::ScalarSubquery { .. } => false,
-            ResolvedExpr::InSubquery { expr, .. } => Self::expr_has_aggregate(expr),
-            // EXISTS subqueries are self-contained
-            ResolvedExpr::ExistsSubquery { .. } => false,
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter()
+                    .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || partition_by
+                        .iter()
+                        .any(|e| Self::expr_has_aggregate_inner(e, include_any_value))
+                    || order_by
+                        .iter()
+                        .any(|(e, _)| Self::expr_has_aggregate_inner(e, include_any_value))
+            }
+            // ScalarSubquery and ExistsSubquery are self-contained
             _ => false,
         }
     }
 
-    /// Build aggregate node
-    fn build_aggregate(
-        input: LogicalPlan,
+    /// Collect implicit `__FIRST_ROW(col)` aggregates for any non-outer column
+    /// referenced outside aggregate arguments and outside `GROUP BY` expressions.
+    fn collect_implicit_first_rows(
+        expr: &ResolvedExpr,
         group_by: &[ResolvedExpr],
-        columns: &[ResolvedSelectItem],
-        having: Option<&ResolvedExpr>,
-    ) -> PlannerResult<LogicalPlan> {
-        let mut aggregates: Vec<(AggregateFunc, String)> = Vec::new();
-
-        // Recursively extract aggregate functions from all select items,
-        // including those nested in arithmetic expressions like max(big)-1.
-        for (idx, item) in columns.iter().enumerate() {
-            if let ResolvedSelectItem::Expr { expr, alias } = item {
-                Self::collect_aggregates(expr, idx, alias.as_deref(), &mut aggregates);
+        out: &mut Vec<(AggregateFunc, String)>,
+    ) {
+        if Self::extract_aggregate(expr).is_some() {
+            return;
+        }
+        if Self::find_in_group_by(expr, group_by).is_some() {
+            return;
+        }
+        match expr {
+            ResolvedExpr::Column(col) => {
+                if col.is_outer_ref {
+                    return;
+                }
+                let agg = AggregateFunc::new(
+                    FIRST_ROW_AGG.to_string(),
+                    vec![ResolvedExpr::Column(col.clone())],
+                    false,
+                    col.data_type.clone(),
+                );
+                if !out
+                    .iter()
+                    .any(|(a, _)| Self::aggregates_match_func(a, &agg))
+                {
+                    out.push((agg, format!("__first_{}", col.index)));
+                }
             }
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                Self::collect_implicit_first_rows(left, group_by, out);
+                Self::collect_implicit_first_rows(right, group_by, out);
+            }
+            ResolvedExpr::UnaryOp { expr: inner, .. }
+            | ResolvedExpr::Cast { expr: inner, .. }
+            | ResolvedExpr::IsNull { expr: inner, .. }
+            | ResolvedExpr::BooleanTest { expr: inner, .. }
+            | ResolvedExpr::Collate { expr: inner, .. } => {
+                Self::collect_implicit_first_rows(inner, group_by, out);
+            }
+            ResolvedExpr::Function { args, .. } => {
+                for arg in args {
+                    Self::collect_implicit_first_rows(arg, group_by, out);
+                }
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    Self::collect_implicit_first_rows(op, group_by, out);
+                }
+                for c in conditions {
+                    Self::collect_implicit_first_rows(c, group_by, out);
+                }
+                for r in results {
+                    Self::collect_implicit_first_rows(r, group_by, out);
+                }
+                if let Some(el) = else_result {
+                    Self::collect_implicit_first_rows(el, group_by, out);
+                }
+            }
+            ResolvedExpr::InList {
+                expr: inner, list, ..
+            } => {
+                Self::collect_implicit_first_rows(inner, group_by, out);
+                for item in list {
+                    Self::collect_implicit_first_rows(item, group_by, out);
+                }
+            }
+            ResolvedExpr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                Self::collect_implicit_first_rows(inner, group_by, out);
+                Self::collect_implicit_first_rows(low, group_by, out);
+                Self::collect_implicit_first_rows(high, group_by, out);
+            }
+            ResolvedExpr::InSubquery { expr: inner, .. } => {
+                Self::collect_implicit_first_rows(inner, group_by, out);
+            }
+            _ => {}
         }
-
-        // Also collect aggregates from HAVING clause
-        if let Some(having_expr) = having {
-            let next_idx = columns.len();
-            Self::collect_aggregates(having_expr, next_idx, None, &mut aggregates);
-        }
-
-        Ok(LogicalPlan::Aggregate {
-            input: Box::new(input),
-            group_by: group_by.to_vec(),
-            aggregates,
-        })
     }
 
     /// Recursively collect aggregate functions from an expression tree.
@@ -950,15 +1068,8 @@ impl LogicalPlanBuilder {
         input: LogicalPlan,
         columns: &[ResolvedSelectItem],
         group_by: &[ResolvedExpr],
+        all_aggs: &[(AggregateFunc, String)],
     ) -> PlannerResult<LogicalPlan> {
-        // First, collect all aggregates in order (same as build_aggregate)
-        let mut all_aggs: Vec<(AggregateFunc, String)> = Vec::new();
-        for (idx, item) in columns.iter().enumerate() {
-            if let ResolvedSelectItem::Expr { expr, alias } = item {
-                Self::collect_aggregates(expr, idx, alias.as_deref(), &mut all_aggs);
-            }
-        }
-
         let mut expressions = Vec::new();
 
         for (idx, item) in columns.iter().enumerate() {
@@ -966,41 +1077,21 @@ impl LogicalPlanBuilder {
                 ResolvedSelectItem::Expr { expr, alias } => {
                     let name = alias.clone().unwrap_or_else(|| Self::expr_name(expr, idx));
 
-                    if Self::expr_has_aggregate(expr) {
-                        // Rewrite the expression: replace aggregate sub-expressions
-                        // with column references to the aggregate output
-                        let rewritten = Self::rewrite_agg_refs(expr, group_by, &all_aggs);
-                        expressions.push((rewritten, name));
-                    } else if matches!(expr, ResolvedExpr::WindowFunction { .. }) {
+                    if matches!(expr, ResolvedExpr::WindowFunction { .. }) {
                         // Window functions get a NULL placeholder — the real value
                         // is computed by the Window executor and picked up by the
                         // final projection after Window.
                         expressions.push((ResolvedExpr::Literal(Literal::Null), name));
                     } else {
-                        // Non-aggregate expression - check if it's a group-by column
-                        if let Some(gb_idx) = Self::find_in_group_by(expr, group_by) {
-                            let result_type = Self::get_expr_type(expr);
-                            let col_ref = ResolvedExpr::Column(ResolvedColumn {
-                                table: String::new(),
-                                name: name.clone(),
-                                index: gb_idx,
-                                data_type: result_type,
-                                nullable: true,
-                                default_value: None,
-                                is_outer_ref: false,
-                                collation: expr
-                                    .expr_collation(crate::collation::CollationId::DEFAULT),
-                            });
-                            expressions.push((col_ref, name));
-                        } else {
-                            expressions.push((expr.clone(), name));
-                        }
+                        let rewritten = Self::rewrite_agg_refs(expr, group_by, all_aggs);
+                        expressions.push((rewritten, name));
                     }
                 }
                 ResolvedSelectItem::Columns(cols) => {
                     for col in cols {
                         let expr = ResolvedExpr::Column(col.clone());
-                        expressions.push((expr, col.name.clone()));
+                        let rewritten = Self::rewrite_agg_refs(&expr, group_by, all_aggs);
+                        expressions.push((rewritten, col.name.clone()));
                     }
                 }
             }
@@ -1040,6 +1131,7 @@ impl LogicalPlanBuilder {
                     default_value: None,
                     is_outer_ref: false,
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    type_meta: Default::default(),
                 });
             }
         }
@@ -1048,6 +1140,10 @@ impl LogicalPlanBuilder {
         // rewrite it to point to the group-by output index.
         if let Some(gb_idx) = Self::find_in_group_by(expr, group_by) {
             let result_type = Self::get_expr_type(expr);
+            let type_meta = match expr {
+                ResolvedExpr::Column(c) => c.type_meta,
+                _ => Default::default(),
+            };
             return ResolvedExpr::Column(ResolvedColumn {
                 table: String::new(),
                 name: format!("gb_{}", gb_idx),
@@ -1057,7 +1153,32 @@ impl LogicalPlanBuilder {
                 default_value: None,
                 is_outer_ref: false,
                 collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                type_meta,
             });
+        }
+
+        // If this is a non-grouped, non-outer column reference, rewrite it to
+        // its implicit `__FIRST_ROW` aggregate output slot.
+        if let ResolvedExpr::Column(col) = expr {
+            if !col.is_outer_ref {
+                if let Some(pos) = all_aggs.iter().position(|(a, _)| {
+                    a.name == FIRST_ROW_AGG
+                        && a.args.len() == 1
+                        && Self::exprs_equal(&a.args[0], expr)
+                }) {
+                    return ResolvedExpr::Column(ResolvedColumn {
+                        table: String::new(),
+                        name: col.name.clone(),
+                        index: group_by_len + pos,
+                        data_type: col.data_type.clone(),
+                        nullable: true,
+                        default_value: None,
+                        is_outer_ref: false,
+                        collation: col.collation,
+                        type_meta: col.type_meta,
+                    });
+                }
+            }
         }
 
         // Recurse into sub-expressions
@@ -1249,7 +1370,10 @@ impl LogicalPlanBuilder {
     }
 
     /// Find if an expression matches one in the group-by list
-    fn find_in_group_by(expr: &ResolvedExpr, group_by: &[ResolvedExpr]) -> Option<usize> {
+    pub(crate) fn find_in_group_by(
+        expr: &ResolvedExpr,
+        group_by: &[ResolvedExpr],
+    ) -> Option<usize> {
         group_by
             .iter()
             .enumerate()
@@ -1257,7 +1381,7 @@ impl LogicalPlanBuilder {
     }
 
     /// Check if two expressions are structurally equal
-    fn exprs_equal(a: &ResolvedExpr, b: &ResolvedExpr) -> bool {
+    pub(crate) fn exprs_equal(a: &ResolvedExpr, b: &ResolvedExpr) -> bool {
         match (a, b) {
             (ResolvedExpr::Column(ca), ResolvedExpr::Column(cb)) => {
                 ca.table == cb.table && ca.name == cb.name && ca.index == cb.index
@@ -1423,8 +1547,10 @@ impl LogicalPlanBuilder {
         }
     }
 
-    /// Collect all aggregates from SELECT columns and HAVING clause
+    /// Collect all explicit aggregates and implicit `__FIRST_ROW` captures from
+    /// SELECT columns and HAVING clause.
     fn collect_all_aggregates(
+        group_by: &[ResolvedExpr],
         columns: &[ResolvedSelectItem],
         having: Option<&ResolvedExpr>,
     ) -> Vec<(AggregateFunc, String)> {
@@ -1438,175 +1564,27 @@ impl LogicalPlanBuilder {
             let next_idx = columns.len();
             Self::collect_aggregates(having_expr, next_idx, None, &mut aggs);
         }
+        // Append implicit `__FIRST_ROW` captures for non-grouped columns so
+        // post-aggregate Project/Filter never read out-of-bounds or wrong slots.
+        for item in columns {
+            match item {
+                ResolvedSelectItem::Expr { expr, .. } => {
+                    if !matches!(expr, ResolvedExpr::WindowFunction { .. }) {
+                        Self::collect_implicit_first_rows(expr, group_by, &mut aggs);
+                    }
+                }
+                ResolvedSelectItem::Columns(cols) => {
+                    for col in cols {
+                        let expr = ResolvedExpr::Column(col.clone());
+                        Self::collect_implicit_first_rows(&expr, group_by, &mut aggs);
+                    }
+                }
+            }
+        }
+        if let Some(having_expr) = having {
+            Self::collect_implicit_first_rows(having_expr, group_by, &mut aggs);
+        }
         aggs
-    }
-
-    /// Transform HAVING expression using the full aggregates list
-    fn transform_having_expr(
-        expr: &ResolvedExpr,
-        group_by: &[ResolvedExpr],
-        all_aggs: &[(AggregateFunc, String)],
-    ) -> ResolvedExpr {
-        // Check if this expression is a direct aggregate
-        if let Some(agg) = Self::extract_aggregate(expr) {
-            if let Some(pos) = all_aggs
-                .iter()
-                .position(|(a, _)| Self::aggregates_match_func(a, &agg))
-            {
-                let col_idx = group_by.len() + pos;
-                let result_type = Self::get_aggregate_result_type(expr);
-                return ResolvedExpr::Column(ResolvedColumn {
-                    table: String::new(),
-                    name: all_aggs[pos].1.clone(),
-                    index: col_idx,
-                    data_type: result_type,
-                    nullable: true,
-                    default_value: None,
-                    is_outer_ref: false,
-                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
-                });
-            }
-        }
-        // Recurse into sub-expressions
-        match expr {
-            ResolvedExpr::Function {
-                name,
-                args,
-                distinct,
-                result_type,
-                separator,
-            } => {
-                // Guard: do not recurse into aggregate function args
-                if Self::extract_aggregate(expr).is_some() {
-                    return expr.clone();
-                }
-                ResolvedExpr::Function {
-                    name: name.clone(),
-                    args: args
-                        .iter()
-                        .map(|a| Self::transform_having_expr(a, group_by, all_aggs))
-                        .collect(),
-                    distinct: *distinct,
-                    result_type: result_type.clone(),
-                    separator: separator.clone(),
-                }
-            }
-            ResolvedExpr::BinaryOp {
-                left,
-                op,
-                right,
-                result_type,
-            } => ResolvedExpr::BinaryOp {
-                left: Box::new(Self::transform_having_expr(left, group_by, all_aggs)),
-                op: *op,
-                right: Box::new(Self::transform_having_expr(right, group_by, all_aggs)),
-                result_type: result_type.clone(),
-            },
-            ResolvedExpr::UnaryOp {
-                op,
-                expr: inner,
-                result_type,
-            } => ResolvedExpr::UnaryOp {
-                op: *op,
-                expr: Box::new(Self::transform_having_expr(inner, group_by, all_aggs)),
-                result_type: result_type.clone(),
-            },
-            ResolvedExpr::IsNull {
-                expr: inner,
-                negated,
-            } => ResolvedExpr::IsNull {
-                expr: Box::new(Self::transform_having_expr(inner, group_by, all_aggs)),
-                negated: *negated,
-            },
-            ResolvedExpr::Column(col) => {
-                if let Some(gb_idx) = Self::find_in_group_by(expr, group_by) {
-                    ResolvedExpr::Column(ResolvedColumn {
-                        table: String::new(),
-                        name: format!("gb_{}", gb_idx),
-                        index: gb_idx,
-                        data_type: col.data_type.clone(),
-                        nullable: col.nullable,
-                        default_value: None,
-                        is_outer_ref: false,
-                        collation: col.collation,
-                    })
-                } else {
-                    expr.clone()
-                }
-            }
-            ResolvedExpr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-                result_type,
-            } => ResolvedExpr::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|e| Box::new(Self::transform_having_expr(e, group_by, all_aggs))),
-                conditions: conditions
-                    .iter()
-                    .map(|c| Self::transform_having_expr(c, group_by, all_aggs))
-                    .collect(),
-                results: results
-                    .iter()
-                    .map(|r| Self::transform_having_expr(r, group_by, all_aggs))
-                    .collect(),
-                else_result: else_result
-                    .as_ref()
-                    .map(|e| Box::new(Self::transform_having_expr(e, group_by, all_aggs))),
-                result_type: result_type.clone(),
-            },
-            ResolvedExpr::InList {
-                expr,
-                list,
-                negated,
-            } => ResolvedExpr::InList {
-                expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
-                list: list
-                    .iter()
-                    .map(|e| Self::transform_having_expr(e, group_by, all_aggs))
-                    .collect(),
-                negated: *negated,
-            },
-            ResolvedExpr::Between {
-                expr,
-                low,
-                high,
-                negated,
-            } => ResolvedExpr::Between {
-                expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
-                low: Box::new(Self::transform_having_expr(low, group_by, all_aggs)),
-                high: Box::new(Self::transform_having_expr(high, group_by, all_aggs)),
-                negated: *negated,
-            },
-            ResolvedExpr::BooleanTest { expr, test } => ResolvedExpr::BooleanTest {
-                expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
-                test: *test,
-            },
-            ResolvedExpr::Collate {
-                expr,
-                collation,
-                coercibility,
-            } => ResolvedExpr::Collate {
-                expr: Box::new(Self::transform_having_expr(expr, group_by, all_aggs)),
-                collation: *collation,
-                coercibility: *coercibility,
-            },
-            // Subqueries are self-contained, pass through
-            ResolvedExpr::ScalarSubquery { .. } => expr.clone(),
-            ResolvedExpr::InSubquery {
-                expr: inner,
-                query,
-                negated,
-            } => ResolvedExpr::InSubquery {
-                expr: Box::new(Self::transform_having_expr(inner, group_by, all_aggs)),
-                query: query.clone(),
-                negated: *negated,
-            },
-            ResolvedExpr::ExistsSubquery { .. } => expr.clone(),
-            other => other.clone(),
-        }
     }
 
     /// Check if two aggregate expressions match (same function and arguments)
@@ -1736,6 +1714,7 @@ impl LogicalPlanBuilder {
                 )
             }
             ResolvedExpr::UserVariable { name } => format!("@{}", name),
+            ResolvedExpr::SystemVariable { display_name, .. } => display_name.clone(),
             ResolvedExpr::Case { .. } => "CASE".to_string(),
             ResolvedExpr::BooleanTest { expr, test } => {
                 format!("{} IS {:?}", Self::expr_to_sql(expr), test)
@@ -1829,6 +1808,7 @@ impl LogicalPlanBuilder {
                             default_value: None,
                             is_outer_ref: false,
                             collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                            type_meta: Default::default(),
                         });
                     }
                     output_idx += 1;
@@ -1859,6 +1839,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col.collation,
+                                        type_meta: Default::default(),
                                     });
                                 }
                             }
@@ -1881,6 +1862,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col.collation,
+                                        type_meta: Default::default(),
                                     });
                                 }
                                 output_idx += 1;

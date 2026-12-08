@@ -919,6 +919,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -1044,6 +1045,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());
@@ -1095,6 +1097,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());

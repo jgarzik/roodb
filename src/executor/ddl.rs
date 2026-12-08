@@ -338,8 +338,26 @@ pub fn apply_alter_table_ops(
                 inline_unique,
                 place,
                 collation,
+                type_meta,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    if existing.type_meta.unsigned != type_meta.unsigned
+                        || existing.type_meta.medium_int != type_meta.medium_int
+                        || existing.type_meta.is_year != type_meta.is_year
+                        || existing.type_meta.binary_len != type_meta.binary_len
+                        || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                    {
+                        return Err(needs_rebuild(format!(
+                            "changing type attributes of column '{}'",
+                            existing.name
+                        )));
+                    }
+                }
                 def.alter_column_type(name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let (col_id, col_name, old_col_collation) = {
@@ -360,6 +378,7 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.auto_increment = *auto_increment;
+                    col.type_meta = *type_meta;
                     (col.id, col.name.clone(), old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -436,8 +455,26 @@ pub fn apply_alter_table_ops(
                 inline_unique,
                 place,
                 collation,
+                type_meta,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                {
+                    if existing.type_meta.unsigned != type_meta.unsigned
+                        || existing.type_meta.medium_int != type_meta.medium_int
+                        || existing.type_meta.is_year != type_meta.is_year
+                        || existing.type_meta.binary_len != type_meta.binary_len
+                        || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                    {
+                        return Err(needs_rebuild(format!(
+                            "changing type attributes of column '{}'",
+                            existing.name
+                        )));
+                    }
+                }
                 def.alter_column_type(old_name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let (col_id, old_col_collation) = {
@@ -462,6 +499,7 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.auto_increment = *auto_increment;
+                    col.type_meta = *type_meta;
                     (col.id, old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -1074,6 +1112,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 inline_unique,
                 place,
                 collation,
+                type_meta,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(name, data_type.clone())
@@ -1102,6 +1141,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
+                col.type_meta = *type_meta;
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1174,6 +1214,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 inline_unique,
                 place,
                 collation,
+                type_meta,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(old_name, data_type.clone())
@@ -1205,6 +1246,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
+                col.type_meta = *type_meta;
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1653,8 +1695,6 @@ pub(crate) fn convert_datum_for_rebuild(
     row_num: u64,
     strict: bool,
 ) -> ExecutorResult<Datum> {
-    use crate::catalog::DataType;
-
     if val.is_null() {
         if !col.nullable {
             return Err(ExecutorError::mysql(
@@ -1666,185 +1706,23 @@ pub(crate) fn convert_datum_for_rebuild(
         return Ok(Datum::Null);
     }
 
-    let range_err = || {
-        ExecutorError::DataOutOfRange(format!(
-            "Out of range value for column '{}' at row {row_num}",
-            col.name
-        ))
+    let sql_mode = if strict {
+        crate::sql::SqlMode::STRICT_TRANS_TABLES
+    } else {
+        crate::sql::SqlMode::EMPTY
     };
-
-    match &col.data_type {
-        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
-            let (min, max) = match col.data_type {
-                DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64),
-                DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64),
-                DataType::Int => (i32::MIN as i64, i32::MAX as i64),
-                DataType::BigInt => (i64::MIN, i64::MAX),
-                _ => unreachable!(),
-            };
-            let parsed: i64 = match &val {
-                Datum::Int(i) => *i,
-                Datum::UnsignedInt(u) => {
-                    if *u > max as u64 {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::Int(max))
-                        };
-                    }
-                    *u as i64
-                }
-                Datum::Float(f) => {
-                    let r = f.round();
-                    if !r.is_finite() || r < min as f64 || r > max as f64 {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
-                        };
-                    }
-                    r as i64
-                }
-                Datum::Bool(b) => i64::from(*b),
-                Datum::Decimal { value, scale } => {
-                    let factor = 10i128.pow(*scale as u32);
-                    let rounded =
-                        (*value + if *value >= 0 { factor / 2 } else { -factor / 2 }) / factor;
-                    if rounded < i128::from(min) || rounded > i128::from(max) {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::Int(if rounded < 0 { min } else { max }))
-                        };
-                    }
-                    rounded as i64
-                }
-                Datum::String(s) => {
-                    let trimmed = s.trim();
-                    if let Ok(i) = trimmed.parse::<i64>() {
-                        i
-                    } else if let Ok(f) = trimmed.parse::<f64>() {
-                        let r = f.round();
-                        if !r.is_finite() || r < min as f64 || r > max as f64 {
-                            return if strict {
-                                Err(range_err())
-                            } else {
-                                Ok(Datum::Int(if r.is_sign_negative() { min } else { max }))
-                            };
-                        }
-                        r as i64
-                    } else if strict {
-                        return Err(ExecutorError::mysql(
-                            1366,
-                            "HY000",
-                            format!(
-                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
-                                trimmed, col.name
-                            ),
-                        ));
-                    } else {
-                        0
-                    }
-                }
-                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
-                    Datum::Int(i) => i,
-                    _ => 0,
-                },
-            };
-            if parsed < min || parsed > max {
-                if strict {
-                    return Err(range_err());
-                }
-                return Ok(Datum::Int(parsed.clamp(min, max)));
-            }
-            Ok(Datum::Int(parsed))
-        }
-        DataType::BigIntUnsigned => {
-            let parsed: u64 = match &val {
-                Datum::UnsignedInt(u) => *u,
-                Datum::Int(i) => {
-                    if *i < 0 {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::UnsignedInt(0))
-                        };
-                    }
-                    *i as u64
-                }
-                Datum::Float(f) => {
-                    let r = f.round();
-                    if !r.is_finite() || r < 0.0 || r > u64::MAX as f64 {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::UnsignedInt(if r < 0.0 { 0 } else { u64::MAX }))
-                        };
-                    }
-                    r as u64
-                }
-                Datum::Bool(b) => u64::from(*b),
-                Datum::String(s) => {
-                    let trimmed = s.trim();
-                    if let Ok(u) = trimmed.parse::<u64>() {
-                        u
-                    } else if trimmed.parse::<i64>().is_ok() {
-                        return if strict {
-                            Err(range_err())
-                        } else {
-                            Ok(Datum::UnsignedInt(0))
-                        };
-                    } else if strict {
-                        return Err(ExecutorError::mysql(
-                            1366,
-                            "HY000",
-                            format!(
-                                "Incorrect integer value: '{}' for column '{}' at row {row_num}",
-                                trimmed, col.name
-                            ),
-                        ));
-                    } else {
-                        0
-                    }
-                }
-                _ => match super::eval::coerce_to_column_type(val, &col.data_type)? {
-                    Datum::UnsignedInt(u) => u,
-                    _ => 0,
-                },
-            };
-            Ok(Datum::UnsignedInt(parsed))
-        }
-        DataType::Varchar(max_len) => {
-            let s = match val {
-                Datum::String(s) => s,
-                Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-                other => other.to_display_string(),
-            };
-            if s.chars().count() > *max_len as usize {
-                if strict {
-                    return Err(ExecutorError::mysql(
-                        1406,
-                        "22001",
-                        format!("Data too long for column '{}' at row {row_num}", col.name),
-                    ));
-                }
-                let truncated: String = s.chars().take(*max_len as usize).collect();
-                return Ok(Datum::String(truncated));
-            }
-            Ok(Datum::String(s))
-        }
-        DataType::Text => Ok(match val {
-            Datum::String(s) => Datum::String(s),
-            Datum::Bytes(b) => Datum::String(String::from_utf8_lossy(&b).into_owned()),
-            other => Datum::String(other.to_display_string()),
-        }),
-        DataType::Blob => Ok(match val {
-            Datum::Bytes(b) => Datum::Bytes(b),
-            Datum::String(s) => Datum::Bytes(s.into_bytes()),
-            other => Datum::Bytes(other.to_display_string().into_bytes()),
-        }),
-        other => super::eval::coerce_to_column_type(val, other),
-    }
+    let outcome = super::coerce::coerce_for_column(
+        val,
+        &col.data_type,
+        &col.type_meta,
+        super::coerce::CoerceContext {
+            col_name: &col.name,
+            row_num,
+            sql_mode,
+            ignore: false,
+        },
+    )?;
+    Ok(outcome.value)
 }
 
 /// Check whether any live committed row in `old_def` contains `NULL` in any

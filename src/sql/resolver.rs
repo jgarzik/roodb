@@ -948,8 +948,9 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let (new_type, type_meta) =
+                        convert_data_type_with_meta(data_type, opts.zerofill)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -968,6 +969,7 @@ impl<'a> Resolver<'a> {
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
                         collation,
+                        type_meta,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -985,8 +987,9 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let (new_type, type_meta) =
+                        convert_data_type_with_meta(data_type, opts.zerofill)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -1006,6 +1009,7 @@ impl<'a> Resolver<'a> {
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
                         collation,
+                        type_meta,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1373,6 +1377,7 @@ impl<'a> Resolver<'a> {
                         default_value: col_def.default.clone(),
                         is_outer_ref: false,
                         collation: col_def.effective_collation(),
+                        type_meta: col_def.type_meta,
                     })
                     .collect();
 
@@ -1461,6 +1466,7 @@ impl<'a> Resolver<'a> {
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
+                type_meta: col_def.type_meta,
             });
         }
 
@@ -1504,7 +1510,7 @@ impl<'a> Resolver<'a> {
                     if ident.value == "__ROODB_DEFAULT__" {
                         let col_def = &table_def.columns[*col_idx];
                         if let Some(ref default_expr) = col_def.default {
-                            ResolvedExpr::Literal(parse_default_value(default_expr))
+                            resolve_default_expr(default_expr)
                         } else {
                             ResolvedExpr::Literal(Literal::Null)
                         }
@@ -1547,8 +1553,7 @@ impl<'a> Resolver<'a> {
                 if !was_specified {
                     if let Some(ref default_expr) = col_def.default {
                         // Apply column DEFAULT for unspecified columns
-                        let default_literal = parse_default_value(default_expr);
-                        full_row[idx] = ResolvedExpr::Literal(default_literal);
+                        full_row[idx] = resolve_default_expr(default_expr);
                     } else if !col_def.nullable && !defer_not_null {
                         return Err(SqlError::InvalidOperation(format!(
                             "Column '{}' cannot be NULL and was not specified",
@@ -1730,6 +1735,7 @@ impl<'a> Resolver<'a> {
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
+                type_meta: col_def.type_meta,
             });
         }
 
@@ -1769,7 +1775,7 @@ impl<'a> Resolver<'a> {
         for (idx, col_def) in table_def.columns.iter().enumerate() {
             if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if let Some(ref default_expr) = col_def.default {
-                    full_row[idx] = ResolvedExpr::Literal(parse_default_value(default_expr));
+                    full_row[idx] = resolve_default_expr(default_expr);
                 }
             }
         }
@@ -1797,7 +1803,7 @@ impl<'a> Resolver<'a> {
         if raw_expr.trim().eq_ignore_ascii_case("DEFAULT") {
             let col_def = &table_def.columns[target_col_idx];
             return Ok(match col_def.default {
-                Some(ref d) => ResolvedExpr::Literal(parse_default_value(d)),
+                Some(ref d) => resolve_default_expr(d),
                 None => ResolvedExpr::Literal(Literal::Null),
             });
         }
@@ -2138,6 +2144,7 @@ impl<'a> Resolver<'a> {
                 default_value: None,
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
+                type_meta: col_def.type_meta,
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_tables, &value)?;
@@ -2569,6 +2576,7 @@ impl<'a> Resolver<'a> {
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
+                    unique_not_null_keys: Vec::new(),
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -2665,6 +2673,7 @@ impl<'a> Resolver<'a> {
                 default_value: None,
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
+                type_meta: col_def.type_meta,
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_base_vec, &value)?;
@@ -3150,6 +3159,7 @@ impl<'a> Resolver<'a> {
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
+                    unique_not_null_keys: Vec::new(),
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -3954,6 +3964,7 @@ impl<'a> Resolver<'a> {
                         index_hints: Vec::new(),
                         view_security: None,
                         include_storage_key: false,
+                        unique_not_null_keys: Vec::new(),
                     });
                 }
 
@@ -4004,6 +4015,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                 }
@@ -4032,6 +4044,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -4040,6 +4053,44 @@ impl<'a> Resolver<'a> {
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {
                     let resolved_hints = self.resolve_index_hints(table_def, index_hints)?;
+                    let mut unique_not_null_keys: Vec<Vec<usize>> = Vec::new();
+                    for idx in &table_def.indexes {
+                        if !idx.unique
+                            || idx.state != crate::catalog::IndexState::Public
+                            || idx.parts.is_empty()
+                        {
+                            continue;
+                        }
+                        let mut key_cols = Vec::with_capacity(idx.parts.len());
+                        let mut valid = true;
+                        for part in &idx.parts {
+                            if part.prefix_len.is_some() {
+                                valid = false;
+                                break;
+                            }
+                            if let Some((pos, col)) = table_def
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .find(|(_, c)| c.id == part.column_id)
+                            {
+                                if !idx.is_primary() && col.nullable {
+                                    valid = false;
+                                    break;
+                                }
+                                key_cols.push(pos);
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid
+                            && !key_cols.is_empty()
+                            && !unique_not_null_keys.contains(&key_cols)
+                        {
+                            unique_not_null_keys.push(key_cols);
+                        }
+                    }
                     return Ok(ResolvedTableRef {
                         name: table_name.table.clone(),
                         table: Some(table_name),
@@ -4060,6 +4111,7 @@ impl<'a> Resolver<'a> {
                         index_hints: resolved_hints,
                         view_security: None,
                         include_storage_key: false,
+                        unique_not_null_keys,
                     });
                 }
 
@@ -4171,6 +4223,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: Some(view_security),
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                 }
@@ -4227,6 +4280,7 @@ impl<'a> Resolver<'a> {
                     index_hints: Vec::new(),
                     view_security: None,
                     include_storage_key: false,
+                    unique_not_null_keys: Vec::new(),
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),
@@ -4272,6 +4326,11 @@ impl<'a> Resolver<'a> {
                             default_value: None,
                             is_outer_ref: false,
                             collation: *collation,
+                            type_meta: table_info
+                                .col_metas
+                                .get(local_idx)
+                                .copied()
+                                .unwrap_or_default(),
                         });
                     }
                 }
@@ -4302,6 +4361,11 @@ impl<'a> Resolver<'a> {
                             default_value: None,
                             is_outer_ref: false,
                             collation: *collation,
+                            type_meta: table_info
+                                .col_metas
+                                .get(local_idx)
+                                .copied()
+                                .unwrap_or_default(),
                         }
                     })
                     .collect();
@@ -4410,9 +4474,36 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Resolve a `@@[global.|session.|local.]var` reference in a general expression.
+    fn resolve_system_variable(
+        explicit_scope: Option<crate::sql::SysVarScope>,
+        raw_name: &str,
+        display_name: &str,
+    ) -> SqlResult<ResolvedExpr> {
+        let lower = raw_name.trim().to_ascii_lowercase();
+        let Some(var) = crate::sql::SysVar::lookup(&lower) else {
+            return Err(SqlError::mysql(
+                1193,
+                "HY000",
+                format!("Unknown system variable '{lower}'"),
+            ));
+        };
+        let scope = var
+            .resolve_read_scope(explicit_scope)
+            .map_err(|(code, state, msg)| SqlError::mysql(code, state, msg))?;
+        Ok(ResolvedExpr::SystemVariable {
+            var,
+            scope,
+            display_name: display_name.to_ascii_lowercase(),
+        })
+    }
+
     /// Resolve expression
     fn resolve_expr(&self, expr: &sp::Expr, scope: &Scope) -> SqlResult<ResolvedExpr> {
         match expr {
+            sp::Expr::Identifier(ident) if ident.value.starts_with("@@") => {
+                Self::resolve_system_variable(None, &ident.value[2..], &ident.value)
+            }
             sp::Expr::Identifier(ident)
                 if ident.value.starts_with('@') && !ident.value.starts_with("@@") =>
             {
@@ -4422,7 +4513,28 @@ impl<'a> Resolver<'a> {
             }
             sp::Expr::Identifier(ident) => self.resolve_column(None, &ident.value, scope),
             sp::Expr::CompoundIdentifier(idents) => {
-                if idents.len() == 2 {
+                if idents.len() == 2 && idents[0].value.starts_with("@@") {
+                    let raw_scope = &idents[0].value[2..];
+                    let explicit_scope = if raw_scope.eq_ignore_ascii_case("global") {
+                        crate::sql::SysVarScope::Global
+                    } else if raw_scope.eq_ignore_ascii_case("session")
+                        || raw_scope.eq_ignore_ascii_case("local")
+                    {
+                        crate::sql::SysVarScope::Session
+                    } else {
+                        return Err(SqlError::mysql(
+                            1193,
+                            "HY000",
+                            format!("Unknown system variable '{}'", idents[1].value),
+                        ));
+                    };
+                    let display = format!(
+                        "@@{}.{}",
+                        raw_scope.to_ascii_lowercase(),
+                        idents[1].value.to_ascii_lowercase()
+                    );
+                    Self::resolve_system_variable(Some(explicit_scope), &idents[1].value, &display)
+                } else if idents.len() == 2 {
                     self.resolve_column(Some(&idents[0].value), &idents[1].value, scope)
                 } else {
                     Err(SqlError::Unsupported("Compound identifier".to_string()))
@@ -4597,6 +4709,7 @@ impl<'a> Resolver<'a> {
                             default_value: None,
                             is_outer_ref: false,
                             collation: *collation,
+                            type_meta: Default::default(),
                         }));
                     }
                 }
@@ -4953,7 +5066,10 @@ impl<'a> Resolver<'a> {
                 expr, data_type, ..
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
-                let target_type = convert_data_type(data_type)?;
+                let target_type = match data_type {
+                    sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
+                    _ => convert_data_type(data_type)?,
+                };
                 Ok(ResolvedExpr::Cast {
                     expr: Box::new(resolved_expr),
                     target_type,
@@ -5197,7 +5313,10 @@ impl<'a> Resolver<'a> {
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
                 if let Some(dt) = data_type {
-                    let target_type = convert_data_type(dt)?;
+                    let target_type = match dt {
+                        sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
+                        _ => convert_data_type(dt)?,
+                    };
                     Ok(ResolvedExpr::Cast {
                         expr: Box::new(resolved_expr),
                         target_type,
@@ -5305,6 +5424,7 @@ impl<'a> Resolver<'a> {
                         default_value: None,
                         is_outer_ref: is_outer,
                         collation: *collation,
+                        type_meta: Default::default(),
                     }));
                 }
             }
@@ -5328,10 +5448,21 @@ impl<'a> Resolver<'a> {
                 default_value: None,
                 is_outer_ref: is_outer,
                 collation: col_info.3,
+                type_meta: table_info
+                    .col_metas
+                    .get(local_idx)
+                    .copied()
+                    .unwrap_or_default(),
             }))
         } else {
-            let mut found: Option<(String, usize, DataType, bool, crate::collation::CollationId)> =
-                None;
+            let mut found: Option<(
+                String,
+                usize,
+                DataType,
+                bool,
+                crate::collation::CollationId,
+                crate::catalog::ColumnTypeMeta,
+            )> = None;
             for (table_alias, table_info) in &scope.tables {
                 if let Some((local_idx, col_info)) = table_info
                     .columns
@@ -5352,6 +5483,11 @@ impl<'a> Resolver<'a> {
                         col_info.1.clone(),
                         col_info.2,
                         col_info.3,
+                        table_info
+                            .col_metas
+                            .get(local_idx)
+                            .copied()
+                            .unwrap_or_default(),
                     ));
                 }
             }
@@ -5372,12 +5508,13 @@ impl<'a> Resolver<'a> {
                             data_type.clone(),
                             *nullable,
                             *collation,
+                            Default::default(),
                         ));
                     }
                 }
             }
             match found {
-                Some((tbl, index, data_type, nullable, collation)) => {
+                Some((tbl, index, data_type, nullable, collation, type_meta)) => {
                     Ok(ResolvedExpr::Column(ResolvedColumn {
                         table: tbl,
                         name: name.to_string(),
@@ -5387,6 +5524,7 @@ impl<'a> Resolver<'a> {
                         default_value: None,
                         is_outer_ref: is_outer,
                         collation,
+                        type_meta,
                     }))
                 }
                 None => Err(SqlError::ColumnNotFound(name.to_string())),
@@ -5527,6 +5665,7 @@ impl<'a> Resolver<'a> {
                             default_value: None,
                             is_outer_ref: false,
                             collation: col_info.3,
+                            type_meta: Default::default(),
                         });
                     }
                 }
@@ -5565,6 +5704,7 @@ impl<'a> Resolver<'a> {
                 default_value: None,
                 is_outer_ref: false,
                 collation: r_col_info.3,
+                type_meta: Default::default(),
             };
 
             // Suppress the shadowed side from `SELECT *` and unqualified lookups.
@@ -5894,6 +6034,7 @@ struct Scope {
 #[derive(Clone)]
 struct TableInfo {
     columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
+    col_metas: Vec<crate::catalog::ColumnTypeMeta>,
     column_offset: usize,
     /// Optional mapping from exposed column index (e.g. aliased/subset view
     /// projection) to the physical column index in the underlying base table.
@@ -6005,6 +6146,7 @@ impl Scope {
                         )
                     })
                     .collect(),
+                col_metas: table_def.columns.iter().map(|c| c.type_meta).collect(),
                 column_offset,
                 col_indices: None,
             },
@@ -6032,6 +6174,7 @@ impl Scope {
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut columns = Vec::with_capacity(entries.len());
+        let mut col_metas = Vec::with_capacity(entries.len());
         let mut col_indices = Vec::with_capacity(entries.len());
         for (base_idx, view_col_name) in entries {
             if let Some(c) = base_def.columns.get(base_idx) {
@@ -6041,6 +6184,7 @@ impl Scope {
                     c.nullable,
                     c.effective_collation(),
                 ));
+                col_metas.push(c.type_meta);
                 col_indices.push(base_idx);
             }
         }
@@ -6049,6 +6193,7 @@ impl Scope {
             alias.to_lowercase(),
             TableInfo {
                 columns,
+                col_metas,
                 column_offset,
                 col_indices: Some(col_indices),
             },
@@ -6070,6 +6215,7 @@ impl Scope {
             alias.to_lowercase(),
             TableInfo {
                 columns: columns.to_vec(),
+                col_metas: vec![Default::default(); columns.len()],
                 column_offset,
                 col_indices: None,
             },
@@ -6198,9 +6344,17 @@ fn convert_column_def_with_default(
         )));
     }
 
-    let data_type = convert_data_type(&col.data_type)?;
+    let mut zerofill = false;
+    for option in &col.options {
+        if let sp::ColumnOption::Comment(c) = &option.option {
+            if c == crate::sql::parser::ZEROFILL_SENTINEL {
+                zerofill = true;
+            }
+        }
+    }
+    let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill)?;
 
-    let mut col_def = ColumnDef::new(name, data_type.clone());
+    let mut col_def = ColumnDef::new(name, data_type.clone()).type_meta(type_meta);
     let mut col_charset: Option<String> = None;
     let mut col_collation: Option<String> = None;
 
@@ -6263,6 +6417,135 @@ fn convert_column_def_with_default(
     // MySQL 8.0+ allows defaults on TEXT/BLOB columns (relaxed from older versions)
 
     Ok(col_def)
+}
+
+/// Convert data type and extract fine-grained MySQL [`crate::catalog::ColumnTypeMeta`].
+pub fn convert_data_type_with_meta(
+    dt: &sp::DataType,
+    zerofill: bool,
+) -> SqlResult<(DataType, crate::catalog::ColumnTypeMeta)> {
+    let mut data_type = convert_data_type(dt)?;
+    let mut meta = extract_type_meta(dt);
+    if zerofill {
+        meta.zerofill = true;
+        meta.unsigned = true;
+        if data_type == DataType::BigInt {
+            data_type = DataType::BigIntUnsigned;
+        }
+    }
+    if matches!(data_type, DataType::BigIntUnsigned) {
+        meta.unsigned = true;
+    }
+    Ok((data_type, meta))
+}
+
+fn opt_u64_to_width(w: &Option<u64>) -> Option<u8> {
+    w.map(|n| n.min(255) as u8)
+}
+
+fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
+    use crate::catalog::ColumnTypeMeta;
+    match dt {
+        sp::DataType::TinyInt(w) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::TinyIntUnsigned(w) => ColumnTypeMeta {
+            unsigned: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::UTinyInt => ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        },
+        sp::DataType::SmallInt(w) | sp::DataType::Int2(w) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::SmallIntUnsigned(w) | sp::DataType::Int2Unsigned(w) => ColumnTypeMeta {
+            unsigned: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::USmallInt => ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        },
+        sp::DataType::MediumInt(w) => ColumnTypeMeta {
+            medium_int: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::MediumIntUnsigned(w) => ColumnTypeMeta {
+            unsigned: true,
+            medium_int: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::Int(w) | sp::DataType::Integer(w) | sp::DataType::Int4(w) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::IntUnsigned(w)
+        | sp::DataType::IntegerUnsigned(w)
+        | sp::DataType::Int4Unsigned(w) => ColumnTypeMeta {
+            unsigned: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::UnsignedInteger
+        | sp::DataType::UInt8
+        | sp::DataType::UInt16
+        | sp::DataType::UInt32 => ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        },
+        sp::DataType::BigInt(w) | sp::DataType::Int8(w) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::BigIntUnsigned(w) | sp::DataType::Int8Unsigned(w) => ColumnTypeMeta {
+            unsigned: true,
+            display_width: opt_u64_to_width(w),
+            ..Default::default()
+        },
+        sp::DataType::UBigInt | sp::DataType::UInt64 | sp::DataType::Unsigned => ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        },
+        sp::DataType::FloatUnsigned(_)
+        | sp::DataType::RealUnsigned
+        | sp::DataType::DoubleUnsigned(_)
+        | sp::DataType::DoublePrecisionUnsigned
+        | sp::DataType::DecimalUnsigned(_)
+        | sp::DataType::DecUnsigned(_) => ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        },
+        sp::DataType::Binary(len) => ColumnTypeMeta {
+            binary_len: Some(len.unwrap_or(1) as u32),
+            fixed_binary: true,
+            ..Default::default()
+        },
+        sp::DataType::Varbinary(len) => ColumnTypeMeta {
+            binary_len: len.as_ref().and_then(|bl| match bl {
+                sp::BinaryLength::IntegerLength { length } => {
+                    Some((*length).min(u64::from(u32::MAX)) as u32)
+                }
+                sp::BinaryLength::Max => None,
+            }),
+            fixed_binary: false,
+            ..Default::default()
+        },
+        sp::DataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("YEAR") => {
+            ColumnTypeMeta {
+                is_year: true,
+                ..Default::default()
+            }
+        }
+        _ => ColumnTypeMeta::default(),
+    }
 }
 
 /// Convert data type
@@ -6807,6 +7090,7 @@ struct AlterColOptions {
     inline_unique: bool,
     charset: Option<String>,
     collation: Option<String>,
+    zerofill: bool,
 }
 
 fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
@@ -6818,9 +7102,13 @@ fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions
         inline_unique: false,
         charset: None,
         collation: None,
+        zerofill: false,
     };
     for option in options {
         match option {
+            sp::ColumnOption::Comment(c) if c == crate::sql::parser::ZEROFILL_SENTINEL => {
+                out.zerofill = true;
+            }
             sp::ColumnOption::Null => out.nullable = true,
             sp::ColumnOption::NotNull => out.nullable = false,
             sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
@@ -6877,12 +7165,9 @@ fn encode_missing_default(col: &ColumnDef) -> SqlResult<Option<Vec<u8>>> {
     use crate::executor::Datum;
     let datum = match &col.default {
         Some(default) => {
-            let literal = parse_default_value(default);
-            crate::executor::eval::coerce_to_column_type(
-                Datum::from_literal(&literal),
-                &col.data_type,
-            )
-            .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
+            let raw = crate::executor::eval::eval_default_datum(default, None);
+            crate::executor::eval::coerce_to_column_type(raw, &col.data_type)
+                .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
         }
         None if col.nullable => Datum::Null,
         None => Datum::default_for_type(&col.data_type),
@@ -7619,6 +7904,63 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Resolve a stored column `DEFAULT` expression string into a [`ResolvedExpr`].
+///
+/// Dynamic temporal defaults (`CURRENT_TIMESTAMP`, `CURRENT_TIMESTAMP(N)`,
+/// `NOW()`, `LOCALTIME`, `LOCALTIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`)
+/// resolve to function calls so they evaluate at insert time and type-check
+/// cleanly against `TIMESTAMP`/`DATETIME`/`DATE` columns.
+pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
+    let trimmed = expr.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let is_current_ts = matches!(
+        upper.as_str(),
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIME()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+    ) || (upper.starts_with("CURRENT_TIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIME(") && upper.ends_with(')'));
+    if is_current_ts {
+        return ResolvedExpr::Function {
+            name: "CURRENT_TIMESTAMP".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Timestamp,
+            separator: None,
+        };
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_DATE" | "CURRENT_DATE()" | "CURDATE" | "CURDATE()"
+    ) {
+        return ResolvedExpr::Function {
+            name: "CURDATE".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Timestamp,
+            separator: None,
+        };
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIME()" | "CURTIME" | "CURTIME()"
+    ) {
+        return ResolvedExpr::Function {
+            name: "CURTIME".to_string(),
+            args: Vec::new(),
+            distinct: false,
+            result_type: DataType::Text,
+            separator: None,
+        };
+    }
+    ResolvedExpr::Literal(parse_default_value(trimmed))
 }
 
 /// Parse a static default value expression string into a Literal.

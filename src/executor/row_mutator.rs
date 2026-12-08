@@ -27,7 +27,6 @@ use crate::catalog::{TableName, TriggerEvent, TriggerTiming};
 use crate::planner::logical::ResolvedColumn;
 use crate::raft::RowChange;
 use crate::server::session::UserVariables;
-use crate::sql::resolver::parse_default_value;
 use crate::txn::MvccStorage;
 
 use super::constraints::{eval_check_constraint, PrefetchedParents, TableConstraints};
@@ -35,7 +34,7 @@ use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::encode_row_key;
 use super::error::{ExecutorError, ExecutorResult};
-use super::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictFlags};
+use super::eval::StrictFlags;
 use super::exec_expr::{eval, EvalCtx, ExecExpr};
 use super::index_maint::{
     find_unique_conflicts, format_pk_duplicate_values, lock_and_check_indexes, maintain_indexes,
@@ -259,7 +258,7 @@ impl<'a> RowMutator<'a> {
             if !col.nullable && row.get(col_idx).is_ok_and(Datum::is_null) {
                 if ignore || is_multi_row {
                     let fallback = if let Some(ref default_expr) = col.default_value {
-                        Datum::from_literal(&parse_default_value(default_expr))
+                        super::eval::eval_default_datum(default_expr, None)
                     } else {
                         Datum::default_for_type(&col.data_type)
                     };
@@ -592,12 +591,17 @@ impl<'a> RowMutator<'a> {
         }
         let mut eval_row = Row::new(eval_datums);
 
-        let prev_last_id = opts
-            .user_variables
-            .read()
-            .get("__sys_last_insert_id")
-            .and_then(|d| d.as_int());
+        let read_last_id = |vars: &UserVariables| -> Option<u64> {
+            match vars.read().get("__sys_last_insert_id") {
+                Some(Datum::UnsignedInt(u)) => Some(*u),
+                Some(Datum::Int(i)) if *i > 0 => Some(*i as u64),
+                _ => None,
+            }
+        };
+        let prev_last_id = read_last_id(opts.user_variables);
 
+        let sql_mode = super::coerce::sql_mode_from_vars(opts.user_variables);
+        let mut odku_warnings: Vec<(u16, String)> = Vec::new();
         for (col_idx, expr) in opts.on_duplicate {
             let dup_ctx =
                 EvalCtx::with_strict(&eval_row, opts.params, opts.user_variables, opts.strict);
@@ -610,30 +614,27 @@ impl<'a> RowMutator<'a> {
                         inserted: false,
                         skipped: true,
                         explicit_last_insert_id: None,
-                        warnings: Vec::new(),
+                        warnings: odku_warnings,
                     });
                 }
                 Err(e) => return Err(e),
             };
-            let mut new_val = if *col_idx < col_count {
-                let col_type = &self.columns[*col_idx].data_type;
-                match coerce_to_column_type(raw_val.clone(), col_type) {
-                    Ok(d) => d,
-                    Err(ExecutorError::DataOutOfRange(_)) if !opts.strict.strict_trans_tables => {
-                        clamp_to_type_boundary(&raw_val, col_type)
-                    }
-                    Err(_) if opts.ignore => {
-                        return Ok(InsertRowOutcome {
-                            affected_rows: 0,
-                            deleted_conflicts: 0,
-                            inserted: false,
-                            skipped: true,
-                            explicit_last_insert_id: None,
-                            warnings: Vec::new(),
-                        });
-                    }
-                    Err(e) => return Err(e),
+            let mut new_val = if let Some(col) = self.columns.get(*col_idx) {
+                let coerced = super::coerce::coerce_for_column(
+                    raw_val,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num: 1,
+                        sql_mode,
+                        ignore: opts.ignore,
+                    },
+                )?;
+                for d in coerced.diagnostics {
+                    odku_warnings.push((d.code, d.message));
                 }
+                coerced.value
             } else {
                 raw_val
             };
@@ -644,7 +645,7 @@ impl<'a> RowMutator<'a> {
             {
                 if opts.ignore {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
-                        Datum::from_literal(&parse_default_value(default_expr))
+                        super::eval::eval_default_datum(default_expr, Some(opts.user_variables))
                     } else {
                         Datum::default_for_type(&self.columns[*col_idx].data_type)
                     };
@@ -660,13 +661,9 @@ impl<'a> RowMutator<'a> {
             }
         }
 
-        let new_last_id = opts
-            .user_variables
-            .read()
-            .get("__sys_last_insert_id")
-            .and_then(|d| d.as_int());
+        let new_last_id = read_last_id(opts.user_variables);
         let explicit_last_insert_id = if new_last_id != prev_last_id {
-            new_last_id.filter(|&v| v > 0).map(|v| v as u64)
+            new_last_id.filter(|&v| v > 0)
         } else {
             None
         };
@@ -718,7 +715,7 @@ impl<'a> RowMutator<'a> {
                 inserted: false,
                 skipped: false,
                 explicit_last_insert_id,
-                warnings: Vec::new(),
+                warnings: odku_warnings,
             });
         }
 
@@ -752,13 +749,14 @@ impl<'a> RowMutator<'a> {
             )
             .await?;
 
+        odku_warnings.extend(outcome.warnings);
         Ok(InsertRowOutcome {
             affected_rows: if outcome.updated { 2 } else { 0 },
             deleted_conflicts: 0,
             inserted: false,
             skipped: outcome.skipped,
             explicit_last_insert_id,
-            warnings: outcome.warnings,
+            warnings: odku_warnings,
         })
     }
 

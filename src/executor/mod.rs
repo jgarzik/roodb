@@ -7,6 +7,7 @@ pub mod aggregate;
 pub mod analyze;
 pub mod auth;
 pub mod cancel;
+pub mod coerce;
 pub mod constraints;
 pub mod context;
 pub mod datum;
@@ -94,6 +95,11 @@ pub trait Executor: Send {
     /// so the Raft apply skips duplicate-key conflicts instead of erroring.
     fn is_ignore_duplicates(&self) -> bool {
         false
+    }
+
+    /// Drain any diagnostic warnings/notes generated during execution.
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        Vec::new()
     }
 }
 

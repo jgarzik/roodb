@@ -18,14 +18,19 @@ pub use crate::server::query::prepared::{
 // ── COM_STMT_PREPARE_OK encoding ────────────────────────────────────
 
 /// Encode the COM_STMT_PREPARE_OK packet (first packet of the response).
-pub fn encode_prepare_ok(stmt_id: u32, num_cols: u16, num_params: u16) -> Vec<u8> {
+pub fn encode_prepare_ok(
+    stmt_id: u32,
+    num_cols: u16,
+    num_params: u16,
+    warning_count: u16,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(12);
     buf.push(0x00); // status = OK
     buf.extend_from_slice(&stmt_id.to_le_bytes()); // statement_id
     buf.extend_from_slice(&num_cols.to_le_bytes()); // num_columns
     buf.extend_from_slice(&num_params.to_le_bytes()); // num_params
     buf.push(0x00); // filler
-    buf.extend_from_slice(&0u16.to_le_bytes()); // warning_count
+    buf.extend_from_slice(&warning_count.to_le_bytes()); // warning_count
     buf
 }
 
@@ -324,7 +329,7 @@ mod tests {
 
     #[test]
     fn test_encode_prepare_ok() {
-        let packet = encode_prepare_ok(1, 0, 2);
+        let packet = encode_prepare_ok(1, 0, 2, 0);
         assert_eq!(packet[0], 0x00); // OK
         assert_eq!(
             u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),

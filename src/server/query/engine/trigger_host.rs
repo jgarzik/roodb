@@ -25,7 +25,6 @@ use crate::executor::context::TransactionContext;
 use crate::executor::datum::Datum;
 use crate::executor::engine::ExecutorEngine;
 use crate::executor::error::{ExecutorError, ExecutorResult};
-use crate::executor::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictFlags};
 use crate::executor::exec_expr::{empty_params, CompiledPlan};
 use crate::executor::row::Row;
 use crate::executor::trigger::{
@@ -172,7 +171,8 @@ impl EngineTriggerHost {
                 .with_connection_collation(self.connection_collation);
             let resolved = resolver.resolve(query).map_err(|e| sql_err_to_exec(&e))?;
             let used_tables = resolver.used_tables();
-            TypeChecker::check(&resolved).map_err(|e| sql_err_to_exec(&e))?;
+            let sql_mode = crate::executor::coerce::sql_mode_from_vars(&self.user_variables);
+            TypeChecker::check_with_mode(&resolved, sql_mode).map_err(|e| sql_err_to_exec(&e))?;
             let reqs = super::required_privileges_for_stmt(
                 &resolved,
                 &self.temp,
@@ -370,7 +370,8 @@ impl EngineTriggerHost {
                 }
             }
 
-            TypeChecker::check(&resolved).map_err(|e| sql_err_to_exec(&e))?;
+            let sql_mode = crate::executor::coerce::sql_mode_from_vars(&self.user_variables);
+            TypeChecker::check_with_mode(&resolved, sql_mode).map_err(|e| sql_err_to_exec(&e))?;
 
             let reqs = super::required_privileges_for_stmt(
                 &resolved,
@@ -510,8 +511,6 @@ impl TriggerHost for EngineTriggerHost {
             return Ok(());
         }
 
-        let strict = StrictFlags::from_vars(&self.user_variables);
-
         for trigger in &triggers {
             let definer_privs = self.resolve_definer_privileges(&trigger.definer)?;
             let db = &trigger.table_name.database;
@@ -564,19 +563,23 @@ impl TriggerHost for EngineTriggerHost {
                                 let raw_val = self
                                     .eval_trigger_expr(substituted_expr, db, &definer_privs, ctx)
                                     .await?;
-                                let col_type = &columns[col_idx].data_type;
-                                let coerced = match coerce_to_column_type(raw_val.clone(), col_type)
-                                {
-                                    Ok(d) => d,
-                                    Err(ExecutorError::DataOutOfRange(_))
-                                        if !strict.strict_trans_tables =>
-                                    {
-                                        clamp_to_type_boundary(&raw_val, col_type)
-                                    }
-                                    Err(e) => return Err(e),
-                                };
+                                let col = &columns[col_idx];
+                                let sql_mode = crate::executor::coerce::sql_mode_from_vars(
+                                    &self.user_variables,
+                                );
+                                let outcome = crate::executor::coerce::coerce_for_column(
+                                    raw_val,
+                                    &col.data_type,
+                                    &col.type_meta,
+                                    crate::executor::coerce::CoerceContext {
+                                        col_name: &col.name,
+                                        row_num: 1,
+                                        sql_mode,
+                                        ignore: false,
+                                    },
+                                )?;
                                 if let Some(ref mut nr) = new_row {
-                                    nr.set(col_idx, coerced)?;
+                                    nr.set(col_idx, outcome.value)?;
                                 }
                             }
                             TriggerSetItem::Other(other_stmt) => {

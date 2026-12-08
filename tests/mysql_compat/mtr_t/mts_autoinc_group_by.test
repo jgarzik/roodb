@@ -1,0 +1,103 @@
+#
+# MTS Pillar 1: AUTO_INCREMENT bounds/increment/offset/unsigned,
+# DEFAULT CURRENT_TIMESTAMP + SET timestamp, and ONLY_FULL_GROUP_BY +
+# deterministic non-grouped column capture.
+#
+
+--echo #------------------------------------------------------------------------
+--echo # AUTO_INCREMENT: increment/offset, NO_AUTO_VALUE_ON_ZERO, exhaustion (1467)
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_ai_step (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(10));
+SET SESSION auto_increment_increment = 5, SESSION auto_increment_offset = 2;
+INSERT INTO t_ai_step (v) VALUES ('a'), ('b'), ('c');
+SELECT LAST_INSERT_ID();
+SELECT * FROM t_ai_step ORDER BY id;
+
+# offset > increment behaves like offset = 1 (MySQL 8.0 rule)
+SET SESSION auto_increment_increment = 3, SESSION auto_increment_offset = 10;
+INSERT INTO t_ai_step (v) VALUES ('d'), ('e');
+SELECT * FROM t_ai_step ORDER BY id;
+SET SESSION auto_increment_increment = DEFAULT, SESSION auto_increment_offset = DEFAULT;
+DROP TABLE t_ai_step;
+
+# NO_AUTO_VALUE_ON_ZERO
+CREATE TABLE t_ai_zero (id INT PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_zero VALUES (0);
+SELECT * FROM t_ai_zero;
+SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+INSERT INTO t_ai_zero VALUES (0);
+SELECT * FROM t_ai_zero ORDER BY id;
+SET sql_mode = DEFAULT;
+DROP TABLE t_ai_zero;
+
+# TINYINT signed exhaustion (max = 127) -> error 1467
+CREATE TABLE t_ai_tiny (id TINYINT PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_tiny VALUES (126);
+INSERT INTO t_ai_tiny VALUES (NULL);
+--error ER_AUTOINC_READ_FAILED
+INSERT INTO t_ai_tiny VALUES (NULL);
+SELECT * FROM t_ai_tiny ORDER BY id;
+DROP TABLE t_ai_tiny;
+
+# BIGINT UNSIGNED values > i64::MAX and exhaustion at u64::MAX -> error 1467
+CREATE TABLE t_ai_bigu (id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_bigu VALUES (18446744073709551614);
+INSERT INTO t_ai_bigu VALUES (NULL);
+SELECT LAST_INSERT_ID();
+--error ER_AUTOINC_READ_FAILED
+INSERT INTO t_ai_bigu VALUES (NULL);
+SELECT * FROM t_ai_bigu ORDER BY id;
+DROP TABLE t_ai_bigu;
+
+--echo #------------------------------------------------------------------------
+--echo # DEFAULT CURRENT_TIMESTAMP and SET timestamp
+--echo #------------------------------------------------------------------------
+SET timestamp = 1700000000;
+SELECT UNIX_TIMESTAMP(), NOW(), CURDATE(), CURTIME();
+
+CREATE TABLE t_ts (
+  id INT PRIMARY KEY,
+  created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO t_ts (id) VALUES (1);
+INSERT INTO t_ts VALUES (2, DEFAULT);
+SET timestamp = 1700003600;
+INSERT INTO t_ts (id) VALUES (3);
+SELECT * FROM t_ts ORDER BY id;
+SET timestamp = DEFAULT;
+DROP TABLE t_ts;
+
+--echo #------------------------------------------------------------------------
+--echo # ONLY_FULL_GROUP_BY (1140 / 1055), PK functional dependency, first-row mode
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_gb (
+  id INT PRIMARY KEY,
+  grp INT NOT NULL,
+  val VARCHAR(10),
+  UNIQUE KEY uq_val (val)
+);
+INSERT INTO t_gb VALUES (1, 10, 'alpha'), (2, 10, 'beta'), (3, 20, 'gamma');
+
+# Ungrouped mixed aggregate + column -> 1140
+--error ER_MIX_OF_GROUP_FUNC_AND_FIELDS
+SELECT val, COUNT(*) FROM t_gb;
+
+# Allowed with ANY_VALUE
+SELECT ANY_VALUE(val), COUNT(*) FROM t_gb;
+
+# GROUP BY non-key selecting non-grouped column -> 1055
+--error ER_WRONG_FIELD_WITH_GROUP
+SELECT grp, val FROM t_gb GROUP BY grp;
+
+# Allowed via PK functional dependency (no garbage, exact row!)
+SELECT id, grp, val FROM t_gb GROUP BY id ORDER BY id;
+
+# Allowed via WHERE col = literal constant propagation
+SELECT grp, val, COUNT(*) FROM t_gb WHERE val = 'alpha' GROUP BY grp;
+
+# With ONLY_FULL_GROUP_BY disabled: succeeds without garbage or OOB
+SET sql_mode = '';
+SELECT grp, val, COUNT(*) FROM t_gb GROUP BY grp ORDER BY grp;
+SELECT val, COUNT(*) FROM t_gb;
+SET sql_mode = DEFAULT;
+DROP TABLE t_gb;

@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::planner::logical::{ResolvedColumn, ResolvedExpr};
-use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::txn::MvccStorage;
 
@@ -75,6 +74,8 @@ pub struct Insert {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     /// Compiled CHECK and FOREIGN KEY constraints for this table
     constraints: TableConstraints,
+    /// Diagnostic warnings/notes accumulated during INSERT execution
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 impl Insert {
@@ -154,6 +155,7 @@ impl Insert {
             indexes: TableIndexes::default(),
             trigger_host: None,
             constraints: TableConstraints::empty(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -202,6 +204,8 @@ impl Insert {
 impl Executor for Insert {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
+        self.last_insert_id = 0;
+        self.diagnostics.clear();
         self.done = false;
         self.row_id_batch = None;
         self.next_local_id = 0;
@@ -311,7 +315,9 @@ impl Executor for Insert {
             None
         };
 
+        let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
         'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
+            let row_num = (row_idx + 1) as u64;
             if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
                 super::cancel::yield_checkpoint().await?;
             }
@@ -329,21 +335,21 @@ impl Executor for Insert {
                     }
                     Err(e) => return Err(e),
                 };
-                // Coerce value to match column type (e.g. Bytes → Bit)
-                // In non-strict mode (sql_mode lacks STRICT_TRANS_TABLES), clamp
-                // overflows to MIN/MAX with a warning instead of erroring.
-                let datum = if col_idx < self.columns.len() {
-                    let col_type = &self.columns[col_idx].data_type;
-                    match super::eval::coerce_to_column_type(datum.clone(), col_type) {
-                        Ok(d) => d,
-                        Err(super::error::ExecutorError::DataOutOfRange(_))
-                            if !strict.strict_trans_tables =>
-                        {
-                            // Non-strict mode: clamp overflow to type boundary
-                            super::eval::clamp_to_type_boundary(&datum, col_type)
-                        }
-                        Err(e) => return Err(e),
-                    }
+                // Unified strict/non-strict column coercion & validation.
+                let datum = if let Some(col) = self.columns.get(col_idx) {
+                    let outcome = super::coerce::coerce_for_column(
+                        datum,
+                        &col.data_type,
+                        &col.type_meta,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode,
+                            ignore: self.ignore,
+                        },
+                    )?;
+                    self.diagnostics.extend(outcome.diagnostics);
+                    outcome.value
                 } else {
                     datum
                 };
@@ -365,10 +371,10 @@ impl Executor for Insert {
                 0
             };
 
-            // AUTO_INCREMENT: NULL and 0 ask for the table's next value; a
-            // value given explicitly moves the table's counter past it.
-            // `auto_next` is the counter after this row, recorded with the
-            // row so that the stored counter follows.
+            // AUTO_INCREMENT: NULL (and 0 unless NO_AUTO_VALUE_ON_ZERO is set)
+            // asks for the table's next stepped value, enforcing column bounds (1467).
+            let no_auto_on_zero = sql_mode.contains(crate::sql::SqlMode::NO_AUTO_VALUE_ON_ZERO);
+            let (ai_inc, ai_off) = super::coerce::auto_inc_params_from_vars(&self.user_variables);
             let mut auto_next: Option<u64> = None;
             let mut generated_auto_id: Option<u64> = None;
             for &idx in &self.auto_increment_indices {
@@ -376,13 +382,31 @@ impl Executor for Insert {
                     continue;
                 }
                 let generate = datums[idx].is_null()
-                    || matches!(
-                        datums[idx],
-                        super::datum::Datum::Int(0) | super::datum::Datum::UnsignedInt(0)
-                    );
+                    || (!no_auto_on_zero
+                        && matches!(
+                            datums[idx],
+                            super::datum::Datum::Int(0) | super::datum::Datum::UnsignedInt(0)
+                        ));
                 if generate {
+                    let max_val = self
+                        .columns
+                        .get(idx)
+                        .map(|c| c.type_meta.auto_increment_max(&c.data_type))
+                        .unwrap_or(i64::MAX as u64);
                     let value = match &self.mvcc {
-                        Some(mvcc) => mvcc.take_auto_increment(self.layout.id).await?,
+                        Some(mvcc) => match mvcc
+                            .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
+                            .await?
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return Err(super::error::ExecutorError::mysql(
+                                    1467,
+                                    "HY000",
+                                    "Failed to read auto-increment value from storage engine",
+                                ));
+                            }
+                        },
                         // Run without storage (unit tests): there is no
                         // table counter; the row ID's counter stands in.
                         None => row_id & 0x0000_FFFF_FFFF_FFFF,
@@ -440,9 +464,10 @@ impl Executor for Insert {
                             *datum = if let Some(ref default_expr) =
                                 self.columns[col_idx].default_value
                             {
-                                super::datum::Datum::from_literal(&parse_default_value(
+                                super::eval::eval_default_datum(
                                     default_expr,
-                                ))
+                                    Some(&self.user_variables),
+                                )
                             } else {
                                 super::datum::Datum::default_for_type(
                                     &self.columns[col_idx].data_type,
@@ -475,13 +500,21 @@ impl Executor for Insert {
                 user_variables: &self.user_variables,
                 strict,
                 check_storage_when_unlocked: false,
-                collect_warnings: false,
+                collect_warnings: self.ignore || !self.on_duplicate.is_empty(),
                 prefetched_parents: prefetched_parents.as_ref(),
             };
 
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
+            for (code, msg) in outcome.warnings {
+                self.diagnostics.push(crate::sql::DiagnosticCondition {
+                    level: crate::sql::DiagnosticLevel::Warning,
+                    code,
+                    sqlstate: "01000".to_string(),
+                    message: msg,
+                });
+            }
             if let Some(explicit_id) = outcome.explicit_last_insert_id {
                 self.last_insert_id = explicit_id;
             } else if outcome.inserted {
@@ -499,7 +532,7 @@ impl Executor for Insert {
         // Return a row indicating number of rows inserted and last auto-generated ID
         out.push(Row::new(vec![
             super::datum::Datum::Int(self.rows_inserted as i64),
-            super::datum::Datum::Int(self.last_insert_id as i64),
+            super::datum::Datum::UnsignedInt(self.last_insert_id),
         ]));
         Ok(())
     }
@@ -510,6 +543,10 @@ impl Executor for Insert {
 
     fn is_ignore_duplicates(&self) -> bool {
         self.ignore
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 
@@ -555,6 +592,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
             ResolvedColumn {
                 table: "users".to_string(),
@@ -565,6 +603,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
         ];
 
@@ -620,6 +659,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         }];
         let values = vec![vec![ResolvedExpr::Literal(Literal::String(
             "hello".to_string(),

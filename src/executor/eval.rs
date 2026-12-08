@@ -1498,6 +1498,15 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 Ok(Datum::Int(rounded as i64))
             }
             Datum::Bool(b) => Ok(Datum::Int(if *b { 1 } else { 0 })),
+            Datum::Decimal { value, scale } => {
+                let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
+                if rounded < i128::from(i64::MIN) || rounded > i128::from(i64::MAX) {
+                    return Err(ExecutorError::DataOutOfRange(
+                        "BIGINT value is out of range".to_string(),
+                    ));
+                }
+                Ok(Datum::Int(rounded as i64))
+            }
             Datum::String(s) => {
                 let trimmed = s.trim();
                 // Try direct i64 parse
@@ -1532,6 +1541,19 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             Datum::Int(i) => Ok(Datum::UnsignedInt(*i as u64)),
             Datum::Float(f) => Ok(Datum::UnsignedInt(f.round() as u64)),
             Datum::Bool(b) => Ok(Datum::UnsignedInt(if *b { 1 } else { 0 })),
+            Datum::Decimal { value, scale } => {
+                let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
+                if rounded > i128::from(u64::MAX) || rounded < i128::from(i64::MIN) {
+                    return Err(ExecutorError::DataOutOfRange(
+                        "BIGINT UNSIGNED value is out of range".to_string(),
+                    ));
+                }
+                if rounded < 0 {
+                    Ok(Datum::UnsignedInt(rounded as i64 as u64))
+                } else {
+                    Ok(Datum::UnsignedInt(rounded as u64))
+                }
+            }
             Datum::String(s) => {
                 let trimmed = s.trim();
                 // Try direct u64 parse
@@ -1577,7 +1599,23 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             }
             _ => Ok(Datum::Float(0.0)),
         },
-        DataType::Varchar(_) | DataType::Text => Ok(Datum::String(val.to_display_string())),
+        DataType::Varchar(max_len) => {
+            let mut s = match val {
+                Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                other => other.to_display_string(),
+            };
+            if s.chars().count() > *max_len as usize {
+                s = s.chars().take(*max_len as usize).collect();
+            }
+            Ok(Datum::String(s))
+        }
+        DataType::Text => {
+            let s = match val {
+                Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                other => other.to_display_string(),
+            };
+            Ok(Datum::String(s))
+        }
         DataType::Boolean => Ok(Datum::Bool(val.as_bool().unwrap_or(false))),
         DataType::Bit(w) => {
             let mask = if *w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -2063,8 +2101,11 @@ pub(crate) fn eval_function_upper(
                         result.extend_from_slice(b);
                         has_binary = true;
                     }
-                    Datum::Bit { value, .. } => {
-                        result.extend_from_slice(value.to_string().as_bytes())
+                    Datum::Bit { value, width } => {
+                        let byte_len = ((*width as usize).max(1)).div_ceil(8);
+                        let be = value.to_be_bytes();
+                        result.extend_from_slice(&be[8 - byte_len..]);
+                        has_binary = true;
                     }
                     Datum::Null => return Ok(Datum::Null),
                     _ => result.extend_from_slice(arg.to_display_string().as_bytes()),
@@ -2387,6 +2428,15 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::String(chars[start..].iter().collect()))
         }
 
+        "ANY_VALUE" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "ANY_VALUE requires 1 argument".to_string(),
+                ));
+            }
+            Ok(args[0].clone())
+        }
+
         "REVERSE" => {
             if args.len() != 1 {
                 return Err(ExecutorError::InvalidOperation(
@@ -2396,9 +2446,16 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::String(
-                args[0].to_display_string().chars().rev().collect(),
-            ))
+            match &args[0] {
+                Datum::Bytes(b) => {
+                    let mut rev = b.clone();
+                    rev.reverse();
+                    Ok(Datum::Bytes(rev))
+                }
+                other => Ok(Datum::String(
+                    other.to_display_string().chars().rev().collect(),
+                )),
+            }
         }
 
         "REPEAT" => {
@@ -3175,14 +3232,24 @@ pub(crate) fn eval_function_upper(
         "LAST_INSERT_ID" => {
             if !args.is_empty() {
                 // LAST_INSERT_ID(expr) — set the value and return it
-                let val = args[0].as_int().unwrap_or(0);
+                let datum = match &args[0] {
+                    Datum::UnsignedInt(u) => Datum::UnsignedInt(*u),
+                    other => Datum::Int(other.as_int().unwrap_or(0)),
+                };
                 if let Some(v) = vars {
                     let mut w = v.write();
-                    w.insert("__sys_last_insert_id".to_string(), Datum::Int(val));
+                    w.insert("__sys_last_insert_id".to_string(), datum.clone());
                 }
-                Ok(Datum::Int(val))
+                Ok(datum)
+            } else if let Some(v) = vars {
+                let r = v.read();
+                match r.get("__sys_last_insert_id") {
+                    Some(Datum::UnsignedInt(u)) => Ok(Datum::UnsignedInt(*u)),
+                    Some(Datum::Int(i)) => Ok(Datum::Int(*i)),
+                    _ => Ok(Datum::Int(0)),
+                }
             } else {
-                Ok(Datum::Int(get_sys_var_int(vars, "__sys_last_insert_id")))
+                Ok(Datum::Int(0))
             }
         }
 
@@ -3574,15 +3641,19 @@ pub(crate) fn eval_function_upper(
         }
 
         "CURDATE" | "CURRENT_DATE" => {
-            let p = system_now_parts();
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
-        "NOW" | "CURRENT_TIMESTAMP" | "SYSDATE" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+        "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+            let p = session_now_parts(vars);
+            Ok(Datum::String(p.format_datetime()))
+        }
+        "SYSDATE" => {
             let p = system_now_parts();
             Ok(Datum::String(p.format_datetime()))
         }
         "CURTIME" | "CURRENT_TIME" => {
-            let p = system_now_parts();
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_time()))
         }
         "UTC_DATE" => {
@@ -3999,7 +4070,10 @@ pub(crate) fn eval_function_upper(
         // ── Conversion/constructor functions ──
         "UNIX_TIMESTAMP" => {
             if args.is_empty() {
-                // 0-arg: current Unix timestamp
+                // 0-arg: current Unix timestamp (respects SET timestamp)
+                if let Some(secs) = session_override_unix_secs(vars) {
+                    return Ok(Datum::Int(secs));
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -5827,6 +5901,61 @@ fn parse_time_parts(s: &str) -> Option<DateTimeParts> {
 }
 
 /// Get system time as DateTimeParts
+fn session_override_unix_secs(vars: Option<&UserVariables>) -> Option<i64> {
+    let r = vars?.read();
+    match r.get("__sys_timestamp") {
+        Some(Datum::Float(f)) if f.is_finite() => Some(f.trunc() as i64),
+        Some(Datum::Int(i)) => Some(*i),
+        Some(Datum::UnsignedInt(u)) => Some(*u as i64),
+        _ => None,
+    }
+}
+
+fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
+    if let Some(secs) = session_override_unix_secs(vars) {
+        return DateTimeParts::from_unix_seconds(secs);
+    }
+    system_now_parts()
+}
+
+/// Evaluate a stored column DEFAULT string at runtime, resolving dynamic
+/// expressions like `CURRENT_TIMESTAMP` / `NOW()` / `CURDATE()` / `CURTIME()`.
+pub fn eval_default_datum(default_expr: &str, vars: Option<&UserVariables>) -> Datum {
+    let trimmed = default_expr.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if is_current_timestamp_expr(&upper) {
+        return Datum::String(session_now_parts(vars).format_datetime());
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_DATE" | "CURRENT_DATE()" | "CURDATE" | "CURDATE()"
+    ) {
+        return Datum::String(session_now_parts(vars).format_date());
+    }
+    if matches!(
+        upper.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIME()" | "CURTIME" | "CURTIME()"
+    ) {
+        return Datum::String(session_now_parts(vars).format_time());
+    }
+    Datum::from_literal(&crate::sql::resolver::parse_default_value(trimmed))
+}
+
+fn is_current_timestamp_expr(upper: &str) -> bool {
+    matches!(
+        upper,
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIME()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+    ) || (upper.starts_with("CURRENT_TIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
+        || (upper.starts_with("LOCALTIME(") && upper.ends_with(')'))
+}
+
 fn system_now_parts() -> DateTimeParts {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7061,6 +7190,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         })
     }
 

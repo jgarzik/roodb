@@ -133,6 +133,8 @@ pub struct ResolvedColumn {
     pub is_outer_ref: bool,
     /// Column collation (`CollationId::Binary` for Blob/Geometry; table/column collation for strings).
     pub collation: crate::collation::CollationId,
+    /// Fine-grained MySQL type metadata (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
+    pub type_meta: crate::catalog::ColumnTypeMeta,
 }
 
 /// Resolved expression with type information
@@ -194,6 +196,12 @@ pub enum ResolvedExpr {
     },
     /// User variable reference (@var)
     UserVariable { name: String },
+    /// System variable reference (@@[global.|session.|local.]var)
+    SystemVariable {
+        var: crate::sql::SysVar,
+        scope: crate::sql::SysVarScope,
+        display_name: String,
+    },
     /// CASE expression (simple and searched)
     Case {
         /// Simple CASE: the operand to compare against; None for searched CASE
@@ -277,6 +285,13 @@ impl ResolvedExpr {
                 _ => CollationAttr::numeric(connection_collation),
             },
             ResolvedExpr::UserVariable { .. } => CollationAttr::implicit(connection_collation),
+            ResolvedExpr::SystemVariable { var, .. } => {
+                if var.data_type().is_string() {
+                    CollationAttr::sysconst(connection_collation)
+                } else {
+                    CollationAttr::numeric(connection_collation)
+                }
+            }
             ResolvedExpr::Cast { target_type, .. } => match target_type {
                 DataType::Blob | DataType::Geometry => CollationAttr::implicit(CollationId::Binary),
                 DataType::Varchar(_) | DataType::Text => {
@@ -456,6 +471,7 @@ impl ResolvedExpr {
             ResolvedExpr::BooleanTest { .. } => DataType::Boolean,
             ResolvedExpr::Cast { target_type, .. } => target_type.clone(),
             ResolvedExpr::UserVariable { .. } => DataType::Text,
+            ResolvedExpr::SystemVariable { var, .. } => var.data_type(),
             ResolvedExpr::Case { result_type, .. } => result_type.clone(),
             ResolvedExpr::ScalarSubquery { result_type, .. } => result_type.clone(),
             ResolvedExpr::InSubquery { .. } => DataType::Boolean,
@@ -483,6 +499,7 @@ impl ResolvedExpr {
             ResolvedExpr::BooleanTest { .. } => false, // Always returns true/false, never NULL
             ResolvedExpr::Cast { expr, .. } => expr.is_nullable(),
             ResolvedExpr::UserVariable { .. } => true,
+            ResolvedExpr::SystemVariable { var, .. } => var.is_nullable(),
             ResolvedExpr::Case {
                 results,
                 else_result,
@@ -586,6 +603,9 @@ pub struct ResolvedTableRef {
     /// multi-table executor can identify, lock, deduplicate, and mutate exact
     /// physical rows (including keyless tables and outer-join NULL rows).
     pub include_storage_key: bool,
+    /// Local column-index sets of PRIMARY KEY and UNIQUE NOT NULL indexes on
+    /// this table, used for `ONLY_FULL_GROUP_BY` functional-dependency checks.
+    pub unique_not_null_keys: Vec<Vec<usize>>,
 }
 
 /// Resolved ORDER BY item
@@ -741,6 +761,7 @@ pub enum AlterTableOp {
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
+        type_meta: crate::catalog::ColumnTypeMeta,
     },
     ChangeColumn {
         old_name: String,
@@ -753,6 +774,7 @@ pub enum AlterTableOp {
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
+        type_meta: crate::catalog::ColumnTypeMeta,
     },
     RenameColumn {
         old_name: String,
@@ -1370,6 +1392,7 @@ impl LogicalPlan {
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    type_meta: Default::default(),
                 })
                 .collect(),
 
@@ -1397,6 +1420,7 @@ impl LogicalPlan {
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
                         collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                        type_meta: Default::default(),
                     })
                     .collect();
                 let offset = cols.len();
@@ -1413,12 +1437,22 @@ impl LogicalPlan {
                         } else {
                             crate::collation::CollationId::DEFAULT
                         };
+                    let type_meta = if agg.name == crate::planner::logical::builder::FIRST_ROW_AGG {
+                        if let Some(ResolvedExpr::Column(c)) = agg.args.first() {
+                            c.type_meta
+                        } else {
+                            Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true, // Aggregates can be NULL for empty groups
                         collation,
+                        type_meta,
                     });
                 }
                 cols

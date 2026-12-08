@@ -157,6 +157,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 }),
                 "a".to_string(),
             ),
@@ -171,6 +172,7 @@ mod tests {
                         default_value: None,
                         is_outer_ref: false,
                         collation: crate::collation::CollationId::DEFAULT,
+                        type_meta: Default::default(),
                     })),
                     op: BinaryOp::Add,
                     right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -182,6 +184,7 @@ mod tests {
                         default_value: None,
                         is_outer_ref: false,
                         collation: crate::collation::CollationId::DEFAULT,
+                        type_meta: Default::default(),
                     })),
                     result_type: DataType::BigInt,
                 },

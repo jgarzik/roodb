@@ -1,0 +1,155 @@
+#------------------------------------------------------------------------
+# sql_mode parsing, composites, DEFAULT, and error 1231
+#------------------------------------------------------------------------
+SELECT @@sql_mode;
+@@sql_mode
+ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+SET sql_mode = 'NO_SUCH_SQL_MODE';
+ERROR 42000: Variable 'sql_mode' can't be set to the value of 'NO_SUCH_SQL_MODE'
+SET sql_mode = 'ANSI';
+SELECT @@sql_mode;
+@@sql_mode
+REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY
+SET sql_mode = 'TRADITIONAL';
+SELECT @@sql_mode;
+@@sql_mode
+STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+SET sql_mode = '';
+SELECT @@sql_mode;
+@@sql_mode
+
+SET sql_mode = DEFAULT;
+SELECT @@sql_mode;
+@@sql_mode
+ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+#------------------------------------------------------------------------
+# Integer signed/unsigned/MEDIUMINT bounds: strict (1264) vs non-strict/IGNORE
+#------------------------------------------------------------------------
+CREATE TABLE t_int (
+ti TINYINT,
+tiu TINYINT UNSIGNED,
+si SMALLINT,
+siu SMALLINT UNSIGNED,
+mi MEDIUMINT,
+miu MEDIUMINT UNSIGNED,
+i INT,
+iu INT UNSIGNED
+);
+INSERT INTO t_int VALUES (127, 255, 32767, 65535, 8388607, 16777215, 2147483647, 4294967295);
+INSERT INTO t_int VALUES (-128, 0, -32768, 0, -8388608, 0, -2147483648, 0);
+INSERT INTO t_int (ti) VALUES (128);
+ERROR 22003: Out of range value for column 'ti' at row 1
+INSERT INTO t_int (tiu) VALUES (-1);
+ERROR 22003: Out of range value for column 'tiu' at row 1
+INSERT INTO t_int (mi) VALUES (8388608);
+ERROR 22003: Out of range value for column 'mi' at row 1
+INSERT INTO t_int (miu) VALUES (16777216);
+ERROR 22003: Out of range value for column 'miu' at row 1
+INSERT INTO t_int (iu) VALUES (-5);
+ERROR 22003: Out of range value for column 'iu' at row 1
+INSERT INTO t_int (i) VALUES ('not_a_number');
+ERROR HY000: Incorrect integer value: 'not_a_number' for column 'i' at row 1
+INSERT IGNORE INTO t_int VALUES (200, -5, 40000, -1, 9000000, -2, 3000000000, -9);
+Warnings:
+Warning	1264	Out of range value for column 'ti' at row 1
+Warning	1264	Out of range value for column 'tiu' at row 1
+Warning	1264	Out of range value for column 'si' at row 1
+Warning	1264	Out of range value for column 'siu' at row 1
+Warning	1264	Out of range value for column 'mi' at row 1
+Warning	1264	Out of range value for column 'miu' at row 1
+Warning	1264	Out of range value for column 'i' at row 1
+Warning	1264	Out of range value for column 'iu' at row 1
+SELECT * FROM t_int ORDER BY ti;
+ti	tiu	si	siu	mi	miu	i	iu
+-128	0	-32768	0	-8388608	0	-2147483648	0
+127	255	32767	65535	8388607	16777215	2147483647	4294967295
+127	0	32767	0	8388607	0	2147483647	0
+SET sql_mode = '';
+INSERT INTO t_int (ti, tiu, mi, miu) VALUES (-200, 999, -9000000, 99999999);
+Warnings:
+Warning	1264	Out of range value for column 'ti' at row 1
+Warning	1264	Out of range value for column 'tiu' at row 1
+Warning	1264	Out of range value for column 'mi' at row 1
+Warning	1264	Out of range value for column 'miu' at row 1
+SELECT ti, tiu, mi, miu FROM t_int WHERE ti = -128 AND tiu = 255;
+ti	tiu	mi	miu
+-128	255	-8388608	16777215
+SET sql_mode = DEFAULT;
+DROP TABLE t_int;
+#------------------------------------------------------------------------
+# DECIMAL(p,s) scale, trailing zeros, rounding (Note 1265), overflow (1264)
+#------------------------------------------------------------------------
+CREATE TABLE t_dec (id INT PRIMARY KEY, d DECIMAL(6,3), du DECIMAL(6,2) UNSIGNED);
+INSERT INTO t_dec VALUES (1, 100.55, 12.3);
+INSERT INTO t_dec VALUES (2, 1.2346, 9.995);
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+Note	1265	Data truncated for column 'du' at row 1
+SELECT * FROM t_dec ORDER BY id;
+id	d	du
+1	100.550	12.30
+2	1.235	10.00
+INSERT INTO t_dec VALUES (3, 1000.000, 1.00);
+ERROR 22003: Out of range value for column 'd' at row 1
+INSERT INTO t_dec VALUES (4, 1.000, -0.01);
+ERROR 22003: Out of range value for column 'du' at row 1
+INSERT IGNORE INTO t_dec VALUES (5, 12345.67, -5.5);
+Warnings:
+Warning	1264	Out of range value for column 'd' at row 1
+Warning	1264	Out of range value for column 'du' at row 1
+SELECT * FROM t_dec WHERE id = 5;
+id	d	du
+5	999.999	0.00
+DROP TABLE t_dec;
+#------------------------------------------------------------------------
+# VARCHAR / CHAR / BINARY / VARBINARY length, padding, trailing spaces
+#------------------------------------------------------------------------
+CREATE TABLE t_str (id INT PRIMARY KEY, v VARCHAR(4), b BINARY(3), vb VARBINARY(3));
+INSERT INTO t_str VALUES (1, 'abcd', 0x61, 0x61);
+INSERT INTO t_str VALUES (2, 'ab   ', 0x616263, 0x6162);
+Warnings:
+Note	1265	Data truncated for column 'v' at row 1
+SELECT id, v, LENGTH(v), HEX(b), HEX(vb) FROM t_str ORDER BY id;
+id	v	LENGTH(v)	HEX(b)	HEX(vb)
+1	abcd	4	610000	61
+2	ab  	4	616263	6162
+INSERT INTO t_str (id, v) VALUES (3, 'abcde');
+ERROR 22001: Data too long for column 'v' at row 1
+INSERT INTO t_str (id, vb) VALUES (4, 0x01020304);
+ERROR 22001: Data too long for column 'vb' at row 1
+INSERT IGNORE INTO t_str VALUES (5, 'abcdef', 0x01020304, 0x01020304);
+Warnings:
+Warning	1265	Data truncated for column 'v' at row 1
+Warning	1265	Data truncated for column 'b' at row 1
+Warning	1265	Data truncated for column 'vb' at row 1
+SELECT id, v, HEX(b), HEX(vb) FROM t_str WHERE id = 5;
+id	v	HEX(b)	HEX(vb)
+5	abcd	010203	010203
+DROP TABLE t_str;
+#------------------------------------------------------------------------
+# YEAR, BIT, ZEROFILL + warning 1681, and CAST(X'6869' AS CHAR)
+#------------------------------------------------------------------------
+CREATE TABLE t_misc (
+id INT(5) ZEROFILL PRIMARY KEY,
+y YEAR,
+b BIT(4)
+);
+Warnings:
+Warning	1681	Integer display width is deprecated and will be removed in a future release.
+Warning	1681	The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+INSERT INTO t_misc VALUES (42, 70, b'1010'), (7, 69, 15);
+SELECT id, y, b+0 FROM t_misc ORDER BY id;
+id	y	b + 0
+00007	2069	15
+00042	1970	10
+INSERT INTO t_misc VALUES (100, 1899, 1);
+ERROR 22003: Out of range value for column 'y' at row 1
+INSERT INTO t_misc VALUES (101, 2024, 16);
+ERROR 22001: Data too long for column 'b' at row 1
+DROP TABLE t_misc;
+SELECT CAST(X'6869' AS CHAR), CAST(X'686921' AS CHAR(2));
+CAST(blob AS CHAR)	CAST(blob AS CHAR(2))
+hi	hi
+SELECT CAST(123.45 AS SIGNED), CAST(123.45 AS UNSIGNED);
+CAST(123.45 AS BIGINT)	CAST(123.45 AS unsigned)
+123	123

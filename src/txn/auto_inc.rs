@@ -30,10 +30,18 @@ pub fn decode(stored: &[u8]) -> Option<u64> {
     stored.try_into().ok().map(u64::from_le_bytes)
 }
 
+/// Returned when a table's AUTO_INCREMENT column type has no remaining values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoIncExhausted;
+
 /// The next AUTO_INCREMENT value of each table inserted into so far.
+///
+/// Stored as `u128` so allocating or observing `u64::MAX` on a `BIGINT UNSIGNED`
+/// column advances the counter to `u64::MAX + 1` and cleanly triggers error 1467
+/// on the next generated insert rather than wrapping or repeating `u64::MAX`.
 #[derive(Debug, Default)]
 pub struct AutoIncrement {
-    next: Mutex<HashMap<TableId, u64>>,
+    next: Mutex<HashMap<TableId, u128>>,
 }
 
 impl AutoIncrement {
@@ -47,7 +55,7 @@ impl AutoIncrement {
         &self,
         storage: &dyn StorageEngine,
         table: TableId,
-        with: impl Fn(&mut u64) -> T,
+        with: impl Fn(&mut u128) -> T,
     ) -> StorageResult<T> {
         loop {
             if let Some(counter) = self.next.lock().get_mut(&table) {
@@ -58,16 +66,61 @@ impl AutoIncrement {
                 .await?
                 .and_then(|stored| decode(&stored))
                 .unwrap_or(1);
-            self.next.lock().entry(table).or_insert(stored.max(1));
+            self.next
+                .lock()
+                .entry(table)
+                .or_insert(u128::from(stored.max(1)));
         }
     }
 
-    /// Take the table's next value.
+    /// Take the table's next value with default step (1, 1) and `u64::MAX` ceiling.
     pub async fn take(&self, storage: &dyn StorageEngine, table: TableId) -> StorageResult<u64> {
         self.with_counter(storage, table, |counter| {
-            let value = *counter;
-            *counter += 1;
+            let value = (*counter).min(u128::from(u64::MAX)) as u64;
+            *counter = counter.saturating_add(1);
             value
+        })
+        .await
+    }
+
+    /// Take the next AUTO_INCREMENT value honouring MySQL's
+    /// `auto_increment_increment`, `auto_increment_offset`, and the column
+    /// type's maximum representable value (`max_value`).
+    ///
+    /// Returns `Ok(Err(AutoIncExhausted))` (mapped to MySQL error 1467) when the
+    /// next stepped value exceeds `max_value`.
+    pub async fn take_with_step(
+        &self,
+        storage: &dyn StorageEngine,
+        table: TableId,
+        increment: u64,
+        offset: u64,
+        max_value: u64,
+    ) -> StorageResult<Result<u64, AutoIncExhausted>> {
+        let inc = u128::from(increment.max(1));
+        let raw_off = u128::from(offset.max(1));
+        // MySQL 8.0: when auto_increment_offset > auto_increment_increment,
+        // auto_increment_offset is ignored (effective offset = 1).
+        let eff_off = if raw_off > inc { 1 } else { raw_off };
+        let max_u128 = u128::from(max_value);
+
+        self.with_counter(storage, table, |counter| {
+            let cur = *counter;
+            let candidate = if inc == 1 {
+                cur
+            } else if cur <= eff_off {
+                eff_off
+            } else {
+                let diff = cur - eff_off;
+                let steps = diff.div_ceil(inc);
+                eff_off + steps * inc
+            };
+            if candidate > max_u128 {
+                return Err(AutoIncExhausted);
+            }
+            let allocated = candidate as u64;
+            *counter = candidate + 1;
+            Ok(allocated)
         })
         .await
     }
@@ -80,7 +133,7 @@ impl AutoIncrement {
         value: u64,
     ) -> StorageResult<()> {
         self.with_counter(storage, table, |counter| {
-            *counter = (*counter).max(value.saturating_add(1));
+            *counter = (*counter).max(u128::from(value) + 1);
         })
         .await
     }
@@ -91,7 +144,7 @@ impl AutoIncrement {
     /// everything the previous primary committed.)
     pub fn raise(&self, table: TableId, next: u64) {
         if let Some(counter) = self.next.lock().get_mut(&table) {
-            *counter = (*counter).max(next);
+            *counter = (*counter).max(u128::from(next));
         }
     }
 
@@ -99,7 +152,7 @@ impl AutoIncrement {
     /// ... AUTO_INCREMENT=n` and `ALTER TABLE ... AUTO_INCREMENT=n`, where the
     /// caller has already clamped `next` to `max(n, max_existing + 1)`).
     pub fn set(&self, table: TableId, next: u64) {
-        self.next.lock().insert(table, next.max(1));
+        self.next.lock().insert(table, u128::from(next.max(1)));
     }
 
     /// Read the table's current next AUTO_INCREMENT value without advancing it
@@ -110,7 +163,7 @@ impl AutoIncrement {
         table: TableId,
     ) -> StorageResult<Option<u64>> {
         if let Some(&counter) = self.next.lock().get(&table) {
-            return Ok(Some(counter));
+            return Ok(Some(counter.min(u128::from(u64::MAX)) as u64));
         }
         Ok(storage
             .get(&storage_key(table))
@@ -128,5 +181,93 @@ impl AutoIncrement {
     /// stored counters are what the previous primary's commits left.
     pub fn forget_all(&self) {
         self.next.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::testing::engine_with;
+
+    #[tokio::test]
+    async fn increment_offset_and_bounds() {
+        let storage = engine_with(vec![]).await;
+        let ai = AutoIncrement::new();
+        let t = TableId(1);
+
+        // increment = 5, offset = 3 -> 3, 8, 13
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 5, 3, 127)
+                .await
+                .unwrap(),
+            Ok(3)
+        );
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 5, 3, 127)
+                .await
+                .unwrap(),
+            Ok(8)
+        );
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 5, 3, 127)
+                .await
+                .unwrap(),
+            Ok(13)
+        );
+
+        // offset > increment -> ignored (effective offset = 1): next >= 14 with 1 + 5k is 16
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 5, 10, 127)
+                .await
+                .unwrap(),
+            Ok(16)
+        );
+
+        // Exhaustion at TINYINT max (127)
+        ai.observe(storage.as_ref(), t, 126).await.unwrap();
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 1, 1, 127)
+                .await
+                .unwrap(),
+            Ok(127)
+        );
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 1, 1, 127)
+                .await
+                .unwrap(),
+            Err(AutoIncExhausted)
+        );
+    }
+
+    #[tokio::test]
+    async fn bigint_unsigned_max_and_exhaustion() {
+        let storage = engine_with(vec![]).await;
+        let ai = AutoIncrement::new();
+        let t = TableId(2);
+
+        // Values above i64::MAX up to u64::MAX
+        let high = (i64::MAX as u64) + 10;
+        ai.observe(storage.as_ref(), t, high).await.unwrap();
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 1, 1, u64::MAX)
+                .await
+                .unwrap(),
+            Ok(high + 1)
+        );
+
+        // Observe u64::MAX - 1 -> allocates u64::MAX, then next call returns AutoIncExhausted
+        ai.observe(storage.as_ref(), t, u64::MAX - 1).await.unwrap();
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 1, 1, u64::MAX)
+                .await
+                .unwrap(),
+            Ok(u64::MAX)
+        );
+        assert_eq!(
+            ai.take_with_step(storage.as_ref(), t, 1, 1, u64::MAX)
+                .await
+                .unwrap(),
+            Err(AutoIncExhausted)
+        );
     }
 }

@@ -570,6 +570,10 @@ impl PhysicalPlan {
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
                     collation: expr.expr_collation(conn_col),
+                    type_meta: match expr {
+                        crate::planner::logical::ResolvedExpr::Column(c) => c.type_meta,
+                        _ => Default::default(),
+                    },
                 })
                 .collect(),
 
@@ -598,6 +602,7 @@ impl PhysicalPlan {
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
                         collation: expr.expr_collation(conn_col),
+                        type_meta: Default::default(),
                     })
                     .collect();
                 let offset = cols.len();
@@ -620,6 +625,7 @@ impl PhysicalPlan {
                         data_type: agg.result_type.clone(),
                         nullable: true,
                         collation,
+                        type_meta: Default::default(),
                     });
                 }
                 cols
@@ -689,6 +695,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(64),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 1,
@@ -696,6 +703,7 @@ impl PhysicalPlan {
                     data_type: DataType::BigInt,
                     nullable: false,
                     collation: crate::collation::CollationId::Binary,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 2,
@@ -703,6 +711,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(64),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 3,
@@ -710,6 +719,7 @@ impl PhysicalPlan {
                     data_type: DataType::BigInt,
                     nullable: false,
                     collation: crate::collation::CollationId::Binary,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 4,
@@ -717,6 +727,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(64),
                     nullable: true,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 5,
@@ -724,6 +735,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(1),
                     nullable: true,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 6,
@@ -731,6 +743,7 @@ impl PhysicalPlan {
                     data_type: DataType::BigInt,
                     nullable: true,
                     collation: crate::collation::CollationId::Binary,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 7,
@@ -738,6 +751,7 @@ impl PhysicalPlan {
                     data_type: DataType::BigInt,
                     nullable: true,
                     collation: crate::collation::CollationId::Binary,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 8,
@@ -745,6 +759,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(10),
                     nullable: true,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 9,
@@ -752,6 +767,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(3),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 10,
@@ -759,6 +775,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(16),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 11,
@@ -766,6 +783,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(16),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 12,
@@ -773,6 +791,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(1024),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 13,
@@ -780,6 +799,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(3),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 14,
@@ -787,6 +807,7 @@ impl PhysicalPlan {
                     data_type: DataType::Text,
                     nullable: true,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
             ],
 
@@ -804,6 +825,7 @@ impl PhysicalPlan {
                         data_type: DataType::Varchar(64),
                         nullable: false,
                         collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                        type_meta: Default::default(),
                     },
                     OutputColumn {
                         id: 1,
@@ -811,6 +833,7 @@ impl PhysicalPlan {
                         data_type: DataType::Text,
                         nullable: false,
                         collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                        type_meta: Default::default(),
                     },
                 ]
             }
@@ -824,6 +847,7 @@ impl PhysicalPlan {
                     data_type: DataType::Text,
                     nullable: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 }],
                 crate::planner::logical::ExplainFormat::Traditional => {
                     let col_names = [
@@ -849,6 +873,7 @@ impl PhysicalPlan {
                             data_type: DataType::Varchar(255),
                             nullable: true,
                             collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
                         })
                         .collect()
                 }
@@ -862,6 +887,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(255),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 1,
@@ -869,6 +895,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(255),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 2,
@@ -876,6 +903,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(255),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 3,
@@ -883,6 +911,7 @@ impl PhysicalPlan {
                     data_type: DataType::Varchar(255),
                     nullable: false,
                     collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                    type_meta: Default::default(),
                 },
             ],
         }
@@ -3421,6 +3450,7 @@ mod tests {
             default_value: None,
             is_outer_ref: true,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let eq_filter = ResolvedExpr::BinaryOp {
             left: Box::new(outer_col.clone()),
@@ -3453,6 +3483,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let filter = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

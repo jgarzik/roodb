@@ -7,14 +7,21 @@
 //! - `privileges`: MySQL-compatible privilege system
 
 pub mod acl_stmt;
+pub mod diagnostics;
 pub mod error;
 pub mod load_data;
 pub mod parser;
 pub mod privileges;
 pub mod resolver;
+pub mod sql_mode;
+pub mod sysvar;
 pub mod txn_stmt;
 pub mod typecheck;
 
+pub use diagnostics::{
+    parse_show_diagnostics_limit, DiagnosticCondition, DiagnosticLevel, DiagnosticsArea,
+    DEFAULT_MAX_ERROR_COUNT, MAX_ERROR_COUNT_UPPER,
+};
 pub use error::{SqlError, SqlResult};
 pub use parser::Parser;
 pub use privileges::{
@@ -24,4 +31,9 @@ pub use privileges::{
     StaticPrivs,
 };
 pub use resolver::{convert_data_type, Resolver};
+pub use sql_mode::SqlMode;
+pub use sysvar::{
+    parse_bool_sysvar, parse_set_assignments, parse_uint_sysvar, GlobalSysVars, ParsedSetItem,
+    SysVar, SysVarKind, SysVarScope, SysVarSpec, SysVarValue, VarMutability, VarScopeSpec,
+};
 pub use typecheck::TypeChecker;

@@ -31,6 +31,8 @@ pub struct ServerContext {
     pub acl_store: Arc<crate::sql::AclStore>,
     /// Global `activate_all_roles_on_login` system variable (default OFF per MySQL 8.0)
     pub activate_all_roles_on_login: Arc<AtomicBool>,
+    /// Server-wide dynamic system variable defaults shared across connections.
+    pub global_sysvars: Arc<RwLock<crate::sql::GlobalSysVars>>,
     /// Next connection ID
     next_conn_id: Arc<AtomicU32>,
     /// The open connections, for `KILL`
@@ -65,6 +67,7 @@ impl ServerContext {
             raft_node,
             acl_store,
             activate_all_roles_on_login: Arc::new(AtomicBool::new(false)),
+            global_sysvars: Arc::new(RwLock::new(crate::sql::GlobalSysVars::default())),
             next_conn_id: Arc::new(AtomicU32::new(1)),
             connections: Arc::new(Connections::default()),
             secure_file_priv: None,

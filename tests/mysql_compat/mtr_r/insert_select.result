@@ -167,6 +167,8 @@ INSERT INTO t1 VALUES (1), (2);
 CREATE TABLE t2 (a INT PRIMARY KEY);
 INSERT INTO t2 VALUES (2), (3);
 INSERT IGNORE INTO t1 SELECT * FROM t2;
+Warnings:
+Warning	1062	Duplicate entry '2' for key 'test.t1.PRIMARY'
 SELECT * FROM t1 ORDER BY a;
 a
 1

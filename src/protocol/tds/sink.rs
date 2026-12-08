@@ -350,6 +350,7 @@ mod tests {
             data_type: DataType::Int,
             nullable: true,
             collation: crate::collation::CollationId::Binary,
+            type_meta: Default::default(),
         }]
     }
 

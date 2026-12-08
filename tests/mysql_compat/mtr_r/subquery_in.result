@@ -114,6 +114,8 @@ CREATE TABLE t_str (id INT NOT NULL PRIMARY KEY, sval VARCHAR(10));
 INSERT INTO t_str VALUES (1, '10'), (2, '20'), (3, '30');
 SELECT id, sval FROM t_str WHERE sval IN (SELECT ref_val FROM t2) ORDER BY id;
 id	sval
+1	10
+3	30
 DROP TABLE t_str;
 CREATE TABLE t_dec (id INT NOT NULL PRIMARY KEY, dval DECIMAL(10,2));
 INSERT INTO t_dec VALUES (1, 10.00), (2, 20.00), (3, 30.00);

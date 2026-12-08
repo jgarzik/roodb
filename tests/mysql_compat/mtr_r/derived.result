@@ -56,7 +56,7 @@ SELECT t1.a, t1.b, d.b AS d_b
 FROM t1 LEFT JOIN (SELECT a, b FROM t2) AS d ON t1.a = d.a
 ORDER BY t1.a;
 a	b	d_b
-1	10	NULL
+1	10	100
 2	20	NULL
 3	30	NULL
 DROP TABLE t1, t2;

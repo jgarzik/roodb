@@ -178,6 +178,7 @@ mod tests {
             data_type: DataType::Int,
             nullable: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header
@@ -197,6 +198,7 @@ mod tests {
             data_type: DataType::Int,
             nullable: true,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header
@@ -213,6 +215,7 @@ mod tests {
             data_type: DataType::Varchar(255),
             nullable: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         }];
         let encoded = encode_binary_row(&row, &cols);
         assert_eq!(encoded[0], 0x00); // header

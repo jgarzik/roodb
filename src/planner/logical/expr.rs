@@ -20,6 +20,8 @@ pub struct OutputColumn {
     pub nullable: bool,
     /// Effective collation for string values in this column (`Binary` for blobs/bytes).
     pub collation: CollationId,
+    /// Fine-grained MySQL type metadata (unsigned, ZEROFILL, display width).
+    pub type_meta: crate::catalog::ColumnTypeMeta,
 }
 
 /// Aggregate function specification

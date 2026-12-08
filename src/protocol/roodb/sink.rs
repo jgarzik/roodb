@@ -15,7 +15,7 @@ use super::handshake::status_flags;
 use super::packet::MAX_PACKET_SIZE;
 use super::resultset::{
     encode_column_count, encode_eof_ok_packet, encode_eof_packet, encode_err_packet,
-    encode_ok_packet_with_info, encode_text_row, ColumnDefinition41,
+    encode_ok_packet_with_info, encode_text_row, encode_text_row_with_columns, ColumnDefinition41,
 };
 
 /// Row encoding for result sets.
@@ -183,16 +183,17 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
             self.packet(&eof);
         }
 
-        // Only binary rows need the column types again.
+        // Binary rows always need column types; text rows only need them when ZEROFILL is active.
         self.columns.clear();
-        if self.format == RowFormat::Binary {
+        if self.format == RowFormat::Binary || columns.iter().any(|c| c.type_meta.zerofill) {
             self.columns.extend_from_slice(columns);
         }
     }
 
     fn row(&mut self, row: &Row) {
         let packet = match self.format {
-            RowFormat::Text => encode_text_row(row),
+            RowFormat::Text if self.columns.is_empty() => encode_text_row(row),
+            RowFormat::Text => encode_text_row_with_columns(row, &self.columns),
             RowFormat::Binary => encode_binary_row(row, &self.columns),
         };
         self.packet(&packet);

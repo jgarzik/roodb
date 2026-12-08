@@ -51,18 +51,25 @@ Every declared type is stored as one of the following.
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
 `DESCRIBE` and `SHOW CREATE TABLE` show the stored type, not the type as
-declared. `ZEROFILL` and integer display widths are accepted and ignored.
-`CHARACTER SET` and `COLLATE` (and the column-level `BINARY` shorthand) on
-string columns are stored, inherited from the table/database/server default
-(`utf8mb4_0900_ai_ci`), and enforced across comparisons, indexes, and
-operators.
+declared. `ColumnTypeMeta` (catalog schema v10) records signed/unsigned,
+`MEDIUMINT` 24-bit bounds, `YEAR` bounds, `BINARY(n)`/`VARBINARY(n)` byte
+lengths, integer display widths, and `ZEROFILL` (which left-pads displayed
+integers with `'0'`); declaring integer display widths or `ZEROFILL` emits
+MySQL 8.0 deprecation warning 1681. `CHARACTER SET` and `COLLATE` (and the
+column-level `BINARY` shorthand) on string columns are stored, inherited from
+the table/database/server default (`utf8mb4_0900_ai_ci`), and enforced across
+comparisons, indexes, and operators.
 
-**Declared sizes are not enforced.** All signed integer types hold any
-64-bit value (`TINYINT` accepts `128`), unsigned types accept negative
-input, `VARCHAR(n)` and `CHAR(n)` accept longer strings, and `DECIMAL(p,s)`
-values are stored with the precision and scale they were written with, not
-rounded to the column's. A string that is not a valid date is stored in a
-`TIMESTAMP` column as given. This holds whatever `sql_mode` is set.
+**Strict and non-strict coercion:** writes (`INSERT`, `INSERT ... SELECT`,
+`UPDATE`, multi-table DML, `LOAD DATA`, `ALTER TABLE` rebuilds) run through
+the unified coercion engine (`executor/coerce.rs`), enforcing integer
+signed/unsigned/24-bit bounds (1264), `DECIMAL(p,s)` rounding (Note 1265),
+trailing-zero display, and overflow (1264), `VARCHAR`/`CHAR` length (1406 /
+1265 / trailing-space Note 1265), `BINARY(n)` zero-padding and `VARBINARY(n)`
+length, `YEAR`, `BIT(m)`, `FLOAT`/`DOUBLE`, and temporal validation (1292 /
+1366). Under strict `sql_mode` (`STRICT_TRANS_TABLES` / `STRICT_ALL_TABLES`)
+violations raise errors; under non-strict mode or `IGNORE` they clamp/truncate
+and record warnings in the session diagnostics area.
 
 Other type names (for example `UUID`, array types) are refused.
 
@@ -148,7 +155,7 @@ is done: the query's rows are not stored.
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
-| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option). `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
+| `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0` (unless `NO_AUTO_VALUE_ON_ZERO` is set in `sql_mode`), the table's next number is generated according to `auto_increment_increment` and `auto_increment_offset` (default `1`, `1`). Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option), up to the column type's maximum (including `BIGINT UNSIGNED` up to `u64::MAX`), returning MySQL error 1467 when exhausted. `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
 | `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
 | `FOREIGN KEY` (table-level) | Enforced on `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `ALTER TABLE`, `DROP TABLE` (3730), and `TRUNCATE TABLE` (1701). Supports `ON DELETE`/`ON UPDATE` `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` (recursive cascades up to depth 15; `SET DEFAULT` refused with 1215), self-referencing and composite keys, `MATCH SIMPLE`/`FULL`/`PARTIAL`, and `@@foreign_key_checks` (forward-referenced parents created under `foreign_key_checks = 0` re-bind automatically when the parent table is created). Requires an existing index on the referenced parent columns (1822), auto-creates a supporting child index if absent, protects supporting indexes from `DROP INDEX`/`DROP PRIMARY KEY` (1553), and tracks parent table/column renames and `ALGORITHM=COPY` table rebuilds by ID. Inline column-level `REFERENCES` is parsed and ignored, matching MySQL 8.0. Not supported on temporary tables (1215). |
 | `CHECK` (table-level and column-level) | Enforced on all writes (`INSERT`, `UPDATE`, `REPLACE`, `ODKU`, `LOAD DATA`, multi-table DML, temporary tables, and `CREATE TABLE ... LIKE`), evaluated after `BEFORE` triggers using SQL three-valued logic (`TRUE` and `NULL` pass; `FALSE` fails with 3819; `IGNORE` skips the row). Supports `[NOT] ENFORCED`, `ALTER TABLE ... ALTER CHECK ... [NOT] ENFORCED`, `ALTER TABLE ... DROP CHECK`, and MySQL 8.0 validation error codes (3812–3823, 3940, 3959). |
@@ -499,9 +506,12 @@ column lists (`WITH c (a, b) AS`) are not supported.
 
 **Grouping:** `GROUP BY` expressions or select-list positions; `HAVING` may
 use aggregates or select-list aliases. `WITH ROLLUP` is not supported.
-Selecting a column that is neither grouped nor aggregated is not rejected
-and returns meaningless values or an error; `ONLY_FULL_GROUP_BY` is not
-enforced.
+`ONLY_FULL_GROUP_BY` is enforced by default (MySQL errors 1140 for ungrouped
+mixed aggregates and 1055 for non-grouped columns not functionally dependent on
+a `PRIMARY KEY`, `UNIQUE NOT NULL` index, or top-level `WHERE col = literal`
+constant; `ANY_VALUE(...)` suppresses it). When `ONLY_FULL_GROUP_BY` is
+disabled (or a column is functionally dependent), non-grouped columns capture
+the first row's value deterministically.
 
 **Other notes:**
 
@@ -1227,11 +1237,11 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
-| `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW COUNT(*) WARNINGS` | The warnings of the last statement that was not one of these (they leave them in place, as in MySQL); populated by statements such as `LOAD DATA INFILE` and otherwise empty. The OK or end-of-rows packet of each statement carries its warning count, as MySQL clients expect; these three report 0 of their own. They cannot be prepared (1295), as in MySQL |
+| `SHOW WARNINGS [LIMIT [off,] n]`, `SHOW ERRORS [LIMIT [off,] n]`, `SHOW COUNT(*) WARNINGS`, `SHOW COUNT(*) ERRORS` | Unified session `DiagnosticsArea` recording warnings, notes, and errors from the previous non-diagnostic statement (including failed queries and failed `COM_STMT_PREPARE` 1295), capped by `max_error_count` while `@@warning_count` / `@@error_count` and typed `BIGINT` `SHOW COUNT(*)` report exact totals. Diagnostic statements leave the diagnostics area untouched and cannot be prepared (1295) |
 | `SHOW ENGINES` | Supported storage engine (`RooDB`) |
 | `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`) with default collation and maxlen |
 | `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
-| `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` reports session/server charset and collation variables; `STATUS` reports live lock and storage counters |
+| `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock and storage counters |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
 | `SHOW GRANTS [FOR 'u'@'h' [USING role [, ...]]]` | Effective `GRANT` statements for the current or named account |
 | `SHOW PRIVILEGES` | Supported privileges, contexts, and descriptions |
@@ -1288,30 +1298,33 @@ made.
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
 | `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type`, `foreign_key_checks` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` and `foreign_key_checks` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
-| `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
+| `SET [SESSION \| GLOBAL] sql_mode = '...'` | Parsed into typed `SqlMode` bitflags (supports composite modes `ANSI`, `TRADITIONAL`, `DEFAULT`, and `''`; unknown modes return error 1231). Enforces `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `NO_AUTO_VALUE_ON_ZERO`; invalidates cached prepared plans when changed |
 | `SET GLOBAL activate_all_roles_on_login = {ON \| OFF \| 0 \| 1}` | Controls whether all granted roles are activated automatically on login (default `OFF`; requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`) |
 | `SET NAMES {charset \| DEFAULT} [COLLATE collation]`, `SET {CHARACTER SET \| CHARSET} {charset \| DEFAULT}` | Updates session `character_set_client`, `character_set_results`, and `collation_connection` (affecting string literal collation and prepared-statement cache); unknown charset is error 1115, unknown collation 1273, mismatched charset/collation 1253 |
 | `SET [SESSION \| @@] {collation_connection \| character_set_client \| character_set_connection \| character_set_results} = value` | Updates the session's character set / collation variable |
-| Any other `SET ...` (including unknown variables; `SET GLOBAL ...` requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`) | Accepted, **no effect** |
+| Any other registered system variable (`auto_increment_increment`, `auto_increment_offset`, `max_error_count`, `timestamp`, etc.) | Validated against the typed `SysVar` registry: unknown variables return error 1193, scope mismatches return 1228/1229, read-only variables return 1238, bad values/types return 1231/1232, and `GLOBAL` changes require `SUPER` or `SYSTEM_VARIABLES_ADMIN` (1227) |
 
 ### System variables
 
-Pure `SELECT @@name [AS alias] [, ...]` queries (with no `FROM` clause or
-mixed expressions) return one row holding the requested system variables.
-`@@global.`, `@@session.` and `@@local.` prefixes are accepted. System
-variables inside general expressions (e.g. `SELECT @@version != 'x'`) are
-not yet resolved by the expression evaluator.
+System variables (`@@name`, `@@global.name`, `@@session.name`, `@@local.name`)
+are backed by a typed registry (`sql/sysvar.rs`) and resolve both in pure
+`SELECT @@var` queries and inside arbitrary SQL expressions (`WHERE`,
+arithmetic, comparisons, and cached prepared statements observing live `SET
+GLOBAL` updates). Unknown variables return MySQL error 1193.
 
 | Variable | Value |
 |----------|-------|
 | `version` | `8.0.0-RooDB` |
 | `version_comment` | `RooDB` |
-| `sql_mode` | Session value; initially `ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES` |
+| `sql_mode` | Session value; initially `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION` |
 | `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type`, `foreign_key_checks` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL. `foreign_key_checks` defaults to `1` (`ON`) |
+| `auto_increment_increment`, `auto_increment_offset` | Session/global step and offset for `AUTO_INCREMENT` allocation (default `1`, `1`; range `1..=65535`) |
+| `warning_count`, `error_count`, `max_error_count` | Session diagnostics totals (read-only `warning_count`/`error_count`) and stored diagnostic cap (`max_error_count`, default `1024`) |
+| `timestamp` | Session epoch override used by `NOW()`, `CURRENT_TIMESTAMP`, `CURDATE()`, `CURTIME()`, `UNIX_TIMESTAMP()`, and `DEFAULT CURRENT_TIMESTAMP` |
 | `innodb_lock_wait_timeout` | Session value, seconds; initially 50 |
 | `innodb_deadlock_detect` | Global only (`@@session.` is 1238, a session `SET` 1229); `1` unless set `OFF` |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
-| `max_allowed_packet` | `16777216` |
+| `max_allowed_packet` | `67108864` |
 | `character_set_client`, `character_set_connection`, `character_set_results` | Session values; initially `utf8mb4` |
 | `collation_connection` | Session value; initially `utf8mb4_0900_ai_ci` |
 | `character_set_database`, `collation_database` | Current database's default charset/collation (or server default if no database is selected) |
@@ -1325,10 +1338,6 @@ not yet resolved by the expression evaluator.
 | `net_write_timeout` | `60` |
 | `net_read_timeout` | `30` |
 | `socket` | `/tmp/roodb.sock` |
-
-Unknown variables return an empty string. Apart from `sql_mode`, transaction/lock
-variables, and session charset/collation variables, these are fixed compatibility
-values.
 
 ## Prepared Statements
 
@@ -1500,11 +1509,10 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, and `CHECK` constraints are all
   enforced with MySQL 8.0 error codes (`1451`, `1452`, `1553`, `1701`,
   `1822`–`1830`, `3730`, `3734`, `3780`, `3812`–`3823`, `3940`, `3959`).
-- `NOT NULL` is not enforced by `UPDATE`, multi-row `INSERT` or
-  `INSERT IGNORE` (the value becomes the default or zero).
-- Declared type sizes are not enforced (integer ranges, `VARCHAR` length,
-  `DECIMAL` scale); `ENUM` and `SET` are plain text; `sql_mode` strictness
-  does not change this.
+- Strict and non-strict type coercion enforces signed/unsigned integer bounds,
+  `MEDIUMINT`, `DECIMAL(p,s)` precision/scale, `VARCHAR`/`CHAR`/`BINARY`/
+  `VARBINARY` lengths, `YEAR`, `BIT(m)`, and temporal validation; `ENUM` and
+  `SET` remain plain text without member-list validation.
 - Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
   enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
   point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and
@@ -1526,19 +1534,14 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
   `ANY` / `ALL`, row constructors, window frames or named windows.
 - `GROUP_CONCAT(... ORDER BY ...)` and `NULLS FIRST/LAST` are parsed and
-  ignored. `ONLY_FULL_GROUP_BY` is not enforced. Optimizer comment hints
-  (`/*+ ... */`) are not yet supported; table index hints
+  ignored. `ONLY_FULL_GROUP_BY` is enforced by default (1055/1140). Optimizer
+  comment hints (`/*+ ... */`) are not yet supported; table index hints
   (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
-- `UPDATE` and `DELETE` are single-table, without aliases (`ORDER BY` and
-  `LIMIT` are supported on both).
 - `/` is floating-point; division by zero gives `NULL`.
 - One statement per request.
 
 **Schema objects and names**
 
-- Only `INSERT ... VALUES` fires triggers; `UPDATE` and `DELETE` triggers
-  never fire; trigger bodies are one statement; `BEFORE` triggers run after
-  the insert and cannot modify the row.
 - Procedures lack `LOOP`, `REPEAT`, `LEAVE`, `SIGNAL` and condition
   handlers other than `SQLSTATE`.
 - Functions accept only single-word types and a `BEGIN ... END` body

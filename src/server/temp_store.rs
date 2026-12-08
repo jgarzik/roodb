@@ -635,7 +635,7 @@ impl SessionStorage {
             .iter()
             .map(|col| {
                 if let Some(ref def_str) = col.default {
-                    Datum::from_literal(&crate::sql::resolver::parse_default_value(def_str))
+                    crate::executor::eval::eval_default_datum(def_str, None)
                 } else if !col.nullable {
                     Datum::default_for_type(&col.data_type)
                 } else {

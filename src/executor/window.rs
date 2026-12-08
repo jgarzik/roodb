@@ -478,6 +478,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let col1 = ResolvedExpr::Column(ResolvedColumn {
             table: "t".into(),
@@ -488,6 +489,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let wf = (
             0usize,

@@ -7,11 +7,11 @@ a	b
 REPLACE INTO t1 VALUES (1, 'replaced');
 SELECT * FROM t1;
 a	b
-1	original
+1	replaced
 REPLACE INTO t1 VALUES (2, 'new_row');
 SELECT * FROM t1 ORDER BY a;
 a	b
-1	original
+1	replaced
 2	new_row
 DROP TABLE t1;
 CREATE TABLE t1 (
@@ -29,13 +29,13 @@ a	b	c
 REPLACE INTO t1 (a, b, c) VALUES (1, 1, 'replaced_first');
 SELECT * FROM t1 ORDER BY a, b;
 a	b	c
-1	1	first
+1	1	replaced_first
 1	2	second
 2	1	third
 REPLACE INTO t1 (a, b, c) VALUES (2, 2, 'brand_new');
 SELECT * FROM t1 ORDER BY a, b;
 a	b	c
-1	1	first
+1	1	replaced_first
 1	2	second
 2	1	third
 2	2	brand_new
@@ -55,7 +55,7 @@ id	email	name
 REPLACE INTO t1 (id, email, name) VALUES (1, 'alice@test.com', 'Alice Updated');
 SELECT * FROM t1 ORDER BY id;
 id	email	name
-1	alice@test.com	Alice
+1	alice@test.com	Alice Updated
 2	bob@test.com	Bob
 DROP TABLE t1;
 CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY, b INT);
@@ -69,7 +69,7 @@ REPLACE INTO t1 VALUES (2, 200), (4, 400);
 SELECT * FROM t1 ORDER BY a;
 a	b
 1	10
-2	20
+2	200
 3	30
 4	400
 DROP TABLE t1;
@@ -93,7 +93,7 @@ a	b	c
 REPLACE INTO t1 VALUES (1, 'custom', 99);
 SELECT * FROM t1;
 a	b	c
-1	default_val	42
+1	custom	99
 REPLACE INTO t1 (a) VALUES (1);
 SELECT * FROM t1;
 a	b	c
@@ -107,7 +107,7 @@ a	b
 REPLACE INTO t1 VALUES (1, 42);
 SELECT * FROM t1;
 a	b
-1	NULL
+1	42
 REPLACE INTO t1 VALUES (1, NULL);
 SELECT * FROM t1;
 a	b
@@ -120,7 +120,7 @@ REPLACE INTO t1 VALUES (1, 3);
 REPLACE INTO t1 VALUES (1, 4);
 SELECT * FROM t1;
 a	b
-1	1
+1	4
 DROP TABLE t1;
 CREATE TABLE t1 (
 a INT NOT NULL PRIMARY KEY,
@@ -135,7 +135,7 @@ a	b	c	d
 REPLACE INTO t1 VALUES (1, 999.99, '2025-12-31', 'updated');
 SELECT * FROM t1;
 a	b	c	d
-1	123.45	2024-01-15	test string
+1	999.99	2025-12-31	updated
 DROP TABLE t1;
 CREATE TABLE t1 (a INT NOT NULL PRIMARY KEY, b INT);
 REPLACE INTO t1 VALUES (1, 10);
@@ -155,7 +155,7 @@ COUNT(NULL)
 SELECT * FROM t1 ORDER BY a;
 a	b
 1	10
-2	20
+2	200
 3	30
 4	40
 DROP TABLE t1;

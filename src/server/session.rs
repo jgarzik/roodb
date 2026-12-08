@@ -1,27 +1,14 @@
 //! Session state for RooDB connections
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-
-/// MySQL 8.0 default sql_mode values
-const DEFAULT_SQL_MODES: &[&str] = &[
-    "ONLY_FULL_GROUP_BY",
-    "STRICT_TRANS_TABLES",
-    "NO_ZERO_IN_DATE",
-    "NO_ZERO_DATE",
-    "ERROR_FOR_DIVISION_BY_ZERO",
-    "NO_ENGINE_SUBSTITUTION",
-];
-
-fn default_sql_modes() -> HashSet<String> {
-    DEFAULT_SQL_MODES.iter().map(|s| s.to_string()).collect()
-}
 
 use parking_lot::RwLock;
 
 use crate::executor::context::SharedWriteSet;
 use crate::executor::Datum;
 use crate::raft::RowChange;
+use crate::sql::{DiagnosticCondition, DiagnosticLevel, DiagnosticsArea, SqlMode};
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::txn::write_set::Mark;
 use crate::txn::{IsolationLevel, TimeoutConfig};
@@ -79,16 +66,8 @@ impl IdBatch {
     }
 }
 
-/// A warning generated during query execution
-#[derive(Debug, Clone)]
-pub struct Warning {
-    /// Warning level (Note, Warning, Error)
-    pub level: String,
-    /// MySQL-compatible warning code
-    pub code: u16,
-    /// Human-readable message
-    pub message: String,
-}
+/// Backwards-compatible alias for [`DiagnosticCondition`].
+pub type Warning = DiagnosticCondition;
 
 /// A savepoint of the open transaction: where in its write set it was
 /// set.
@@ -233,9 +212,9 @@ pub struct Session {
     /// Pre-allocated batch of row IDs for this session
     row_id_batch: IdBatch,
 
-    // Warning tracking
-    /// Warnings accumulated during the current statement
-    warnings: Vec<Warning>,
+    // Diagnostics area (warnings, notes, errors)
+    /// Per-statement diagnostics area backing SHOW WARNINGS/ERRORS and wire counts
+    pub diagnostics: DiagnosticsArea,
 
     // User variables (@var)
     /// Per-session user variable storage
@@ -244,8 +223,8 @@ pub struct Session {
     /// SQL-level prepared statements (PREPARE stmt FROM 'sql')
     pub sql_prepared_stmts: std::collections::HashMap<String, String>,
 
-    /// Active SQL modes (e.g., NO_UNSIGNED_SUBTRACTION, STRICT_TRANS_TABLES)
-    sql_modes: HashSet<String>,
+    /// Active SQL modes (MySQL 8.0 bitmask)
+    sql_mode: SqlMode,
 
     /// Connection collation (`@@SESSION.collation_connection`)
     pub collation_connection: crate::collation::CollationId,
@@ -253,6 +232,14 @@ pub struct Session {
     pub character_set_client: crate::collation::CharsetId,
     /// Results character set (`@@SESSION.character_set_results`; `None` when set to `NULL`)
     pub character_set_results: Option<crate::collation::CharsetId>,
+    /// Session `auto_increment_increment` (1..=65535, default 1)
+    pub auto_increment_increment: u64,
+    /// Session `auto_increment_offset` (1..=65535, default 1)
+    pub auto_increment_offset: u64,
+    /// Session `time_zone` (default `"SYSTEM"`)
+    pub time_zone: String,
+    /// Session overrides for MySQL 8.0 compatibility system variables
+    pub compat_sysvars: HashMap<crate::sql::SysVar, crate::sql::SysVarValue>,
 }
 
 impl Session {
@@ -288,33 +275,31 @@ impl Session {
             writes: SharedWriteSet::default(),
             // ID batching
             row_id_batch: IdBatch::empty(),
-            // Warnings
-            warnings: Vec::new(),
+            // Diagnostics
+            diagnostics: DiagnosticsArea::default(),
             // User variables
             user_variables: Arc::new(RwLock::new(HashMap::new())),
             // SQL prepared statements
             sql_prepared_stmts: std::collections::HashMap::new(),
             // SQL modes — MySQL 8.0 defaults
-            sql_modes: default_sql_modes(),
+            sql_mode: SqlMode::DEFAULT,
             // Character set / collation session defaults — MySQL 8.0 utf8mb4_0900_ai_ci
             collation_connection: crate::collation::CollationId::DEFAULT,
             character_set_client: crate::collation::CharsetId::Utf8mb4,
             character_set_results: Some(crate::collation::CharsetId::Utf8mb4),
+            auto_increment_increment: 1,
+            auto_increment_offset: 1,
+            time_zone: "SYSTEM".to_string(),
+            compat_sysvars: HashMap::new(),
             // Temporary tables
         }
     }
 
     /// Initialize evaluator flags from the current sql_mode.
-    /// Call after creating a session to sync UserVariables with sql_modes.
+    /// Call after creating a session to sync UserVariables with sql_mode.
     pub fn init_eval_flags(&self) {
-        crate::executor::eval::set_error_for_division_by_zero(
-            &self.user_variables,
-            self.has_sql_mode("ERROR_FOR_DIVISION_BY_ZERO"),
-        );
-        crate::executor::eval::set_strict_trans_tables(
-            &self.user_variables,
-            self.has_sql_mode("STRICT_TRANS_TABLES"),
-        );
+        self.sync_sql_mode_flags();
+        self.sync_auto_inc_vars();
         // Store connection_id for advisory lock ownership
         {
             use crate::executor::datum::Datum;
@@ -358,6 +343,22 @@ impl Session {
         self.foreign_key_checks = defaults.foreign_key_checks;
     }
 
+    /// Take the `GLOBAL` values of dynamic system variables, as a session does
+    /// at login and reset.
+    pub fn apply_global_sysvars(&mut self, global: &crate::sql::GlobalSysVars) {
+        self.sql_mode = global.sql_mode;
+        self.diagnostics.set_max_error_count(global.max_error_count);
+        self.auto_increment_increment = global.auto_increment_increment;
+        self.auto_increment_offset = global.auto_increment_offset;
+        self.collation_connection = global.collation_connection;
+        self.character_set_client = global.character_set_client;
+        self.character_set_results = global.character_set_results;
+        self.time_zone = global.time_zone.clone();
+        self.compat_sysvars = global.compat.clone();
+        self.sync_sql_mode_flags();
+        self.sync_auto_inc_vars();
+    }
+
     /// Return the session to its state at login: variables, SQL modes,
     /// autocommit, isolation level, warnings and SQL-level prepared
     /// statements. The user, the selected database and any open
@@ -372,9 +373,13 @@ impl Session {
         self.lock_wait_timeout = std::time::Duration::from_secs(crate::txn::DEFAULT_LOCK_WAIT_SECS);
         self.metadata_lock_wait =
             std::time::Duration::from_secs(crate::txn::DEFAULT_METADATA_LOCK_WAIT_SECS);
-        self.warnings.clear();
+        self.diagnostics.clear();
         self.sql_prepared_stmts.clear();
-        self.sql_modes = default_sql_modes();
+        self.sql_mode = SqlMode::DEFAULT;
+        self.auto_increment_increment = 1;
+        self.auto_increment_offset = 1;
+        self.time_zone = "SYSTEM".to_string();
+        self.compat_sysvars.clear();
         self.user_variables.write().clear();
         self.init_eval_flags();
     }
@@ -636,30 +641,52 @@ impl Session {
             .expect("freshly refilled batch should have IDs")
     }
 
-    // ============ Warning tracking ============
+    // ============ Diagnostics (Warnings / Notes / Errors) ============
 
-    /// Add a warning to the current statement's warning list
+    /// Push a warning/note/error condition into the session's diagnostics area.
     pub fn add_warning(&mut self, level: &str, code: u16, message: String) {
-        self.warnings.push(Warning {
-            level: level.to_string(),
-            code,
-            message,
-        });
+        let lvl = DiagnosticLevel::from_str_lossy(level);
+        let sqlstate = match lvl {
+            DiagnosticLevel::Error => "HY000",
+            DiagnosticLevel::Warning | DiagnosticLevel::Note => "01000",
+        };
+        self.diagnostics.push(lvl, code, sqlstate, message);
     }
 
-    /// Clear warnings (called at start of each statement)
+    /// Push a typed diagnostic condition.
+    pub fn push_diagnostic(
+        &mut self,
+        level: DiagnosticLevel,
+        code: u16,
+        sqlstate: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.diagnostics.push(level, code, sqlstate, message);
+    }
+
+    /// Begin a new non-diagnostic statement (snapshots previous counts and clears current diagnostics).
     pub fn clear_warnings(&mut self) {
-        self.warnings.clear();
+        self.diagnostics.begin_statement();
     }
 
-    /// Get the current warning count
+    /// Get the current statement's warning count (saturated to `u16` for wire packets).
     pub fn warning_count(&self) -> u16 {
-        u16::try_from(self.warnings.len()).unwrap_or(u16::MAX)
+        self.diagnostics.warning_count_u16()
     }
 
-    /// Get a reference to accumulated warnings
-    pub fn warnings(&self) -> &[Warning] {
-        &self.warnings
+    /// Get the current statement's total condition count (`SHOW COUNT(*) WARNINGS`).
+    pub fn total_warning_count(&self) -> u64 {
+        self.diagnostics.warning_count()
+    }
+
+    /// Get the current statement's error count (`SHOW COUNT(*) ERRORS`).
+    pub fn total_error_count(&self) -> u64 {
+        self.diagnostics.error_count()
+    }
+
+    /// Get a reference to accumulated conditions.
+    pub fn warnings(&self) -> &[DiagnosticCondition] {
+        self.diagnostics.conditions()
     }
 
     // ============ User variables (@var) ============
@@ -685,34 +712,68 @@ impl Session {
 
     // ============ SQL Mode ============
 
-    /// Set sql_mode from a comma-separated string. Empty string clears all modes.
-    pub fn set_sql_mode(&mut self, mode_str: &str) {
-        self.sql_modes.clear();
+    /// Active typed SQL mode bitflags.
+    #[inline]
+    pub fn sql_mode(&self) -> SqlMode {
+        self.sql_mode
+    }
+
+    /// Directly set typed SQL mode and sync evaluator flags.
+    pub fn set_sql_mode_flags(&mut self, mode: SqlMode) {
+        self.sql_mode = mode;
+        self.sync_sql_mode_flags();
+    }
+
+    /// Sync `auto_increment_increment` and `auto_increment_offset` to `user_variables`
+    /// so DML executors read them without lock contention on session state.
+    pub fn sync_auto_inc_vars(&self) {
+        let mut w = self.user_variables.write();
+        w.insert(
+            "__sys_auto_inc_increment".to_string(),
+            Datum::UnsignedInt(self.auto_increment_increment),
+        );
+        w.insert(
+            "__sys_auto_inc_offset".to_string(),
+            Datum::UnsignedInt(self.auto_increment_offset),
+        );
+    }
+
+    /// Sync evaluator user-variable mirrors from `self.sql_mode`.
+    pub fn sync_sql_mode_flags(&self) {
+        self.user_variables.write().insert(
+            "__sys_sql_mode_bits".to_string(),
+            Datum::Int(i64::from(self.sql_mode.bits())),
+        );
+        crate::executor::eval::set_no_unsigned_subtraction(
+            &self.user_variables,
+            self.sql_mode.contains(SqlMode::NO_UNSIGNED_SUBTRACTION),
+        );
+        crate::executor::eval::set_error_for_division_by_zero(
+            &self.user_variables,
+            self.sql_mode.contains(SqlMode::ERROR_FOR_DIVISION_BY_ZERO),
+        );
+        crate::executor::eval::set_strict_trans_tables(
+            &self.user_variables,
+            self.sql_mode.is_strict(),
+        );
+    }
+
+    /// Parse and set `sql_mode` from a comma-separated string, returning an error
+    /// message (MySQL 1231) if any mode name is unknown.
+    pub fn set_sql_mode(&mut self, mode_str: &str) -> Result<(), String> {
         let trimmed = mode_str.trim().trim_matches('\'').trim_matches('"');
-        if trimmed.is_empty() {
-            return;
-        }
-        if trimmed.eq_ignore_ascii_case("DEFAULT") {
-            self.sql_modes = default_sql_modes();
-            return;
-        }
-        for mode in trimmed.split(',') {
-            let m = mode.trim().to_uppercase();
-            if !m.is_empty() {
-                self.sql_modes.insert(m);
-            }
-        }
+        let parsed = SqlMode::parse(trimmed, SqlMode::DEFAULT)?;
+        self.set_sql_mode_flags(parsed);
+        Ok(())
     }
 
-    /// Check if a specific sql_mode is active
+    /// Check if a specific sql_mode is active.
     pub fn has_sql_mode(&self, mode: &str) -> bool {
-        self.sql_modes.contains(&mode.to_uppercase())
+        SqlMode::from_name(mode).is_some_and(|flag| self.sql_mode.contains(flag))
     }
 
-    /// Get the current sql_mode as a comma-separated string
+    /// Get the current sql_mode as a canonical MySQL comma-separated string.
     pub fn sql_mode_string(&self) -> String {
-        let mut modes: Vec<&str> = self.sql_modes.iter().map(|s| s.as_str()).collect();
-        modes.sort();
-        modes.join(",")
+        self.sql_mode.to_mysql_string()
     }
 }

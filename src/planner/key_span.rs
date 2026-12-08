@@ -1105,6 +1105,7 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
             ResolvedExpr::Literal(_) => {}
             ResolvedExpr::Column(_)
             | ResolvedExpr::UserVariable { .. }
+            | ResolvedExpr::SystemVariable { .. }
             | ResolvedExpr::ScalarSubquery { .. }
             | ResolvedExpr::InSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. }
@@ -2865,6 +2866,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::Binary,
+            type_meta: Default::default(),
         })
     }
 
