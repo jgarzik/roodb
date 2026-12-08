@@ -72,6 +72,10 @@ pub enum SchemaJobKind {
         /// Optional new table default collation applied atomically on cutover.
         #[serde(default)]
         table_default_collation: Option<crate::collation::CollationId>,
+        /// Foreign keys deferred until their auto-created `WriteOnly` child
+        /// indexes are promoted to `Public` on cutover (never attached on rollback).
+        #[serde(default)]
+        pending_foreign_keys: Vec<crate::catalog::ForeignKeyDef>,
     },
     /// `LOCK=SHARED` table rebuild staging rows under `new_table_id` before an
     /// atomic `SwitchTable` from `old_table_id`.
@@ -118,6 +122,8 @@ pub struct RebuildTableParams<'a> {
     pub mdl_wait: Duration,
     pub held_exclusive_mdl: bool,
     pub interrupt: Option<&'a Interrupt>,
+    pub foreign_key_checks: bool,
+    pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
 }
 
 /// Errors returned while running a schema-change job.
@@ -621,19 +627,22 @@ impl DdlJobRunner {
         interrupt: Option<&Interrupt>,
         held_exclusive_mdl: bool,
     ) -> Result<(), DdlJobError> {
-        let (replace_index_ids, column_collations, table_default_collation) = match &job.kind {
-            SchemaJobKind::AddIndexes {
-                replace_index_ids,
-                column_collations,
-                table_default_collation,
-                ..
-            } => (
-                replace_index_ids.as_slice(),
-                column_collations.as_slice(),
-                *table_default_collation,
-            ),
-            _ => (&[][..], &[][..], None),
-        };
+        let (replace_index_ids, column_collations, table_default_collation, pending_foreign_keys) =
+            match &job.kind {
+                SchemaJobKind::AddIndexes {
+                    replace_index_ids,
+                    column_collations,
+                    table_default_collation,
+                    pending_foreign_keys,
+                    ..
+                } => (
+                    replace_index_ids.as_slice(),
+                    column_collations.as_slice(),
+                    *table_default_collation,
+                    pending_foreign_keys.as_slice(),
+                ),
+                _ => (&[][..], &[][..], None, &[][..]),
+            };
         let mdl = if !held_exclusive_mdl {
             self.lock_table_by_id_exclusive(job.id, table_id).await?
         } else {
@@ -703,6 +712,15 @@ impl DdlJobRunner {
                     }
                     !drop_it
                 });
+            }
+            for fk in pending_foreign_keys {
+                if !table_def
+                    .foreign_keys
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&fk.name))
+                {
+                    table_def.foreign_keys.push(fk.clone());
+                }
             }
 
             let record = TableRecord { def: table_def };
@@ -865,6 +883,8 @@ impl DdlJobRunner {
             mdl_wait,
             held_exclusive_mdl,
             interrupt,
+            foreign_key_checks,
+            fks_to_validate,
         } = params;
         let old_def = &old_def;
         let old_name = &old_name;
@@ -1123,6 +1143,48 @@ impl DdlJobRunner {
             }
         }
 
+        // Repoint self-referencing FKs on `new_def` to `new_table_id` before validating
+        // newly added FKs against the converted, indexed rows in `new_table_id`.
+        for fk in &mut new_def.foreign_keys {
+            if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
+                if *table_id == old_table_id {
+                    *table_id = new_table_id;
+                }
+            }
+        }
+        if foreign_key_checks && !fks_to_validate.is_empty() {
+            for fk in &fks_to_validate {
+                let mut fk_adj = fk.clone();
+                if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk_adj.target
+                {
+                    if *table_id == old_table_id {
+                        *table_id = new_table_id;
+                    }
+                }
+                let local_cat = {
+                    let cat = self.catalog.read();
+                    let mut c = crate::catalog::Catalog::new();
+                    if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &fk_adj.target
+                    {
+                        if *table_id != new_table_id {
+                            if let Some(parent) = cat.table_by_id(*table_id) {
+                                c.register_table(parent.clone());
+                            }
+                        }
+                    }
+                    c
+                };
+                crate::executor::constraints::validate_table_rows_against_fk(
+                    &new_def,
+                    &fk_adj,
+                    &local_cat,
+                    self.storage.as_ref(),
+                )
+                .await
+                .map_err(DdlJobError::Executor)?;
+            }
+        }
+
         if interrupt.is_some_and(Interrupt::is_raised) {
             return Err(DdlJobError::Interrupted);
         }
@@ -1155,18 +1217,25 @@ impl DdlJobRunner {
             requested_auto_inc
         };
 
-        for fk in &mut new_def.foreign_keys {
-            if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
-                if *table_id == old_table_id {
-                    *table_id = new_table_id;
-                }
-            }
-        }
-        let repointed_children = crate::executor::constraints::repoint_children_table_id(
-            &self.catalog.read(),
-            old_table_id,
-            new_table_id,
-        );
+        let (repointed_children, rebound_orphans) = {
+            let cat = self.catalog.read();
+            let repointed = crate::executor::constraints::repoint_children_table_id(
+                &cat,
+                old_table_id,
+                new_table_id,
+            );
+            let rebound = if *old_name != new_def.name {
+                crate::executor::constraints::rebind_orphan_children(
+                    &new_def,
+                    &cat,
+                    foreign_key_checks,
+                )
+                .map_err(DdlJobError::Executor)?
+            } else {
+                Vec::new()
+            };
+            (repointed, rebound)
+        };
         let mut record = TableRecord { def: new_def };
         let mut cs = ChangeSet::new();
         if *old_name == record.def.name {
@@ -1187,7 +1256,15 @@ impl DdlJobRunner {
                 cs.push(put_row(SYSTEM_TRIGGERS, &trigger_def_to_row(trigger)));
             }
         }
+        let mut updated_children: std::collections::BTreeMap<TableName, TableDef> =
+            std::collections::BTreeMap::new();
         for child in repointed_children {
+            updated_children.insert(child.name.clone(), child);
+        }
+        for child in rebound_orphans {
+            updated_children.insert(child.name.clone(), child);
+        }
+        for child in updated_children.into_values() {
             cs.push(replace_table(&TableRecord { def: child }));
         }
         cs.forget_table(old_table_id);
@@ -1321,6 +1398,7 @@ mod tests {
                 replace_index_ids: Vec::new(),
                 column_collations: Vec::new(),
                 table_default_collation: None,
+                pending_foreign_keys: Vec::new(),
             },
             state: SchemaJobState::Running,
             cursor: Some(vec![b't', 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 1]),

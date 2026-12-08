@@ -240,7 +240,19 @@ impl Executor for Insert {
         let strict = StrictFlags::from_vars(&self.user_variables);
 
         // Batch-prefetch exact-PK parent keys via MultiGet for multi-row INSERTs
-        // on child tables (when no BEFORE INSERT triggers can rewrite FK columns).
+        // on child tables (only when no BEFORE/AFTER INSERT triggers can rewrite
+        // FK columns or mutate the parent table, and only evaluating pure
+        // constant/parameter expressions so side-effecting expressions never run twice).
+        fn is_pure_prefetch_expr(e: &ExecExpr) -> bool {
+            match e {
+                ExecExpr::Literal(_) | ExecExpr::Param(_) => true,
+                ExecExpr::UnaryOp { expr, .. } => is_pure_prefetch_expr(expr),
+                ExecExpr::BinaryOp { left, right, .. } => {
+                    is_pure_prefetch_expr(left) && is_pure_prefetch_expr(right)
+                }
+                _ => false,
+            }
+        }
         let prefetched_parents = if self.values.len() >= 2
             && self.constraints.has_child_fks
             && !self.replace
@@ -249,6 +261,10 @@ impl Executor for Insert {
                 !h.has_triggers(
                     &self.table,
                     crate::catalog::TriggerTiming::Before,
+                    crate::catalog::TriggerEvent::Insert,
+                ) && !h.has_triggers(
+                    &self.table,
+                    crate::catalog::TriggerTiming::After,
                     crate::catalog::TriggerEvent::Insert,
                 )
             }) {
@@ -259,8 +275,11 @@ impl Executor for Insert {
                     EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
                 for value_row in &self.values {
                     let mut datums = Vec::with_capacity(value_row.len());
-                    let mut ok = true;
                     for (col_idx, expr) in value_row.iter().enumerate() {
+                        if !is_pure_prefetch_expr(expr) {
+                            datums.push(super::datum::Datum::Null);
+                            continue;
+                        }
                         match eval!(expr, &eval_ctx) {
                             Ok(d) => {
                                 let coerced = if col_idx < self.columns.len() {
@@ -275,14 +294,11 @@ impl Executor for Insert {
                                 datums.push(coerced);
                             }
                             Err(_) => {
-                                ok = false;
-                                break;
+                                datums.push(super::datum::Datum::Null);
                             }
                         }
                     }
-                    if ok {
-                        probe_rows.push(Row::new(datums));
-                    }
+                    probe_rows.push(Row::new(datums));
                 }
                 Some(
                     host.prefetch_child_fks(&self.table, &probe_rows, ctx)

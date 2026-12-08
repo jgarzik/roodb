@@ -2917,6 +2917,16 @@ impl AlterTable {
             None
         };
 
+        let rebound_orphans = if old_name != new_def.name {
+            super::constraints::rebind_orphan_children(
+                &new_def,
+                &self.catalog.read(),
+                self.foreign_key_checks,
+            )?
+        } else {
+            Vec::new()
+        };
+
         if let Some(ref raft_node) = self.raft_node {
             let mut record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new();
@@ -2942,6 +2952,11 @@ impl AlterTable {
                         &trigger_def_to_row(trigger),
                     ));
                 }
+                for child in rebound_orphans {
+                    changeset.push(crate::catalog::store::replace_table(
+                        &crate::catalog::store::TableRecord { def: child },
+                    ));
+                }
             }
             for old_idx in &old_def.indexes {
                 if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
@@ -2961,6 +2976,9 @@ impl AlterTable {
                 }
             }
             catalog.set_table(new_def);
+            for child in rebound_orphans {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -2980,6 +2998,7 @@ pub struct RenameTable {
     pairs: Vec<(TableName, TableName)>,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
+    foreign_key_checks: bool,
     done: bool,
 }
 
@@ -2993,8 +3012,14 @@ impl RenameTable {
             pairs,
             catalog,
             raft_node,
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 
     async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
@@ -3136,6 +3161,29 @@ impl RenameTable {
             )
         };
 
+        // Rebind any Unbound orphan FK children whose referenced table name now
+        // matches a renamed table's new name (ignoring tables being renamed in
+        // this same statement, which are already in `table_creates`).
+        let rebound_orphans = {
+            let catalog = self.catalog.read();
+            let renamed_ids: std::collections::HashSet<super::encoding::TableId> =
+                table_creates.iter().map(|d| d.id).collect();
+            let mut map: std::collections::BTreeMap<TableName, TableDef> =
+                std::collections::BTreeMap::new();
+            for new_parent in &table_creates {
+                for child in super::constraints::rebind_orphan_children(
+                    new_parent,
+                    &catalog,
+                    self.foreign_key_checks,
+                )? {
+                    if !renamed_ids.contains(&child.id) {
+                        map.insert(child.name.clone(), child);
+                    }
+                }
+            }
+            map.into_values().collect::<Vec<_>>()
+        };
+
         if !table_drops.is_empty()
             || !table_creates.is_empty()
             || !view_drops.is_empty()
@@ -3153,6 +3201,10 @@ impl RenameTable {
                     def.version = def.version.saturating_add(1);
                     let record = crate::catalog::store::TableRecord { def };
                     changeset.push(crate::catalog::store::create_table(&record));
+                }
+                for child in rebound_orphans {
+                    let record = crate::catalog::store::TableRecord { def: child };
+                    changeset.push(crate::catalog::store::replace_table(&record));
                 }
                 for orig_view in &view_drops {
                     changeset.push(crate::catalog::store::delete_keyed(
@@ -3183,6 +3235,9 @@ impl RenameTable {
                 }
                 for def in table_creates {
                     catalog.set_table(def);
+                }
+                for child in rebound_orphans {
+                    catalog.set_table(child);
                 }
                 for orig_view in &view_drops {
                     let _ = catalog.drop_view(&orig_view.name, true);

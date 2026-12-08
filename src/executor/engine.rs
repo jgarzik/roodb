@@ -1796,11 +1796,10 @@ impl ExecutorEngine {
                 foreign_key_checks: self.foreign_key_checks,
             }))),
 
-            PhysicalPlan::RenameTable { pairs } => Ok(Box::new(RenameTable::new(
-                pairs.clone(),
-                self.catalog.clone(),
-                self.raft_node.clone(),
-            ))),
+            PhysicalPlan::RenameTable { pairs } => Ok(Box::new(
+                RenameTable::new(pairs.clone(), self.catalog.clone(), self.raft_node.clone())
+                    .with_foreign_key_checks(self.foreign_key_checks),
+            )),
 
             PhysicalPlan::CreateTableAs {
                 name,

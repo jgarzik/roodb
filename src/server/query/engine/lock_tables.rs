@@ -510,6 +510,11 @@ impl QueryEngine {
                     let catalog = self.catalog.read();
                     let mut fk_queue: std::collections::VecDeque<(TableName, bool)> =
                         trigger_roots.into_iter().map(|t| (t, true)).collect();
+                    for imp in &implicit {
+                        if imp.write {
+                            fk_queue.push_back((imp.table.clone(), true));
+                        }
+                    }
                     let mut seen: std::collections::HashMap<TableName, bool> =
                         std::collections::HashMap::new();
                     while let Some((cur_name, cur_write)) = fk_queue.pop_front() {

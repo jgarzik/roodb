@@ -964,3 +964,156 @@ async fn test_fkc_restart_durability() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_fkc_review_edge_cases() {
+    let server = TestServer::start("fkc_review").await;
+    let mut c = server.connect().await;
+    use_fresh_db(&mut c, "fkc_review_db").await;
+
+    // 1. Multi-row child INSERT with side-effecting @var expression must not double-evaluate
+    c.query_drop("CREATE TABLE rp (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TABLE rc (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES rp(id))",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO rp VALUES (1), (2)")
+        .await
+        .unwrap();
+    c.query_drop("SET @seq = 0").await.unwrap();
+    c.query_drop("INSERT INTO rc VALUES (@seq := @seq + 1, 1), (@seq := @seq + 1, 2)")
+        .await
+        .unwrap();
+    let seq_ids: Vec<i32> = c.query("SELECT id FROM rc ORDER BY id").await.unwrap();
+    assert_eq!(seq_ids, vec![1, 2]);
+    let seq_var: i64 = c.query_first("SELECT @seq").await.unwrap().unwrap();
+    assert_eq!(seq_var, 2);
+
+    // 2. ALTER TABLE rebuild + ADD FOREIGN KEY validates converted rows
+    c.query_drop("CREATE TABLE rbc (id INT PRIMARY KEY, pid VARCHAR(10))")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rbc VALUES (1, '1'), (2, '999')")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(
+            &mut c,
+            "ALTER TABLE rbc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES rp(id)"
+        )
+        .await,
+        1452
+    );
+    c.query_drop("UPDATE rbc SET pid = '2' WHERE id = 2")
+        .await
+        .unwrap();
+    c.query_drop("ALTER TABLE rbc MODIFY COLUMN pid INT, ADD FOREIGN KEY (pid) REFERENCES rp(id)")
+        .await
+        .unwrap();
+    assert_eq!(err_code(&mut c, "DELETE FROM rp WHERE id = 2").await, 1451);
+
+    // 3. Self-referencing FK: parent-side MODIFY (3780), DROP COLUMN (1829), and single-ALTER DROP FK + DROP INDEX
+    c.query_drop(
+        "CREATE TABLE self_t (
+            id INT PRIMARY KEY,
+            code INT,
+            parent_code INT,
+            KEY idx_code (code),
+            CONSTRAINT fk_self FOREIGN KEY (parent_code) REFERENCES self_t(code)
+        )",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        err_code(&mut c, "ALTER TABLE self_t MODIFY COLUMN code BIGINT").await,
+        3780
+    );
+    assert_eq!(
+        err_code(&mut c, "ALTER TABLE self_t DROP COLUMN code").await,
+        1829
+    );
+    c.query_drop("ALTER TABLE self_t DROP FOREIGN KEY fk_self, DROP INDEX idx_code")
+        .await
+        .unwrap();
+
+    // 4. RENAME TABLE rebinds Unbound orphan FK children
+    c.query_drop("SET foreign_key_checks = 0").await.unwrap();
+    c.query_drop(
+        "CREATE TABLE orph_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES orph_p(id))",
+    )
+    .await
+    .unwrap();
+    c.query_drop("SET foreign_key_checks = 1").await.unwrap();
+    c.query_drop("CREATE TABLE orph_tmp (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("RENAME TABLE orph_tmp TO orph_p")
+        .await
+        .unwrap();
+    assert_eq!(err_code(&mut c, "DROP TABLE orph_p").await, 3730);
+    assert_eq!(
+        err_code(&mut c, "INSERT INTO orph_c VALUES (1, 999)").await,
+        1452
+    );
+
+    // 5. Temporary table rebuild ALTER TABLE validates CHECK constraints (3819)
+    c.query_drop("CREATE TEMPORARY TABLE tmp_rb (a INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO tmp_rb VALUES (-5)")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(
+            &mut c,
+            "ALTER TABLE tmp_rb ADD CHECK (a > 0), ALGORITHM=COPY"
+        )
+        .await,
+        3819
+    );
+
+    // 6. Column named `user` allowed in CHECK; aggregate COUNT rejected (3815); MODIFY AUTO_INCREMENT rejected (3818)
+    c.query_drop("CREATE TABLE kw_ck (id INT PRIMARY KEY, `user` INT CHECK (`user` > 0))")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO kw_ck VALUES (1, 5)")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(&mut c, "INSERT INTO kw_ck VALUES (2, 0)").await,
+        3819
+    );
+    assert_eq!(
+        err_code(&mut c, "CREATE TABLE agg_ck (a INT, CHECK (COUNT(a) > 0))").await,
+        3815
+    );
+    assert_eq!(
+        err_code(
+            &mut c,
+            "ALTER TABLE kw_ck MODIFY COLUMN `user` INT AUTO_INCREMENT"
+        )
+        .await,
+        3818
+    );
+
+    // 7. ON UPDATE CASCADE enforces child VARCHAR length (1406)
+    c.query_drop("CREATE TABLE vp (code VARCHAR(10) PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TABLE vc (id INT PRIMARY KEY, pcode VARCHAR(3), FOREIGN KEY (pcode) REFERENCES vp(code) ON UPDATE CASCADE)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO vp VALUES ('ab')").await.unwrap();
+    c.query_drop("INSERT INTO vc VALUES (1, 'ab')")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(&mut c, "UPDATE vp SET code = 'abcdef' WHERE code = 'ab'").await,
+        1406
+    );
+}

@@ -2497,6 +2497,7 @@ impl QueryEngine {
                 replace_index_ids: Vec::new(),
                 column_collations: Vec::new(),
                 table_default_collation: None,
+                pending_foreign_keys: Vec::new(),
             },
             state: SchemaJobState::Running,
             cursor: None,
@@ -2711,6 +2712,7 @@ impl QueryEngine {
             .iter()
             .any(|idx| !idx.is_primary() && !old_ids.contains(&idx.id));
         let mut new_index_ids = Vec::new();
+        let mut has_pending_fks = false;
         let job = if populated && (has_added_sec_index || !recollated_ids.is_empty()) {
             let job_id = self
                 .ddl_jobs
@@ -2723,6 +2725,24 @@ impl QueryEngine {
                     new_index_ids.push(idx.id);
                 }
             }
+            // Defer newly added FKs until their WriteOnly child indexes become
+            // Public at job commit so parent-side FK enforcement never has an
+            // unindexed window and a failed backfill never leaves an orphan FK.
+            let old_fk_names: std::collections::HashSet<String> = old_def
+                .foreign_keys
+                .iter()
+                .map(|fk| fk.name.to_ascii_lowercase())
+                .collect();
+            let mut pending_foreign_keys = Vec::new();
+            new_def.foreign_keys.retain(|fk| {
+                if !old_fk_names.contains(&fk.name.to_ascii_lowercase()) {
+                    pending_foreign_keys.push(fk.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            has_pending_fks = !pending_foreign_keys.is_empty();
             let mut column_collations = Vec::new();
             let mut table_default_collation = None;
             if !recollated_ids.is_empty() {
@@ -2792,6 +2812,7 @@ impl QueryEngine {
                         replace_index_ids: recollated_ids,
                         column_collations,
                         table_default_collation,
+                        pending_foreign_keys,
                     },
                     state: SchemaJobState::Running,
                     cursor: None,
@@ -2802,6 +2823,16 @@ impl QueryEngine {
             None
         };
 
+        let rebound_orphans = if old_name != new_def.name {
+            crate::executor::constraints::rebind_orphan_children(
+                &new_def,
+                &self.catalog.read(),
+                self.session.foreign_key_checks,
+            )
+            .map_err(ProtocolError::Executor)?
+        } else {
+            Vec::new()
+        };
         let mut record = crate::catalog::store::TableRecord { def: new_def };
         let mut cs = ChangeSet::new();
         if old_name == record.def.name {
@@ -2824,6 +2855,11 @@ impl QueryEngine {
                     &trigger_def_to_row(trigger),
                 ));
             }
+            for child in rebound_orphans {
+                cs.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
+            }
         }
         for old_idx in &old_def.indexes {
             if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
@@ -2842,7 +2878,8 @@ impl QueryEngine {
             .map_err(|e| ProtocolError::Raft(e.to_string()))?;
 
         if let Some(job) = job {
-            let held_exclusive = lock == AlterLock::Exclusive || self.locked_for_write(table);
+            let held_exclusive =
+                lock == AlterLock::Exclusive || self.locked_for_write(table) || has_pending_fks;
             self.finish_online_add_indexes(job, held_exclusive).await
         } else {
             Ok(())
@@ -2982,28 +3019,7 @@ impl QueryEngine {
             (old, next, outcome)
         };
         let requested_auto_inc = outcome.requested_auto_inc;
-        if self.session.foreign_key_checks && !outcome.fks_to_validate.is_empty() {
-            for fk in &outcome.fks_to_validate {
-                let local_cat = {
-                    let cat = self.catalog.read();
-                    let mut c = crate::catalog::Catalog::new();
-                    if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &fk.target {
-                        if let Some(parent) = cat.table_by_id(*table_id) {
-                            c.register_table(parent.clone());
-                        }
-                    }
-                    c
-                };
-                crate::executor::constraints::validate_table_rows_against_fk(
-                    &new_def,
-                    fk,
-                    &local_cat,
-                    self.mvcc.inner().as_ref(),
-                )
-                .await
-                .map_err(ProtocolError::Executor)?;
-            }
-        }
+        let fks_to_validate = outcome.fks_to_validate;
 
         let moved_triggers: Vec<TriggerDef> = {
             let catalog = self.catalog.read();
@@ -3102,6 +3118,8 @@ impl QueryEngine {
                 mdl_wait,
                 held_exclusive_mdl,
                 interrupt: Some(&self.interrupt),
+                foreign_key_checks: self.session.foreign_key_checks,
+                fks_to_validate,
             })
             .await
             .map_err(ddl_job_to_proto)?;
@@ -4446,11 +4464,22 @@ impl QueryEngine {
                             &self.session.user_variables(),
                         )
                         .strict_trans_tables;
+                        let compiled_checks = {
+                            let catalog = self.catalog.read();
+                            match crate::executor::constraints::compile_enforced_checks(
+                                &new_def, &catalog,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => return TempDrop::Error(e),
+                            }
+                        };
                         let max_auto_inc = match self.temp.rebuild_table(
                             &old_name,
                             &old_def,
                             new_def.clone(),
                             strict,
+                            &compiled_checks,
+                            &self.session.user_variables(),
                         ) {
                             Ok(m) => m,
                             Err(e) => return TempDrop::Error(e),
@@ -5435,6 +5464,12 @@ impl QueryEngine {
                 for op in ops {
                     if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
                         table(&mut names, new_name);
+                        for orphan in catalog.unbound_referencing_tables(new_name) {
+                            if orphan.name != *name && orphan.name != *new_name {
+                                names.push((database_lock(&orphan.name.database), Shared));
+                                names.push((orphan.name.clone(), Exclusive));
+                            }
+                        }
                     }
                     if let crate::planner::logical::AlterTableOp::AddForeignKey(fk) = op {
                         if fk.ref_table != *name && !self.temp.is_temp_table(&fk.ref_table) {
@@ -5447,12 +5482,18 @@ impl QueryEngine {
             PhysicalPlan::RenameTable { pairs } => {
                 // RENAME TABLE always targets permanent tables/views (never
                 // session temporary tables), so lock every source and target
-                // name exclusively and their databases shared.
+                // name exclusively (plus any unbound orphan FK children of target
+                // names) and their databases shared.
+                let catalog = self.catalog.read();
                 for (old_name, new_name) in pairs {
                     names.push((database_lock(&old_name.database), Shared));
                     names.push((old_name.clone(), Exclusive));
                     names.push((database_lock(&new_name.database), Shared));
                     names.push((new_name.clone(), Exclusive));
+                    for orphan in catalog.unbound_referencing_tables(new_name) {
+                        names.push((database_lock(&orphan.name.database), Shared));
+                        names.push((orphan.name.clone(), Exclusive));
+                    }
                 }
             }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {
@@ -5498,6 +5539,14 @@ impl QueryEngine {
                 for table in catalog.list_tables() {
                     if table.is_in(name) {
                         names.push((table.clone(), Exclusive));
+                        if let Some(def) = catalog.get_table(table) {
+                            for child in catalog.referencing_tables(def.id) {
+                                if !child.name.is_in(name) {
+                                    names.push((database_lock(&child.name.database), Shared));
+                                    names.push((child.name.clone(), Exclusive));
+                                }
+                            }
+                        }
                     }
                 }
                 for view in catalog.get_view_names() {
