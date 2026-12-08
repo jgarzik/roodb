@@ -10,23 +10,11 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| FKC | Foreign keys and CHECK |
 | MIG | Data directory format versions and migration |
 | MTS | MySQL test suite |
 | OPT | Deep CPU and adaptive performance |
 
 ---
-
-## FKC — Foreign keys and CHECK
-
-Both are stored and never enforced.
-
-- `FOREIGN KEY`: checked on insert, update and delete of either side
-  (batching multi-row checks with QEX's `MultiGet` where helpful);
-  `RESTRICT`, `CASCADE`, `SET NULL`, `NO ACTION`; references kept by table
-  and column ID; the indexes MySQL requires on both sides;
-  `foreign_key_checks`.
-- `CHECK` constraints, with MySQL's error codes.
 
 ## MIG — Data directory format versions and migration
 
@@ -113,7 +101,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
   `auto_increment_increment` and `auto_increment_offset` are not honoured;
   unsigned columns above `BIGINT`'s positive range.
-- A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
 - An integer display width (`INT(11)`) and `ZEROFILL` give no deprecation

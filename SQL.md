@@ -150,14 +150,14 @@ is done: the query's rows are not stored.
 | `DEFAULT value` | Literal defaults are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. `DEFAULT CURRENT_TIMESTAMP` is accepted but does not work: an `INSERT` that omits the column fails with a type error. |
 | `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0`, the table's next number is generated. Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option). `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
 | `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
-| `FOREIGN KEY` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**: no check on insert, update, delete or `DROP TABLE` of the referenced table. Naming a referenced table or column that does not exist is refused. A column-level `REFERENCES` clause is ignored. |
-| `CHECK` (table-level) | Recorded with the table (shown by `SHOW CREATE TABLE`), **not enforced**. A column-level `CHECK` is ignored. |
+| `FOREIGN KEY` (table-level) | Enforced on `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `ALTER TABLE`, `DROP TABLE` (3730), and `TRUNCATE TABLE` (1701). Supports `ON DELETE`/`ON UPDATE` `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` (recursive cascades up to depth 15; `SET DEFAULT` refused with 1215), self-referencing and composite keys, `MATCH SIMPLE`/`FULL`/`PARTIAL`, and `@@foreign_key_checks` (forward-referenced parents created under `foreign_key_checks = 0` re-bind automatically when the parent table is created). Requires an existing index on the referenced parent columns (1822), auto-creates a supporting child index if absent, protects supporting indexes from `DROP INDEX`/`DROP PRIMARY KEY` (1553), and tracks parent table/column renames and `ALGORITHM=COPY` table rebuilds by ID. Inline column-level `REFERENCES` is parsed and ignored, matching MySQL 8.0. Not supported on temporary tables (1215). |
+| `CHECK` (table-level and column-level) | Enforced on all writes (`INSERT`, `UPDATE`, `REPLACE`, `ODKU`, `LOAD DATA`, multi-table DML, temporary tables, and `CREATE TABLE ... LIKE`), evaluated after `BEFORE` triggers using SQL three-valued logic (`TRUE` and `NULL` pass; `FALSE` fails with 3819; `IGNORE` skips the row). Supports `[NOT] ENFORCED`, `ALTER TABLE ... ALTER CHECK ... [NOT] ENFORCED`, `ALTER TABLE ... DROP CHECK`, and MySQL 8.0 validation error codes (3812–3823, 3940, 3959). |
 | `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
 | Generated columns (`GENERATED ALWAYS AS`) | Accepted; the expression is not evaluated (the column reads `NULL`). |
 | `ON UPDATE CURRENT_TIMESTAMP` | Accepted and ignored. |
 
-`CREATE TABLE ... LIKE` is not supported (it reports success but the table
-is unusable).
+`CREATE TABLE ... LIKE` copies columns, indexes, and `CHECK` constraints (not
+`FOREIGN KEY` constraints, matching MySQL 8.0).
 
 ### ALTER TABLE
 
@@ -168,15 +168,16 @@ ALTER TABLE name operation [, operation ...]
 | Operation | |
 |-----------|---|
 | `ADD [COLUMN] column_definition [FIRST \| AFTER column]` | Rows already there read the column as its `DEFAULT`; as the type's own default (`0`, empty) if it has none and is `NOT NULL`; otherwise as `NULL` |
-| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); dropping a primary key or composite secondary index column on a populated table triggers a table rebuild; a foreign key naming it is removed |
-| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit and collation is unchanged; changing a string column's collation rebuilds affected secondary indexes online (`LOCK=NONE`) or rebuilds the table for PK columns; other type changes rebuild the table |
-| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Same rebuild rules as `MODIFY COLUMN` |
-| `RENAME COLUMN old TO new` | Constraints and indexes follow |
+| `DROP [COLUMN] name` | Secondary indexes lose the column (and are dropped if no columns remain); dropping a primary key or composite secondary index column on a populated table triggers a table rebuild; columns used in a `FOREIGN KEY` fail with 1828/1829; single-column `CHECK` constraints on the dropped column are auto-dropped while multi-column `CHECK` constraints fail with 3959 |
+| `MODIFY [COLUMN] name type [options] [FIRST \| AFTER column]` | Metadata-only when values already fit and collation is unchanged; changing a string column's collation rebuilds affected secondary indexes online (`LOCK=NONE`) or rebuilds the table for PK columns; other type changes rebuild the table; FK column type/nullability compatibility is enforced (1830, 3780) |
+| `CHANGE [COLUMN] old new type [options] [FIRST \| AFTER column]` | Same rebuild and FK compatibility rules as `MODIFY COLUMN` |
+| `RENAME COLUMN old TO new` | Foreign keys and indexes follow automatically by column ID; fails with 3959 if any `CHECK` constraint references the column |
 | `ALTER [COLUMN] name SET DEFAULT value` / `DROP DEFAULT` | |
 | `[DEFAULT] CHARACTER SET [=] cs [[DEFAULT] COLLATE [=] col]` / `[DEFAULT] COLLATE [=] col` | Updates the table's default collation (metadata-only; existing columns keep their collation) |
 | `CONVERT TO CHARACTER SET [=] cs [COLLATE [=] col]` | Updates the table's default collation and converts all string columns, rebuilding affected secondary indexes online (or the table if a PK column changed) |
-| `ADD [CONSTRAINT name] {PRIMARY KEY \| UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table (`ADD PRIMARY KEY` rebuilds the table; secondary indexes on populated permanent tables backfill online) |
-| `DROP PRIMARY KEY`, `DROP FOREIGN KEY name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | `DROP PRIMARY KEY` rebuilds the table |
+| `ADD [CONSTRAINT name] {PRIMARY KEY \| UNIQUE \| FOREIGN KEY \| CHECK} ...`, `ADD {INDEX \| KEY} [name] (col[(len)] [ASC \| DESC], ...) [VISIBLE \| INVISIBLE] [COMMENT '...']` | Validated and recorded on the table (`ADD PRIMARY KEY` rebuilds the table; secondary indexes and auto-created FK child indexes on populated permanent tables backfill online; `ADD CHECK` and `ADD FOREIGN KEY` validate existing rows) |
+| `DROP PRIMARY KEY`, `DROP FOREIGN KEY name`, `DROP CHECK name`, `DROP {INDEX \| KEY} name`, `DROP CONSTRAINT name` | `DROP PRIMARY KEY` rebuilds the table; dropping an index required by a foreign key fails with 1553; missing `DROP CHECK` returns 3821, missing `DROP CONSTRAINT` returns 3940 |
+| `ALTER {CHECK \| CONSTRAINT} name [NOT] ENFORCED` | Toggles `CHECK` enforcement (enforcing scans existing rows for 3819; missing returns 3821) |
 | `RENAME {INDEX \| KEY} old TO new` | Renames a secondary index (1176 if missing, 1061 if duplicate, 1280 for `PRIMARY`) |
 | `ALTER INDEX name {VISIBLE \| INVISIBLE}` | Toggles secondary index visibility (3522 for `PRIMARY INVISIBLE`, 1176 if missing) |
 | `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
@@ -1254,7 +1255,7 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
 - `CHARACTER_SETS`, `COLLATIONS`
-- `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`
+- `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`
 - `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
 - `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
 
@@ -1286,7 +1287,7 @@ made.
 |-----------|-----------|
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
-| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
+| `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type`, `foreign_key_checks` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` and `foreign_key_checks` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
 | `SET [SESSION \| GLOBAL] sql_mode = '...'` | Stored for the session and returned by `@@sql_mode`. Only `NO_UNSIGNED_SUBTRACTION` (unsigned subtraction may go negative), `ERROR_FOR_DIVISION_BY_ZERO` and `STRICT_TRANS_TABLES` are consulted, and the latter two only in a few numeric conversions. `ANSI_QUOTES` has no effect |
 | `SET GLOBAL activate_all_roles_on_login = {ON \| OFF \| 0 \| 1}` | Controls whether all granted roles are activated automatically on login (default `OFF`; requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`) |
 | `SET NAMES {charset \| DEFAULT} [COLLATE collation]`, `SET {CHARACTER SET \| CHARSET} {charset \| DEFAULT}` | Updates session `character_set_client`, `character_set_results`, and `collation_connection` (affecting string literal collation and prepared-statement cache); unknown charset is error 1115, unknown collation 1273, mismatched charset/collation 1253 |
@@ -1306,7 +1307,7 @@ not yet resolved by the expression evaluator.
 | `version` | `8.0.0-RooDB` |
 | `version_comment` | `RooDB` |
 | `sql_mode` | Session value; initially `ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES` |
-| `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL |
+| `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type`, `foreign_key_checks` | Session value; with `@@global.`, what sessions start with. `transaction_isolation` shows the session's level, not one `SET TRANSACTION` gave the next transaction alone, as in MySQL. `foreign_key_checks` defaults to `1` (`ON`) |
 | `innodb_lock_wait_timeout` | Session value, seconds; initially 50 |
 | `innodb_deadlock_detect` | Global only (`@@session.` is 1238, a session `SET` 1229); `1` unless set `OFF` |
 | `lock_wait_timeout` | Session value, seconds; initially 31536000 |
@@ -1496,8 +1497,9 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Data integrity**
 
-- `PRIMARY KEY` and `UNIQUE` constraints are enforced. `FOREIGN KEY` and `CHECK` are
-  recorded but not checked.
+- `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, and `CHECK` constraints are all
+  enforced with MySQL 8.0 error codes (`1451`, `1452`, `1553`, `1701`,
+  `1822`–`1830`, `3730`, `3734`, `3780`, `3812`–`3823`, `3940`, `3959`).
 - `NOT NULL` is not enforced by `UPDATE`, multi-row `INSERT` or
   `INSERT IGNORE` (the value becomes the default or zero).
 - Declared type sizes are not enforced (integer ranges, `VARCHAR` length,
@@ -1521,7 +1523,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- `JOIN ... USING` and `NATURAL JOIN` lose their join condition.
 - No `INTERSECT`, `EXCEPT`, `UNION DISTINCT`, recursive CTEs, `WITH ROLLUP`,
   `ANY` / `ALL`, row constructors, window frames or named windows.
 - `GROUP_CONCAT(... ORDER BY ...)` and `NULLS FIRST/LAST` are parsed and

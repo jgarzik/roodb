@@ -29,7 +29,7 @@ diffs under `target/mtr-rejects/` so the git tree stays clean.
 python3 tests/mysql_compat/run_mysql_tests.py
 python3 tests/mysql_compat/run_mysql_tests.py --profile fast --jobs 8
 
-# Curated official MySQL tests (194 unique tests across 44 tiers)
+# Curated official MySQL tests (197 unique tests across 45 tiers)
 python3 tests/mysql_compat/run_mtr_tests.py                       # parallel, checked against mtr_baseline.json
 python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2            # specific tiers
 python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op      # filter by name
@@ -99,10 +99,11 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 | 42 | correlated_subquery, tuple_in_union_sub, window_aggregate, interval_hex_set | Correlated subqueries, multi-column IN, UNION in subquery, JSON WHERE, window+agg, INTERVAL +/-, hex=int, SET defaults |
 | 43 | sp_basic, sp_cursor, sp_show, sp_fib, sp_nested | Stored procedures: control flow, cursors and NOT FOUND handlers, SHOW, nested CALL |
 | 44 | consistent_snapshot, trans_read_only, lock_tables_lost_commit, commit, user_lock, innodb_consistent, temp_table_savepoint, lock, implicit_commit, sp_trans, lock_multi, deadlock_detect | Transactions and locking: snapshots, isolation, completion, savepoints, read-only, implicit commits, GET_LOCK, LOCK TABLES across sessions, deadlock detection on and off |
+| 45 | check_constraints, foreign_key, innodb_foreign_key | CHECK and FOREIGN KEY constraints: MySQL 8.0 validation error codes, ENFORCED/NOT ENFORCED, RESTRICT/CASCADE/SET NULL, self-ref/composite FKs, foreign_key_checks=0 re-binding, RENAME/rebuild, I_S metadata, LOCK TABLES prelocking, InnoDB S-locks |
 
 ## Current Status
 
-**194 curated MySQL test extracts across 44 tiers: 161 match their
+**197 curated MySQL test extracts across 45 tiers: 164 match their
 recorded result, 33 are expected xfails** (`run_mtr_tests.py` gates regressions
 against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
 
@@ -125,6 +126,8 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | sp_trans | Stored functions that change rows; `SQLEXCEPTION` handlers |
 | lock_multi | MyISAM `READ LOCAL` concurrent inserts; expression labels keep their parsed form (`GET_LOCK('l',100)`) |
 | deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC`; no `SHOW ENGINE INNODB STATUS` |
+| check_constraints (T45) | Curated extract from `check_constraints.test`; skips `SHOW CREATE TABLE` charset/engine formatting diffs, generated-column CHECKs, stored functions/views/partitioning, and `ALGORITHM=INSTANT/INPLACE` distinctions |
+| foreign_key, innodb_foreign_key (T45) | Curated extracts from `foreign_key.test` and `suite/innodb/t/foreign_key.test`; skips `SHOW CREATE TABLE` formatting, `GEOMETRY`/`FULLTEXT`/`SPATIAL`/virtual-column FKs, `INNODB_FOREIGN` system views, and `restart_mysqld.inc` (restart durability is tested in `tests/roodb_suite/fkc.rs`) |
 
 ### Tier 1 — 6/6 pass
 
@@ -352,6 +355,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | Hex = integer comparison | `0x41 = 65` returns true; hex bytes coerced to integer in comparisons |
 | SET/TEXT column defaults | Relaxed MySQL 8.0+ default restriction; SET columns accept default values |
 | Correlated subquery aggregates | Correlated subqueries with AVG/SUM/COUNT/MIN/MAX now use full planner pipeline |
+| FOREIGN KEY & CHECK constraints | Typed ID-bound `ForeignKeyDef`/`CheckConstraintDef` (`CURRENT_SCHEMA_VERSION = 9`), `INFORMATION_SCHEMA.CHECK_CONSTRAINTS`, `foreign_key_checks`, auto-child indexing, `RowMutator` runtime enforcement (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`, InnoDB `S`/`X` row locks, `MultiGet` prefetch, `LOCK TABLES WRITE` child prelocking, depth-15 cascade limit), MySQL 8.0 error codes `1451`/`1452`/`1553`/`1701`/`1822`–`1830`/`3730`/`3734`/`3780`/`3812`–`3823`/`3940`/`3959` |
 
 ## Remaining Parser/Type Gaps (discovered by testing)
 - `0b` prefix binary literals (sqlparser limitation)
