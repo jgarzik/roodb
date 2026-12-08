@@ -12,6 +12,7 @@ use crate::server::session::UserVariables;
 use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::error::ExecutorResult;
@@ -68,6 +69,8 @@ pub struct InsertSelect {
     indexes: TableIndexes,
     /// Optional trigger host for BEFORE/AFTER INSERT (and REPLACE/ODKU) triggers
     trigger_host: Option<Arc<dyn TriggerHost>>,
+    /// Compiled CHECK and FOREIGN KEY constraints for this table
+    constraints: TableConstraints,
 }
 
 impl InsertSelect {
@@ -112,6 +115,7 @@ impl InsertSelect {
             mvcc,
             indexes: TableIndexes::default(),
             trigger_host: None,
+            constraints: TableConstraints::empty(),
         }
     }
 
@@ -119,6 +123,13 @@ impl InsertSelect {
     #[must_use]
     pub fn with_trigger_host(mut self, host: Option<Arc<dyn TriggerHost>>) -> Self {
         self.trigger_host = host;
+        self
+    }
+
+    /// Attach precompiled `CHECK` and `FOREIGN KEY` constraints.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: TableConstraints) -> Self {
+        self.constraints = constraints;
         self
     }
 
@@ -258,6 +269,7 @@ impl InsertSelect {
             &self.indexes,
             self.mvcc.as_deref(),
             self.trigger_host.as_ref(),
+            &self.constraints,
         );
 
         // Validate NOT NULL constraints (when BEFORE INSERT triggers exist,
@@ -301,6 +313,7 @@ impl InsertSelect {
             strict,
             check_storage_when_unlocked: false,
             collect_warnings: false,
+            prefetched_parents: None,
         };
 
         let outcome = mutator

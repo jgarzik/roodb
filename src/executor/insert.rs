@@ -14,6 +14,7 @@ use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::error::ExecutorResult;
@@ -72,6 +73,8 @@ pub struct Insert {
     indexes: TableIndexes,
     /// Optional trigger host for BEFORE/AFTER INSERT (and REPLACE/ODKU) triggers
     trigger_host: Option<Arc<dyn TriggerHost>>,
+    /// Compiled CHECK and FOREIGN KEY constraints for this table
+    constraints: TableConstraints,
 }
 
 impl Insert {
@@ -150,6 +153,7 @@ impl Insert {
             mvcc,
             indexes: TableIndexes::default(),
             trigger_host: None,
+            constraints: TableConstraints::empty(),
         }
     }
 
@@ -157,6 +161,13 @@ impl Insert {
     #[must_use]
     pub fn with_trigger_host(mut self, host: Option<Arc<dyn TriggerHost>>) -> Self {
         self.trigger_host = host;
+        self
+    }
+
+    /// Attach precompiled `CHECK` and `FOREIGN KEY` constraints.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: TableConstraints) -> Self {
+        self.constraints = constraints;
         self
     }
 
@@ -227,6 +238,62 @@ impl Executor for Insert {
         // RAII guard: strict DML context cleared on drop (even on early return/error)
         let _strict_guard = super::eval::StrictDmlGuard::new(&self.user_variables);
         let strict = StrictFlags::from_vars(&self.user_variables);
+
+        // Batch-prefetch exact-PK parent keys via MultiGet for multi-row INSERTs
+        // on child tables (when no BEFORE INSERT triggers can rewrite FK columns).
+        let prefetched_parents = if self.values.len() >= 2
+            && self.constraints.has_child_fks
+            && !self.replace
+            && self.on_duplicate.is_empty()
+            && self.trigger_host.as_ref().is_none_or(|h| {
+                !h.has_triggers(
+                    &self.table,
+                    crate::catalog::TriggerTiming::Before,
+                    crate::catalog::TriggerEvent::Insert,
+                )
+            }) {
+            if let (Some(ref host), Some(ref ctx)) = (&self.constraints.fk_host, &self.txn_context)
+            {
+                let mut probe_rows = Vec::with_capacity(self.values.len());
+                let eval_ctx =
+                    EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
+                for value_row in &self.values {
+                    let mut datums = Vec::with_capacity(value_row.len());
+                    let mut ok = true;
+                    for (col_idx, expr) in value_row.iter().enumerate() {
+                        match eval!(expr, &eval_ctx) {
+                            Ok(d) => {
+                                let coerced = if col_idx < self.columns.len() {
+                                    super::eval::coerce_to_column_type(
+                                        d.clone(),
+                                        &self.columns[col_idx].data_type,
+                                    )
+                                    .unwrap_or(d)
+                                } else {
+                                    d
+                                };
+                                datums.push(coerced);
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        probe_rows.push(Row::new(datums));
+                    }
+                }
+                Some(
+                    host.prefetch_child_fks(&self.table, &probe_rows, ctx)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
             if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
@@ -340,6 +407,7 @@ impl Executor for Insert {
                 &self.indexes,
                 self.mvcc.as_deref(),
                 self.trigger_host.as_ref(),
+                &self.constraints,
             );
 
             // Validate NOT NULL constraints (after auto_increment so generated values pass).
@@ -392,6 +460,7 @@ impl Executor for Insert {
                 strict,
                 check_storage_when_unlocked: false,
                 collect_warnings: false,
+                prefetched_parents: prefetched_parents.as_ref(),
             };
 
             let outcome = mutator

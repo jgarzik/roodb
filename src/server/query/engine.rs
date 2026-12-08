@@ -2035,6 +2035,7 @@ impl QueryEngine {
             user_variables: self.session.user_variables(),
             connection_collation: self.session.collation_connection,
             client_host: self.client_ip.to_string(),
+            foreign_key_checks: self.session.foreign_key_checks,
             trigger_depth: self.trigger_depth + 1,
             active_tables: Arc::new(active_tables),
             read_only_txn: self.session.active.read_only,
@@ -5183,23 +5184,110 @@ impl QueryEngine {
             return Ok(());
         }
         let wait = self.session.metadata_lock_wait;
+        // Collect all tables to lock, including transitively referenced FK
+        // parent/child tables for DML writes, in deterministic sorted order
+        // (BTreeMap) to guarantee deadlock-free MDL acquisition per LOCKING.md.
+        let mut to_lock: std::collections::BTreeMap<TableName, crate::txn::MdlMode> =
+            std::collections::BTreeMap::new();
+        let upgrade = |map: &mut std::collections::BTreeMap<TableName, crate::txn::MdlMode>,
+                       name: TableName,
+                       mode: crate::txn::MdlMode| {
+            map.entry(name)
+                .and_modify(|cur| {
+                    let rank = |m: crate::txn::MdlMode| match m {
+                        crate::txn::MdlMode::Metadata => 0,
+                        crate::txn::MdlMode::Shared => 1,
+                        crate::txn::MdlMode::SharedWrite => 2,
+                        _ => 3,
+                    };
+                    if rank(mode) > rank(*cur) {
+                        *cur = mode;
+                    }
+                })
+                .or_insert(mode);
+        };
         for (name, _) in plan_use.used.iter() {
-            if how == TableUse::Definition {
-                self.mdl
-                    .lock_metadata(owner, name, wait)
-                    .await
-                    .map_err(metadata_lock_error)?;
+            let mode = if how == TableUse::Definition {
+                crate::txn::MdlMode::Metadata
             } else if how == TableUse::LockingRead || write_targets.contains(name) {
-                self.mdl
-                    .lock_shared_write(owner, name, wait)
-                    .await
-                    .map_err(metadata_lock_error)?;
+                crate::txn::MdlMode::SharedWrite
             } else {
-                self.mdl
-                    .lock_shared(owner, name, wait)
-                    .await
-                    .map_err(metadata_lock_error)?;
+                crate::txn::MdlMode::Shared
+            };
+            upgrade(&mut to_lock, name.clone(), mode);
+        }
+        if how != TableUse::Definition
+            && !write_targets.is_empty()
+            && self.session.foreign_key_checks
+        {
+            let catalog = self.catalog.read();
+            let mut queue: std::collections::VecDeque<(TableName, bool)> = write_targets
+                .iter()
+                .filter(|t| !self.temp.is_temp_table(t))
+                .map(|t| (t.clone(), true))
+                .collect();
+            let mut seen: std::collections::HashMap<TableName, bool> =
+                std::collections::HashMap::new();
+            while let Some((cur_name, is_write)) = queue.pop_front() {
+                if seen.get(&cur_name).is_some_and(|&w| w >= is_write) {
+                    continue;
+                }
+                seen.insert(cur_name.clone(), is_write);
+                let Some(cur_def) = catalog.get_table(&cur_name) else {
+                    continue;
+                };
+                if is_write {
+                    // Child -> parent (Shared MDL for parent existence/S-lock check)
+                    for fk in &cur_def.foreign_keys {
+                        if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &fk.target
+                        {
+                            if let Some(parent) = catalog.table_by_id(*table_id) {
+                                if parent.name != cur_name {
+                                    upgrade(
+                                        &mut to_lock,
+                                        parent.name.clone(),
+                                        crate::txn::MdlMode::Shared,
+                                    );
+                                    queue.push_back((parent.name.clone(), false));
+                                }
+                            }
+                        }
+                    }
+                    // Parent -> children (SharedWrite if CASCADE/SET NULL, else Shared)
+                    for child in catalog.referencing_tables(cur_def.id) {
+                        if child.id == cur_def.id {
+                            continue;
+                        }
+                        let cascades = child.foreign_keys.iter().any(|fk| {
+                            matches!(
+                                fk.target,
+                                crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                    if table_id == cur_def.id
+                            ) && (fk.on_delete.modifies_child() || fk.on_update.modifies_child())
+                        });
+                        upgrade(
+                            &mut to_lock,
+                            child.name.clone(),
+                            if cascades {
+                                crate::txn::MdlMode::SharedWrite
+                            } else {
+                                crate::txn::MdlMode::Shared
+                            },
+                        );
+                        queue.push_back((child.name.clone(), cascades));
+                    }
+                }
             }
+        }
+        for (name, mode) in to_lock {
+            let res = match mode {
+                crate::txn::MdlMode::Metadata => self.mdl.lock_metadata(owner, &name, wait).await,
+                crate::txn::MdlMode::SharedWrite => {
+                    self.mdl.lock_shared_write(owner, &name, wait).await
+                }
+                _ => self.mdl.lock_shared(owner, &name, wait).await,
+            };
+            res.map_err(metadata_lock_error)?;
         }
         Ok(())
     }
@@ -9177,6 +9265,17 @@ impl QueryEngine {
         let mut active = std::collections::HashSet::new();
         active.insert(table.clone());
         let trigger_host = self.make_trigger_host(active);
+        let load_constraints = {
+            let fk_host = Arc::new(crate::executor::constraints::FkRuntimeHost::new(
+                Arc::clone(&self.catalog),
+                Arc::clone(&mvcc),
+                user_vars.clone(),
+                self.session.foreign_key_checks,
+            ));
+            let cat = self.catalog.read();
+            crate::executor::constraints::TableConstraints::build(&table_def, &cat, fk_host, 0)
+                .map_err(ProtocolError::Executor)?
+        };
         let exec_res = execute_load_data(
             &stmt,
             &resolved_path,
@@ -9189,6 +9288,7 @@ impl QueryEngine {
             &mvcc,
             &mut txn_context,
             Some(&trigger_host),
+            &load_constraints,
         )
         .await;
 

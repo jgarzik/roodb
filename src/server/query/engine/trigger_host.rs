@@ -62,6 +62,7 @@ pub(super) struct EngineTriggerHost {
     pub user_variables: UserVariables,
     pub connection_collation: CollationId,
     pub client_host: String,
+    pub foreign_key_checks: bool,
     pub trigger_depth: u32,
     /// All tables currently in use by the invoking statement and ancestor triggers.
     /// Any write to a table in this set raises MySQL error 1442.
@@ -426,6 +427,7 @@ impl EngineTriggerHost {
             user_variables: self.user_variables.clone(),
             connection_collation: self.connection_collation,
             client_host: self.client_host.clone(),
+            foreign_key_checks: self.foreign_key_checks,
             trigger_depth: self.trigger_depth + 1,
             active_tables: child_active,
             read_only_txn: self.read_only_txn,
@@ -442,7 +444,8 @@ impl EngineTriggerHost {
         )
         .with_temp_storage(Arc::clone(&self.temp))
         .with_collation(self.connection_collation)
-        .with_trigger_host(child_host);
+        .with_trigger_host(child_host)
+        .with_foreign_key_checks(self.foreign_key_checks);
 
         let mut executor = engine
             .build_compiled_async(&compiled, empty_params())

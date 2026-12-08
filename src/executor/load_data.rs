@@ -21,6 +21,7 @@ use crate::sql::resolver::parse_default_value;
 use crate::storage::row_id::allocate_row_id_batch;
 use crate::txn::MvccStorage;
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
@@ -79,6 +80,7 @@ pub async fn execute_load_data(
     mvcc: &MvccStorage,
     ctx: &mut TransactionContext,
     trigger_host: Option<&Arc<dyn TriggerHost>>,
+    constraints: &TableConstraints,
 ) -> ExecutorResult<LoadDataReport> {
     // Resolve target columns / @user_vars from optional `(col, @v, ...)` list.
     let resolved_targets: Vec<ResolvedTarget> = if stmt.targets.is_empty() {
@@ -172,6 +174,7 @@ pub async fn execute_load_data(
         indexes,
         Some(mvcc),
         trigger_host,
+        constraints,
     );
 
     loop {
@@ -368,6 +371,7 @@ pub async fn execute_load_data(
                 strict,
                 check_storage_when_unlocked: true,
                 collect_warnings: true,
+                prefetched_parents: None,
             };
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)

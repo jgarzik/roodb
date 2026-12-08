@@ -4516,6 +4516,8 @@ pub struct CreateTableAs {
     default_collation: crate::collation::CollationId,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
+    mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    user_variables: crate::server::session::UserVariables,
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
     txn_context: Option<TransactionContext>,
@@ -4536,6 +4538,8 @@ pub struct CreateTableAsParams {
     pub default_collation: crate::collation::CollationId,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
+    pub mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    pub user_variables: crate::server::session::UserVariables,
     pub raft_node: Option<Arc<RaftNode>>,
     pub source: Box<dyn Executor>,
     pub txn_context: Option<TransactionContext>,
@@ -4555,6 +4559,8 @@ impl CreateTableAs {
             default_collation: params.default_collation,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
+            mvcc: params.mvcc,
+            user_variables: params.user_variables,
             raft_node: params.raft_node,
             source: params.source,
             txn_context: params.txn_context,
@@ -4738,6 +4744,21 @@ impl Executor for CreateTableAs {
         let mut next_local = 0u64;
         let mut batch_remaining = 0u64;
 
+        let ctas_constraints = {
+            let cat = self.catalog.read();
+            if let (Some(td), Some(ref mvcc)) = (cat.get_table(&self.name), &self.mvcc) {
+                let host = Arc::new(super::constraints::FkRuntimeHost::new(
+                    Arc::clone(&self.catalog),
+                    Arc::clone(mvcc),
+                    self.user_variables.clone(),
+                    self.foreign_key_checks,
+                ));
+                super::constraints::TableConstraints::build(td, &cat, host, 0)?
+            } else {
+                super::constraints::TableConstraints::empty()
+            }
+        };
+
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
         loop {
@@ -4779,8 +4800,9 @@ impl Executor for CreateTableAs {
                         &[],
                         &pk_indices,
                         &indexes,
+                        self.mvcc.as_deref(),
                         None,
-                        None,
+                        &ctas_constraints,
                     );
                     mutator.insert_row_ctas(key, value, &row, ctx).await?;
                 }

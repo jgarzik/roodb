@@ -829,6 +829,29 @@ impl ExecutorEngine {
         Ok(super::index_maint::TableIndexes::from_table_def(def))
     }
 
+    fn table_constraints(
+        &self,
+        table: &crate::catalog::TableName,
+    ) -> ExecutorResult<super::constraints::TableConstraints> {
+        let host = Arc::new(super::constraints::FkRuntimeHost::new(
+            Arc::clone(&self.catalog),
+            Arc::clone(&self.mvcc),
+            self.user_variables.clone(),
+            self.foreign_key_checks,
+        ));
+        if let Some(ref temp) = self.temp {
+            if let Some(def) = temp.get_table(table) {
+                let catalog = self.catalog.read();
+                return super::constraints::TableConstraints::build(&def, &catalog, host, 0);
+            }
+        }
+        let catalog = self.catalog.read();
+        let def = catalog
+            .get_table(table)
+            .ok_or_else(|| ExecutorError::TableNotFound(table.to_string()))?;
+        super::constraints::TableConstraints::build(def, &catalog, host, 0)
+    }
+
     fn table_resolved_columns(
         &self,
         table: &crate::catalog::TableName,
@@ -1424,7 +1447,8 @@ impl ExecutorEngine {
                     )
                     .with_replace(*replace)
                     .with_indexes(self.table_indexes(table)?)
-                    .with_trigger_host(self.trigger_host.clone()),
+                    .with_trigger_host(self.trigger_host.clone())
+                    .with_constraints(self.table_constraints(table)?),
                 ))
             }
 
@@ -1464,7 +1488,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                     )
                     .with_indexes(self.table_indexes(table)?)
-                    .with_trigger_host(self.trigger_host.clone()),
+                    .with_trigger_host(self.trigger_host.clone())
+                    .with_constraints(self.table_constraints(table)?),
                 ))
             }
 
@@ -1536,7 +1561,8 @@ impl ExecutorEngine {
                     .with_indexes(self.table_indexes(table)?)
                     .with_columns(self.table_resolved_columns(table)?)
                     .with_ignore(*ignore)
-                    .with_trigger_host(self.trigger_host.clone()),
+                    .with_trigger_host(self.trigger_host.clone())
+                    .with_constraints(self.table_constraints(table)?),
                 ))
             }
 
@@ -1550,7 +1576,7 @@ impl ExecutorEngine {
                 index_scan,
                 order_by,
                 limit,
-                ignore: _,
+                ignore,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));
@@ -1599,7 +1625,9 @@ impl ExecutorEngine {
                     })
                     .with_indexes(self.table_indexes(table)?)
                     .with_columns(self.table_resolved_columns(table)?)
-                    .with_trigger_host(self.trigger_host.clone()),
+                    .with_ignore(*ignore)
+                    .with_trigger_host(self.trigger_host.clone())
+                    .with_constraints(self.table_constraints(table)?),
                 ))
             }
 
@@ -1634,6 +1662,7 @@ impl ExecutorEngine {
                         layout: self.table_layout(&t.table)?,
                         columns: self.table_resolved_columns(&t.table)?,
                         indexes: self.table_indexes(&t.table)?,
+                        constraints: self.table_constraints(&t.table)?,
                         key_col_index: t.key_col_index,
                     });
                 }
@@ -1685,6 +1714,7 @@ impl ExecutorEngine {
                         columns: self.table_resolved_columns(&t.table)?,
                         pk_column_indices: t.pk_column_indices.clone(),
                         indexes: self.table_indexes(&t.table)?,
+                        constraints: self.table_constraints(&t.table)?,
                         col_offset: t.col_offset,
                         key_col_index: t.key_col_index,
                         assignments: compiled_assigns,
@@ -1797,6 +1827,8 @@ impl ExecutorEngine {
                     default_collation: *default_collation,
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
+                    mvcc: Some(self.mvcc.clone()),
+                    user_variables: self.user_variables.clone(),
                     raft_node: self.raft_node.clone(),
                     source: source_exec,
                     txn_context: self.writer_context(),

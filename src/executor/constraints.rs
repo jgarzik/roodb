@@ -3,9 +3,12 @@
 //! Shared between DDL (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`)
 //! and runtime DML enforcement inside [`super::row_mutator::RowMutator`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use sqlparser::ast as sp;
 
 use crate::catalog::{
@@ -14,17 +17,1229 @@ use crate::catalog::{
     TableName,
 };
 use crate::executor::encoding::TableId;
+use crate::planner::logical::ResolvedColumn;
 use crate::server::session::UserVariables;
 use crate::sql::{Parser, Resolver};
+use crate::txn::{LockMode, MvccStorage};
 
+use super::context::TransactionContext;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
 use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::index_maint::{self, read_current_row, TableIndexes};
 use super::row::Row;
+use super::row_mutator::RowMutator;
+use super::rowcodec::TableLayout;
 
 /// Maximum recursive cascade depth for `ON DELETE/UPDATE CASCADE | SET NULL`
 /// (matches InnoDB's documented limit of 15).
 pub const MAX_FK_CASCADE_DEPTH: u32 = 15;
+
+/// Boxed future helper for mutually recursive `RowMutator` <-> `FkRuntimeHost`
+/// cascade calls.
+pub type ConstraintFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Verified, `S`-locked parent exact-PK keys prefetched in one batched
+/// `MultiGet` before a multi-row child `INSERT` / `LOAD DATA`.
+#[derive(Debug, Default)]
+pub struct PrefetchedParents {
+    existing_keys: HashSet<Vec<u8>>,
+}
+
+impl PrefetchedParents {
+    #[inline]
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.existing_keys.contains(key)
+    }
+}
+
+/// Shared runtime host enabling [`RowMutator`] to enforce child-side and
+/// parent-side `FOREIGN KEY` constraints (`RESTRICT`, `NO ACTION`, `CASCADE`,
+/// `SET NULL`) with InnoDB `S`/`X` row locking and recursive cascades.
+pub struct FkRuntimeHost {
+    catalog: Arc<RwLock<Catalog>>,
+    mvcc: Arc<MvccStorage>,
+    user_variables: UserVariables,
+    foreign_key_checks: bool,
+}
+
+impl FkRuntimeHost {
+    pub fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        mvcc: Arc<MvccStorage>,
+        user_variables: UserVariables,
+        foreign_key_checks: bool,
+    ) -> Self {
+        Self {
+            catalog,
+            mvcc,
+            user_variables,
+            foreign_key_checks,
+        }
+    }
+
+    #[inline]
+    pub fn foreign_key_checks(&self) -> bool {
+        self.foreign_key_checks
+    }
+
+    /// Batch-prefetch exact-PK parent keys for a multi-row child `INSERT` using
+    /// `MvccStorage::multi_get_current`, acquiring `S`-locks in sorted order.
+    pub async fn prefetch_child_fks(
+        &self,
+        child_table: &TableName,
+        rows: &[Row],
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<PrefetchedParents> {
+        let mut out = PrefetchedParents::default();
+        if !self.foreign_key_checks || rows.len() < 2 {
+            return Ok(out);
+        }
+
+        // Snapshot exact-PK child FK descriptors without holding catalog lock across await.
+        struct ExactPkFk {
+            child_positions: Vec<usize>,
+            parent_def: TableDef,
+            parent_pk_idx: crate::catalog::IndexDef,
+            is_self_ref: bool,
+        }
+        let specs: Vec<ExactPkFk> = {
+            let cat = self.catalog.read();
+            let Some(child) = cat.get_table(child_table) else {
+                return Ok(out);
+            };
+            let mut list = Vec::new();
+            for fk in &child.foreign_keys {
+                let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids: parent_col_ids,
+                } = &fk.target
+                else {
+                    continue;
+                };
+                if *table_id == child.id {
+                    // Self-referencing rows may depend on earlier rows in the same batch;
+                    // skip prefetch so each row sees prior inserts in ctx.
+                    continue;
+                }
+                let Some(parent) = cat.table_by_id(*table_id) else {
+                    continue;
+                };
+                let Some(pidx) = parent.find_supporting_index(parent_col_ids) else {
+                    continue;
+                };
+                if !(pidx.is_primary() && pidx.parts.len() == parent_col_ids.len()) {
+                    continue;
+                }
+                let child_positions: Vec<usize> = fk
+                    .column_ids
+                    .iter()
+                    .filter_map(|&cid| child.get_column_index_by_id(cid))
+                    .collect();
+                if child_positions.len() != fk.column_ids.len() {
+                    continue;
+                }
+                list.push(ExactPkFk {
+                    child_positions,
+                    parent_def: parent.clone(),
+                    parent_pk_idx: pidx.clone(),
+                    is_self_ref: false,
+                });
+            }
+            list
+        };
+
+        if specs.is_empty() {
+            return Ok(out);
+        }
+
+        // Deduplicate and sort candidate parent PK keys (deterministic lock order).
+        let mut keys_to_fetch: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for spec in &specs {
+            if spec.is_self_ref {
+                continue;
+            }
+            for row in rows {
+                let mut vals = Vec::with_capacity(spec.child_positions.len());
+                let mut has_null = false;
+                for &pos in &spec.child_positions {
+                    let d = row.get(pos).cloned().unwrap_or(Datum::Null);
+                    if d.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    vals.push(d);
+                }
+                if has_null {
+                    continue;
+                }
+                let pk_key = encode_fk_lookup_prefix(&spec.parent_def, &spec.parent_pk_idx, &vals);
+                match ctx.get_buffered(&pk_key) {
+                    Some(Some(_)) => {
+                        out.existing_keys.insert(pk_key);
+                    }
+                    Some(None) => {}
+                    None => {
+                        keys_to_fetch.insert(pk_key);
+                    }
+                }
+            }
+        }
+
+        if keys_to_fetch.is_empty() {
+            return Ok(out);
+        }
+
+        let sorted_keys: Vec<Vec<u8>> = keys_to_fetch.into_iter().collect();
+        let mut newly_locked = Vec::with_capacity(sorted_keys.len());
+        if ctx.locks_rows() {
+            for k in &sorted_keys {
+                let acquired = ctx.lock_record(k, LockMode::Shared).await?;
+                newly_locked.push(acquired);
+            }
+        }
+        let fetched = self.mvcc.multi_get_current(&sorted_keys).await?;
+        for (i, (k, val)) in sorted_keys.into_iter().zip(fetched).enumerate() {
+            if val.is_some() {
+                out.existing_keys.insert(k);
+            } else if ctx.locks_rows() && newly_locked.get(i).copied().unwrap_or(false) {
+                ctx.unlock_record(&k);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Enforce child-side `FOREIGN KEY` constraints on `INSERT` / `UPDATE` of
+    /// `child_table`.
+    pub async fn check_child_fks(
+        &self,
+        child_table: &TableName,
+        old_row: Option<&Row>,
+        new_row: &Row,
+        prefetched: Option<&PrefetchedParents>,
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<()> {
+        if !self.foreign_key_checks {
+            return Ok(());
+        }
+
+        // Snapshot child + referenced parent metadata without holding catalog lock across await.
+        enum ResolvedParent {
+            Missing {
+                parent_name: TableName,
+                parent_col_names: Vec<String>,
+            },
+            Found {
+                parent: Box<TableDef>,
+                parent_idx: crate::catalog::IndexDef,
+                parent_col_ids: Vec<u32>,
+                parent_col_names: Vec<String>,
+            },
+        }
+        struct ChildFkPlan {
+            child_def: TableDef,
+            fk: ForeignKeyDef,
+            child_positions: Vec<usize>,
+            target: ResolvedParent,
+        }
+
+        let plans: Vec<ChildFkPlan> = {
+            let cat = self.catalog.read();
+            let Some(child) = cat.get_table(child_table) else {
+                return Ok(());
+            };
+            if child.foreign_keys.is_empty() {
+                return Ok(());
+            }
+            let mut list = Vec::with_capacity(child.foreign_keys.len());
+            for fk in &child.foreign_keys {
+                let child_positions: Vec<usize> = fk
+                    .column_ids
+                    .iter()
+                    .filter_map(|&cid| child.get_column_index_by_id(cid))
+                    .collect();
+                if child_positions.len() != fk.column_ids.len() {
+                    continue;
+                }
+                let target = match &fk.target {
+                    ForeignKeyTarget::Bound {
+                        table_id,
+                        column_ids,
+                    } => {
+                        let parent_opt = if *table_id == child.id {
+                            Some(child)
+                        } else {
+                            cat.table_by_id(*table_id)
+                        };
+                        match parent_opt {
+                            Some(parent) => {
+                                let parent_col_names: Vec<String> = column_ids
+                                    .iter()
+                                    .filter_map(|&cid| {
+                                        parent.get_column_by_id(cid).map(|c| c.name.clone())
+                                    })
+                                    .collect();
+                                match parent.find_supporting_index(column_ids) {
+                                    Some(pidx) => ResolvedParent::Found {
+                                        parent: Box::new(parent.clone()),
+                                        parent_idx: pidx.clone(),
+                                        parent_col_ids: column_ids.clone(),
+                                        parent_col_names,
+                                    },
+                                    None => ResolvedParent::Missing {
+                                        parent_name: parent.name.clone(),
+                                        parent_col_names,
+                                    },
+                                }
+                            }
+                            None => ResolvedParent::Missing {
+                                parent_name: TableName::new(&child.name.database, "<dropped>"),
+                                parent_col_names: Vec::new(),
+                            },
+                        }
+                    }
+                    ForeignKeyTarget::Unbound {
+                        table_name,
+                        column_names,
+                    } => {
+                        if let Some(parent) = cat.get_table(table_name) {
+                            let rcols: Vec<String> = if column_names.is_empty() {
+                                parent.primary_key().unwrap_or_default()
+                            } else {
+                                column_names.clone()
+                            };
+                            let pids: Option<Vec<u32>> = rcols
+                                .iter()
+                                .map(|n| parent.get_column_ci(n).map(|c| c.id))
+                                .collect();
+                            if let Some(parent_col_ids) = pids {
+                                if let Some(pidx) = parent.find_supporting_index(&parent_col_ids) {
+                                    ResolvedParent::Found {
+                                        parent: Box::new(parent.clone()),
+                                        parent_idx: pidx.clone(),
+                                        parent_col_ids,
+                                        parent_col_names: rcols,
+                                    }
+                                } else {
+                                    ResolvedParent::Missing {
+                                        parent_name: table_name.clone(),
+                                        parent_col_names: rcols,
+                                    }
+                                }
+                            } else {
+                                ResolvedParent::Missing {
+                                    parent_name: table_name.clone(),
+                                    parent_col_names: rcols,
+                                }
+                            }
+                        } else {
+                            ResolvedParent::Missing {
+                                parent_name: table_name.clone(),
+                                parent_col_names: column_names.clone(),
+                            }
+                        }
+                    }
+                };
+                list.push(ChildFkPlan {
+                    child_def: child.clone(),
+                    fk: fk.clone(),
+                    child_positions,
+                    target,
+                });
+            }
+            list
+        };
+
+        for plan in &plans {
+            let new_vals: Vec<Datum> = plan
+                .child_positions
+                .iter()
+                .map(|&pos| new_row.get(pos).cloned().unwrap_or(Datum::Null))
+                .collect();
+
+            match &plan.target {
+                ResolvedParent::Missing {
+                    parent_name,
+                    parent_col_names,
+                } => {
+                    if check_fk_null_semantics(
+                        &new_vals,
+                        plan.fk.match_option,
+                        &plan.child_def,
+                        &plan.fk,
+                        parent_name,
+                        parent_col_names,
+                    )? {
+                        continue;
+                    }
+                    if let Some(old) = old_row {
+                        let old_vals: Vec<Datum> = plan
+                            .child_positions
+                            .iter()
+                            .map(|&pos| old.get(pos).cloned().unwrap_or(Datum::Null))
+                            .collect();
+                        if old_vals == new_vals {
+                            continue;
+                        }
+                    }
+                    let detail = format_fk_violation_detail(
+                        &plan.child_def,
+                        &plan.fk,
+                        parent_name,
+                        parent_col_names,
+                    );
+                    return Err(ExecutorError::mysql(
+                        1452,
+                        "23000",
+                        format!(
+                            "Cannot add or update a child row: a foreign key constraint fails {detail}"
+                        ),
+                    ));
+                }
+                ResolvedParent::Found {
+                    parent,
+                    parent_idx,
+                    parent_col_ids,
+                    parent_col_names,
+                } => {
+                    if check_fk_null_semantics(
+                        &new_vals,
+                        plan.fk.match_option,
+                        &plan.child_def,
+                        &plan.fk,
+                        &parent.name,
+                        parent_col_names,
+                    )? {
+                        continue;
+                    }
+                    let new_prefix = encode_fk_lookup_prefix(parent, parent_idx, &new_vals);
+                    // On UPDATE, if FK columns did not change (under the parent index's
+                    // exact collation encoding), skip re-checking the parent.
+                    if let Some(old) = old_row {
+                        let old_vals: Vec<Datum> = plan
+                            .child_positions
+                            .iter()
+                            .map(|&pos| old.get(pos).cloned().unwrap_or(Datum::Null))
+                            .collect();
+                        if !old_vals.iter().any(Datum::is_null)
+                            && encode_fk_lookup_prefix(parent, parent_idx, &old_vals) == new_prefix
+                        {
+                            continue;
+                        }
+                    }
+                    // Self-referencing row referencing itself passes immediately.
+                    if parent.id == plan.child_def.id {
+                        let self_parent_vals: Vec<Datum> = parent_col_ids
+                            .iter()
+                            .filter_map(|&cid| {
+                                parent
+                                    .get_column_index_by_id(cid)
+                                    .map(|pos| new_row.get(pos).cloned().unwrap_or(Datum::Null))
+                            })
+                            .collect();
+                        if self_parent_vals.len() == parent_col_ids.len()
+                            && !self_parent_vals.iter().any(Datum::is_null)
+                            && encode_fk_lookup_prefix(parent, parent_idx, &self_parent_vals)
+                                == new_prefix
+                        {
+                            continue;
+                        }
+                    }
+                    let exact_pk =
+                        parent_idx.is_primary() && parent_idx.parts.len() == parent_col_ids.len();
+                    if exact_pk && prefetched.is_some_and(|p| p.contains(&new_prefix)) {
+                        continue;
+                    }
+                    let matches = self
+                        .find_matching_rows(
+                            parent,
+                            parent_idx,
+                            parent_col_ids,
+                            &new_prefix,
+                            LockMode::Shared,
+                            true,
+                            ctx,
+                        )
+                        .await?;
+                    if matches.is_empty() {
+                        let detail = format_fk_violation_detail(
+                            &plan.child_def,
+                            &plan.fk,
+                            &parent.name,
+                            parent_col_names,
+                        );
+                        return Err(ExecutorError::mysql(
+                            1452,
+                            "23000",
+                            format!(
+                                "Cannot add or update a child row: a foreign key constraint fails {detail}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce parent-side `FOREIGN KEY` actions (`RESTRICT`, `NO ACTION`,
+    /// `CASCADE`, `SET NULL`) after deleting `old_row` from `parent_table`.
+    pub fn on_parent_delete<'a>(
+        &'a self,
+        parent_table: &'a TableName,
+        old_row: &'a Row,
+        cascade_depth: u32,
+        ctx: &'a mut TransactionContext,
+    ) -> ConstraintFuture<'a, ExecutorResult<()>> {
+        Box::pin(async move {
+            if !self.foreign_key_checks {
+                return Ok(());
+            }
+            let refs = self.snapshot_parent_refs(parent_table);
+            if refs.is_empty() {
+                return Ok(());
+            }
+
+            for r in refs {
+                let old_pvals: Vec<Datum> = r
+                    .parent_positions
+                    .iter()
+                    .map(|&pos| old_row.get(pos).cloned().unwrap_or(Datum::Null))
+                    .collect();
+                if old_pvals.iter().any(Datum::is_null) {
+                    continue;
+                }
+
+                // If the parent index is non-unique and another parent row still holds
+                // the same referenced key values, child rows remain valid.
+                if let Some(ref pidx) = r.parent_idx {
+                    let parent_prefix = encode_fk_lookup_prefix(&r.parent_def, pidx, &old_pvals);
+                    let other_parent = self
+                        .find_matching_rows(
+                            &r.parent_def,
+                            pidx,
+                            &r.parent_col_ids,
+                            &parent_prefix,
+                            LockMode::Shared,
+                            true,
+                            ctx,
+                        )
+                        .await?;
+                    if !other_parent.is_empty() {
+                        continue;
+                    }
+                }
+
+                let child_prefix = encode_fk_lookup_prefix(&r.child_def, &r.child_idx, &old_pvals);
+                match r.fk.on_delete {
+                    ReferentialAction::Restrict | ReferentialAction::NoAction => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Shared,
+                                true,
+                                ctx,
+                            )
+                            .await?;
+                        if !matched.is_empty() {
+                            let detail = format_fk_violation_detail(
+                                &r.child_def,
+                                &r.fk,
+                                &r.parent_def.name,
+                                &r.parent_col_names,
+                            );
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: a foreign key constraint fails {detail}"
+                                ),
+                            ));
+                        }
+                    }
+                    ReferentialAction::Cascade => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Exclusive,
+                                false,
+                                ctx,
+                            )
+                            .await?;
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        if cascade_depth >= MAX_FK_CASCADE_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: foreign key cascade depth exceeded ({MAX_FK_CASCADE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        let (child_layout, child_cols, child_pk, child_indexes, child_constraints) =
+                            self.build_child_mutator_parts(&r.child_def, cascade_depth + 1)?;
+                        let mutator = RowMutator::new(
+                            &r.child_def.name,
+                            &child_layout,
+                            &child_cols,
+                            &child_pk,
+                            &child_indexes,
+                            Some(self.mvcc.as_ref()),
+                            None, // MySQL 8.0: FK cascades do not fire child triggers
+                            &child_constraints,
+                        );
+                        for (child_rk, _) in matched {
+                            // Re-read current row in case an earlier cascade in this statement
+                            // already deleted or moved it.
+                            let Some(raw) =
+                                read_current_row(&child_rk, Some(self.mvcc.as_ref()), ctx).await?
+                            else {
+                                continue;
+                            };
+                            let cur_row = child_layout.decode(&raw)?;
+                            if encode_fk_lookup_prefix(
+                                &r.child_def,
+                                &r.child_idx,
+                                &extract_row_vals(&cur_row, &r.child_positions),
+                            ) != child_prefix
+                            {
+                                continue;
+                            }
+                            mutator
+                                .delete_row(child_rk, Some(&cur_row), None, false, ctx)
+                                .await?;
+                        }
+                    }
+                    ReferentialAction::SetNull => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Exclusive,
+                                false,
+                                ctx,
+                            )
+                            .await?;
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        if cascade_depth >= MAX_FK_CASCADE_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: foreign key cascade depth exceeded ({MAX_FK_CASCADE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        let (child_layout, child_cols, child_pk, child_indexes, child_constraints) =
+                            self.build_child_mutator_parts(&r.child_def, cascade_depth + 1)?;
+                        let mutator = RowMutator::new(
+                            &r.child_def.name,
+                            &child_layout,
+                            &child_cols,
+                            &child_pk,
+                            &child_indexes,
+                            Some(self.mvcc.as_ref()),
+                            None,
+                            &child_constraints,
+                        );
+                        for (child_rk, _) in matched {
+                            let Some(raw) =
+                                read_current_row(&child_rk, Some(self.mvcc.as_ref()), ctx).await?
+                            else {
+                                continue;
+                            };
+                            let cur_row = child_layout.decode(&raw)?;
+                            if encode_fk_lookup_prefix(
+                                &r.child_def,
+                                &r.child_idx,
+                                &extract_row_vals(&cur_row, &r.child_positions),
+                            ) != child_prefix
+                            {
+                                continue;
+                            }
+                            let mut next_row = cur_row.clone();
+                            for &pos in &r.child_positions {
+                                next_row.set(pos, Datum::Null)?;
+                            }
+                            mutator
+                                .update_row(
+                                    child_rk, &cur_row, next_row, None, None, false, true, ctx,
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Enforce parent-side `FOREIGN KEY` actions (`RESTRICT`, `NO ACTION`,
+    /// `CASCADE`, `SET NULL`) after updating `old_row -> new_row` in `parent_table`.
+    pub fn on_parent_update<'a>(
+        &'a self,
+        parent_table: &'a TableName,
+        old_row: &'a Row,
+        new_row: &'a Row,
+        cascade_depth: u32,
+        ctx: &'a mut TransactionContext,
+    ) -> ConstraintFuture<'a, ExecutorResult<()>> {
+        Box::pin(async move {
+            if !self.foreign_key_checks {
+                return Ok(());
+            }
+            let refs = self.snapshot_parent_refs(parent_table);
+            if refs.is_empty() {
+                return Ok(());
+            }
+
+            for r in refs {
+                let old_pvals = extract_row_vals(old_row, &r.parent_positions);
+                if old_pvals.iter().any(Datum::is_null) {
+                    continue;
+                }
+                let new_pvals = extract_row_vals(new_row, &r.parent_positions);
+
+                // Check whether the referenced parent key actually changed under
+                // the parent's supporting index encoding (respecting collations).
+                let old_parent_prefix = r
+                    .parent_idx
+                    .as_ref()
+                    .map(|pidx| encode_fk_lookup_prefix(&r.parent_def, pidx, &old_pvals));
+                if let (Some(ref pidx), Some(ref old_pp)) = (&r.parent_idx, &old_parent_prefix) {
+                    if !new_pvals.iter().any(Datum::is_null)
+                        && encode_fk_lookup_prefix(&r.parent_def, pidx, &new_pvals) == *old_pp
+                    {
+                        continue;
+                    }
+                    // If another parent row still holds `old_pvals`, children stay valid.
+                    let other_parent = self
+                        .find_matching_rows(
+                            &r.parent_def,
+                            pidx,
+                            &r.parent_col_ids,
+                            old_pp,
+                            LockMode::Shared,
+                            true,
+                            ctx,
+                        )
+                        .await?;
+                    if !other_parent.is_empty() {
+                        continue;
+                    }
+                } else if old_pvals == new_pvals {
+                    continue;
+                }
+
+                let child_prefix = encode_fk_lookup_prefix(&r.child_def, &r.child_idx, &old_pvals);
+                match r.fk.on_update {
+                    ReferentialAction::Restrict | ReferentialAction::NoAction => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Shared,
+                                true,
+                                ctx,
+                            )
+                            .await?;
+                        if !matched.is_empty() {
+                            let detail = format_fk_violation_detail(
+                                &r.child_def,
+                                &r.fk,
+                                &r.parent_def.name,
+                                &r.parent_col_names,
+                            );
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: a foreign key constraint fails {detail}"
+                                ),
+                            ));
+                        }
+                    }
+                    ReferentialAction::Cascade => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Exclusive,
+                                false,
+                                ctx,
+                            )
+                            .await?;
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        if cascade_depth >= MAX_FK_CASCADE_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: foreign key cascade depth exceeded ({MAX_FK_CASCADE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        let (child_layout, child_cols, child_pk, child_indexes, child_constraints) =
+                            self.build_child_mutator_parts(&r.child_def, cascade_depth + 1)?;
+                        let mutator = RowMutator::new(
+                            &r.child_def.name,
+                            &child_layout,
+                            &child_cols,
+                            &child_pk,
+                            &child_indexes,
+                            Some(self.mvcc.as_ref()),
+                            None,
+                            &child_constraints,
+                        );
+                        for (child_rk, _) in matched {
+                            let Some(raw) =
+                                read_current_row(&child_rk, Some(self.mvcc.as_ref()), ctx).await?
+                            else {
+                                continue;
+                            };
+                            let cur_row = child_layout.decode(&raw)?;
+                            if encode_fk_lookup_prefix(
+                                &r.child_def,
+                                &r.child_idx,
+                                &extract_row_vals(&cur_row, &r.child_positions),
+                            ) != child_prefix
+                            {
+                                continue;
+                            }
+                            let mut next_row = cur_row.clone();
+                            for (i, &pos) in r.child_positions.iter().enumerate() {
+                                let new_val = new_pvals.get(i).cloned().unwrap_or(Datum::Null);
+                                if new_val.is_null() && !child_cols[pos].nullable {
+                                    return Err(ExecutorError::NullValue(format!(
+                                        "Column '{}' cannot be null",
+                                        child_cols[pos].name
+                                    )));
+                                }
+                                next_row.set(pos, new_val)?;
+                            }
+                            mutator
+                                .update_row(
+                                    child_rk, &cur_row, next_row, None, None, false, true, ctx,
+                                )
+                                .await?;
+                        }
+                    }
+                    ReferentialAction::SetNull => {
+                        let matched = self
+                            .find_matching_rows(
+                                &r.child_def,
+                                &r.child_idx,
+                                &r.fk.column_ids,
+                                &child_prefix,
+                                LockMode::Exclusive,
+                                false,
+                                ctx,
+                            )
+                            .await?;
+                        if matched.is_empty() {
+                            continue;
+                        }
+                        if cascade_depth >= MAX_FK_CASCADE_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                1451,
+                                "23000",
+                                format!(
+                                    "Cannot delete or update a parent row: foreign key cascade depth exceeded ({MAX_FK_CASCADE_DEPTH})"
+                                ),
+                            ));
+                        }
+                        let (child_layout, child_cols, child_pk, child_indexes, child_constraints) =
+                            self.build_child_mutator_parts(&r.child_def, cascade_depth + 1)?;
+                        let mutator = RowMutator::new(
+                            &r.child_def.name,
+                            &child_layout,
+                            &child_cols,
+                            &child_pk,
+                            &child_indexes,
+                            Some(self.mvcc.as_ref()),
+                            None,
+                            &child_constraints,
+                        );
+                        for (child_rk, _) in matched {
+                            let Some(raw) =
+                                read_current_row(&child_rk, Some(self.mvcc.as_ref()), ctx).await?
+                            else {
+                                continue;
+                            };
+                            let cur_row = child_layout.decode(&raw)?;
+                            if encode_fk_lookup_prefix(
+                                &r.child_def,
+                                &r.child_idx,
+                                &extract_row_vals(&cur_row, &r.child_positions),
+                            ) != child_prefix
+                            {
+                                continue;
+                            }
+                            let mut next_row = cur_row.clone();
+                            for &pos in &r.child_positions {
+                                next_row.set(pos, Datum::Null)?;
+                            }
+                            mutator
+                                .update_row(
+                                    child_rk, &cur_row, next_row, None, None, false, true, ctx,
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn snapshot_parent_refs(&self, parent_table: &TableName) -> Vec<ParentRefPlan> {
+        let cat = self.catalog.read();
+        let Some(parent) = cat.get_table(parent_table) else {
+            return Vec::new();
+        };
+        let children = cat.referencing_tables(parent.id);
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let mut plans = Vec::new();
+        for child in children {
+            for fk in &child.foreign_keys {
+                let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids: parent_col_ids,
+                } = &fk.target
+                else {
+                    continue;
+                };
+                if *table_id != parent.id {
+                    continue;
+                }
+                let Some(child_idx) = child.find_supporting_index(&fk.column_ids) else {
+                    continue;
+                };
+                let parent_positions: Vec<usize> = parent_col_ids
+                    .iter()
+                    .filter_map(|&cid| parent.get_column_index_by_id(cid))
+                    .collect();
+                let child_positions: Vec<usize> = fk
+                    .column_ids
+                    .iter()
+                    .filter_map(|&cid| child.get_column_index_by_id(cid))
+                    .collect();
+                if parent_positions.len() != parent_col_ids.len()
+                    || child_positions.len() != fk.column_ids.len()
+                {
+                    continue;
+                }
+                let parent_col_names: Vec<String> = parent_col_ids
+                    .iter()
+                    .filter_map(|&cid| parent.get_column_by_id(cid).map(|c| c.name.clone()))
+                    .collect();
+                plans.push(ParentRefPlan {
+                    parent_def: parent.clone(),
+                    parent_idx: parent.find_supporting_index(parent_col_ids).cloned(),
+                    parent_col_ids: parent_col_ids.clone(),
+                    parent_positions,
+                    parent_col_names,
+                    child_def: child.clone(),
+                    child_idx: child_idx.clone(),
+                    child_positions,
+                    fk: fk.clone(),
+                });
+            }
+        }
+        plans
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_child_mutator_parts(
+        &self,
+        child_def: &TableDef,
+        cascade_depth: u32,
+    ) -> ExecutorResult<(
+        TableLayout,
+        Vec<ResolvedColumn>,
+        Vec<usize>,
+        TableIndexes,
+        TableConstraints,
+    )> {
+        let layout = TableLayout::new(child_def.id, child_def.row_shape()?)
+            .with_pk_key_parts(child_def.pk_key_parts());
+        let cols: Vec<ResolvedColumn> = child_def
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| ResolvedColumn {
+                table: child_def.name.table.clone(),
+                name: c.name.clone(),
+                index: idx,
+                data_type: c.data_type.clone(),
+                nullable: c.nullable,
+                default_value: c.default.clone(),
+                is_outer_ref: false,
+                collation: c.effective_collation(),
+            })
+            .collect();
+        let pk_indices: Vec<usize> = child_def
+            .primary_key()
+            .map(|pks| {
+                pks.iter()
+                    .filter_map(|n| child_def.get_column_index(n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let indexes = TableIndexes::from_table_def(child_def);
+        let host = Arc::new(FkRuntimeHost {
+            catalog: Arc::clone(&self.catalog),
+            mvcc: Arc::clone(&self.mvcc),
+            user_variables: self.user_variables.clone(),
+            foreign_key_checks: self.foreign_key_checks,
+        });
+        let constraints = {
+            let cat = self.catalog.read();
+            TableConstraints::build(child_def, &cat, host, cascade_depth)?
+        };
+        Ok((layout, cols, pk_indices, indexes, constraints))
+    }
+
+    /// Find live matching clustered `(row_key, decoded_row)` entries in `table`
+    /// whose `index` prefix equals `prefix`, reading the latest committed state
+    /// merged with `ctx`'s uncommitted write set and acquiring `lock_mode` on
+    /// matched records (and waiting on concurrent uncommitted inserts).
+    #[allow(clippy::too_many_arguments)]
+    async fn find_matching_rows(
+        &self,
+        table: &TableDef,
+        index: &crate::catalog::IndexDef,
+        key_col_ids: &[u32],
+        prefix: &[u8],
+        lock_mode: LockMode,
+        stop_at_first: bool,
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<Vec<(Vec<u8>, Row)>> {
+        let exact_pk = index.is_primary() && index.parts.len() == key_col_ids.len();
+        let layout =
+            TableLayout::new(table.id, table.row_shape()?).with_pk_key_parts(table.pk_key_parts());
+
+        if exact_pk {
+            // Fast O(1) point lookup on PRIMARY KEY.
+            match ctx.get_buffered(prefix) {
+                Some(Some(bytes)) => {
+                    let row = layout.decode(&bytes)?;
+                    return Ok(vec![(prefix.to_vec(), row)]);
+                }
+                Some(None) => return Ok(Vec::new()),
+                None => {}
+            }
+            let acquired = if ctx.locks_rows() {
+                ctx.lock_record(prefix, lock_mode).await?
+            } else {
+                false
+            };
+            if let Some((bytes, _)) = self.mvcc.get_current(prefix).await? {
+                let row = layout.decode(&bytes)?;
+                return Ok(vec![(prefix.to_vec(), row)]);
+            }
+            if acquired && lock_mode == LockMode::Shared {
+                ctx.unlock_record(prefix);
+            }
+            return Ok(Vec::new());
+        }
+
+        // Secondary index or PK-prefix range scan over [prefix, prefix_end(prefix)).
+        let upper = index_maint::prefix_end(prefix);
+
+        // Wait on any uncommitted inserts by concurrent transactions into this prefix.
+        if ctx.locks_rows() {
+            let mut in_flight = ctx.keys_being_inserted_in(prefix, &upper);
+            in_flight.sort();
+            in_flight.dedup();
+            for ik in in_flight {
+                let acquired = ctx.lock_record(&ik, lock_mode).await?;
+                if acquired && lock_mode == LockMode::Shared {
+                    ctx.unlock_record(&ik);
+                }
+            }
+        }
+
+        // Merge latest committed storage scan with our own uncommitted write set.
+        let mut live_index_keys: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
+        let mut scan = self
+            .mvcc
+            .inner()
+            .open_scan(Some(prefix.to_vec()), Some(upper.clone()))
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        loop {
+            let chunk = scan
+                .next_chunk(4096)
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (k, _) in chunk {
+                live_index_keys.insert(k, ());
+            }
+        }
+        for (k, v) in ctx.get_buffered_for_range(prefix, &upper) {
+            if v.is_some() {
+                live_index_keys.insert(k, ());
+            } else {
+                live_index_keys.remove(&k);
+            }
+        }
+
+        let col_positions: Vec<usize> = key_col_ids
+            .iter()
+            .filter_map(|&cid| table.get_column_index_by_id(cid))
+            .collect();
+        let mut out = Vec::new();
+        let mut seen_rks: HashSet<Vec<u8>> = HashSet::new();
+
+        for ik in live_index_keys.into_keys() {
+            let rk = if index.is_primary() {
+                ik
+            } else {
+                let Some((pos, _)) = index_maint::split_index_prefix(table, index, &ik) else {
+                    continue;
+                };
+                index_maint::row_key_from_suffix(table.id, &ik[pos..])
+            };
+            if !seen_rks.insert(rk.clone()) {
+                continue;
+            }
+            let acquired = if ctx.locks_rows() {
+                ctx.lock_record(&rk, lock_mode).await?
+            } else {
+                false
+            };
+            let Some(bytes) = read_current_row(&rk, Some(self.mvcc.as_ref()), ctx).await? else {
+                if acquired && lock_mode == LockMode::Shared {
+                    ctx.unlock_record(&rk);
+                }
+                continue;
+            };
+            let row = layout.decode(&bytes)?;
+            let vals = extract_row_vals(&row, &col_positions);
+            if vals.iter().any(Datum::is_null)
+                || encode_fk_lookup_prefix(table, index, &vals) != prefix
+            {
+                if acquired && lock_mode == LockMode::Shared {
+                    ctx.unlock_record(&rk);
+                }
+                continue;
+            }
+            out.push((rk, row));
+            if stop_at_first {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct ParentRefPlan {
+    parent_def: TableDef,
+    parent_idx: Option<crate::catalog::IndexDef>,
+    parent_col_ids: Vec<u32>,
+    parent_positions: Vec<usize>,
+    parent_col_names: Vec<String>,
+    child_def: TableDef,
+    child_idx: crate::catalog::IndexDef,
+    child_positions: Vec<usize>,
+    fk: ForeignKeyDef,
+}
+
+#[inline]
+fn extract_row_vals(row: &Row, positions: &[usize]) -> Vec<Datum> {
+    positions
+        .iter()
+        .map(|&pos| row.get(pos).cloned().unwrap_or(Datum::Null))
+        .collect()
+}
+
+/// Precomputed `CHECK` and `FOREIGN KEY` enforcement state for one target
+/// table, constructed once per DML statement and passed into [`RowMutator`].
+///
+/// Unconstrained tables carry empty checks and `has_child_fks == false`,
+/// `has_parent_fks == false`, paying zero per-row allocations or catalog locks.
+#[derive(Clone)]
+pub struct TableConstraints {
+    pub checks: Vec<CompiledCheck>,
+    pub has_child_fks: bool,
+    pub has_parent_fks: bool,
+    pub fk_host: Option<Arc<FkRuntimeHost>>,
+    pub user_variables: UserVariables,
+    /// Current FK cascade depth (`0` for user statements; `> 0` suppresses
+    /// child table triggers per MySQL 8.0 InnoDB rules).
+    pub cascade_depth: u32,
+}
+
+impl TableConstraints {
+    /// Empty constraint descriptor (used by unconstrained tables and tests).
+    pub fn empty() -> Self {
+        Self {
+            checks: Vec::new(),
+            has_child_fks: false,
+            has_parent_fks: false,
+            fk_host: None,
+            user_variables: UserVariables::default(),
+            cascade_depth: 0,
+        }
+    }
+
+    /// Build compiled `CHECK` and `FOREIGN KEY` enforcement state for `table_def`.
+    pub fn build(
+        table_def: &TableDef,
+        catalog: &Catalog,
+        fk_host: Arc<FkRuntimeHost>,
+        cascade_depth: u32,
+    ) -> ExecutorResult<Self> {
+        let checks = compile_enforced_checks(table_def, catalog)?;
+        let fkc_on = fk_host.foreign_key_checks() && !table_def.is_temporary;
+        let has_child_fks = fkc_on && !table_def.foreign_keys.is_empty();
+        let has_parent_fks =
+            fkc_on && table_def.id.0 != 0 && !catalog.referencing_tables(table_def.id).is_empty();
+        let user_variables = fk_host.user_variables.clone();
+        let host = if has_child_fks || has_parent_fks {
+            Some(fk_host)
+        } else {
+            None
+        };
+        Ok(Self {
+            checks,
+            has_child_fks,
+            has_parent_fks,
+            fk_host: host,
+            user_variables,
+            cascade_depth,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.checks.is_empty() && !self.has_child_fks && !self.has_parent_fks
+    }
+}
 
 /// A compiled enforced `CHECK` constraint ready for per-row evaluation in
 /// [`super::row_mutator::RowMutator`] or DDL table-scan validation.
