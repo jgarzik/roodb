@@ -33,8 +33,13 @@ pub struct LockHandle {
 pub struct ReadLock {
     pub mode: LockMode,
     pub wait: LockWait,
-    /// Tables named after `OF`, lower-cased; empty means every table read.
+    /// Tables named after `OF`, lower-cased; empty means every table read
+    /// (unless `of_tables` is non-empty).
     pub of: Vec<String>,
+    /// Fully qualified tables (`database` + `table`) to lock (used by
+    /// multi-table DML so cross-database tables with identical names don't
+    /// collide with target tables).
+    pub of_tables: Vec<crate::catalog::TableName>,
 }
 
 /// What a locking read does about a row another transaction has locked.
@@ -166,6 +171,16 @@ impl TransactionContext {
         self.writes.lock().mark()
     }
 
+    /// Return a context that reads buffered writes up to `mark` (used by nested
+    /// trigger statements so each statement sees writes made before it began,
+    /// including the triggering row in `AFTER` triggers, without seeing its own
+    /// in-progress writes).
+    pub fn with_reads_at(&self, mark: Mark) -> Self {
+        let mut ctx = self.clone();
+        ctx.reads_at = Some(mark);
+        ctx
+    }
+
     /// Truncate the transaction's write set back to `mark` (for trigger-local `ROLLBACK TO SAVEPOINT`).
     pub fn truncate_write_set(&mut self, mark: Mark) {
         self.writes.lock().truncate(mark);
@@ -212,9 +227,11 @@ impl TransactionContext {
             .as_ref()
             .and_then(|locks| locks.read.as_ref())
             .is_some_and(|read| {
+                if !read.of_tables.is_empty() {
+                    return read.of_tables.iter().any(|t| t == table);
+                }
                 // `OF` names tables as the query wrote them; `table` is the
                 // catalog's name, with its database.
-                // (by the table's own name, or the name it has in the query).
                 read.of.is_empty() || read.of.iter().any(|t| t.eq_ignore_ascii_case(&table.table))
             })
     }
@@ -659,7 +676,7 @@ impl TransactionContext {
                 mvcc.inner().open_scan(Some(start), Some(end)).await?
             };
             Ok(RowStream {
-                source: RowStreamSource::Locking(LockingScanState {
+                source: RowStreamSource::Locking(Box::new(LockingScanState {
                     mvcc: Arc::clone(mvcc),
                     ctx: self.clone(),
                     raw_scan,
@@ -667,7 +684,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
-                }),
+                })),
                 buffered,
                 source_done: false,
                 reverse,
@@ -1167,7 +1184,7 @@ impl TransactionContext {
                 mvcc.inner().open_multi_range(merged).await?
             };
             Ok(RowStream {
-                source: RowStreamSource::Locking(LockingScanState {
+                source: RowStreamSource::Locking(Box::new(LockingScanState {
                     mvcc: Arc::clone(mvcc),
                     ctx: self.clone(),
                     raw_scan,
@@ -1175,7 +1192,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
-                }),
+                })),
                 buffered,
                 source_done: false,
                 reverse,
@@ -1211,7 +1228,7 @@ pub struct RowStream {
 enum RowStreamSource {
     Raw(Box<dyn StorageScan>),
     Mvcc(MvccScan),
-    Locking(LockingScanState),
+    Locking(Box<LockingScanState>),
 }
 
 struct LockingScanState {
@@ -1550,6 +1567,7 @@ mod tests {
                     mode: LockMode::Exclusive,
                     wait: LockWait::Wait,
                     of: Vec::new(),
+                    of_tables: Vec::new(),
                 }),
             })
         };

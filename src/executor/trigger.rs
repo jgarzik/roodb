@@ -230,6 +230,17 @@ fn substitute_stmt(
             if let Some(ref mut sel) = update.selection {
                 substitute_expr(sel, vals, event)?;
             }
+            if let Some(ref mut returning) = update.returning {
+                for item in returning {
+                    match item {
+                        sp::SelectItem::UnnamedExpr(e)
+                        | sp::SelectItem::ExprWithAlias { expr: e, .. } => {
+                            substitute_expr(e, vals, event)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let Some(ref mut limit) = update.limit {
                 substitute_expr(limit, vals, event)?;
             }
@@ -249,6 +260,9 @@ fn substitute_stmt(
             }
             if let Some(ref mut sel) = delete.selection {
                 substitute_expr(sel, vals, event)?;
+            }
+            for ob in &mut delete.order_by {
+                substitute_expr(&mut ob.expr, vals, event)?;
             }
             if let Some(ref mut limit) = delete.limit {
                 substitute_expr(limit, vals, event)?;
@@ -643,7 +657,9 @@ pub fn datum_to_sp_value(datum: &Datum) -> sp::Value {
             sp::Value::HexStringLiteral(hex)
         }
         Datum::Bit { value, .. } => sp::Value::Number(value.to_string(), false),
-        Datum::Timestamp(ts) => sp::Value::Number(ts.to_string(), false),
+        Datum::Timestamp(ts) => {
+            sp::Value::SingleQuotedString(crate::protocol::roodb::types::format_timestamp(*ts))
+        }
         Datum::Json(v) => {
             sp::Value::SingleQuotedString(serde_json::to_string(v).unwrap_or_default())
         }

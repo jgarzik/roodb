@@ -1376,15 +1376,17 @@ impl<'a> Resolver<'a> {
 
             // Fill in the specified values at their correct positions
             let is_multi_row = values_rows_ref.len() > 1;
+            let is_temp = self.temp_tables.is_some_and(|m| m.contains_key(&table));
             let defer_not_null = insert.ignore
-                || !self
-                    .catalog
-                    .get_triggers(
-                        &table,
-                        crate::catalog::TriggerTiming::Before,
-                        crate::catalog::TriggerEvent::Insert,
-                    )
-                    .is_empty();
+                || (!is_temp
+                    && !self
+                        .catalog
+                        .get_triggers(
+                            &table,
+                            crate::catalog::TriggerTiming::Before,
+                            crate::catalog::TriggerEvent::Insert,
+                        )
+                        .is_empty());
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
 
@@ -1822,15 +1824,25 @@ impl<'a> Resolver<'a> {
                 .map(|a| a.name.value.clone())
                 .unwrap_or_else(|| canonical_inner.table.clone());
             let mut scope = Scope::new();
-            scope.add_table(&inner_table_alias, &base_name.table, base_def);
+            if let Some(ref m) = inner_map {
+                scope.add_view_over_table(&inner_table_alias, base_def, m);
+            } else {
+                scope.add_table(&inner_table_alias, &base_name.table, base_def);
+            }
 
             // Check projection items: no aggregates/window functions; map column names.
             let mut col_map: HashMap<String, Option<usize>> = HashMap::new();
             for item in &select.projection {
                 match item {
                     sp::SelectItem::Wildcard(_) | sp::SelectItem::QualifiedWildcard(_, _) => {
-                        for (idx, col) in base_def.columns.iter().enumerate() {
-                            col_map.insert(col.name.to_lowercase(), Some(idx));
+                        if let Some(ref m) = inner_map {
+                            for (k, v) in m {
+                                col_map.insert(k.clone(), *v);
+                            }
+                        } else {
+                            for (idx, col) in base_def.columns.iter().enumerate() {
+                                col_map.insert(col.name.to_lowercase(), Some(idx));
+                            }
                         }
                     }
                     sp::SelectItem::UnnamedExpr(expr) => {
@@ -1839,11 +1851,7 @@ impl<'a> Resolver<'a> {
                             return Err(non_updatable());
                         }
                         if let ResolvedExpr::Column(c) = resolved {
-                            let mapped = match &inner_map {
-                                Some(m) => m.get(&c.name.to_lowercase()).copied().flatten(),
-                                None => Some(c.index),
-                            };
-                            col_map.insert(c.name.to_lowercase(), mapped);
+                            col_map.insert(c.name.to_lowercase(), Some(c.index));
                         }
                     }
                     sp::SelectItem::ExprWithAlias { expr, alias } => {
@@ -1852,10 +1860,7 @@ impl<'a> Resolver<'a> {
                             return Err(non_updatable());
                         }
                         let mapped = if let ResolvedExpr::Column(c) = resolved {
-                            match &inner_map {
-                                Some(m) => m.get(&c.name.to_lowercase()).copied().flatten(),
-                                None => Some(c.index),
-                            }
+                            Some(c.index)
                         } else {
                             None
                         };
@@ -1946,7 +1951,11 @@ impl<'a> Resolver<'a> {
 
         let effective_alias = target_alias.as_deref().unwrap_or(&raw_table_name.table);
         let mut scope = Scope::new();
-        scope.add_table(effective_alias, &table_name.table, table_def);
+        if let Some(ref map) = view_col_map {
+            scope.add_view_over_table(effective_alias, table_def, map);
+        } else {
+            scope.add_table(effective_alias, &table_name.table, table_def);
+        }
 
         // Get table column info
         let table_columns: Vec<_> = table_def
@@ -1958,7 +1967,21 @@ impl<'a> Resolver<'a> {
         let target_tables = vec![table_name.clone()];
         let mut resolved_assignments = Vec::new();
         for assign in assignments {
-            let (qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
+            let (db_qual, qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
+            if let Some(ref db) = db_qual {
+                if !db.eq_ignore_ascii_case(&raw_table_name.database) {
+                    return Err(SqlError::mysql(
+                        1054,
+                        "42S22",
+                        format!(
+                            "Unknown column '{}.{}.{}' in 'field list'",
+                            db,
+                            qual.as_deref().unwrap_or(""),
+                            col_name
+                        ),
+                    ));
+                }
+            }
             if let Some(ref q) = qual {
                 if !q.eq_ignore_ascii_case(effective_alias) {
                     return Err(SqlError::mysql(
@@ -2029,6 +2052,7 @@ impl<'a> Resolver<'a> {
         let mut resolved_order_by = Vec::new();
         for ob in order_by {
             let expr = self.resolve_expr(&ob.expr, &scope)?;
+            check_target_not_in_subqueries(&target_tables, &expr)?;
             let asc = ob.options.asc.unwrap_or(true);
             resolved_order_by.push((expr, asc));
         }
@@ -2106,6 +2130,7 @@ impl<'a> Resolver<'a> {
             join_op: Option<&'b sp::JoinOperator>,
         }
 
+        let saved_placeholders = self.placeholder_counter.get();
         let mut metas: Vec<FactorMeta<'_>> = Vec::with_capacity(factors.len());
         let mut seen_aliases: HashSet<String> = HashSet::new();
         for (factor, join_op) in &factors {
@@ -2148,7 +2173,7 @@ impl<'a> Resolver<'a> {
 
         // Determine which factor index each assignment targets, validating 1288 / 1348.
         // Build a preliminary scope just for unqualified assignment-target disambiguation
-        // (including USING/NATURAL coalescing).
+        // (applying USING/NATURAL coalescing only — skip ON so placeholders aren't double-counted).
         let mut prelim_scope = Scope::new();
         for meta in &metas {
             let left_aliases: Vec<String> = prelim_scope
@@ -2158,14 +2183,36 @@ impl<'a> Resolver<'a> {
                 .collect();
             prelim_scope.add_derived_table(&meta.effective_alias, &meta.resolved_ref.columns);
             if let Some(op) = meta.join_op {
-                let jt = convert_join_type(op)?;
-                let _ = self.resolve_join_constraint(
+                let is_using_or_natural = matches!(
                     op,
-                    jt,
-                    &left_aliases,
-                    &meta.effective_alias.to_lowercase(),
-                    &mut prelim_scope,
-                )?;
+                    sp::JoinOperator::Join(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Inner(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Left(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::LeftOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::Right(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::RightOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::FullOuter(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    ) | sp::JoinOperator::CrossJoin(
+                        sp::JoinConstraint::Using(_) | sp::JoinConstraint::Natural
+                    )
+                );
+                if is_using_or_natural {
+                    let jt = convert_join_type(op)?;
+                    let _ = self.resolve_join_constraint(
+                        op,
+                        jt,
+                        &left_aliases,
+                        &meta.effective_alias.to_lowercase(),
+                        &mut prelim_scope,
+                    )?;
+                }
             }
         }
 
@@ -2174,10 +2221,10 @@ impl<'a> Resolver<'a> {
         let mut target_factor_set: HashSet<usize> = HashSet::new();
 
         for assign in assignments {
-            let (qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
+            let (db_qual, qual, col_name) = extract_qualified_assignment_target(&assign.target)?;
             let f_idx = if let Some(ref q) = qual {
                 let q_lc = q.to_lowercase();
-                metas
+                let idx = metas
                     .iter()
                     .position(|m| m.effective_alias.to_lowercase() == q_lc)
                     .ok_or_else(|| {
@@ -2186,7 +2233,21 @@ impl<'a> Resolver<'a> {
                             "42S22",
                             format!("Unknown column '{}.{}' in 'field list'", q, col_name),
                         )
-                    })?
+                    })?;
+                if let Some(ref db) = db_qual {
+                    if metas[idx]
+                        .raw_table_name
+                        .as_ref()
+                        .is_none_or(|tn| !tn.database.eq_ignore_ascii_case(db))
+                    {
+                        return Err(SqlError::mysql(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{}.{}.{}' in 'field list'", db, q, col_name),
+                        ));
+                    }
+                }
+                idx
             } else {
                 // Unqualified column: locate across factors respecting coalesced columns.
                 let mut found_idx: Option<usize> = None;
@@ -2200,7 +2261,7 @@ impl<'a> Resolver<'a> {
                     {
                         if prelim_scope
                             .suppressed_cols
-                            .contains(&(tinfo.column_offset + local_idx))
+                            .contains(&tinfo.global_index(local_idx))
                         {
                             continue;
                         }
@@ -2322,85 +2383,117 @@ impl<'a> Resolver<'a> {
             .collect();
         let mut non_target_tables: Vec<TableName> = Vec::new();
 
+        // Reset placeholder counter before Pass 2 so derived tables and JOIN ON
+        // clauses receive exact left-to-right textual placeholder indices.
+        self.placeholder_counter.set(saved_placeholders);
+
         for (f_idx, meta) in metas.iter().enumerate() {
             let left_aliases: Vec<String> =
                 scope.table_order.iter().map(|(a, _)| a.clone()).collect();
 
-            let table_ref =
-                if let Some((base_name, base_def, vs, view_filter, _)) = unwrapped.get(&f_idx) {
-                    let col_offset = scope.total_columns;
-                    let cols: Vec<_> = base_def
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                c.data_type.clone(),
-                                c.nullable,
-                                c.effective_collation(),
-                            )
-                        })
-                        .collect();
+            let mut pending_join_view_filter: Option<ResolvedExpr> = None;
+            let table_ref = if let Some((base_name, base_def, vs, view_filter, view_col_map)) =
+                unwrapped.get(&f_idx)
+            {
+                let col_offset = scope.total_columns;
+                let cols: Vec<_> = base_def
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.effective_collation(),
+                        )
+                    })
+                    .collect();
+                if let Some(ref map) = view_col_map {
+                    scope.add_view_over_table(&meta.effective_alias, base_def, map);
+                } else {
                     scope.add_table(&meta.effective_alias, &base_name.table, base_def);
-                    let key_col_index = scope.total_columns;
-                    scope.total_columns += 1; // Reserve trailing `__roodb_key__` slot!
-                    target_offsets.insert(f_idx, (col_offset, key_col_index));
+                }
+                let key_col_index = scope.total_columns;
+                scope.total_columns += 1; // Reserve trailing `__roodb_key__` slot!
+                target_offsets.insert(f_idx, (col_offset, key_col_index));
 
-                    if let Some(vf) = view_filter {
-                        let mut shifted = vf.clone();
-                        if col_offset > 0 {
-                            shift_expr_columns(&mut shifted, col_offset);
-                        }
+                if let Some(vf) = view_filter {
+                    let mut shifted = vf.clone();
+                    if col_offset > 0 {
+                        shift_expr_columns(&mut shifted, col_offset);
+                    }
+                    let is_left_or_full_join = meta.join_op.is_some_and(|op| {
+                        matches!(convert_join_type(op), Ok(JoinType::Left | JoinType::Full))
+                    });
+                    if is_left_or_full_join {
+                        pending_join_view_filter = Some(shifted);
+                    } else {
                         extra_filters.push(shifted);
                     }
+                }
 
-                    // Preserve base index hints only if not an unwrapped view.
-                    let hints = if vs.is_none() {
-                        meta.resolved_ref.index_hints.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    ResolvedTableRef {
-                        name: base_name.table.clone(),
-                        table: Some(base_name.clone()),
-                        alias: meta
-                            .explicit_alias
-                            .clone()
-                            .or_else(|| Some(meta.effective_alias.clone())),
-                        columns: cols,
-                        inner_query: None,
-                        index_hints: hints,
-                        view_security: vs.clone(),
-                        include_storage_key: true,
-                    }
+                // Preserve base index hints only if not an unwrapped view.
+                let hints = if vs.is_none() {
+                    meta.resolved_ref.index_hints.clone()
                 } else {
-                    let tr = meta.resolved_ref.clone();
-                    if tr.inner_query.is_some()
-                        || tr.table.as_ref().is_some_and(|t| {
-                            crate::catalog::info_schema::is_info_schema_db(&t.database)
-                        })
-                    {
-                        scope.add_derived_table(&meta.effective_alias, &tr.columns);
-                    } else if let Some(tdef) = self.table_of(&tr) {
-                        scope.add_table(&meta.effective_alias, &tr.name, tdef);
-                        if let Some(ref tn) = tr.table {
-                            if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
-                                non_target_tables.push(tn.clone());
-                            }
+                    Vec::new()
+                };
+                ResolvedTableRef {
+                    name: base_name.table.clone(),
+                    table: Some(base_name.clone()),
+                    alias: meta
+                        .explicit_alias
+                        .clone()
+                        .or_else(|| Some(meta.effective_alias.clone())),
+                    columns: cols,
+                    inner_query: None,
+                    index_hints: hints,
+                    view_security: vs.clone(),
+                    include_storage_key: true,
+                }
+            } else {
+                let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
+                    self.resolve_table_factor(factors[f_idx].0)?
+                } else {
+                    meta.resolved_ref.clone()
+                };
+                if tr.inner_query.is_some()
+                    || tr.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
+                    scope.add_derived_table(&meta.effective_alias, &tr.columns);
+                } else if let Some(tdef) = self.table_of(&tr) {
+                    scope.add_table(&meta.effective_alias, &tr.name, tdef);
+                    if let Some(ref tn) = tr.table {
+                        if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
+                            non_target_tables.push(tn.clone());
                         }
                     }
-                    tr
-                };
+                }
+                tr
+            };
 
             if let Some(op) = meta.join_op {
                 let join_type = convert_join_type(op)?;
-                let condition = self.resolve_join_constraint(
+                let mut condition = self.resolve_join_constraint(
                     op,
                     join_type,
                     &left_aliases,
                     &meta.effective_alias.to_lowercase(),
                     &mut scope,
                 )?;
+                if let Some(vf) = pending_join_view_filter {
+                    condition = Some(match condition {
+                        Some(prev) => ResolvedExpr::BinaryOp {
+                            op: BinaryOp::And,
+                            left: Box::new(prev),
+                            right: Box::new(vf),
+                            result_type: DataType::Boolean,
+                        },
+                        None => vf,
+                    });
+                }
                 resolved_joins.push(ResolvedJoin {
                     table: table_ref,
                     join_type,
@@ -2420,8 +2513,10 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // Resolve all SET assignments against the full driving join scope.
+        // Resolve all SET assignments against the full driving join scope,
+        // recording exact textual left-to-right `assign_order`.
         let mut per_target_assigns: HashMap<usize, Vec<ResolvedAssignment>> = HashMap::new();
+        let mut assign_order: Vec<(usize, usize)> = Vec::with_capacity(assignments.len());
         for (assign, (f_idx, col_name)) in assignments.iter().zip(assign_targets.iter()) {
             let (base_name, base_def, _, _, col_map) = &unwrapped[f_idx];
             let idx = if let Some(ref map) = col_map {
@@ -2454,10 +2549,14 @@ impl<'a> Resolver<'a> {
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_base_vec, &value)?;
-            per_target_assigns
-                .entry(*f_idx)
-                .or_default()
-                .push(ResolvedAssignment { column, value });
+            let target_pos = target_factor_indices
+                .iter()
+                .position(|&fi| fi == *f_idx)
+                .unwrap_or(0);
+            let list = per_target_assigns.entry(*f_idx).or_default();
+            let assign_pos = list.len();
+            list.push(ResolvedAssignment { column, value });
+            assign_order.push((target_pos, assign_pos));
         }
 
         // Resolve WHERE against the full driving join scope and check 1093.
@@ -2510,6 +2609,7 @@ impl<'a> Resolver<'a> {
         Ok(ResolvedStatement::MultiUpdate {
             source,
             targets: resolved_targets,
+            assign_order,
             non_target_tables,
             ignore,
         })
@@ -2560,7 +2660,7 @@ impl<'a> Resolver<'a> {
         };
         reject_info_schema_write(&raw_target)?;
 
-        let (target_table, table_def, view_security, view_filter, _view_col_map) =
+        let (target_table, table_def, view_security, view_filter, view_col_map) =
             self.resolve_updatable_target(&raw_target, "DELETE")?;
         reject_info_schema_write(&target_table)?;
         let resolved_hints = if !from_hints.is_empty() && view_security.is_none() {
@@ -2571,7 +2671,11 @@ impl<'a> Resolver<'a> {
 
         let effective_alias = target_alias.as_deref().unwrap_or(&raw_target.table);
         let mut scope = Scope::new();
-        scope.add_table(effective_alias, &target_table.table, table_def);
+        if let Some(ref map) = view_col_map {
+            scope.add_view_over_table(effective_alias, table_def, map);
+        } else {
+            scope.add_table(effective_alias, &target_table.table, table_def);
+        }
 
         // Get table column info
         let table_columns: Vec<_> = table_def
@@ -2609,6 +2713,7 @@ impl<'a> Resolver<'a> {
         let mut resolved_order_by = Vec::new();
         for ob in &delete.order_by {
             let expr = self.resolve_expr(&ob.expr, &scope)?;
+            check_target_not_in_subqueries(&target_tables, &expr)?;
             let asc = ob.options.asc.unwrap_or(true);
             resolved_order_by.push((expr, asc));
         }
@@ -2727,6 +2832,7 @@ impl<'a> Resolver<'a> {
             is_derived: bool,
             resolved_ref: ResolvedTableRef,
         }
+        let saved_placeholders = self.placeholder_counter.get();
         let mut metas: Vec<DelFactorMeta> = Vec::with_capacity(steps.len());
         let mut seen_aliases: HashSet<String> = HashSet::new();
         for step in &steps {
@@ -2816,6 +2922,7 @@ impl<'a> Resolver<'a> {
                 &'a crate::catalog::TableDef,
                 Option<ViewSecurity>,
                 Option<ResolvedExpr>,
+                Option<HashMap<String, Option<usize>>>,
             ),
         > = HashMap::new();
         for &f_idx in &target_factor_indices {
@@ -2841,90 +2948,117 @@ impl<'a> Resolver<'a> {
                 )
             })?;
             reject_info_schema_write(raw_name)?;
-            let (base_name, base_def, vs, vf, _) =
+            let (base_name, base_def, vs, vf, vmap) =
                 self.resolve_updatable_target(raw_name, "DELETE")?;
             reject_info_schema_write(&base_name)?;
-            unwrapped.insert(f_idx, (base_name, base_def, vs, vf));
+            unwrapped.insert(f_idx, (base_name, base_def, vs, vf, vmap));
         }
 
         // Second pass: build Scope and ResolvedSelect with `include_storage_key = true` on targets.
+        // Reset placeholder counter so derived tables and JOIN ON clauses get textual order.
+        self.placeholder_counter.set(saved_placeholders);
         let mut scope = Scope::new();
         let mut resolved_from = Vec::with_capacity(1);
         let mut resolved_joins = Vec::with_capacity(steps.len().saturating_sub(1));
         let mut target_key_cols: HashMap<usize, usize> = HashMap::new();
         let mut extra_filters: Vec<ResolvedExpr> = Vec::new();
-        let target_base_set: HashSet<TableName> =
-            unwrapped.values().map(|(b, _, _, _)| b.clone()).collect();
+        let target_base_set: HashSet<TableName> = unwrapped
+            .values()
+            .map(|(b, _, _, _, _)| b.clone())
+            .collect();
         let mut non_target_tables: Vec<TableName> = Vec::new();
 
         for (f_idx, (step, meta)) in steps.iter().zip(metas.iter()).enumerate() {
             let left_aliases: Vec<String> =
                 scope.table_order.iter().map(|(a, _)| a.clone()).collect();
 
-            let table_ref =
-                if let Some((base_name, base_def, vs, view_filter)) = unwrapped.get(&f_idx) {
-                    let col_offset = scope.total_columns;
-                    let cols: Vec<_> = base_def
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                c.data_type.clone(),
-                                c.nullable,
-                                c.effective_collation(),
-                            )
-                        })
-                        .collect();
+            let mut pending_join_view_filter: Option<ResolvedExpr> = None;
+            let table_ref = if let Some((base_name, base_def, vs, view_filter, view_col_map)) =
+                unwrapped.get(&f_idx)
+            {
+                let col_offset = scope.total_columns;
+                let cols: Vec<_> = base_def
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.effective_collation(),
+                        )
+                    })
+                    .collect();
+                if let Some(ref map) = view_col_map {
+                    scope.add_view_over_table(&meta.effective_alias, base_def, map);
+                } else {
                     scope.add_table(&meta.effective_alias, &base_name.table, base_def);
-                    let key_col_index = scope.total_columns;
-                    scope.total_columns += 1;
-                    target_key_cols.insert(f_idx, key_col_index);
+                }
+                let key_col_index = scope.total_columns;
+                scope.total_columns += 1;
+                target_key_cols.insert(f_idx, key_col_index);
 
-                    if let Some(vf) = view_filter {
-                        let mut shifted = vf.clone();
-                        if col_offset > 0 {
-                            shift_expr_columns(&mut shifted, col_offset);
-                        }
+                if let Some(vf) = view_filter {
+                    let mut shifted = vf.clone();
+                    if col_offset > 0 {
+                        shift_expr_columns(&mut shifted, col_offset);
+                    }
+                    let is_left_or_full_join = matches!(step, DrivingStep::Join(_, op) if matches!(
+                        convert_join_type(op),
+                        Ok(JoinType::Left | JoinType::Full)
+                    ));
+                    if is_left_or_full_join {
+                        pending_join_view_filter = Some(shifted);
+                    } else {
                         extra_filters.push(shifted);
                     }
+                }
 
-                    let hints = if vs.is_none() {
-                        meta.resolved_ref.index_hints.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    ResolvedTableRef {
-                        name: base_name.table.clone(),
-                        table: Some(base_name.clone()),
-                        alias: meta
-                            .explicit_alias
-                            .clone()
-                            .or_else(|| Some(meta.effective_alias.clone())),
-                        columns: cols,
-                        inner_query: None,
-                        index_hints: hints,
-                        view_security: vs.clone(),
-                        include_storage_key: true,
-                    }
+                let hints = if vs.is_none() {
+                    meta.resolved_ref.index_hints.clone()
                 } else {
-                    let tr = meta.resolved_ref.clone();
-                    if tr.inner_query.is_some()
-                        || tr.table.as_ref().is_some_and(|t| {
-                            crate::catalog::info_schema::is_info_schema_db(&t.database)
-                        })
-                    {
-                        scope.add_derived_table(&meta.effective_alias, &tr.columns);
-                    } else if let Some(tdef) = self.table_of(&tr) {
-                        scope.add_table(&meta.effective_alias, &tr.name, tdef);
-                        if let Some(ref tn) = tr.table {
-                            if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
-                                non_target_tables.push(tn.clone());
-                            }
+                    Vec::new()
+                };
+                ResolvedTableRef {
+                    name: base_name.table.clone(),
+                    table: Some(base_name.clone()),
+                    alias: meta
+                        .explicit_alias
+                        .clone()
+                        .or_else(|| Some(meta.effective_alias.clone())),
+                    columns: cols,
+                    inner_query: None,
+                    index_hints: hints,
+                    view_security: vs.clone(),
+                    include_storage_key: true,
+                }
+            } else {
+                let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
+                    let factor = match step {
+                        DrivingStep::First(f) | DrivingStep::Comma(f) | DrivingStep::Join(f, _) => {
+                            f
+                        }
+                    };
+                    self.resolve_table_factor(factor)?
+                } else {
+                    meta.resolved_ref.clone()
+                };
+                if tr.inner_query.is_some()
+                    || tr.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
+                    scope.add_derived_table(&meta.effective_alias, &tr.columns);
+                } else if let Some(tdef) = self.table_of(&tr) {
+                    scope.add_table(&meta.effective_alias, &tr.name, tdef);
+                    if let Some(ref tn) = tr.table {
+                        if !target_base_set.contains(tn) && !non_target_tables.contains(tn) {
+                            non_target_tables.push(tn.clone());
                         }
                     }
-                    tr
-                };
+                }
+                tr
+            };
 
             match step {
                 DrivingStep::First(_) => resolved_from.push(table_ref),
@@ -2935,13 +3069,24 @@ impl<'a> Resolver<'a> {
                 }),
                 DrivingStep::Join(_, op) => {
                     let join_type = convert_join_type(op)?;
-                    let condition = self.resolve_join_constraint(
+                    let mut condition = self.resolve_join_constraint(
                         op,
                         join_type,
                         &left_aliases,
                         &meta.effective_alias.to_lowercase(),
                         &mut scope,
                     )?;
+                    if let Some(vf) = pending_join_view_filter {
+                        condition = Some(match condition {
+                            Some(prev) => ResolvedExpr::BinaryOp {
+                                op: BinaryOp::And,
+                                left: Box::new(prev),
+                                right: Box::new(vf),
+                                result_type: DataType::Boolean,
+                            },
+                            None => vf,
+                        });
+                    }
                     resolved_joins.push(ResolvedJoin {
                         table: table_ref,
                         join_type,
@@ -2981,7 +3126,7 @@ impl<'a> Resolver<'a> {
 
         let mut resolved_targets = Vec::with_capacity(target_factor_indices.len());
         for &f_idx in &target_factor_indices {
-            let (base_name, _, vs, _) = &unwrapped[&f_idx];
+            let (base_name, _, vs, _, _) = &unwrapped[&f_idx];
             resolved_targets.push(ResolvedMultiDeleteTarget {
                 table: base_name.clone(),
                 alias: metas[f_idx].effective_alias.clone(),
@@ -5054,7 +5199,7 @@ impl<'a> Resolver<'a> {
                 .enumerate()
                 .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
-            let global_idx = table_info.column_offset + local_idx;
+            let global_idx = table_info.global_index(local_idx);
             Ok(ResolvedExpr::Column(ResolvedColumn {
                 table: table_name.to_string(),
                 name: col_info.0.clone(),
@@ -5075,7 +5220,7 @@ impl<'a> Resolver<'a> {
                     .enumerate()
                     .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
                 {
-                    let global_idx = table_info.column_offset + local_idx;
+                    let global_idx = table_info.global_index(local_idx);
                     if scope.suppressed_cols.contains(&global_idx) {
                         continue;
                     }
@@ -5200,7 +5345,7 @@ impl<'a> Resolver<'a> {
                 for la in left_aliases {
                     if let Some(linfo) = scope.tables.get(la) {
                         for (local_idx, (cname, _, _, _)) in linfo.columns.iter().enumerate() {
-                            let global_idx = linfo.column_offset + local_idx;
+                            let global_idx = linfo.global_index(local_idx);
                             if scope.suppressed_cols.contains(&global_idx) {
                                 continue;
                             }
@@ -5228,7 +5373,11 @@ impl<'a> Resolver<'a> {
         scope: &mut Scope,
     ) -> SqlResult<Option<ResolvedExpr>> {
         let mut combined: Option<ResolvedExpr> = None;
+        let mut seen_using: HashSet<String> = HashSet::new();
         for col_name in col_names {
+            if !seen_using.insert(col_name.to_lowercase()) {
+                continue;
+            }
             // Locate in left tables (ignoring already-suppressed duplicate columns).
             let mut left_match: Option<ResolvedColumn> = None;
             for la in left_aliases {
@@ -5239,7 +5388,7 @@ impl<'a> Resolver<'a> {
                         .enumerate()
                         .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(col_name))
                     {
-                        let global_idx = linfo.column_offset + local_idx;
+                        let global_idx = linfo.global_index(local_idx);
                         if scope.suppressed_cols.contains(&global_idx) {
                             continue;
                         }
@@ -5291,7 +5440,7 @@ impl<'a> Resolver<'a> {
             let right_col = ResolvedColumn {
                 table: right_alias.to_string(),
                 name: r_col_info.0.clone(),
-                index: right_info.column_offset + r_local,
+                index: right_info.global_index(r_local),
                 data_type: r_col_info.1.clone(),
                 nullable: r_col_info.2,
                 default_value: None,
@@ -5627,6 +5776,21 @@ struct Scope {
 struct TableInfo {
     columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
     column_offset: usize,
+    /// Optional mapping from exposed column index (e.g. aliased/subset view
+    /// projection) to the physical column index in the underlying base table.
+    col_indices: Option<Vec<usize>>,
+}
+
+impl TableInfo {
+    #[inline]
+    fn global_index(&self, local_idx: usize) -> usize {
+        self.column_offset
+            + self
+                .col_indices
+                .as_ref()
+                .and_then(|m| m.get(local_idx).copied())
+                .unwrap_or(local_idx)
+    }
 }
 
 impl Scope {
@@ -5723,11 +5887,55 @@ impl Scope {
                     })
                     .collect(),
                 column_offset,
+                col_indices: None,
             },
         );
 
         self.table_order.push((alias.to_lowercase(), column_offset));
         self.total_columns += num_columns;
+    }
+
+    /// Add an unwrapped single-table updatable view to scope, exposing ONLY the
+    /// view's projected/aliased column names mapped to their underlying base
+    /// table column indices (while advancing `total_columns` by the full base
+    /// table width so downstream scans keep aligned column offsets).
+    fn add_view_over_table(
+        &mut self,
+        alias: &str,
+        base_def: &crate::catalog::TableDef,
+        view_col_map: &HashMap<String, Option<usize>>,
+    ) {
+        let column_offset = self.total_columns;
+        let mut entries: Vec<(usize, String)> = view_col_map
+            .iter()
+            .filter_map(|(name, idx)| idx.map(|i| (i, name.clone())))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut columns = Vec::with_capacity(entries.len());
+        let mut col_indices = Vec::with_capacity(entries.len());
+        for (base_idx, view_col_name) in entries {
+            if let Some(c) = base_def.columns.get(base_idx) {
+                columns.push((
+                    view_col_name,
+                    c.data_type.clone(),
+                    c.nullable,
+                    c.effective_collation(),
+                ));
+                col_indices.push(base_idx);
+            }
+        }
+
+        self.tables.insert(
+            alias.to_lowercase(),
+            TableInfo {
+                columns,
+                column_offset,
+                col_indices: Some(col_indices),
+            },
+        );
+        self.table_order.push((alias.to_lowercase(), column_offset));
+        self.total_columns += base_def.columns.len();
     }
 
     /// Add a derived table (subquery or view) to scope using pre-computed columns
@@ -5744,6 +5952,7 @@ impl Scope {
             TableInfo {
                 columns: columns.to_vec(),
                 column_offset,
+                col_indices: None,
             },
         );
 
@@ -7152,10 +7361,10 @@ fn check_select_for_target_1093(targets: &[TableName], select: &ResolvedSelect) 
     Ok(())
 }
 
-/// Extract `(optional_table_qualifier, column_name)` from an UPDATE assignment target.
+/// Extract `(optional_db, optional_table_qualifier, column_name)` from an UPDATE assignment target.
 fn extract_qualified_assignment_target(
     target: &sp::AssignmentTarget,
-) -> SqlResult<(Option<String>, String)> {
+) -> SqlResult<(Option<String>, Option<String>, String)> {
     match target {
         sp::AssignmentTarget::ColumnName(name) => {
             let parts: Vec<String> = name
@@ -7167,9 +7376,9 @@ fn extract_qualified_assignment_target(
                 })
                 .collect();
             match parts.as_slice() {
-                [col] => Ok((None, col.clone())),
-                [tbl, col] => Ok((Some(tbl.clone()), col.clone())),
-                [_db, tbl, col] => Ok((Some(tbl.clone()), col.clone())),
+                [col] => Ok((None, None, col.clone())),
+                [tbl, col] => Ok((None, Some(tbl.clone()), col.clone())),
+                [db, tbl, col] => Ok((Some(db.clone()), Some(tbl.clone()), col.clone())),
                 _ => Err(SqlError::Parse(format!(
                     "Invalid assignment target '{}'",
                     name

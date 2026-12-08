@@ -98,6 +98,10 @@ pub struct UpdateRowOutcome {
     pub updated: bool,
     /// True if skipped because of an `IGNORE` duplicate/conversion error.
     pub skipped: bool,
+    /// The final storage key of the row (may differ from `old_key` if the PK moved).
+    pub new_key: Vec<u8>,
+    /// The final row values (including any mutations made by `BEFORE UPDATE` triggers).
+    pub final_row: Row,
     /// Warnings generated under `IGNORE`.
     pub warnings: Vec<(u16, String)>,
 }
@@ -185,6 +189,13 @@ impl<'a> RowMutator<'a> {
         !self.indexes.is_empty() || self.has_before_delete || self.has_after_delete
     }
 
+    /// True if any `UPDATE` trigger or secondary index requires the original
+    /// row (`OLD`) on update.
+    #[inline]
+    pub fn needs_old_row_for_update(&self) -> bool {
+        !self.indexes.is_empty() || self.has_before_update || self.has_after_update
+    }
+
     /// Compute the clustered storage key for `row`, falling back to `row_id`
     /// when the table has no explicit primary key.
     #[inline]
@@ -260,6 +271,7 @@ impl<'a> RowMutator<'a> {
         ctx: &mut TransactionContext,
     ) -> ExecutorResult<InsertRowOutcome> {
         let mut warnings = Vec::new();
+        let mut auto_next = auto_next;
 
         // 1. BEFORE INSERT triggers (may mutate NEW.col in place)
         if self.has_before_insert {
@@ -277,6 +289,22 @@ impl<'a> RowMutator<'a> {
             }
             // Enforce NOT NULL after BEFORE INSERT has had a chance to set NEW.col
             self.enforce_not_null(&mut row, opts.ignore, opts.is_multi_row)?;
+            // If BEFORE INSERT modified an AUTO_INCREMENT column to a positive
+            // value, advance the table's auto-increment counter past it.
+            for &idx in opts.auto_increment_indices {
+                let given = match row.get(idx) {
+                    Ok(Datum::Int(g)) if *g > 0 => Some(*g as u64),
+                    Ok(Datum::UnsignedInt(g)) if *g > 0 => Some(*g),
+                    _ => None,
+                };
+                if let Some(given) = given {
+                    if let Some(mvcc) = self.mvcc {
+                        mvcc.observe_auto_increment(self.layout.id, given).await?;
+                    }
+                    let next = given.saturating_add(1);
+                    auto_next = Some(auto_next.map_or(next, |cur| cur.max(next)));
+                }
+            }
         }
 
         // 2. Compute PK storage key and encode row
@@ -296,7 +324,7 @@ impl<'a> RowMutator<'a> {
         // 4. Conflict resolution: REPLACE, ODKU, or plain INSERT duplicate check
         if opts.replace {
             let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
-            let conflicts = find_unique_conflicts(
+            let conflicts = match find_unique_conflicts(
                 pk_key_opt,
                 self.indexes,
                 self.layout,
@@ -305,15 +333,31 @@ impl<'a> RowMutator<'a> {
                 ctx,
                 false,
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if pk_new_lock {
+                        ctx.unlock_record(&key);
+                    }
+                    return Err(e);
+                }
+            };
             for conflict in conflicts {
-                self.delete_row(conflict.row_key, Some(&conflict.row), None, ctx)
-                    .await?;
+                if let Err(e) = self
+                    .delete_row(conflict.row_key, Some(&conflict.row), None, ctx)
+                    .await
+                {
+                    if pk_new_lock {
+                        ctx.unlock_record(&key);
+                    }
+                    return Err(e);
+                }
                 deleted_conflicts += 1;
             }
         } else if !opts.on_duplicate.is_empty() {
             let pk_key_opt = (!self.pk_column_indices.is_empty()).then_some(key.as_slice());
-            let conflicts = find_unique_conflicts(
+            let conflicts = match find_unique_conflicts(
                 pk_key_opt,
                 self.indexes,
                 self.layout,
@@ -322,11 +366,26 @@ impl<'a> RowMutator<'a> {
                 ctx,
                 true,
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if pk_new_lock {
+                        ctx.unlock_record(&key);
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(conflict) = conflicts.into_iter().next() {
-                let outcome = self
-                    .apply_odku(conflict, &row, pk_key_opt, opts, ctx)
-                    .await?;
+                let outcome = match self.apply_odku(conflict, &row, pk_key_opt, opts, ctx).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if pk_new_lock {
+                            ctx.unlock_record(&key);
+                        }
+                        return Err(e);
+                    }
+                };
                 if pk_new_lock && !ctx.locks_gaps() && !ctx.has_buffered_key(&key) {
                     ctx.unlock_record(&key);
                 }
@@ -407,7 +466,12 @@ impl<'a> RowMutator<'a> {
         }
 
         // 6. Constraint check hook (FKC plugs in here)
-        self.check_write_constraints(&row)?;
+        if let Err(e) = self.check_write_constraints(&row) {
+            if pk_new_lock {
+                ctx.unlock_record(&key);
+            }
+            return Err(e);
+        }
 
         // 7. Emit PK + secondary index changes under DmlWriteProof
         let proof = DmlWriteProof::mint();
@@ -514,7 +578,11 @@ impl<'a> RowMutator<'a> {
             } else {
                 raw_val
             };
-            if *col_idx < col_count && !self.columns[*col_idx].nullable && new_val.is_null() {
+            if *col_idx < col_count
+                && !self.columns[*col_idx].nullable
+                && new_val.is_null()
+                && !self.has_before_update
+            {
                 if opts.ignore {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
                         Datum::from_literal(&parse_default_value(default_expr))
@@ -620,6 +688,7 @@ impl<'a> RowMutator<'a> {
                 opts.ignore,
                 already_locked_pk,
                 false, // BEFORE UPDATE already fired above
+                true,  // ODKU already checked unchanged above
                 ctx,
             )
             .await?;
@@ -644,6 +713,7 @@ impl<'a> RowMutator<'a> {
         row_version: Option<u64>,
         auto_next: Option<u64>,
         ignore: bool,
+        skip_if_unchanged: bool,
         ctx: &mut TransactionContext,
     ) -> ExecutorResult<UpdateRowOutcome> {
         self.update_row_inner(
@@ -655,6 +725,7 @@ impl<'a> RowMutator<'a> {
             ignore,
             None,
             true,
+            skip_if_unchanged,
             ctx,
         )
         .await
@@ -671,6 +742,7 @@ impl<'a> RowMutator<'a> {
         ignore: bool,
         already_locked_pk: Option<&[u8]>,
         fire_before_trigger: bool,
+        skip_if_unchanged: bool,
         ctx: &mut TransactionContext,
     ) -> ExecutorResult<UpdateRowOutcome> {
         let mut warnings = Vec::new();
@@ -696,6 +768,37 @@ impl<'a> RowMutator<'a> {
         let new_value = self.layout.encode(&new_row)?;
         let new_key = self.compute_key(&new_row, None, Some(&old_key));
 
+        // 2b. If requested and the row is unchanged after BEFORE UPDATE triggers,
+        // skip the storage write and do not count it as modified (still fire AFTER
+        // UPDATE triggers, matching MySQL).
+        if skip_if_unchanged
+            && new_key == old_key
+            && !old_row.is_empty()
+            && self.layout.encode(old_row)? == new_value
+        {
+            if self.has_after_update {
+                if let Some(host) = self.trigger_host {
+                    host.fire_triggers(
+                        self.table,
+                        self.columns,
+                        TriggerTiming::After,
+                        TriggerEvent::Update,
+                        Some(old_row),
+                        Some(&mut new_row),
+                        ctx,
+                    )
+                    .await?;
+                }
+            }
+            return Ok(UpdateRowOutcome {
+                updated: false,
+                skipped: false,
+                new_key,
+                final_row: new_row,
+                warnings,
+            });
+        }
+
         // 3. PK-move locking & duplicate check + secondary unique index checking
         if new_key != old_key {
             let locked = ctx.locks_rows();
@@ -704,7 +807,15 @@ impl<'a> RowMutator<'a> {
             } else {
                 false
             };
-            let taken = read_current_row(&new_key, self.mvcc, ctx).await?.is_some();
+            let taken = match read_current_row(&new_key, self.mvcc, ctx).await {
+                Ok(v) => v.is_some(),
+                Err(e) => {
+                    if new_pk_lock {
+                        ctx.unlock_record(&new_key);
+                    }
+                    return Err(e);
+                }
+            };
             if taken {
                 if new_pk_lock {
                     ctx.unlock_record(&new_key);
@@ -719,6 +830,8 @@ impl<'a> RowMutator<'a> {
                     return Ok(UpdateRowOutcome {
                         updated: false,
                         skipped: true,
+                        new_key: old_key,
+                        final_row: old_row.clone(),
                         warnings,
                     });
                 }
@@ -743,6 +856,8 @@ impl<'a> RowMutator<'a> {
                         return Ok(UpdateRowOutcome {
                             updated: false,
                             skipped: true,
+                            new_key: old_key,
+                            final_row: old_row.clone(),
                             warnings,
                         });
                     }
@@ -757,7 +872,12 @@ impl<'a> RowMutator<'a> {
             }
 
             // 4. Constraint check hook (FKC plugs in here)
-            self.check_write_constraints(&new_row)?;
+            if let Err(e) = self.check_write_constraints(&new_row) {
+                if new_pk_lock {
+                    ctx.unlock_record(&new_key);
+                }
+                return Err(e);
+            }
 
             // 5. Emit delete(old_key) + insert(new_key) + secondary index updates
             let proof = DmlWriteProof::mint();
@@ -792,6 +912,8 @@ impl<'a> RowMutator<'a> {
                     return Ok(UpdateRowOutcome {
                         updated: false,
                         skipped: true,
+                        new_key: old_key,
+                        final_row: old_row.clone(),
                         warnings,
                     });
                 }
@@ -836,6 +958,8 @@ impl<'a> RowMutator<'a> {
         Ok(UpdateRowOutcome {
             updated: true,
             skipped: false,
+            new_key,
+            final_row: new_row,
             warnings,
         })
     }

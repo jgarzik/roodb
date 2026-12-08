@@ -765,20 +765,27 @@ impl Parser {
                 let mut stmt_end_tok = toks.len();
                 {
                     let mut sd = 0i32;
+                    let mut case_depth = 0i32;
                     for (p, tok) in toks.iter().enumerate().skip(k + 1) {
                         match tok.kind {
                             TokKind::LParen => sd += 1,
                             TokKind::RParen => sd -= 1,
-                            _ if sd == 0
-                                && ((tok.kind == TokKind::Other
+                            _ if sd == 0 => {
+                                if word_eq(p, "CASE") {
+                                    case_depth += 1;
+                                } else if word_eq(p, "END") && case_depth > 0 {
+                                    case_depth -= 1;
+                                } else if (tok.kind == TokKind::Other
                                     && &sql[tok.start..tok.end] == ";")
-                                    || word_eq(p, "END")
-                                    || word_eq(p, "ELSE")
-                                    || word_eq(p, "ELSEIF")
-                                    || word_eq(p, "UNTIL")) =>
-                            {
-                                stmt_end_tok = p;
-                                break;
+                                    || (case_depth == 0
+                                        && (word_eq(p, "END")
+                                            || word_eq(p, "ELSE")
+                                            || word_eq(p, "ELSEIF")
+                                            || word_eq(p, "UNTIL")))
+                                {
+                                    stmt_end_tok = p;
+                                    break;
+                                }
                             }
                             _ => {}
                         }
@@ -1040,6 +1047,9 @@ impl Parser {
                     }
                 }
                 out.push_str(&sql[cursor..]);
+                if word_eq(0, "CREATE") {
+                    return Cow::Owned(Self::normalize_index_syntax(&out).into_owned());
+                }
                 return Cow::Owned(out);
             }
         }

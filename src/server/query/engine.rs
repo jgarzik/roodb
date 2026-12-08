@@ -290,7 +290,12 @@ fn read_lock_of(
             }
         }
     }
-    Ok(Some(ReadLock { mode, wait, of }))
+    Ok(Some(ReadLock {
+        mode,
+        wait,
+        of,
+        of_tables: Vec::new(),
+    }))
 }
 
 /// Whether a plan is a query that returns rows (rather than a statement
@@ -2024,6 +2029,9 @@ impl QueryEngine {
             raft_node: Arc::clone(&self.raft_node),
             acl_store: Arc::clone(&self.acl_store),
             temp: Arc::clone(&self.temp),
+            mdl: Arc::clone(&self.mdl),
+            fallback_mdl_owner: self.lock_owner(),
+            metadata_lock_wait: self.session.metadata_lock_wait,
             user_variables: self.session.user_variables(),
             connection_collation: self.session.collation_connection,
             client_host: self.client_ip.to_string(),
@@ -2343,13 +2351,12 @@ impl QueryEngine {
             // the proposal is applied are skipped only for the statement's
             // own rows (INSERT IGNORE) when no triggers fired on the table.
             if let Some(txn_id) = implicit_txn_id {
-                let target_has_triggers = match plan {
-                    PhysicalPlan::Insert { table, .. }
-                    | PhysicalPlan::InsertSelect { table, .. } => {
+                let target_has_triggers = {
+                    let catalog = self.catalog.read();
+                    plan.write_targets().iter().any(|table| {
                         !self.temp.is_temp_table(table)
-                            && !self.catalog.read().triggers_on_table(table).is_empty()
-                    }
-                    _ => false,
+                            && !catalog.triggers_on_table(table).is_empty()
+                    })
                 };
                 let ignore_dups = executor.is_ignore_duplicates() && !target_has_triggers;
                 self.end_implicit_txn(txn_id, ignore_dups).await?;
@@ -4792,6 +4799,7 @@ impl QueryEngine {
             mode: crate::txn::LockMode::Shared,
             wait: LockWait::Wait,
             of: Vec::new(),
+            of_tables: Vec::new(),
         })
     }
 
@@ -10453,6 +10461,20 @@ impl QueryEngine {
             (Some(context), implicit)
         };
 
+        let target_has_triggers = {
+            let catalog = self.catalog.read();
+            plan.write_targets().iter().any(|table| {
+                !self.temp.is_temp_table(table) && !catalog.triggers_on_table(table).is_empty()
+            })
+        };
+        let active_tables: std::collections::HashSet<TableName> = plan_use
+            .used
+            .iter()
+            .map(|(t, _)| t.clone())
+            .chain(plan.write_targets())
+            .collect();
+        let trigger_host = self.make_trigger_host(active_tables);
+
         let engine = ExecutorEngine::with_raft(
             mvcc,
             self.catalog.clone(),
@@ -10463,7 +10485,8 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
-        .with_collation(self.session.collation_connection);
+        .with_collation(self.session.collation_connection)
+        .with_trigger_host(trigger_host);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
@@ -10491,10 +10514,8 @@ impl QueryEngine {
         // Under autocommit, a statement that opened its own implicit
         // transaction (one not nested in another statement's) commits now.
         if let Some(txn_id) = implicit_txn_id {
-            match self
-                .end_implicit_txn(txn_id, executor.is_ignore_duplicates())
-                .await
-            {
+            let ignore_dups = executor.is_ignore_duplicates() && !target_has_triggers;
+            match self.end_implicit_txn(txn_id, ignore_dups).await {
                 Ok(()) => {}
                 Err(ProtocolError::Raft(message)) => return Err(message),
                 Err(e) => return Err(e.to_string()),

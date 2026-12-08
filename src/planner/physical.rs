@@ -367,6 +367,7 @@ pub enum PhysicalPlan {
     MultiUpdate {
         source: Box<PhysicalPlan>,
         targets: Vec<PhysicalMultiUpdateTarget>,
+        assign_order: Vec<(usize, usize)>,
         non_target_tables: Vec<TableName>,
         ignore: bool,
     },
@@ -2855,6 +2856,7 @@ impl PhysicalPlanner {
             LogicalPlan::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => {
@@ -2898,6 +2900,7 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::MultiUpdate {
                     source: Box::new(source_phys),
                     targets: phys_targets,
+                    assign_order,
                     non_target_tables,
                     ignore,
                 })

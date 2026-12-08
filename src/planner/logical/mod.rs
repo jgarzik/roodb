@@ -933,6 +933,9 @@ pub enum ResolvedStatement {
         source: ResolvedSelect,
         /// Target table references to update (1 or more).
         targets: Vec<ResolvedMultiUpdateTarget>,
+        /// Textual left-to-right assignment order as `(target_idx, assign_idx)`
+        /// so interleaved multi-table `SET` clauses evaluate in exact MySQL order.
+        assign_order: Vec<(usize, usize)>,
         /// Non-target base tables read by the driving join (for InnoDB S-locking under RR).
         non_target_tables: Vec<TableName>,
         ignore: bool,
@@ -1168,6 +1171,7 @@ pub enum LogicalPlan {
     MultiUpdate {
         source: Box<LogicalPlan>,
         targets: Vec<ResolvedMultiUpdateTarget>,
+        assign_order: Vec<(usize, usize)>,
         non_target_tables: Vec<TableName>,
         ignore: bool,
     },

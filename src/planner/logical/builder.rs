@@ -129,6 +129,7 @@ impl LogicalPlanBuilder {
             ResolvedStatement::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => {
@@ -136,6 +137,7 @@ impl LogicalPlanBuilder {
                 Ok(LogicalPlan::MultiUpdate {
                     source: Box::new(source_plan),
                     targets,
+                    assign_order,
                     non_target_tables,
                     ignore,
                 })

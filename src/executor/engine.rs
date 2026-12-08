@@ -1601,14 +1601,11 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            let of: Vec<String> = non_target_tables
-                                .iter()
-                                .map(|t| t.table.to_lowercase())
-                                .collect();
                             ctx.with_read_lock(super::context::ReadLock {
                                 mode: crate::txn::LockMode::Shared,
                                 wait: super::context::LockWait::Wait,
-                                of,
+                                of: Vec::new(),
+                                of_tables: non_target_tables.clone(),
                             })
                         } else {
                             ctx
@@ -1642,6 +1639,7 @@ impl ExecutorEngine {
             PhysicalPlan::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => {
@@ -1649,14 +1647,11 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            let of: Vec<String> = non_target_tables
-                                .iter()
-                                .map(|t| t.table.to_lowercase())
-                                .collect();
                             ctx.with_read_lock(super::context::ReadLock {
                                 mode: crate::txn::LockMode::Shared,
                                 wait: super::context::LockWait::Wait,
-                                of,
+                                of: Vec::new(),
+                                of_tables: non_target_tables.clone(),
                             })
                         } else {
                             ctx
@@ -1686,6 +1681,7 @@ impl ExecutorEngine {
                 Ok(Box::new(MultiUpdate::new(
                     source_exec,
                     exec_targets,
+                    assign_order.clone(),
                     Arc::clone(params),
                     self.mvcc.clone(),
                     self.writer_context(),

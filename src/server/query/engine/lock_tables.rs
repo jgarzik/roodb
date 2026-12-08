@@ -482,16 +482,25 @@ impl QueryEngine {
                     temporary: false,
                 });
             }
-            if spec.write && !temporary && covers.is_empty() {
-                for (name, write) in self.trigger_tables(&table, None) {
-                    implicit.push(TableLock {
-                        alias: name.table.clone(),
-                        table: name,
-                        write,
-                        implicit: true,
-                        covers: Vec::new(),
-                        temporary: false,
-                    });
+            if spec.write && !temporary {
+                let trigger_roots: Vec<TableName> = if covers.is_empty() {
+                    vec![table.clone()]
+                } else {
+                    main.clone()
+                };
+                for root in &trigger_roots {
+                    for (name, write) in self.trigger_tables(root, None) {
+                        if !implicit.iter().any(|l| l.table == name && l.write >= write) {
+                            implicit.push(TableLock {
+                                alias: name.table.clone(),
+                                table: name,
+                                write,
+                                implicit: true,
+                                covers: Vec::new(),
+                                temporary: false,
+                            });
+                        }
+                    }
                 }
             }
             locks.push(TableLock {
@@ -508,29 +517,42 @@ impl QueryEngine {
     }
 
     /// The tables the triggers of `table` use (those for `events` only,
-    /// if given), each once, with whether one of them writes it.
+    /// if given), each once, with whether one of them writes it. Traverses
+    /// trigger chains transitively (e.g. `t1 -> t2 -> t3`).
     fn trigger_tables(
         &self,
         table: &TableName,
         events: Option<&[TriggerEvent]>,
     ) -> Vec<(TableName, bool)> {
-        let triggers = self.catalog.read().triggers_on_table(table);
         let mut tables: Vec<(TableName, bool)> = Vec::new();
-        for trigger in triggers {
-            if events.is_some_and(|events| !events.contains(&trigger.event)) {
-                continue;
-            }
-            for stmt in trigger.statements() {
-                for u in uses_of(stmt) {
-                    let Some(name) = self.canonical_in(&u.name, Some(&table.database)) else {
-                        continue;
-                    };
-                    if name == *table || self.temp.is_temp_table(&name) {
-                        continue;
-                    }
-                    match tables.iter_mut().find(|(t, _)| *t == name) {
-                        Some((_, write)) => *write |= u.write,
-                        None => tables.push((name, u.write)),
+        let mut visited: std::collections::HashSet<TableName> = std::collections::HashSet::new();
+        visited.insert(table.clone());
+        let mut queue: std::collections::VecDeque<(TableName, Option<&[TriggerEvent]>)> =
+            std::collections::VecDeque::new();
+        queue.push_back((table.clone(), events));
+
+        while let Some((cur_table, cur_events)) = queue.pop_front() {
+            let triggers = self.catalog.read().triggers_on_table(&cur_table);
+            for trigger in triggers {
+                if cur_events.is_some_and(|evs| !evs.contains(&trigger.event)) {
+                    continue;
+                }
+                for stmt in trigger.statements() {
+                    for u in uses_of(stmt) {
+                        let Some(name) = self.canonical_in(&u.name, Some(&cur_table.database))
+                        else {
+                            continue;
+                        };
+                        if name == *table || self.temp.is_temp_table(&name) {
+                            continue;
+                        }
+                        match tables.iter_mut().find(|(t, _)| *t == name) {
+                            Some((_, write)) => *write |= u.write,
+                            None => tables.push((name.clone(), u.write)),
+                        }
+                        if u.write && visited.insert(name.clone()) {
+                            queue.push_back((name, None));
+                        }
                     }
                 }
             }
@@ -686,6 +708,58 @@ impl QueryEngine {
             _ => return Ok(()),
         };
 
+        // For multi-table UPDATE with unqualified SET columns (`UPDATE t1 JOIN
+        // t2 ... SET col_of_t2 = ...`), resolve which joined table owns each
+        // unqualified column via the catalog instead of blaming uses[0].
+        let mut uses = uses;
+        if let sp::Statement::Update(update) = stmt {
+            if uses.len() > 1 {
+                let mut has_unqualified = false;
+                let mut qualified_targets: Vec<String> = Vec::new();
+                let mut unqualified_cols: Vec<String> = Vec::new();
+                for assignment in &update.assignments {
+                    if let sp::AssignmentTarget::ColumnName(column) = &assignment.target {
+                        if column.0.len() >= 2 {
+                            let qualifier = &column.0[column.0.len() - 2];
+                            qualified_targets.push(match qualifier.as_ident() {
+                                Some(ident) => ident.value.clone(),
+                                None => qualifier.to_string(),
+                            });
+                        } else if let Some(col_ident) = column.0.first().and_then(|p| p.as_ident())
+                        {
+                            has_unqualified = true;
+                            unqualified_cols.push(col_ident.value.clone());
+                        }
+                    }
+                }
+                if has_unqualified {
+                    let catalog = self.catalog.read();
+                    let temp_map = self.temp.table_defs_snapshot();
+                    for u in &mut uses {
+                        let known = u.known_as();
+                        let mut is_write = qualified_targets.iter().any(|t| t == &known);
+                        if !is_write {
+                            if let Some(tbl_name) = self.canonical_in(&u.name, None) {
+                                let table_def = temp_map
+                                    .as_ref()
+                                    .and_then(|m| m.get(&tbl_name))
+                                    .or_else(|| catalog.get_table(&tbl_name));
+                                if let Some(td) = table_def {
+                                    if unqualified_cols
+                                        .iter()
+                                        .any(|col| td.get_column(col).is_some())
+                                    {
+                                        is_write = true;
+                                    }
+                                }
+                            }
+                        }
+                        u.write = is_write;
+                    }
+                }
+            }
+        }
+
         // Each lock serves one use in a statement. First every table must
         // have a lock (1100), the tables a written table's triggers use
         // too; then a written one must have a WRITE lock (1099).
@@ -737,21 +811,37 @@ impl QueryEngine {
             }
         }
         let events = events_of(stmt);
+        let mut trigger_writes: Vec<TableName> = Vec::new();
         for (i, _) in &written {
-            let table = &locked.locks[*i].table;
-            for (name, _) in self.trigger_tables(table, Some(&events)) {
-                if !locked
-                    .locks
-                    .iter()
-                    .any(|lock| !lock.temporary && lock.table == name)
-                {
-                    return Err(not_locked(&name.table));
+            let mut roots: Vec<TableName> = vec![locked.locks[*i].table.clone()];
+            roots.extend(locked.locks[*i].covers.iter().cloned());
+            for root in &roots {
+                for (name, req_write) in self.trigger_tables(root, Some(&events)) {
+                    if !locked
+                        .locks
+                        .iter()
+                        .any(|lock| !lock.temporary && lock.table == name)
+                    {
+                        return Err(not_locked(&name.table));
+                    }
+                    if req_write {
+                        trigger_writes.push(name);
+                    }
                 }
             }
         }
         for (i, known_as) in &written {
             if !locked.locks[*i].write {
                 return Err(read_locked(known_as));
+            }
+        }
+        for name in &trigger_writes {
+            if !locked
+                .locks
+                .iter()
+                .any(|lock| !lock.temporary && lock.table == *name && lock.write)
+            {
+                return Err(read_locked(&name.table));
             }
         }
         Ok(())

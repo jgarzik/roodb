@@ -203,6 +203,35 @@ impl Update {
 }
 
 impl Update {
+    /// True if secondary indexes or `BEFORE`/`AFTER UPDATE` triggers need the
+    /// original row (`OLD`) before applying assignments.
+    fn needs_old_row(&self) -> bool {
+        !self.indexes.is_empty()
+            || self.trigger_host.as_ref().is_some_and(|h| {
+                h.has_triggers(
+                    &self.table,
+                    crate::catalog::TriggerTiming::Before,
+                    crate::catalog::TriggerEvent::Update,
+                ) || h.has_triggers(
+                    &self.table,
+                    crate::catalog::TriggerTiming::After,
+                    crate::catalog::TriggerEvent::Update,
+                )
+            })
+    }
+
+    /// True if this table has `BEFORE UPDATE` triggers (so NULL assignments to
+    /// NOT NULL columns are deferred until `RowMutator::update_row`).
+    fn has_before_update_triggers(&self) -> bool {
+        self.trigger_host.as_ref().is_some_and(|h| {
+            h.has_triggers(
+                &self.table,
+                crate::catalog::TriggerTiming::Before,
+                crate::catalog::TriggerEvent::Update,
+            )
+        })
+    }
+
     /// Emit the row mutation through [`RowMutator`] (triggers, PK/secondary-index
     /// locking & duplicate checks, constraints, and write-set emission).
     async fn emit_row_change(
@@ -232,6 +261,7 @@ impl Update {
                 row_version,
                 None,
                 self.ignore,
+                false,
                 ctx,
             )
             .await?;
@@ -317,16 +347,17 @@ impl Update {
                     return Ok(());
                 }
             }
-            let old_row = if self.indexes.is_empty() {
-                Row::empty()
-            } else {
+            let old_row = if self.needs_old_row() {
                 row.clone()
+            } else {
+                Row::empty()
             };
+            let defer_not_null = self.has_before_update_triggers();
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
-                if new_value.is_null() && !col.nullable {
+                if new_value.is_null() && !col.nullable && !defer_not_null {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
@@ -391,16 +422,17 @@ impl Update {
                     continue;
                 }
             }
-            let old_row = if self.indexes.is_empty() {
-                Row::empty()
-            } else {
+            let old_row = if self.needs_old_row() {
                 row.clone()
+            } else {
+                Row::empty()
             };
+            let defer_not_null = self.has_before_update_triggers();
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
-                if new_value.is_null() && !col.nullable {
+                if new_value.is_null() && !col.nullable && !defer_not_null {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;
@@ -724,16 +756,17 @@ impl Update {
 
         // Perform the updates
         for (key, _value, row_version, mut row) in matching {
-            let old_row = if self.indexes.is_empty() {
-                Row::empty()
-            } else {
+            let old_row = if self.needs_old_row() {
                 row.clone()
+            } else {
+                Row::empty()
             };
+            let defer_not_null = self.has_before_update_triggers();
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut new_value = eval!(expr, &eval_ctx)?;
-                if new_value.is_null() && !col.nullable {
+                if new_value.is_null() && !col.nullable && !defer_not_null {
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
                 new_value = super::eval::coerce_to_column_type(new_value, &col.data_type)?;

@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -41,7 +42,9 @@ use crate::server::temp_store::SessionStorage;
 use crate::sql::{AclStore, EffectivePrivileges, Resolver, TypeChecker};
 use crate::txn::MvccStorage;
 
-use super::{commits_implicitly, ends_transaction, sql_query_error, COMMIT_IN_TRIGGER};
+use super::{
+    commits_implicitly, ends_transaction, metadata_lock_error, sql_query_error, COMMIT_IN_TRIGGER,
+};
 
 /// Maximum nested trigger invocation depth (guards against indirect cycles).
 const MAX_TRIGGER_DEPTH: u32 = 32;
@@ -53,6 +56,9 @@ pub(super) struct EngineTriggerHost {
     pub raft_node: Arc<RaftNode>,
     pub acl_store: Arc<AclStore>,
     pub temp: Arc<SessionStorage>,
+    pub mdl: Arc<crate::txn::MdlSession>,
+    pub fallback_mdl_owner: u64,
+    pub metadata_lock_wait: Duration,
     pub user_variables: UserVariables,
     pub connection_collation: CollationId,
     pub client_host: String,
@@ -92,6 +98,43 @@ impl EngineTriggerHost {
             prev: prev.flatten(),
         }
     }
+    async fn acquire_trigger_mdl(
+        &self,
+        used_tables: &[TableName],
+        write_targets: &[TableName],
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<()> {
+        if used_tables.is_empty() {
+            return Ok(());
+        }
+        let owner = if ctx.txn_id != 0 {
+            ctx.txn_id
+        } else {
+            self.fallback_mdl_owner
+        };
+        let wait = self.metadata_lock_wait;
+        for name in used_tables {
+            if self.temp.is_temp_table(name)
+                || name.database.eq_ignore_ascii_case("information_schema")
+                || name.database.eq_ignore_ascii_case("performance_schema")
+            {
+                continue;
+            }
+            let res = if write_targets.contains(name) {
+                self.mdl.lock_shared_write(owner, name, wait).await
+            } else {
+                self.mdl.lock_shared(owner, name, wait).await
+            };
+            if let Err(e) = res {
+                return Err(match metadata_lock_error(e) {
+                    crate::server::query::error::ProtocolError::Executor(exec_err) => exec_err,
+                    other => ExecutorError::Internal(other.to_string()),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_definer_privileges(
         &self,
         definer: &crate::sql::AccountId,
@@ -120,13 +163,14 @@ impl EngineTriggerHost {
         let query = crate::sql::Parser::parse_one(&format!("SELECT {}", expr))
             .map_err(|e| sql_err_to_exec(&e))?;
 
-        let (compiled, reqs) = {
+        let (compiled, reqs, used_tables) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), Some(database.to_string()))
                 .with_connection_collation(self.connection_collation);
             let resolved = resolver.resolve(query).map_err(|e| sql_err_to_exec(&e))?;
+            let used_tables = resolver.used_tables();
             TypeChecker::check(&resolved).map_err(|e| sql_err_to_exec(&e))?;
             let reqs = super::required_privileges_for_stmt(
                 &resolved,
@@ -143,17 +187,20 @@ impl EngineTriggerHost {
                     .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             let compiled =
                 CompiledPlan::compile_with_collation(physical, self.connection_collation);
-            (compiled, reqs)
+            (compiled, reqs, used_tables)
         };
 
         definer_privs
             .authorize_with_acl(&self.acl_store, &reqs, &self.client_host)
             .map_err(|e| ExecutorError::mysql(e.code, e.sql_state, e.message))?;
 
+        self.acquire_trigger_mdl(&used_tables, &[], ctx).await?;
+
+        let stmt_ctx = ctx.with_reads_at(ctx.write_set_mark());
         let engine = ExecutorEngine::with_raft(
             Arc::clone(&self.mvcc),
             Arc::clone(&self.catalog),
-            Some(ctx.clone().current()),
+            Some(stmt_ctx),
             Arc::clone(&self.raft_node),
             self.user_variables.clone(),
         )
@@ -245,28 +292,38 @@ impl EngineTriggerHost {
                     ..
                 } if values.len() == 1 => {
                     let var_name = variable.to_string();
-                    if let Some(stripped) = var_name.strip_prefix('@') {
-                        let key = stripped.trim_matches('`').to_ascii_lowercase();
-                        let val = self
-                            .eval_trigger_expr(values[0].clone(), database, definer_privs, ctx)
-                            .await?;
-                        self.user_variables.write().insert(key, val);
-                        return Ok(());
-                    }
-                }
-                sp::Set::MultipleAssignments { assignments }
-                    if assignments
-                        .iter()
-                        .all(|a| a.name.to_string().starts_with('@')) =>
-                {
-                    for a in assignments {
-                        let var_name = a.name.to_string();
+                    if !var_name.starts_with("@@") {
                         if let Some(stripped) = var_name.strip_prefix('@') {
                             let key = stripped.trim_matches('`').to_ascii_lowercase();
                             let val = self
-                                .eval_trigger_expr(a.value.clone(), database, definer_privs, ctx)
+                                .eval_trigger_expr(values[0].clone(), database, definer_privs, ctx)
                                 .await?;
                             self.user_variables.write().insert(key, val);
+                            return Ok(());
+                        }
+                    }
+                }
+                sp::Set::MultipleAssignments { assignments }
+                    if assignments.iter().all(|a| {
+                        let s = a.name.to_string();
+                        s.starts_with('@') && !s.starts_with("@@")
+                    }) =>
+                {
+                    for a in assignments {
+                        let var_name = a.name.to_string();
+                        if !var_name.starts_with("@@") {
+                            if let Some(stripped) = var_name.strip_prefix('@') {
+                                let key = stripped.trim_matches('`').to_ascii_lowercase();
+                                let val = self
+                                    .eval_trigger_expr(
+                                        a.value.clone(),
+                                        database,
+                                        definer_privs,
+                                        ctx,
+                                    )
+                                    .await?;
+                                self.user_variables.write().insert(key, val);
+                            }
                         }
                     }
                     return Ok(());
@@ -276,7 +333,7 @@ impl EngineTriggerHost {
         }
 
         // Resolve, validate 1442 & 1792, check DEFINER ACL, plan & compile.
-        let (compiled, reqs, child_active) = {
+        let (compiled, reqs, child_active, used_tables, write_targets) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
             let resolver = Resolver::new(&catalog_guard)
@@ -323,12 +380,13 @@ impl EngineTriggerHost {
             );
 
             // Collect tables used by this trigger statement into the nested active set.
+            let used_tables = resolver.used_tables();
             let mut next_active = (*self.active_tables).clone();
             for t in &write_targets {
                 next_active.insert(t.clone());
             }
-            for t in resolver.used_tables() {
-                next_active.insert(t);
+            for t in &used_tables {
+                next_active.insert(t.clone());
             }
 
             let logical = LogicalPlanBuilder::build(resolved)
@@ -339,7 +397,13 @@ impl EngineTriggerHost {
                     .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             let compiled =
                 CompiledPlan::compile_with_collation(physical, self.connection_collation);
-            (compiled, reqs, Arc::new(next_active))
+            (
+                compiled,
+                reqs,
+                Arc::new(next_active),
+                used_tables,
+                write_targets,
+            )
         };
 
         // Enforce DEFINER privileges before executing.
@@ -347,12 +411,18 @@ impl EngineTriggerHost {
             .authorize_with_acl(&self.acl_store, &reqs, &self.client_host)
             .map_err(|e| ExecutorError::mysql(e.code, e.sql_state, e.message))?;
 
+        self.acquire_trigger_mdl(&used_tables, &write_targets, ctx)
+            .await?;
+
         let child_host: Arc<dyn TriggerHost> = Arc::new(EngineTriggerHost {
             catalog: Arc::clone(&self.catalog),
             mvcc: Arc::clone(&self.mvcc),
             raft_node: Arc::clone(&self.raft_node),
             acl_store: Arc::clone(&self.acl_store),
             temp: Arc::clone(&self.temp),
+            mdl: Arc::clone(&self.mdl),
+            fallback_mdl_owner: self.fallback_mdl_owner,
+            metadata_lock_wait: self.metadata_lock_wait,
             user_variables: self.user_variables.clone(),
             connection_collation: self.connection_collation,
             client_host: self.client_host.clone(),
@@ -362,10 +432,11 @@ impl EngineTriggerHost {
             activity: self.activity.clone(),
         });
 
+        let stmt_ctx = ctx.with_reads_at(ctx.write_set_mark());
         let engine = ExecutorEngine::with_raft(
             Arc::clone(&self.mvcc),
             Arc::clone(&self.catalog),
-            Some(ctx.clone().current()),
+            Some(stmt_ctx),
             Arc::clone(&self.raft_node),
             self.user_variables.clone(),
         )

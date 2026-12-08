@@ -687,3 +687,224 @@ async fn test_multi_table_dml_isolation_locking_and_acl() {
         1142
     );
 }
+
+#[tokio::test]
+async fn test_review_regressions() {
+    let server = TestServer::start("multi_dml").await;
+    let mut c = server.connect().await;
+
+    // 1. Single-table UPDATE on table WITHOUT secondary indexes passes real OLD.col to triggers
+    c.query_drop("CREATE TABLE rr_upd (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TRIGGER rr_upd_au AFTER UPDATE ON rr_upd FOR EACH ROW SET @rr_old = OLD.v, @rr_new = NEW.v",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO rr_upd VALUES (1, 10)")
+        .await
+        .unwrap();
+    c.query_drop("UPDATE rr_upd SET v = 25 WHERE id = 1")
+        .await
+        .unwrap();
+    let old_new: (Option<i64>, Option<i64>) = c
+        .query_first("SELECT @rr_old, @rr_new")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_new, (Some(10), Some(25)));
+
+    // 2. DML inside stored procedure fires BEFORE/AFTER triggers
+    c.query_drop("CREATE TABLE rr_sp (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TRIGGER rr_sp_ai AFTER INSERT ON rr_sp FOR EACH ROW SET @rr_sp_fired = NEW.v",
+    )
+    .await
+    .unwrap();
+    c.query_drop("CREATE PROCEDURE rr_sp_ins() BEGIN INSERT INTO rr_sp VALUES (1, 77); END")
+        .await
+        .unwrap();
+    c.query_drop("SET @rr_sp_fired = 0").await.unwrap();
+    c.query_drop("CALL rr_sp_ins()").await.unwrap();
+    let fired: i64 = c.query_first("SELECT @rr_sp_fired").await.unwrap().unwrap();
+    assert_eq!(fired, 77);
+
+    // 3. UPDATE IGNORE / DELETE IGNORE with CASE ... ELSE ... END does not truncate
+    c.query_drop("CREATE TABLE rr_case (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_case VALUES (1, 1), (2, 2)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "UPDATE IGNORE rr_case SET v = CASE WHEN id = 1 THEN 10 ELSE 20 END ORDER BY id LIMIT 2",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i32, i32)> = c
+        .query("SELECT id, v FROM rr_case ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 10), (2, 20)]);
+    c.query_drop("DELETE IGNORE FROM rr_case WHERE CASE WHEN id = 2 THEN 1 ELSE 0 END = 1")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32)> = c
+        .query("SELECT id, v FROM rr_case ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 10)]);
+
+    // 4. Prepared MultiUpdate with `?` in JOIN ON and SET does not double-increment placeholders
+    c.query_drop("CREATE TABLE rr_p1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query_drop("CREATE TABLE rr_p2 (id INT PRIMARY KEY, k INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_p1 VALUES (1, 0), (2, 0)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_p2 VALUES (1, 5), (2, 6)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "PREPARE rr_ps FROM 'UPDATE rr_p1 JOIN rr_p2 ON rr_p1.id = rr_p2.id AND rr_p2.k = ? SET rr_p1.v = ?'",
+    )
+    .await
+    .unwrap();
+    c.query_drop("SET @rr_k = 5, @rr_v = 99").await.unwrap();
+    c.query_drop("EXECUTE rr_ps USING @rr_k, @rr_v")
+        .await
+        .unwrap();
+    c.query_drop("DEALLOCATE PREPARE rr_ps").await.unwrap();
+    let rows: Vec<(i32, i32)> = c
+        .query("SELECT id, v FROM rr_p1 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 99), (2, 0)]);
+
+    // 5. Aliased/subset updatable view + nested view
+    c.query_drop("CREATE TABLE rr_vt (id INT PRIMARY KEY, a INT, secret INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_vt VALUES (1, 10, 1), (2, 20, 0)")
+        .await
+        .unwrap();
+    c.query_drop("CREATE VIEW rr_v1 AS SELECT id AS vid, a AS va FROM rr_vt WHERE secret = 1")
+        .await
+        .unwrap();
+    c.query_drop("CREATE VIEW rr_v2 AS SELECT vid AS id2, va AS a2 FROM rr_v1")
+        .await
+        .unwrap();
+    c.query_drop("UPDATE rr_v2 SET a2 = id2 + 100 WHERE id2 = 1")
+        .await
+        .unwrap();
+    // Unprojected base column `secret` must not be exposed via view
+    assert_eq!(
+        err_code(&mut c, "UPDATE rr_v1 SET va = secret WHERE vid = 1").await,
+        1054
+    );
+    let rows: Vec<(i32, i32, i32)> = c
+        .query("SELECT id, a, secret FROM rr_vt ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 101, 1), (2, 20, 0)]);
+
+    // 6. Interleaved multi-table SET evaluates strictly left-to-right & no-op trigger update ROW_COUNT == 0
+    c.query_drop("CREATE TABLE rr_i1 (id INT PRIMARY KEY, a INT, c INT)")
+        .await
+        .unwrap();
+    c.query_drop("CREATE TABLE rr_i2 (id INT PRIMARY KEY, b INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_i1 VALUES (1, 0, 0)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_i2 VALUES (1, 0)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "UPDATE rr_i1 JOIN rr_i2 ON rr_i1.id = rr_i2.id \
+         SET rr_i1.a = 10, rr_i2.b = rr_i1.a + 1, rr_i1.c = rr_i2.b + 1",
+    )
+    .await
+    .unwrap();
+    let r1: (i32, i32, i32) = c
+        .query_first("SELECT id, a, c FROM rr_i1 WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    let r2: (i32, i32) = c
+        .query_first("SELECT id, b FROM rr_i2 WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1, (1, 10, 12));
+    assert_eq!(r2, (1, 11));
+
+    c.query_drop("CREATE TRIGGER rr_i1_au AFTER UPDATE ON rr_i1 FOR EACH ROW SET @rr_noop_tr = 1")
+        .await
+        .unwrap();
+    c.query_drop("SET @rr_noop_tr = 0").await.unwrap();
+    c.query_drop("UPDATE rr_i1 JOIN rr_i2 ON rr_i1.id = rr_i2.id SET rr_i1.a = rr_i1.a")
+        .await
+        .unwrap();
+    let rc_and_tr: (i64, i64) = c
+        .query_first("SELECT ROW_COUNT(), @rr_noop_tr")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rc_and_tr, (0, 1));
+
+    // 7. LOCK TABLES rejects unqualified multi-table UPDATE writing to a READ-locked second table
+    c.query_drop("CREATE TABLE rr_lt1 (id INT PRIMARY KEY, c1 INT)")
+        .await
+        .unwrap();
+    c.query_drop("CREATE TABLE rr_lt2 (id INT PRIMARY KEY, only_in_lt2 INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_lt1 VALUES (1, 1)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_lt2 VALUES (1, 2)")
+        .await
+        .unwrap();
+    c.query_drop("LOCK TABLES rr_lt1 WRITE, rr_lt2 READ")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(
+            &mut c,
+            "UPDATE rr_lt1 JOIN rr_lt2 ON rr_lt1.id = rr_lt2.id SET only_in_lt2 = 9"
+        )
+        .await,
+        1099
+    );
+    c.query_drop("UNLOCK TABLES").await.unwrap();
+
+    // 8. BEFORE INSERT modifying AUTO_INCREMENT advances table counter
+    c.query_drop("CREATE TABLE rr_ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TRIGGER rr_ai_bi BEFORE INSERT ON rr_ai FOR EACH ROW \
+         SET NEW.id = IF(NEW.v = 1, 100, NEW.id)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO rr_ai (v) VALUES (1)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO rr_ai (v) VALUES (2)")
+        .await
+        .unwrap();
+    let ai_rows: Vec<(i32, i32)> = c
+        .query("SELECT id, v FROM rr_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ai_rows, vec![(100, 1), (101, 2)]);
+}

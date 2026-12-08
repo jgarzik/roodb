@@ -337,8 +337,8 @@ so each index's gap range is isolated to its own key space.
 - *Multi-table `UPDATE` / `DELETE`* (`src/executor/multi_dml.rs`) run their
   driving join with InnoDB `S`-locks on non-target joined tables under
   `REPEATABLE READ` (snapshot reads under `READ COMMITTED`), and acquire
-  `X`-locks on matched target rows inside `RowMutator` before firing triggers
-  and mutating rows.
+  `X`-locks on matched target rows in `MultiUpdate` / `MultiDelete` before
+  calling `RowMutator` to fire triggers and mutate rows.
 - Because locking reads acquire `(secondary index → clustered row)` while
   primary-key DML acquires `(clustered row → secondary index)`, opposite-order
   concurrent access can form a cycle in `LockManager`'s wait-for graph and is

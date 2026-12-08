@@ -593,7 +593,7 @@ views, subqueries, primary-key updates, and primary/secondary index scans
 reverse), locking secondary index gaps and entries before clustered rows.
 
 Multi-table `UPDATE` joins `table_references` (comma joins, `INNER`/`LEFT`/
-`RIGHT`/`CROSS`/`NATURAL` joins, `ON`/`USING`, derived tables, CTEs, and
+`RIGHT`/`CROSS`/`NATURAL` joins, `ON`/`USING`, derived tables, and
 simple updatable views), updates one or more target tables with expressions
 referencing any joined table, deduplicates target updates per target alias,
 maintains all secondary indexes, and fires `BEFORE`/`AFTER UPDATE` triggers.
@@ -601,8 +601,9 @@ Non-target joined tables take InnoDB `S`-locks under `REPEATABLE READ` (and
 snapshot reads under `READ COMMITTED`). MySQL errors are enforced: `ORDER BY`
 / `LIMIT` on multi-table `UPDATE` (1221), duplicate table/alias (1066),
 target table referenced directly in a subquery (1093), non-updatable target
-view or derived table (1288), and composite primary-key update collisions in
-join-driven updates (1706). `SET col = DEFAULT` is not yet supported.
+view or derived table (1288), and primary-key updates on a base table
+referenced under multiple target aliases (1706). `SET col = DEFAULT` is not
+yet supported.
 
 ### DELETE
 

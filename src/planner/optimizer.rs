@@ -210,11 +210,13 @@ impl PredicatePushdown {
             LogicalPlan::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => LogicalPlan::MultiUpdate {
                 source: Box::new(self.transform(*source)),
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             },
@@ -396,11 +398,13 @@ impl FilterMerge {
             LogicalPlan::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => LogicalPlan::MultiUpdate {
                 source: Box::new(self.transform(*source)),
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             },
@@ -634,11 +638,13 @@ impl PredicateNormalize {
             LogicalPlan::MultiUpdate {
                 source,
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             } => LogicalPlan::MultiUpdate {
                 source: Box::new(self.transform(*source)),
                 targets,
+                assign_order,
                 non_target_tables,
                 ignore,
             },
