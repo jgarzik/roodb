@@ -1453,6 +1453,9 @@ impl PhysicalPlan {
                         for arg in &a.args {
                             collect_expr(arg, out);
                         }
+                        for (ob, _) in &a.order_by {
+                            collect_expr(ob, out);
+                        }
                     }
                 }
                 PhysicalPlan::Sort {
@@ -1472,8 +1475,13 @@ impl PhysicalPlan {
                     ..
                 } => {
                     collect_plan(input, out);
-                    for (_, _, args, part, ord, _) in window_funcs {
-                        for e in args.iter().chain(part).chain(ord.iter().map(|(e, _)| e)) {
+                    for wf in window_funcs {
+                        for e in wf
+                            .args
+                            .iter()
+                            .chain(&wf.partition_by)
+                            .chain(wf.order_by.iter().map(|(e, _)| e))
+                        {
                             collect_expr(e, out);
                         }
                     }
@@ -1656,9 +1664,10 @@ impl PhysicalPlan {
             } => {
                 input.has_unlocked_scan()
                     || group_by.iter().any(expr_has_unlocked)
-                    || aggregates
-                        .iter()
-                        .any(|(a, _)| a.args.iter().any(expr_has_unlocked))
+                    || aggregates.iter().any(|(a, _)| {
+                        a.args.iter().any(expr_has_unlocked)
+                            || a.order_by.iter().any(|(e, _)| expr_has_unlocked(e))
+                    })
             }
             PhysicalPlan::Sort {
                 input, order_by, ..
@@ -1672,10 +1681,10 @@ impl PhysicalPlan {
                 ..
             } => {
                 input.has_unlocked_scan()
-                    || window_funcs.iter().any(|(_, _, args, part, ord, _)| {
-                        args.iter().any(expr_has_unlocked)
-                            || part.iter().any(expr_has_unlocked)
-                            || ord.iter().any(|(e, _)| expr_has_unlocked(e))
+                    || window_funcs.iter().any(|wf| {
+                        wf.args.iter().any(expr_has_unlocked)
+                            || wf.partition_by.iter().any(expr_has_unlocked)
+                            || wf.order_by.iter().any(|(e, _)| expr_has_unlocked(e))
                     })
             }
             PhysicalPlan::Union { left, right, .. } => {
@@ -3313,6 +3322,9 @@ impl PhysicalPlanner {
                     for arg in &agg.args {
                         collect_resolved_expr_columns(arg, &mut child_needed);
                     }
+                    for (ob, _) in &agg.order_by {
+                        collect_resolved_expr_columns(ob, &mut child_needed);
+                    }
                 }
                 Ok(PhysicalPlan::HashAggregate {
                     input: Box::new(Self::plan_node(*input, catalog, Some(child_needed), None)?),
@@ -3449,14 +3461,14 @@ impl PhysicalPlanner {
                 let child_needed = needed.map(|set| {
                     let mut cn: BTreeSet<usize> =
                         set.into_iter().filter(|&i| i < input_width).collect();
-                    for (_, _, args, partition_by, order_by, _) in &window_funcs {
-                        for a in args {
+                    for wf in &window_funcs {
+                        for a in &wf.args {
                             collect_resolved_expr_columns(a, &mut cn);
                         }
-                        for p in partition_by {
+                        for p in &wf.partition_by {
                             collect_resolved_expr_columns(p, &mut cn);
                         }
-                        for (o, _) in order_by {
+                        for (o, _) in &wf.order_by {
                             collect_resolved_expr_columns(o, &mut cn);
                         }
                     }

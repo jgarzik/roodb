@@ -1294,16 +1294,27 @@ impl ExecutorEngine {
                     for _ in &agg.args {
                         args.push(Self::take_expr(exprs, cursor));
                     }
+                    let mut order_by = Vec::with_capacity(agg.order_by.len());
+                    for (ob, asc) in &agg.order_by {
+                        order_by.push((
+                            Self::take_expr(exprs, cursor),
+                            *asc,
+                            ob.expr_collation(self.connection_collation),
+                        ));
+                    }
                     let agg_col = agg.args.first().map_or(self.connection_collation, |a| {
                         a.expr_collation(self.connection_collation)
                     });
-                    compiled_aggs.push(CompiledAggregate::from_parts(
-                        agg.name.clone(),
-                        args,
-                        agg.distinct,
-                        agg.separator.clone(),
-                        agg_col,
-                    ));
+                    compiled_aggs.push(
+                        CompiledAggregate::from_parts(
+                            agg.name.clone(),
+                            args,
+                            agg.distinct,
+                            agg.separator.clone(),
+                            agg_col,
+                        )
+                        .with_order_by(order_by),
+                    );
                 }
                 Ok(Box::new(HashAggregate::from_compiled(
                     input_exec,
@@ -1378,22 +1389,22 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
-                for (_, name, args, partition_by, order_by, _) in window_funcs {
-                    let arg_collation = args.first().map_or(self.connection_collation, |a| {
+                for wf in window_funcs {
+                    let arg_collation = wf.args.first().map_or(self.connection_collation, |a| {
                         a.expr_collation(self.connection_collation)
                     });
-                    let mut c_args = Vec::with_capacity(args.len());
-                    for _ in args {
+                    let mut c_args = Vec::with_capacity(wf.args.len());
+                    for _ in &wf.args {
                         c_args.push(Self::take_expr(exprs, cursor));
                     }
-                    let mut c_part = Vec::with_capacity(partition_by.len());
-                    let mut part_collations = Vec::with_capacity(partition_by.len());
-                    for p in partition_by {
+                    let mut c_part = Vec::with_capacity(wf.partition_by.len());
+                    let mut part_collations = Vec::with_capacity(wf.partition_by.len());
+                    for p in &wf.partition_by {
                         c_part.push(Self::take_expr(exprs, cursor));
                         part_collations.push(p.expr_collation(self.connection_collation));
                     }
-                    let mut c_order = Vec::with_capacity(order_by.len());
-                    for (o, asc) in order_by {
+                    let mut c_order = Vec::with_capacity(wf.order_by.len());
+                    for (o, asc) in &wf.order_by {
                         c_order.push((
                             Self::take_expr(exprs, cursor),
                             *asc,
@@ -1401,12 +1412,13 @@ impl ExecutorEngine {
                         ));
                     }
                     compiled_wfs.push(CompiledWindowFunc {
-                        name: name.clone(),
+                        name: wf.name.clone(),
                         args: c_args,
                         arg_collation,
                         partition_by: c_part,
                         partition_collations: part_collations,
                         order_by: c_order,
+                        frame: wf.frame,
                     });
                 }
                 Ok(Box::new(Window::from_compiled(

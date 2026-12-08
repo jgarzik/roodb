@@ -2060,7 +2060,7 @@ enum AtomicConstraint {
     },
     Dynamic {
         part_idx: usize,
-        pred: DynamicPartPred,
+        pred: Box<DynamicPartPred>,
         exact: bool,
     },
 }
@@ -2256,7 +2256,7 @@ fn extract_atomic_part_constraint(
                 };
                 Some(AtomicConstraint::Dynamic {
                     part_idx,
-                    pred,
+                    pred: Box::new(pred),
                     exact,
                 })
             } else {
@@ -2318,10 +2318,10 @@ fn extract_atomic_part_constraint(
                         || (is_string_or_blob_expr(low) && is_string_or_blob_expr(high)));
                 Some(AtomicConstraint::Dynamic {
                     part_idx,
-                    pred: DynamicPartPred::Between {
+                    pred: Box::new(DynamicPartPred::Between {
                         low: low.as_ref().clone(),
                         high: high.as_ref().clone(),
-                    },
+                    }),
                     exact,
                 })
             } else {
@@ -2383,7 +2383,7 @@ fn extract_atomic_part_constraint(
                     && (!is_str_col || list.iter().all(is_string_or_blob_expr));
                 Some(AtomicConstraint::Dynamic {
                     part_idx,
-                    pred: DynamicPartPred::InList(list.clone()),
+                    pred: Box::new(DynamicPartPred::InList(list.clone())),
                     exact,
                 })
             } else {
@@ -2529,7 +2529,7 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
 
     enum PartItem {
         Static(StaticPartConstraint),
-        Dynamic(DynPartConstraint),
+        Dynamic(Box<DynPartConstraint>),
     }
 
     let mut per_part: Vec<Vec<PartItem>> = (0..schema.len()).map(|_| Vec::new()).collect();
@@ -2547,11 +2547,11 @@ fn extract_conjunction(filter: &ResolvedExpr, schema: &KeySchema) -> AccessExtra
                     exact,
                 })),
                 AtomicConstraint::Dynamic { pred, exact, .. } => {
-                    per_part[p].push(PartItem::Dynamic(DynPartConstraint {
+                    per_part[p].push(PartItem::Dynamic(Box::new(DynPartConstraint {
                         conjunct_idx: ci,
-                        pred,
+                        pred: *pred,
                         exact,
-                    }))
+                    })))
                 }
             }
         } else if matches!(

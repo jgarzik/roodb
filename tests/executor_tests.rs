@@ -403,6 +403,7 @@ async fn test_count_aggregate() {
                 distinct: false,
                 result_type: DataType::BigInt,
                 separator: None,
+                order_by: Vec::new(),
             },
             "count".to_string(),
         )],

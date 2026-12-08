@@ -2751,6 +2751,9 @@ fn compile_plan_exprs(
                 for arg in &agg.args {
                     push_compiled(arg, conn_col, out, has_subqueries, has_param_in);
                 }
+                for (ob, _) in &agg.order_by {
+                    push_compiled(ob, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::Sort {
@@ -2775,14 +2778,14 @@ fn compile_plan_exprs(
             window_funcs,
         } => {
             compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
-            for (_, _, args, partition_by, order_by, _) in window_funcs {
-                for a in args {
+            for wf in window_funcs {
+                for a in &wf.args {
                     push_compiled(a, conn_col, out, has_subqueries, has_param_in);
                 }
-                for p in partition_by {
+                for p in &wf.partition_by {
                     push_compiled(p, conn_col, out, has_subqueries, has_param_in);
                 }
-                for (o, _) in order_by {
+                for (o, _) in &wf.order_by {
                     push_compiled(o, conn_col, out, has_subqueries, has_param_in);
                 }
             }
@@ -3166,6 +3169,7 @@ mod tests {
             ],
             distinct: false,
             separator: None,
+            order_by: Vec::new(),
             result_type: DataType::Boolean,
         };
         let compiled = ExecExpr::compile(&regex_expr);
@@ -3263,6 +3267,7 @@ mod tests {
             result_type: DataType::Int,
             distinct: false,
             separator: None,
+            order_by: Vec::new(),
         };
         let compiled = ExecExpr::compile(&expr);
         let row = Row::empty();

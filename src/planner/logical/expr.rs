@@ -37,6 +37,8 @@ pub struct AggregateFunc {
     pub result_type: DataType,
     /// Separator for GROUP_CONCAT (default ",")
     pub separator: Option<String>,
+    /// Optional ORDER BY items for GROUP_CONCAT
+    pub order_by: Vec<(ResolvedExpr, bool)>,
 }
 
 impl AggregateFunc {
@@ -53,6 +55,7 @@ impl AggregateFunc {
             distinct,
             result_type,
             separator: None,
+            order_by: Vec::new(),
         }
     }
 }

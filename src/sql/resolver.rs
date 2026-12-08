@@ -18,7 +18,7 @@ use crate::planner::logical::{
     ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
     ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedQuery,
     ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, ResolvedUnion,
-    UnaryOp, ViewSecurity,
+    UnaryOp, ViewSecurity, WindowFrame, WindowFrameBound, WindowFrameUnits,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -4540,6 +4540,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type: DataType::Json,
                     separator: None,
+                    order_by: Vec::new(),
                 };
                 if matches!(op, sp::BinaryOperator::LongArrow) {
                     Ok(ResolvedExpr::Function {
@@ -4548,6 +4549,7 @@ impl<'a> Resolver<'a> {
                         distinct: false,
                         result_type: DataType::Text,
                         separator: None,
+                        order_by: Vec::new(),
                     })
                 } else {
                     Ok(extract)
@@ -4688,6 +4690,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type: DataType::Json,
                     separator: None,
+                    order_by: Vec::new(),
                 };
                 if matches!(op, sp::BinaryOperator::LongArrow) {
                     Ok(ResolvedExpr::Function {
@@ -4696,6 +4699,7 @@ impl<'a> Resolver<'a> {
                         distinct: false,
                         result_type: DataType::Text,
                         separator: None,
+                        order_by: Vec::new(),
                     })
                 } else {
                     Ok(extract)
@@ -4719,6 +4723,7 @@ impl<'a> Resolver<'a> {
                             distinct: false,
                             result_type: DataType::Text,
                             separator: None,
+                            order_by: Vec::new(),
                         });
                     }
                 }
@@ -4888,7 +4893,7 @@ impl<'a> Resolver<'a> {
                 };
                 check_native_arity(&name, args.len())?;
                 let result_type = infer_function_result_type(&name, &args)?;
-                // Extract SEPARATOR clause for GROUP_CONCAT
+                // Extract SEPARATOR and ORDER BY clauses for GROUP_CONCAT
                 let separator = if let sp::FunctionArguments::List(list) = &func.args {
                     list.clauses.iter().find_map(|c| {
                         if let sp::FunctionArgumentClause::Separator(
@@ -4903,6 +4908,18 @@ impl<'a> Resolver<'a> {
                 } else {
                     None
                 };
+                let mut fn_order_by: Vec<(ResolvedExpr, bool)> = Vec::new();
+                if let sp::FunctionArguments::List(list) = &func.args {
+                    for clause in &list.clauses {
+                        if let sp::FunctionArgumentClause::OrderBy(exprs) = clause {
+                            for o in exprs {
+                                let ob_expr = self.resolve_expr(&o.expr, scope)?;
+                                let asc = o.options.asc.is_none_or(|a| a);
+                                fn_order_by.push((ob_expr, asc));
+                            }
+                        }
+                    }
+                }
                 // Check for window function OVER clause
                 if let Some(sp::WindowType::WindowSpec(ref spec)) = func.over {
                     let partition_by: Vec<ResolvedExpr> = spec
@@ -4919,19 +4936,19 @@ impl<'a> Resolver<'a> {
                             Ok((expr, asc))
                         })
                         .collect::<SqlResult<Vec<_>>>()?;
+                    let frame = spec
+                        .window_frame
+                        .as_ref()
+                        .map(Self::resolve_window_frame)
+                        .transpose()?;
                     // Infer result type for window functions
                     let wf_result_type = match name.as_str() {
                         "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => {
                             DataType::BigInt
                         }
-                        "SUM" | "AVG" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" => {
-                            if args.is_empty() {
-                                DataType::BigInt
-                            } else {
-                                args[0].data_type()
-                            }
-                        }
-                        "MIN" | "MAX" => {
+                        "PERCENT_RANK" | "CUME_DIST" | "AVG" => DataType::Double,
+                        "SUM" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+                        | "MIN" | "MAX" => {
                             if args.is_empty() {
                                 DataType::BigInt
                             } else {
@@ -4946,6 +4963,7 @@ impl<'a> Resolver<'a> {
                         partition_by,
                         order_by,
                         result_type: wf_result_type,
+                        frame: frame.map(Box::new),
                     });
                 }
 
@@ -4996,6 +5014,7 @@ impl<'a> Resolver<'a> {
                     distinct,
                     result_type,
                     separator,
+                    order_by: fn_order_by,
                 })
             }
             sp::Expr::IsNull(expr) => Ok(ResolvedExpr::IsNull {
@@ -5328,6 +5347,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
 
@@ -5355,6 +5375,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
 
@@ -5369,6 +5390,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
             sp::Expr::Ceil { expr, .. } => {
@@ -5381,6 +5403,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
 
@@ -5399,6 +5422,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type: DataType::Boolean,
                     separator: None,
+                    order_by: Vec::new(),
                 };
                 if *negated {
                     Ok(ResolvedExpr::UnaryOp {
@@ -5460,6 +5484,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type: DataType::BigInt,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
 
@@ -5477,6 +5502,7 @@ impl<'a> Resolver<'a> {
                     distinct: false,
                     result_type: DataType::Text,
                     separator: None,
+                    order_by: Vec::new(),
                 })
             }
 
@@ -5840,6 +5866,92 @@ impl<'a> Resolver<'a> {
             });
         }
         Ok(combined)
+    }
+
+    /// Resolve a `ROWS` / `RANGE` window frame specification into a typed `WindowFrame`.
+    fn resolve_window_frame(frame: &sp::WindowFrame) -> SqlResult<WindowFrame> {
+        let units = match frame.units {
+            sp::WindowFrameUnits::Rows => WindowFrameUnits::Rows,
+            sp::WindowFrameUnits::Range => WindowFrameUnits::Range,
+            sp::WindowFrameUnits::Groups => {
+                return Err(SqlError::Unsupported(
+                    "GROUPS window frame is not supported".to_string(),
+                ));
+            }
+        };
+        let resolve_bound = |b: &sp::WindowFrameBound| -> SqlResult<WindowFrameBound> {
+            match b {
+                sp::WindowFrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
+                sp::WindowFrameBound::Preceding(None) => Ok(WindowFrameBound::UnboundedPreceding),
+                sp::WindowFrameBound::Following(None) => Ok(WindowFrameBound::UnboundedFollowing),
+                sp::WindowFrameBound::Preceding(Some(expr)) => {
+                    let n = Self::parse_frame_offset(expr)?;
+                    Ok(WindowFrameBound::Preceding(n))
+                }
+                sp::WindowFrameBound::Following(Some(expr)) => {
+                    let n = Self::parse_frame_offset(expr)?;
+                    Ok(WindowFrameBound::Following(n))
+                }
+            }
+        };
+        let start = resolve_bound(&frame.start_bound)?;
+        let end = match &frame.end_bound {
+            Some(b) => resolve_bound(b)?,
+            None => WindowFrameBound::CurrentRow,
+        };
+        if matches!(start, WindowFrameBound::UnboundedFollowing) {
+            return Err(SqlError::mysql(
+                3587,
+                "HY000",
+                "Window frame start cannot be UNBOUNDED FOLLOWING",
+            ));
+        }
+        if matches!(end, WindowFrameBound::UnboundedPreceding) {
+            return Err(SqlError::mysql(
+                3587,
+                "HY000",
+                "Window frame end cannot be UNBOUNDED PRECEDING",
+            ));
+        }
+        if matches!(
+            (start, end),
+            (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_))
+                | (
+                    WindowFrameBound::Following(_),
+                    WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+                )
+        ) {
+            return Err(SqlError::mysql(
+                3587,
+                "HY000",
+                "Window frame start cannot be after frame end",
+            ));
+        }
+        Ok(WindowFrame { units, start, end })
+    }
+
+    fn parse_frame_offset(expr: &sp::Expr) -> SqlResult<u64> {
+        match expr {
+            sp::Expr::Value(v) => match &v.value {
+                sp::Value::Number(s, _) => s.parse::<u64>().map_err(|_| {
+                    SqlError::mysql(
+                        3586,
+                        "HY000",
+                        format!("Invalid window frame bound offset '{s}'"),
+                    )
+                }),
+                _ => Err(SqlError::mysql(
+                    3586,
+                    "HY000",
+                    "Window frame bound offset must be a non-negative integer",
+                )),
+            },
+            _ => Err(SqlError::mysql(
+                3586,
+                "HY000",
+                "Window frame bound offset must be a non-negative integer",
+            )),
+        }
     }
 
     /// Determine the result type of a scalar subquery from its output columns.
@@ -8048,6 +8160,7 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
             distinct: false,
             result_type: DataType::Timestamp,
             separator: None,
+            order_by: Vec::new(),
         };
     }
     if matches!(
@@ -8060,6 +8173,7 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
             distinct: false,
             result_type: DataType::Timestamp,
             separator: None,
+            order_by: Vec::new(),
         };
     }
     if matches!(
@@ -8072,6 +8186,7 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
     }
     ResolvedExpr::Literal(parse_default_value(trimmed))
@@ -8395,9 +8510,11 @@ fn infer_unary_result_type(op: UnaryOp, expr: &ResolvedExpr) -> SqlResult<DataTy
 /// fixes it: (least, most). Functions not listed are not checked yet.
 fn native_arity(upper: &str) -> Option<(usize, usize)> {
     Some(match upper {
-        "GET_LOCK" => (2, 2),
-        "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "SLEEP" => (1, 1),
-        "RELEASE_ALL_LOCKS" => (0, 0),
+        "GET_LOCK" | "JSON_OBJECTAGG" | "NTH_VALUE" => (2, 2),
+        "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "SLEEP" | "NTILE" | "FIRST_VALUE"
+        | "LAST_VALUE" => (1, 1),
+        "RELEASE_ALL_LOCKS" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK"
+        | "CUME_DIST" => (0, 0),
         _ => return None,
     })
 }

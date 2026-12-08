@@ -21,15 +21,43 @@ use crate::catalog::TableName;
 use crate::catalog::{ColumnDef, Constraint, DataType};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
 
-/// Window function descriptor: (select_col_index, func_name, args, partition_by, order_by, result_type)
-pub type WindowFuncDesc = (
-    usize,
-    String,
-    Vec<ResolvedExpr>,
-    Vec<ResolvedExpr>,
-    Vec<(ResolvedExpr, bool)>,
-    DataType,
-);
+/// Window frame units (`ROWS` vs `RANGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    Rows,
+    Range,
+}
+
+/// Window frame boundary (`UNBOUNDED PRECEDING`, `N PRECEDING`, `CURRENT ROW`,
+/// `N FOLLOWING`, `UNBOUNDED FOLLOWING`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+/// Resolved window frame specification (`ROWS`/`RANGE BETWEEN start AND end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub units: WindowFrameUnits,
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+/// Window function descriptor attached to `LogicalPlan::Window` / `PhysicalPlan::Window`.
+#[derive(Debug, Clone)]
+pub struct WindowFuncDesc {
+    pub output_idx: usize,
+    pub name: String,
+    pub args: Vec<ResolvedExpr>,
+    pub partition_by: Vec<ResolvedExpr>,
+    pub order_by: Vec<(ResolvedExpr, bool)>,
+    pub result_type: DataType,
+    pub frame: Option<WindowFrame>,
+}
 
 // ============ Operator types (shared with resolver/executor) ============
 
@@ -165,6 +193,8 @@ pub enum ResolvedExpr {
         result_type: DataType,
         /// GROUP_CONCAT separator (default ",")
         separator: Option<String>,
+        /// Optional ORDER BY clause (e.g. `GROUP_CONCAT(a ORDER BY b DESC)`)
+        order_by: Vec<(ResolvedExpr, bool)>,
     },
     /// IS NULL / IS NOT NULL
     IsNull {
@@ -231,13 +261,14 @@ pub enum ResolvedExpr {
         query: Box<ResolvedQuery>,
         negated: bool,
     },
-    /// Window function: func OVER (PARTITION BY ... ORDER BY ...)
+    /// Window function: func OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])
     WindowFunction {
         name: String,
         args: Vec<ResolvedExpr>,
         partition_by: Vec<ResolvedExpr>,
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         result_type: DataType,
+        frame: Option<Box<WindowFrame>>,
     },
     /// Explicit collation override (`expr COLLATE col`), charset introducer
     /// (`_latin1'abc'`), or `CONVERT(expr USING charset)`.

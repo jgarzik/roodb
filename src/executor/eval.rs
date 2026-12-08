@@ -7364,6 +7364,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("HELLO"));
@@ -7395,6 +7396,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("yes"));
@@ -7413,6 +7415,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("no"));
@@ -7431,6 +7434,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("no"));
@@ -7446,6 +7450,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(1));
 
@@ -7456,6 +7461,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(0));
     }
@@ -7473,6 +7479,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(2));
 
@@ -7486,6 +7493,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(1));
     }

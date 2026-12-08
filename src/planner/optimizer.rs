@@ -2643,6 +2643,7 @@ mod tests {
                 args: vec![],
                 distinct: false,
                 separator: None,
+                order_by: Vec::new(),
                 result_type: DataType::Double,
             }),
             op: BinaryOp::Gt,

@@ -420,11 +420,13 @@ impl LogicalPlanBuilder {
             // order_by and args to point to post-aggregate output columns.
             if has_aggregates || !select.group_by.is_empty() {
                 for wf in &mut window_funcs {
-                    let (_, _, ref mut args, _, ref mut order_by, _) = wf;
-                    for arg in args.iter_mut() {
+                    for arg in wf.args.iter_mut() {
                         *arg = Self::rewrite_agg_refs(arg, &select.group_by, &all_aggs);
                     }
-                    for (ob_expr, _) in order_by.iter_mut() {
+                    for part in wf.partition_by.iter_mut() {
+                        *part = Self::rewrite_agg_refs(part, &select.group_by, &all_aggs);
+                    }
+                    for (ob_expr, _) in wf.order_by.iter_mut() {
                         *ob_expr = Self::rewrite_agg_refs(ob_expr, &select.group_by, &all_aggs);
                     }
                 }
@@ -438,9 +440,9 @@ impl LogicalPlanBuilder {
 
             // Rewrite WindowFunction exprs in SELECT list to column refs
             // pointing to the appended window output columns
-            for (wf_idx, (sel_idx, ..)) in window_funcs.iter().enumerate() {
+            for (wf_idx, wf) in window_funcs.iter().enumerate() {
                 if let Some(ResolvedSelectItem::Expr { expr, .. }) =
-                    select.columns.get_mut(*sel_idx)
+                    select.columns.get_mut(wf.output_idx)
                 {
                     let col_idx = num_input_cols + wf_idx;
                     let dt = expr.data_type();
@@ -700,18 +702,20 @@ impl LogicalPlanBuilder {
                         partition_by,
                         order_by,
                         result_type,
+                        frame,
                     },
                 ..
             } = item
             {
-                result.push((
-                    i,
-                    name.clone(),
-                    args.clone(),
-                    partition_by.clone(),
-                    order_by.clone(),
-                    result_type.clone(),
-                ));
+                result.push(WindowFuncDesc {
+                    output_idx: i,
+                    name: name.clone(),
+                    args: args.clone(),
+                    partition_by: partition_by.clone(),
+                    order_by: order_by.clone(),
+                    result_type: result_type.clone(),
+                    frame: frame.as_deref().copied(),
+                });
             }
         }
         result
@@ -1024,11 +1028,17 @@ impl LogicalPlanBuilder {
     fn aggregates_match_func(a: &AggregateFunc, b: &AggregateFunc) -> bool {
         a.name == b.name
             && a.distinct == b.distinct
+            && a.separator == b.separator
             && a.args.len() == b.args.len()
             && a.args
                 .iter()
                 .zip(b.args.iter())
                 .all(|(x, y)| Self::exprs_equal(x, y))
+            && a.order_by.len() == b.order_by.len()
+            && a.order_by
+                .iter()
+                .zip(b.order_by.iter())
+                .all(|((xe, xa), (ye, ya))| xa == ya && Self::exprs_equal(xe, ye))
     }
 
     /// Extract aggregate function from expression
@@ -1040,12 +1050,14 @@ impl LogicalPlanBuilder {
                 distinct,
                 result_type,
                 separator,
+                order_by,
             } => {
                 let upper = name.to_uppercase();
                 if Self::is_aggregate_name(&upper) {
                     let mut agg =
                         AggregateFunc::new(upper, args.clone(), *distinct, result_type.clone());
                     agg.separator = separator.clone();
+                    agg.order_by = order_by.clone();
                     Some(agg)
                 } else {
                     None
@@ -1247,6 +1259,7 @@ impl LogicalPlanBuilder {
                 distinct,
                 result_type,
                 separator,
+                order_by,
             } => {
                 // Guard: do not recurse into aggregate function args.
                 // Aggregate args are evaluated pre-aggregation, not post-.
@@ -1264,6 +1277,10 @@ impl LogicalPlanBuilder {
                     distinct: *distinct,
                     result_type: result_type.clone(),
                     separator: separator.clone(),
+                    order_by: order_by
+                        .iter()
+                        .map(|(e, asc)| (Self::rewrite_agg_refs(e, group_by, all_aggs), *asc))
+                        .collect(),
                 }
             }
             ResolvedExpr::Case {
@@ -1435,18 +1452,35 @@ impl LogicalPlanBuilder {
             ) => oa == ob && Self::exprs_equal(ea, eb),
             (
                 ResolvedExpr::Function {
-                    name: na, args: aa, ..
+                    name: na,
+                    args: aa,
+                    distinct: da,
+                    separator: sa,
+                    order_by: oa,
+                    ..
                 },
                 ResolvedExpr::Function {
-                    name: nb, args: ab, ..
+                    name: nb,
+                    args: ab,
+                    distinct: db,
+                    separator: sb,
+                    order_by: ob,
+                    ..
                 },
             ) => {
                 na == nb
+                    && da == db
+                    && sa == sb
                     && aa.len() == ab.len()
                     && aa
                         .iter()
                         .zip(ab.iter())
                         .all(|(x, y)| Self::exprs_equal(x, y))
+                    && oa.len() == ob.len()
+                    && oa
+                        .iter()
+                        .zip(ob.iter())
+                        .all(|((xe, xasc), (ye, yasc))| xasc == yasc && Self::exprs_equal(xe, ye))
             }
             (
                 ResolvedExpr::Cast {
@@ -1923,6 +1957,7 @@ impl LogicalPlanBuilder {
                 distinct,
                 result_type,
                 separator,
+                order_by,
             } => ResolvedExpr::Function {
                 name: name.clone(),
                 args: args
@@ -1932,6 +1967,10 @@ impl LogicalPlanBuilder {
                 distinct: *distinct,
                 result_type: result_type.clone(),
                 separator: separator.clone(),
+                order_by: order_by
+                    .iter()
+                    .map(|(e, asc)| (Self::transform_to_output_columns(e, columns), *asc))
+                    .collect(),
             },
             ResolvedExpr::IsNull {
                 expr: inner,

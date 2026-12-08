@@ -42,10 +42,13 @@ enum Accumulator {
     /// (preserving `Datum::Null` if the first row had NULL) for functionally
     /// dependent or non-`ONLY_FULL_GROUP_BY` columns.
     FirstRow(Option<Datum>),
-    /// GROUP_CONCAT: collects string values with separator
+    /// GROUP_CONCAT: collects string values (with optional sort keys, DISTINCT, and separator)
     GroupConcat {
-        values: Vec<String>,
+        entries: Vec<(String, Vec<Datum>)>,
+        order_spec: Vec<(bool, CollationId)>,
         separator: String,
+        distinct: bool,
+        collation: CollationId,
     },
     /// JSON_ARRAYAGG: collects values into JSON array
     JsonArrayAgg(Vec<serde_json::Value>),
@@ -69,7 +72,13 @@ enum Accumulator {
 }
 
 impl Accumulator {
-    fn new_with_separator(func_name: &str, separator: Option<&str>) -> Self {
+    fn new_with_spec(
+        func_name: &str,
+        separator: Option<&str>,
+        distinct: bool,
+        collation: CollationId,
+        order_spec: Vec<(bool, CollationId)>,
+    ) -> Self {
         match func_name.to_uppercase().as_str() {
             "COUNT" => Accumulator::Count(0),
             "SUM" => Accumulator::Sum(None),
@@ -108,8 +117,11 @@ impl Accumulator {
             "JSON_ARRAYAGG" => Accumulator::JsonArrayAgg(Vec::new()),
             "JSON_OBJECTAGG" => Accumulator::JsonObjectAgg(serde_json::Map::new()),
             "GROUP_CONCAT" => Accumulator::GroupConcat {
-                values: Vec::new(),
+                entries: Vec::new(),
+                order_spec,
                 separator: separator.unwrap_or(",").to_string(),
+                distinct,
+                collation,
             },
             _ => Accumulator::Count(0), // fallback
         }
@@ -190,20 +202,14 @@ impl Accumulator {
                 arr.push(json_val);
             }
             Accumulator::JsonObjectAgg(map) => {
-                // JSON_OBJECTAGG expects pairs: key from first arg, value from second
-                // Since we only get one accumulated value, handle as string key = value
+                // Single-arg fallback (two-arg path goes through `accumulate_json_object`)
                 if !value.is_null() {
-                    let s = value.to_display_string();
-                    // The key and value are passed as a single string "key:value" isn't right
-                    // Actually, JSON_OBJECTAGG(key_col, val_col) passes both as separate args
-                    // but the accumulator only gets one value. We need special handling.
-                    // For now, store as key=value pair where the value is the datum itself.
-                    map.insert(s, serde_json::Value::Null);
+                    map.insert(value.to_display_string(), serde_json::Value::Null);
                 }
             }
-            Accumulator::GroupConcat { values, .. } => {
+            Accumulator::GroupConcat { entries, .. } => {
                 if !value.is_null() {
-                    values.push(value.to_display_string());
+                    entries.push((value.to_display_string(), Vec::new()));
                 }
             }
             Accumulator::VarPop {
@@ -259,13 +265,64 @@ impl Accumulator {
             Accumulator::AnyValue(val) | Accumulator::FirstRow(val) => {
                 val.clone().unwrap_or(Datum::Null)
             }
-            Accumulator::JsonArrayAgg(arr) => Datum::Json(serde_json::Value::Array(arr.clone())),
-            Accumulator::JsonObjectAgg(map) => Datum::Json(serde_json::Value::Object(map.clone())),
-            Accumulator::GroupConcat { values, separator } => {
-                if values.is_empty() {
+            Accumulator::JsonArrayAgg(arr) => {
+                if arr.is_empty() {
                     Datum::Null
                 } else {
-                    Datum::String(values.join(separator))
+                    Datum::Json(serde_json::Value::Array(arr.clone()))
+                }
+            }
+            Accumulator::JsonObjectAgg(map) => {
+                if map.is_empty() {
+                    Datum::Null
+                } else {
+                    Datum::Json(serde_json::Value::Object(map.clone()))
+                }
+            }
+            Accumulator::GroupConcat {
+                entries,
+                order_spec,
+                separator,
+                distinct,
+                collation,
+            } => {
+                if entries.is_empty() {
+                    Datum::Null
+                } else {
+                    let mut indices: Vec<usize> = (0..entries.len()).collect();
+                    if !order_spec.is_empty() {
+                        indices.sort_by(|&a, &b| {
+                            let ka = &entries[a].1;
+                            let kb = &entries[b].1;
+                            for (i, &(asc, col)) in order_spec.iter().enumerate() {
+                                let va = ka.get(i).unwrap_or(&Datum::Null);
+                                let vb = kb.get(i).unwrap_or(&Datum::Null);
+                                let ord = va.cmp_collated(vb, col);
+                                let ord = if asc { ord } else { ord.reverse() };
+                                if ord != std::cmp::Ordering::Equal {
+                                    return ord;
+                                }
+                            }
+                            std::cmp::Ordering::Equal
+                        });
+                    }
+                    let mut out_parts: Vec<&str> = Vec::with_capacity(indices.len());
+                    if *distinct {
+                        let mut seen = HashSet::with_capacity(indices.len());
+                        for idx in indices {
+                            let s = entries[idx].0.as_str();
+                            let key =
+                                CanonicalKey::from_datum(&Datum::String(s.to_string()), *collation);
+                            if seen.insert(key) {
+                                out_parts.push(s);
+                            }
+                        }
+                    } else {
+                        for idx in indices {
+                            out_parts.push(entries[idx].0.as_str());
+                        }
+                    }
+                    Datum::String(out_parts.join(separator))
                 }
             }
             Accumulator::BitAnd(v) => Datum::UnsignedInt(*v),
@@ -331,12 +388,15 @@ impl DistinctAccumulator {
         distinct: bool,
         separator: Option<&str>,
         collation: CollationId,
+        order_spec: Vec<(bool, CollationId)>,
     ) -> Self {
+        let upper = func_name.to_uppercase();
         DistinctAccumulator {
-            inner: Accumulator::new_with_separator(func_name, separator),
+            inner: Accumulator::new_with_spec(&upper, separator, distinct, collation, order_spec),
             collation,
-            // MIN/MAX don't need distinct tracking - they're naturally idempotent
-            seen: if distinct && !matches!(func_name.to_uppercase().as_str(), "MIN" | "MAX") {
+            // MIN/MAX are naturally idempotent; GROUP_CONCAT handles DISTINCT
+            // inside `finalize()` after applying any `ORDER BY`.
+            seen: if distinct && !matches!(upper.as_str(), "MIN" | "MAX" | "GROUP_CONCAT") {
                 Some(HashSet::new())
             } else {
                 None
@@ -359,6 +419,29 @@ impl DistinctAccumulator {
         self.inner.accumulate(value, self.collation);
     }
 
+    fn accumulate_group_concat(&mut self, rendered: String, sort_keys: Vec<Datum>) {
+        if let Accumulator::GroupConcat { entries, .. } = &mut self.inner {
+            entries.push((rendered, sort_keys));
+        }
+    }
+
+    fn accumulate_json_object(&mut self, key: &Datum, value: &Datum) -> ExecutorResult<()> {
+        if key.is_null() {
+            return Err(super::error::ExecutorError::Mysql {
+                code: 3158,
+                state: "22032",
+                message: "JSON documents may not contain NULL member names.".to_string(),
+            });
+        }
+        if let Accumulator::JsonObjectAgg(map) = &mut self.inner {
+            map.insert(
+                key.to_display_string(),
+                crate::executor::json::datum_to_json(value),
+            );
+        }
+        Ok(())
+    }
+
     fn finalize(&self) -> Datum {
         self.inner.finalize()
     }
@@ -369,6 +452,7 @@ impl DistinctAccumulator {
 pub struct CompiledAggregate {
     pub name: String,
     pub args: Vec<Arc<ExecExpr>>,
+    pub order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>,
     pub distinct: bool,
     pub separator: Option<String>,
     pub is_count_star: bool,
@@ -389,11 +473,26 @@ impl CompiledAggregate {
         Self {
             name,
             args,
+            order_by: Vec::new(),
             distinct,
             separator,
             is_count_star,
             collation,
         }
+    }
+
+    /// Attach `ORDER BY` expressions for `GROUP_CONCAT(... ORDER BY ...)`.
+    #[must_use]
+    pub fn with_order_by(mut self, order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>) -> Self {
+        self.order_by = order_by;
+        self
+    }
+
+    fn order_spec(&self) -> Vec<(bool, CollationId)> {
+        self.order_by
+            .iter()
+            .map(|(_, asc, col)| (*asc, *col))
+            .collect()
     }
 }
 
@@ -438,7 +537,19 @@ impl HashAggregate {
                     a.expr_collation(CollationId::DEFAULT)
                 });
                 let args = agg.args.iter().map(ExecExpr::compile_arc).collect();
+                let order_by = agg
+                    .order_by
+                    .iter()
+                    .map(|(e, asc)| {
+                        (
+                            ExecExpr::compile_arc(e),
+                            *asc,
+                            e.expr_collation(CollationId::DEFAULT),
+                        )
+                    })
+                    .collect();
                 CompiledAggregate::from_parts(agg.name, args, agg.distinct, agg.separator, col)
+                    .with_order_by(order_by)
             })
             .collect();
         Self::from_compiled(
@@ -523,6 +634,7 @@ impl Executor for HashAggregate {
                                 agg.distinct,
                                 agg.separator.as_deref(),
                                 agg.collation,
+                                agg.order_spec(),
                             )
                         })
                         .collect();
@@ -531,14 +643,43 @@ impl Executor for HashAggregate {
 
                 // Accumulate values for each aggregate
                 for (i, agg) in self.aggregates.iter().enumerate() {
-                    // Evaluate aggregate argument
-                    let value = if agg.args.is_empty() || agg.is_count_star {
-                        // COUNT(*) case - count every row
-                        Datum::Int(1)
+                    if agg.name.eq_ignore_ascii_case("JSON_OBJECTAGG") {
+                        if agg.args.len() < 2 {
+                            return Err(super::error::ExecutorError::InvalidOperation(
+                                "JSON_OBJECTAGG requires 2 arguments".to_string(),
+                            ));
+                        }
+                        let k = eval!(&agg.args[0], &ctx)?;
+                        let v = eval!(&agg.args[1], &ctx)?;
+                        accumulators[i].accumulate_json_object(&k, &v)?;
+                    } else if agg.name.eq_ignore_ascii_case("GROUP_CONCAT") {
+                        let mut rendered = String::new();
+                        let mut any_null = false;
+                        for arg_expr in &agg.args {
+                            let val = eval!(arg_expr, &ctx)?;
+                            if val.is_null() {
+                                any_null = true;
+                                break;
+                            }
+                            rendered.push_str(&val.to_display_string());
+                        }
+                        if !any_null {
+                            let mut sort_keys = Vec::with_capacity(agg.order_by.len());
+                            for (ob_expr, _, _) in &agg.order_by {
+                                sort_keys.push(eval!(ob_expr, &ctx)?);
+                            }
+                            accumulators[i].accumulate_group_concat(rendered, sort_keys);
+                        }
                     } else {
-                        eval!(&agg.args[0], &ctx)?
-                    };
-                    accumulators[i].accumulate(&value);
+                        // Evaluate aggregate argument
+                        let value = if agg.args.is_empty() || agg.is_count_star {
+                            // COUNT(*) case - count every row
+                            Datum::Int(1)
+                        } else {
+                            eval!(&agg.args[0], &ctx)?
+                        };
+                        accumulators[i].accumulate(&value);
+                    }
                 }
             }
             batches += 1;
@@ -562,6 +703,7 @@ impl Executor for HashAggregate {
                     agg.distinct,
                     agg.separator.as_deref(),
                     agg.collation,
+                    agg.order_spec(),
                 );
                 row_values.push(acc.finalize());
             }
@@ -645,6 +787,7 @@ mod tests {
                 distinct: false,
                 result_type: DataType::BigInt,
                 separator: None,
+                order_by: Vec::new(),
             },
             "count".to_string(),
         )];
@@ -684,6 +827,7 @@ mod tests {
                 distinct: false,
                 result_type: DataType::Double,
                 separator: None,
+                order_by: Vec::new(),
             },
             "sum".to_string(),
         )];
@@ -739,6 +883,7 @@ mod tests {
                 distinct: false,
                 result_type: DataType::Double,
                 separator: None,
+                order_by: Vec::new(),
             },
             "sum".to_string(),
         )];
@@ -789,6 +934,7 @@ mod tests {
                 distinct: true, // COUNT(DISTINCT c)
                 result_type: DataType::BigInt,
                 separator: None,
+                order_by: Vec::new(),
             },
             "count_distinct".to_string(),
         )];
@@ -834,6 +980,7 @@ mod tests {
                 distinct: true, // SUM(DISTINCT c)
                 result_type: DataType::Double,
                 separator: None,
+                order_by: Vec::new(),
             },
             "sum_distinct".to_string(),
         )];
@@ -880,6 +1027,7 @@ mod tests {
                     distinct: false,
                     result_type: DataType::BigIntUnsigned,
                     separator: None,
+                    order_by: Vec::new(),
                 },
                 "bit_and".to_string(),
             ),
@@ -890,6 +1038,7 @@ mod tests {
                     distinct: false,
                     result_type: DataType::BigIntUnsigned,
                     separator: None,
+                    order_by: Vec::new(),
                 },
                 "bit_or".to_string(),
             ),
@@ -900,6 +1049,7 @@ mod tests {
                     distinct: false,
                     result_type: DataType::BigIntUnsigned,
                     separator: None,
+                    order_by: Vec::new(),
                 },
                 "bit_xor".to_string(),
             ),
@@ -949,6 +1099,7 @@ mod tests {
                 distinct: false,
                 result_type: DataType::BigInt,
                 separator: None,
+                order_by: Vec::new(),
             },
             "cnt".to_string(),
         )];
@@ -1003,6 +1154,7 @@ mod tests {
                 distinct: false,
                 result_type: DataType::Int,
                 separator: None,
+                order_by: Vec::new(),
             },
             "__first_1".to_string(),
         )];
