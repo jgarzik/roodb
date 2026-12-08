@@ -2,50 +2,72 @@
 """
 Official MySQL Test Suite runner for RooDB.
 
-Runs curated subsets of the official MySQL test suite (/usr/lib/mysql-test/t/)
-against RooDB, recording and comparing results.
+Runs either:
+1. Curated subsets of the official MySQL test suite (TIERS, preferring trimmed
+   extracts in tests/mysql_compat/mtr_t/ and baselines in mtr_r/), OR
+2. Official Ubuntu mysql-testsuite-8.0 suites directly (--suite main,innodb,...)
+   compared against MySQL's own /usr/lib/mysql-test/r/*.result files.
+
+Runs tests in parallel across a pool of lightweight RooDB workers, checks
+outcomes against a versioned baseline/xfail manifest (failing on regressions
+and warning on newly passing XPASS tests), and tracks pass % toward 99%.
 
 Usage:
-    python3 tests/mysql_compat/run_mtr_tests.py                    # run all curated tests
-    python3 tests/mysql_compat/run_mtr_tests.py --record            # record baseline results
-    python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op    # run matching tests
-    python3 tests/mysql_compat/run_mtr_tests.py --tier=1            # run only tier 1 (easiest)
-    python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2          # tiers 1 and 2
-    python3 tests/mysql_compat/run_mtr_tests.py --list              # list tests without running
+    python3 tests/mysql_compat/run_mtr_tests.py                     # curated tiers (parallel)
+    python3 tests/mysql_compat/run_mtr_tests.py --profile fast      # use target/fast binaries
+    python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2          # specific tiers
+    python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op    # filter by name
+    python3 tests/mysql_compat/run_mtr_tests.py --suite main        # official main suite (1444 tests)
+    python3 tests/mysql_compat/run_mtr_tests.py --suite main,innodb # multiple official suites
+    python3 tests/mysql_compat/run_mtr_tests.py --list-suites       # list installed Ubuntu suites
+    python3 tests/mysql_compat/run_mtr_tests.py --update-baseline   # refresh baseline manifest
 """
 
 import argparse
 import glob
+import json
 import os
-import signal
-import socket
-import subprocess
 import sys
-import tempfile
 import time
+from typing import Dict, List, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
-MYSQLTEST_BIN = "/usr/lib/mysql-test/bin/mysqltest"
-MYSQL_TEST_DIR = "/usr/lib/mysql-test"
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from harness import (  # noqa: E402
+    MYSQL_TEST_DIR,
+    PROJECT_ROOT,
+    TestCase,
+    TestOutcome,
+    default_jobs,
+    evaluate_baseline,
+    load_baseline,
+    run_parallel_suite,
+    save_baseline,
+)
+
 MYSQL_TEST_T = os.path.join(MYSQL_TEST_DIR, "t")
 MYSQL_TEST_R = os.path.join(MYSQL_TEST_DIR, "r")
+MYSQL_SUITES_DIR = os.path.join(MYSQL_TEST_DIR, "suite")
 
-# Our recorded results for official MySQL tests
+# Our recorded results and baseline manifest for curated MySQL tests
 MTR_RESULTS_DIR = os.path.join(SCRIPT_DIR, "mtr_r")
+DEFAULT_CURATED_BASELINE = os.path.join(SCRIPT_DIR, "mtr_baseline.json")
+DEFAULT_REJECT_DIR = os.path.join(PROJECT_ROOT, "target", "mtr-rejects", "mtr")
 
-PORT = 13309
-HOST = "127.0.0.1"
-USER = "root"
-PASSWORD = ""
+# Curated tests known to wait on lock/deadlock timers: schedule first so they
+# overlap with the fast tests instead of creating a straggler tail.
+SLOW_TEST_BOOST = {
+    "deadlock_detect": 10_000_000,
+    "lock_multi": 5_000_000,
+    "user_lock": 3_000_000,
+    "temp_table_savepoint": 1_000_000,
+    "implicit_commit": 800_000,
+}
 
 # ---------------------------------------------------------------------------
 # Test tiers — curated lists of official MySQL tests ranked by difficulty.
-#
-# Tier 1: Tiny, self-contained, basic SQL (most likely to pass)
-# Tier 2: Moderate complexity, standard SQL features
-# Tier 3: Larger tests, more MySQL features needed
-# Tier 4: Complex tests requiring many MySQL features
 # ---------------------------------------------------------------------------
 
 TIERS = {
@@ -337,309 +359,362 @@ TIERS = {
 }
 
 
-class TlsCerts:
-    """Generate TLS certificates for RooDB server."""
-
-    def __init__(self, tmpdir):
-        self.tmpdir = tmpdir
-        self.ca_cert = os.path.join(tmpdir, "ca.crt")
-        self.ca_key = os.path.join(tmpdir, "ca.key")
-        self.server_cert = os.path.join(tmpdir, "server.crt")
-        self.server_key = os.path.join(tmpdir, "server.key")
-
-    def generate(self):
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048",
-             "-keyout", self.ca_key, "-out", self.ca_cert,
-             "-days", "1", "-nodes", "-subj", "/CN=RooDB Test CA"],
-            check=True, capture_output=True,
-        )
-        server_csr = os.path.join(self.tmpdir, "server.csr")
-        subprocess.run(
-            ["openssl", "req", "-newkey", "rsa:2048",
-             "-keyout", self.server_key, "-out", server_csr,
-             "-nodes", "-subj", "/CN=localhost"],
-            check=True, capture_output=True,
-        )
-        ext_file = os.path.join(self.tmpdir, "ext.cnf")
-        with open(ext_file, "w") as f:
-            f.write("[v3_ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
-                    "basicConstraints=CA:FALSE\n")
-        subprocess.run(
-            ["openssl", "x509", "-req", "-in", server_csr,
-             "-CA", self.ca_cert, "-CAkey", self.ca_key,
-             "-CAcreateserial", "-out", self.server_cert,
-             "-days", "1", "-extfile", ext_file, "-extensions", "v3_ext"],
-            check=True, capture_output=True,
-        )
+def discover_installed_suites() -> Dict[str, Tuple[str, str]]:
+    """Map suite name -> (t_dir, r_dir) for all installed Ubuntu mysql-test suites."""
+    suites: Dict[str, Tuple[str, str]] = {}
+    if os.path.isdir(MYSQL_TEST_T) and os.path.isdir(MYSQL_TEST_R):
+        suites["main"] = (MYSQL_TEST_T, MYSQL_TEST_R)
+    if os.path.isdir(MYSQL_SUITES_DIR):
+        for entry in sorted(os.listdir(MYSQL_SUITES_DIR)):
+            suite_root = os.path.join(MYSQL_SUITES_DIR, entry)
+            t_dir = os.path.join(suite_root, "t")
+            r_dir = os.path.join(suite_root, "r")
+            if os.path.isdir(t_dir) and os.path.isdir(r_dir):
+                suites[entry] = (t_dir, r_dir)
+    return suites
 
 
-class RooDbServer:
-    """Manages a RooDB server process."""
-
-    def __init__(self, tmpdir, certs, port=PORT):
-        self.tmpdir = tmpdir
-        self.data_dir = os.path.join(tmpdir, "data")
-        self.certs = certs
-        self.port = port
-        self.process = None
-        self.roodb_bin = os.path.join(PROJECT_ROOT, "target", "release", "roodb")
-        self.roodb_init_bin = os.path.join(PROJECT_ROOT, "target", "release", "roodb_init")
-        for b in [self.roodb_bin, self.roodb_init_bin]:
-            if not os.path.exists(b):
-                raise RuntimeError(f"{b} not found. Run 'cargo build --release' first.")
-
-    def init(self):
-        os.makedirs(self.data_dir, exist_ok=True)
-        env = os.environ.copy()
-        env["ROODB_ROOT_PASSWORD"] = PASSWORD
-        result = subprocess.run(
-            [self.roodb_init_bin, "--data-dir", self.data_dir],
-            env=env, capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"roodb_init failed: {result.stderr}")
-
-    def start(self):
-        cmd = [
-            self.roodb_bin,
-            "--port", str(self.port),
-            "--data-dir", self.data_dir,
-            "--cert-path", self.certs.server_cert,
-            "--key-path", self.certs.server_key,
-            "--raft-ca-cert-path", self.certs.ca_cert,
-        ]
-        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self._wait_ready()
-
-    def _wait_ready(self, timeout=15):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                sock = socket.create_connection((HOST, self.port), timeout=1)
-                sock.close()
-                return
-            except (ConnectionRefusedError, OSError):
-                time.sleep(0.2)
-        raise RuntimeError(f"RooDB did not start within {timeout}s")
-
-    def stop(self):
-        if self.process:
-            self.process.send_signal(signal.SIGTERM)
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-            self.process = None
+def build_curated_cases(selected_tiers: List[int], filter_str: str, timeout: int) -> List[TestCase]:
+    """Build TestCase objects for curated TIERS (deduplicating repeated names)."""
+    cases: List[TestCase] = []
+    seen = set()
+    for tier in selected_tiers:
+        for name in TIERS.get(tier, []):
+            if filter_str and filter_str not in name:
+                continue
+            if name in seen:
+                continue
+            seen.add(name)
+            custom_test_file = os.path.join(SCRIPT_DIR, "mtr_t", f"{name}.test")
+            official_test_file = os.path.join(MYSQL_TEST_T, f"{name}.test")
+            test_file = custom_test_file if os.path.exists(custom_test_file) else official_test_file
+            result_file = os.path.join(MTR_RESULTS_DIR, f"{name}.result")
+            size = os.path.getsize(test_file) if os.path.exists(test_file) else 0
+            cases.append(
+                TestCase(
+                    test_id=name,
+                    display_name=f"T{tier} {name}",
+                    test_file=test_file,
+                    result_file=result_file,
+                    basedir=MYSQL_TEST_DIR,
+                    preamble="--let $DEFAULT_ENGINE = RooDB\n",
+                    timeout=timeout,
+                    inline_reset=True,
+                    size_hint=size + SLOW_TEST_BOOST.get(name, 0),
+                )
+            )
+    return cases
 
 
-def reset_test_db(certs, port):
-    """Reset the test database between tests.
-
-    Dropping a database drops everything in it, so a test starts with an
-    empty `test`. (A new server has no `test` database: the first call
-    creates it.)
-    """
-    cmd = [
-        MYSQLTEST_BIN,
-        f"--host={HOST}", f"--port={port}", f"--user={USER}",
-        f"--password={PASSWORD}", "--ssl-mode=REQUIRED",
-        f"--ssl-ca={certs.ca_cert}",
-    ]
-    subprocess.run(
-        cmd,
-        input="DROP DATABASE IF EXISTS test;\nCREATE DATABASE test;\n",
-        capture_output=True, text=True, timeout=10,
-    )
-
-
-def run_one_test(test_name, certs, port, record, log_dir):
-    """
-    Run a single official MySQL test against RooDB.
-
-    Returns (status, detail) where status is one of:
-        'pass', 'mismatch', 'error', 'skip'
-    """
-    # Prefer custom trimmed test file over official MySQL test
-    custom_test_file = os.path.join(SCRIPT_DIR, "mtr_t", f"{test_name}.test")
-    test_file = os.path.join(MYSQL_TEST_T, f"{test_name}.test")
-    if os.path.exists(custom_test_file):
-        test_file = custom_test_file
-    elif not os.path.exists(test_file):
-        return ("skip", f"test file not found: {test_file}")
-
-    result_file = os.path.join(MTR_RESULTS_DIR, f"{test_name}.result")
-
-    # Reset test DB
-    reset_test_db(certs, port)
-
-    # Write preamble + test content to a temp file inside the mysql-test dir
-    # so that --source include/... paths resolve correctly via --basedir.
-    preamble = "--let $DEFAULT_ENGINE = RooDB\n"
-    with open(test_file, "r", encoding="latin-1") as f:
-        test_content = preamble + f.read()
-    tmp_test_file = os.path.join(log_dir, f"{test_name}.test")
-    with open(tmp_test_file, "w", encoding="latin-1") as f:
-        f.write(test_content)
-
-    cmd = [
-        MYSQLTEST_BIN,
-        f"--host={HOST}", f"--port={port}", f"--user={USER}",
-        f"--password={PASSWORD}", "--ssl-mode=REQUIRED",
-        f"--ssl-ca={certs.ca_cert}",
-        "--database=test",
-        f"--basedir={MYSQL_TEST_DIR}/",
-        f"--logdir={log_dir}",
-        f"--result-file={result_file}",
-        f"--test-file={tmp_test_file}",
-    ]
-    if record:
-        cmd.append("--record")
-
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True, text=True,
-            timeout=60,
-        )
-    except subprocess.TimeoutExpired:
-        return ("error", "timeout after 60s")
-    except Exception as e:
-        return ("error", str(e))
-
-    if result.returncode == 0:
-        if record:
-            return ("recorded", f"→ {result_file}")
-        return ("pass", "")
-    elif result.returncode == 1:
-        # Check for reject file to get detailed diff
-        reject_file = os.path.join(log_dir, f"{test_name}.reject")
-        if os.path.exists(reject_file):
-            import shutil
-            saved = os.path.join(MTR_RESULTS_DIR, f"{test_name}.reject")
-            shutil.copy2(reject_file, saved)
-        detail = result.stderr.strip() or result.stdout.strip()
-        return ("mismatch", detail[:2000])
-    elif result.returncode == 62:
-        # mysqltest returns 62 for --source file not found and similar
-        detail = result.stderr.strip() or result.stdout.strip()
-        return ("error", detail[:800])
+def build_official_suite_cases(
+    suite_names: List[str], filter_str: str, timeout: int, limit: int
+) -> List[TestCase]:
+    """Build TestCase objects directly from installed /usr/lib/mysql-test suites."""
+    installed = discover_installed_suites()
+    if suite_names == ["all"]:
+        chosen = sorted(installed.keys())
     else:
-        detail = result.stderr.strip() or result.stdout.strip()
-        return ("error", f"exit {result.returncode}: {detail[:800]}")
+        missing = [s for s in suite_names if s not in installed]
+        if missing:
+            raise RuntimeError(
+                f"Unknown or uninstalled MySQL test suite(s): {', '.join(missing)}. "
+                f"Run --list-suites to see installed suites."
+            )
+        chosen = suite_names
+
+    cases: List[TestCase] = []
+    for suite in chosen:
+        t_dir, r_dir = installed[suite]
+        for test_file in sorted(glob.glob(os.path.join(t_dir, "*.test"))):
+            stem = os.path.splitext(os.path.basename(test_file))[0]
+            test_id = f"{suite}/{stem}" if suite != "main" else stem
+            if filter_str and filter_str not in test_id:
+                continue
+            result_file = os.path.join(r_dir, f"{stem}.result")
+            size = os.path.getsize(test_file) if os.path.exists(test_file) else 0
+            cases.append(
+                TestCase(
+                    test_id=test_id,
+                    display_name=test_id,
+                    test_file=test_file,
+                    result_file=result_file,
+                    basedir=MYSQL_TEST_DIR,
+                    preamble="--let $DEFAULT_ENGINE = RooDB\n",
+                    timeout=timeout,
+                    inline_reset=True,
+                    size_hint=size,
+                )
+            )
+            if limit > 0 and len(cases) >= limit:
+                return cases
+    return cases
+
+
+def write_json_report(
+    path: str,
+    suite_label: str,
+    resolved_profile: str,
+    workers: int,
+    elapsed: float,
+    outcomes: List[TestOutcome],
+    baseline_diff,
+) -> None:
+    counts = {"pass": 0, "mismatch": 0, "error": 0, "skip": 0, "recorded": 0}
+    for o in outcomes:
+        counts[o.status] += 1
+    executed = counts["pass"] + counts["mismatch"] + counts["error"]
+    payload = {
+        "suite": suite_label,
+        "profile": resolved_profile,
+        "workers": workers,
+        "elapsed_s": round(elapsed, 2),
+        "total": len(outcomes),
+        "executed": executed,
+        "counts": counts,
+        "pass_pct": round((100.0 * counts["pass"] / executed) if executed else 0.0, 2),
+        "regressions": [o.test.test_id for o in baseline_diff.regressions] if baseline_diff else [],
+        "xpass": [o.test.test_id for o in baseline_diff.xpass] if baseline_diff else [],
+        "xfail": [o.test.test_id for o in baseline_diff.xfail] if baseline_diff else [],
+        "slowest": [
+            {"test_id": o.test.test_id, "duration_s": round(o.duration, 3), "status": o.status}
+            for o in sorted(outcomes, key=lambda x: x.duration, reverse=True)[:15]
+        ],
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run official MySQL tests against RooDB")
-    parser.add_argument("--record", action="store_true", help="Record baseline results")
+    parser.add_argument("--record", action="store_true", help="Record baseline .result files")
     parser.add_argument("--filter", type=str, default="", help="Only run tests matching substring")
-    parser.add_argument("--tier", type=str, default="", help="Comma-separated tier numbers (e.g. 1,2)")
-    parser.add_argument("--list", action="store_true", help="List tests without running")
-    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--tier", type=str, default="", help="Comma-separated curated tier numbers (e.g. 1,2)")
+    parser.add_argument(
+        "--suite", type=str, default="",
+        help="Run official /usr/lib/mysql-test suite(s) directly (e.g. main, main,innodb, or all)",
+    )
+    parser.add_argument("--list", action="store_true", help="List selected tests without running")
+    parser.add_argument("--list-suites", action="store_true", help="List installed official Ubuntu MySQL suites")
+    parser.add_argument("--limit", type=int, default=0, help="Cap number of official suite tests (0 = all)")
+    parser.add_argument(
+        "--jobs", "-j", type=int, default=default_jobs(),
+        help=f"Parallel RooDB worker servers (default: {default_jobs()})",
+    )
+    parser.add_argument(
+        "--profile", choices=["auto", "fast", "release"], default="auto",
+        help="Cargo build profile to run (default: auto)",
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=0,
+        help="Per-test timeout in seconds (default: 60 curated, 30 official suite)",
+    )
+    parser.add_argument(
+        "--port", type=int, default=None,
+        help="Explicit port for single-worker runs (default: dynamic free ports)",
+    )
+    parser.add_argument(
+        "--baseline", type=str, default="",
+        help=f"Path to baseline/xfail manifest JSON (default for curated: {DEFAULT_CURATED_BASELINE})",
+    )
+    parser.add_argument(
+        "--no-baseline", action="store_true",
+        help="Ignore baseline/xfail manifest (fail on any mismatch or error)",
+    )
+    parser.add_argument(
+        "--update-baseline", action="store_true",
+        help="Update the baseline/xfail manifest JSON from this run's results",
+    )
+    parser.add_argument(
+        "--force-baseline", action="store_true",
+        help="Allow --update-baseline even on a filtered/subsetted run",
+    )
+    parser.add_argument(
+        "--reject-dir", type=str, default=DEFAULT_REJECT_DIR,
+        help=f"Directory for .reject diff files (default: {DEFAULT_REJECT_DIR})",
+    )
+    parser.add_argument(
+        "--json-report", type=str, default="",
+        help="Optional path to write a JSON summary report",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true",
+        help="Only print failures, regressions, XPASSes, and summary",
+    )
     args = parser.parse_args()
 
-    # Determine which tiers to run
-    if args.tier:
-        selected_tiers = [int(t) for t in args.tier.split(",")]
+    if args.list_suites:
+        installed = discover_installed_suites()
+        if not installed:
+            print(f"No MySQL test suites found under {MYSQL_TEST_DIR}")
+            return 1
+        total_files = 0
+        for name, (t_dir, _) in installed.items():
+            count = len(glob.glob(os.path.join(t_dir, "*.test")))
+            total_files += count
+            print(f"  {name:30s}  {count:5d} tests")
+        print(f"\nTotal: {len(installed)} suites, {total_files} tests")
+        return 0
+
+    official_mode = bool(args.suite)
+    timeout = args.timeout if args.timeout > 0 else (30 if official_mode else 60)
+
+    if official_mode:
+        suite_names = [s.strip() for s in args.suite.split(",") if s.strip()]
+        suite_label = f"official:{','.join(suite_names)}"
+        try:
+            cases = build_official_suite_cases(suite_names, args.filter, timeout, args.limit)
+        except RuntimeError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        baseline_path = args.baseline
     else:
-        selected_tiers = sorted(TIERS.keys())
+        selected_tiers = [int(t) for t in args.tier.split(",")] if args.tier else sorted(TIERS.keys())
+        suite_label = "curated" if not args.tier else f"curated:tier={args.tier}"
+        cases = build_curated_cases(selected_tiers, args.filter, timeout)
+        baseline_path = "" if args.no_baseline else (args.baseline or DEFAULT_CURATED_BASELINE)
 
-    # Gather test names
-    tests = []
-    for tier in selected_tiers:
-        for name in TIERS.get(tier, []):
-            tests.append((tier, name))
-
-    if args.filter:
-        tests = [(t, n) for t, n in tests if args.filter in n]
-
-    if not tests:
+    if not cases:
         print("No tests selected.")
         return 1
 
     if args.list:
-        for tier, name in tests:
-            test_file = os.path.join(MYSQL_TEST_T, f"{name}.test")
-            exists = "ok" if os.path.exists(test_file) else "MISSING"
-            result_file = os.path.join(MTR_RESULTS_DIR, f"{name}.result")
-            has_baseline = "recorded" if os.path.exists(result_file) else "no baseline"
-            print(f"  tier {tier}  {name:30s}  [{exists}] [{has_baseline}]")
-        print(f"\nTotal: {len(tests)} tests")
+        baseline = load_baseline(baseline_path) if baseline_path else {}
+        for c in cases:
+            exists = "ok" if os.path.exists(c.test_file) else "MISSING"
+            has_res = "recorded" if os.path.exists(c.result_file) else "no result"
+            exp = baseline.get(c.test_id, "-")
+            print(f"  {c.display_name:38s}  [{exists}] [{has_res}] [baseline:{exp}]")
+        print(f"\nTotal: {len(cases)} tests")
         return 0
 
-    # Ensure results directory exists
+    if args.update_baseline:
+        if not baseline_path:
+            print("ERROR: --update-baseline requires --baseline <path> in --suite mode.", file=sys.stderr)
+            return 1
+        if (args.filter or args.tier or args.limit) and not args.force_baseline:
+            print(
+                "ERROR: refusing to overwrite baseline from a subsetted run "
+                "(--filter/--tier/--limit). Pass --force-baseline to override.",
+                file=sys.stderr,
+            )
+            return 1
+
     os.makedirs(MTR_RESULTS_DIR, exist_ok=True)
 
-    # Check mysqltest binary
-    if not os.path.exists(MYSQLTEST_BIN):
-        print(f"ERROR: mysqltest not found at {MYSQLTEST_BIN}")
-        print("Install: sudo apt-get install mysql-testsuite-8.0")
+    baseline = {} if (args.no_baseline or args.record or not baseline_path) else load_baseline(baseline_path)
+    effective_workers = max(1, min(args.jobs, len(cases)))
+
+    symbols = {
+        "pass": "\033[32m[PASS]\033[0m",
+        "mismatch": "\033[33m[MISMATCH]\033[0m",
+        "error": "\033[31m[ERROR]\033[0m",
+        "skip": "\033[90m[SKIP]\033[0m",
+        "recorded": "\033[36m[RECORD]\033[0m",
+    }
+
+    def on_result(outcome: TestOutcome) -> None:
+        exp = baseline.get(outcome.test.test_id)
+        is_xfail = outcome.status in ("mismatch", "error") and exp == "xfail"
+        is_xpass = outcome.status == "pass" and exp == "xfail"
+
+        if args.quiet:
+            if outcome.status in ("pass", "recorded", "skip") and not is_xpass:
+                return
+            if is_xfail:
+                return
+
+        if is_xpass:
+            tag = "\033[36m[XPASS]\033[0m"
+        elif is_xfail:
+            tag = "\033[90m[XFAIL]\033[0m"
+        else:
+            tag = symbols[outcome.status]
+
+        print(f"  {tag}  {outcome.test.display_name} ({outcome.duration:.2f}s)")
+        if outcome.detail and outcome.status in ("mismatch", "error") and not is_xfail:
+            for line in outcome.detail.split("\n"):
+                line = line.strip()
+                if line and not line.startswith("WARNING:"):
+                    print(f"           {line[:120]}")
+                    break
+
+    t0 = time.monotonic()
+    print(f"Running {len(cases)} MySQL tests ({suite_label}) across {effective_workers} worker(s)...")
+
+    try:
+        outcomes, resolved_profile = run_parallel_suite(
+            cases,
+            jobs=effective_workers,
+            profile=args.profile,
+            record=args.record,
+            reject_dir=args.reject_dir,
+            explicit_port=args.port,
+            on_result=on_result,
+        )
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="roodb_mtr_") as tmpdir:
-        log_dir = os.path.join(tmpdir, "logs")
-        os.makedirs(log_dir)
+    elapsed = time.monotonic() - t0
+    counts = {"pass": 0, "mismatch": 0, "error": 0, "skip": 0, "recorded": 0}
+    for o in outcomes:
+        counts[o.status] += 1
 
-        print("Generating TLS certificates...")
-        certs = TlsCerts(tmpdir)
-        certs.generate()
+    executed = counts["pass"] + counts["mismatch"] + counts["error"]
+    pass_pct = (100.0 * counts["pass"] / executed) if executed else 0.0
 
-        server = RooDbServer(tmpdir, certs, port=args.port)
-        print("Initializing database...")
-        server.init()
-        print(f"Starting RooDB on port {args.port}...")
-        server.start()
+    diff = evaluate_baseline(outcomes, baseline) if baseline else None
 
-        try:
-            print(f"\nRunning {len(tests)} official MySQL tests...\n")
+    if args.update_baseline:
+        save_baseline(baseline_path, outcomes, suite_label)
+        print(f"\nUpdated baseline manifest: {baseline_path}")
 
-            counts = {"pass": 0, "mismatch": 0, "error": 0, "skip": 0, "recorded": 0}
-            failures = []
+    if args.json_report:
+        write_json_report(
+            args.json_report, suite_label, resolved_profile, effective_workers, elapsed, outcomes, diff
+        )
 
-            for tier, test_name in tests:
-                status, detail = run_one_test(test_name, certs, args.port, args.record, log_dir)
-                counts[status] += 1
+    print(f"\n{'='*64}")
+    print(
+        f"MySQL Test Results ({suite_label}, {resolved_profile}, "
+        f"{effective_workers}w, {elapsed:.2f}s): {len(outcomes)} total"
+    )
+    if counts["recorded"]:
+        print(f"  Recorded:    {counts['recorded']}")
+    print(f"  Passed:      {counts['pass']}/{executed} ({pass_pct:.1f}%)")
+    print(f"  Mismatch:    {counts['mismatch']}")
+    print(f"  Error:       {counts['error']}")
+    if counts["skip"]:
+        print(f"  Skip:        {counts['skip']}")
+    if diff is not None:
+        print(f"  XFail:       {len(diff.xfail)} (expected)")
+        print(f"  XPass:       {len(diff.xpass)} (newly passing)")
+        print(f"  Regressions: {len(diff.regressions) + len(diff.unexpected_new_failures)}")
+    print(f"{'='*64}")
 
-                symbols = {
-                    "pass":     "\033[32m[PASS]\033[0m",
-                    "mismatch": "\033[33m[MISMATCH]\033[0m",
-                    "error":    "\033[31m[ERROR]\033[0m",
-                    "skip":     "\033[90m[SKIP]\033[0m",
-                    "recorded": "\033[36m[RECORD]\033[0m",
-                }
-                print(f"  {symbols[status]}  T{tier} {test_name}")
-                if detail and status in ("mismatch", "error"):
-                    # Show first meaningful line
-                    for line in detail.split("\n"):
-                        line = line.strip()
-                        if line and not line.startswith("WARNING:"):
-                            print(f"           {line[:120]}")
-                            break
-                    failures.append((tier, test_name, status, detail))
+    if args.update_baseline:
+        return 0
 
-            # Summary
-            total = sum(counts.values())
-            print(f"\n{'='*60}")
-            print(f"Official MySQL Test Results: {total} total")
-            if counts["recorded"]:
-                print(f"  Recorded:  {counts['recorded']}")
-            print(f"  Passed:    {counts['pass']}")
-            print(f"  Mismatch:  {counts['mismatch']}")
-            print(f"  Error:     {counts['error']}")
-            print(f"  Skip:      {counts['skip']}")
-            print(f"{'='*60}")
+    if diff is not None:
+        if diff.xpass:
+            print(f"\nWARNING: {len(diff.xpass)} test(s) newly passed (XPASS) — run with --update-baseline to lock in:")
+            for o in sorted(diff.xpass, key=lambda x: x.test.test_id):
+                print(f"  [XPASS] {o.test.display_name}")
+        bad = diff.regressions + diff.unexpected_new_failures
+        if bad:
+            print(f"\nREGRESSIONS / UNEXPECTED FAILURES ({len(bad)}):")
+            for o in sorted(bad, key=lambda x: x.test.test_id):
+                kind = "REGRESSION" if o in diff.regressions else "NEW FAILURE"
+                print(f"  [{kind}] {o.test.display_name} [{o.status}]")
+            return 1
+        return 0
 
-            if failures:
-                print(f"\nFailed tests:")
-                for tier, name, status, detail in failures:
-                    print(f"  T{tier} {name} [{status}]")
-
-            return 0 if counts["error"] == 0 and counts["mismatch"] == 0 else 1
-
-        finally:
-            print("\nStopping RooDB server...")
-            server.stop()
+    # No baseline active: strict pass/fail (unless recording)
+    if args.record:
+        return 0 if counts["error"] == 0 else 1
+    return 0 if (counts["error"] == 0 and counts["mismatch"] == 0) else 1
 
 
 if __name__ == "__main__":
