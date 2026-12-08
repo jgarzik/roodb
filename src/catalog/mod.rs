@@ -441,7 +441,7 @@ pub struct CheckConstraintSpec {
     pub expr_sql: String,
     pub enforced: bool,
     /// If defined inline on a single column (`col INT CHECK (...)`), holds that
-    /// column's name so MySQL error 3818 can reject references to other columns.
+    /// column's name so MySQL error 3813 can reject references to other columns.
     pub inline_column: Option<String>,
 }
 

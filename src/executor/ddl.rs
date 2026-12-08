@@ -739,7 +739,7 @@ pub fn apply_alter_table_ops(
                     .retain(|c| !c.name.eq_ignore_ascii_case(name));
                 if def.check_constraints.len() == before {
                     return Err(ExecutorError::mysql(
-                        3940,
+                        3821,
                         "HY000",
                         format!("Check constraint '{name}' is not found in the table."),
                     ));
@@ -753,7 +753,7 @@ pub fn apply_alter_table_ops(
                     .position(|c| c.name.eq_ignore_ascii_case(name))
                 else {
                     return Err(ExecutorError::mysql(
-                        3940,
+                        3821,
                         "HY000",
                         format!("Check constraint '{name}' is not found in the table."),
                     ));
@@ -821,7 +821,7 @@ pub fn apply_alter_table_ops(
                         return Err(ExecutorError::mysql(
                             3940,
                             "HY000",
-                            format!("Check constraint '{name}' is not found in the table."),
+                            format!("Constraint '{name}' does not exist."),
                         ));
                     }
                 }
@@ -1494,7 +1494,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     .retain(|c| !c.name.eq_ignore_ascii_case(name));
                 if def.check_constraints.len() == before {
                     return Err(ExecutorError::mysql(
-                        3940,
+                        3821,
                         "HY000",
                         format!("Check constraint '{name}' is not found in the table."),
                     ));
@@ -1508,7 +1508,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     .position(|c| c.name.eq_ignore_ascii_case(name))
                 else {
                     return Err(ExecutorError::mysql(
-                        3940,
+                        3821,
                         "HY000",
                         format!("Check constraint '{name}' is not found in the table."),
                     ));
@@ -1577,7 +1577,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         return Err(ExecutorError::mysql(
                             3940,
                             "HY000",
-                            format!("Check constraint '{name}' is not found in the table."),
+                            format!("Constraint '{name}' does not exist."),
                         ));
                     }
                 }

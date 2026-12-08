@@ -647,7 +647,8 @@ impl Delete {
                     }
                     None => (value, row_version),
                 };
-                let need_row = need_order_row || !self.indexes.is_empty();
+                let mutator_needs_row = self.mutator().needs_row_for_delete();
+                let need_row = need_order_row || mutator_needs_row;
                 let row = if !need_row && self.filter.is_none() {
                     Row::empty()
                 } else if let Some(ref proj) = filter_proj {
@@ -669,7 +670,7 @@ impl Delete {
                             continue;
                         }
                     }
-                    if !self.indexes.is_empty() {
+                    if mutator_needs_row {
                         self.layout.decode(&value)?
                     } else {
                         Row::empty()

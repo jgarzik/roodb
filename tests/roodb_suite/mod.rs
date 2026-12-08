@@ -20,6 +20,7 @@ pub mod dml;
 pub mod edge_cases;
 pub mod errors;
 pub mod expressions;
+pub mod fkc;
 pub mod kill;
 pub mod lifecycle;
 pub mod lock_tables;

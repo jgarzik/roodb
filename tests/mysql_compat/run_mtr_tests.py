@@ -62,6 +62,8 @@ SLOW_TEST_BOOST = {
     "deadlock_detect": 10_000_000,
     "lock_multi": 5_000_000,
     "user_lock": 3_000_000,
+    "foreign_key": 2_000_000,
+    "innodb_foreign_key": 2_000_000,
     "temp_table_savepoint": 1_000_000,
     "implicit_commit": 800_000,
 }
@@ -355,6 +357,11 @@ TIERS = {
         "sp_trans",                           # transactions, DDL and cursors in procedures
         "lock_multi",                         # LOCK TABLES READ/WRITE/READ LOCAL against other sessions
         "deadlock_detect",                    # innodb_deadlock_detect OFF (timeouts) and ON (1213)
+    ],
+    45: [
+        "check_constraints",                  # CHECK constraints: DDL/DML, ENFORCED/NOT ENFORCED, I_S
+        "foreign_key",                        # FOREIGN KEY constraints: DDL/DML, cascades, FKC=0, LOCK TABLES
+        "innodb_foreign_key",                 # InnoDB FK: duplicate names, cascades, FKC=0 rebind, S-locks
     ],
 }
 

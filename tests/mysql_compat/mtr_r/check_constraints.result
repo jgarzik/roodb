@@ -1,0 +1,192 @@
+#------------------------------------------------------------------------
+# Column and table check constraint syntax and validation errors
+#------------------------------------------------------------------------
+CREATE TABLE t1(f1 int CHECK);
+ERROR 42000: Parse error: sql parser error: Expected: (, found: ) at Line: 1, Column: 29
+CREATE TABLE t1(f1 int CHECK());
+ERROR 42000: Parse error: sql parser error: Expected: an expression, found: ) at Line: 1, Column: 30
+CREATE TABLE t1(f1 int CONSTRAINT t1_ck CHECK(f1 < 10) NOT);
+ERROR 42000: Parse error: sql parser error: Expected: ',' or ')' after column definition, found: NOT at Line: 1, Column: 56
+CREATE TABLE t1(f1 int CHECK(f1));
+ERROR HY000: An expression of non-boolean type specified to a check constraint 't1_chk_1'.
+CREATE TABLE t1(f1 int CHECK(f1 + 10));
+ERROR HY000: An expression of non-boolean type specified to a check constraint 't1_chk_1'.
+CREATE TABLE t1(f1 int CHECK(f2 < 10));
+ERROR HY000: Column check constraint 't1_chk_1' references other column.
+CREATE TABLE t1(f1 int, CONSTRAINT t1_ck CHECK(f2 < 10));
+ERROR HY000: Check constraint 't1_ck' refers to non-existing column 'f2'.
+CREATE TABLE t1 (f1 int CHECK(f1 < 10),
+f2 int CONSTRAINT t1_f2_ck CHECK (f2 < 10));
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHECK_CLAUSE
+t1_chk_1	f1 < 10
+t1_f2_ck	f2 < 10
+DROP TABLE t1;
+CREATE TABLE t1(CHECK((f1 + f3) > 10), f1 int CHECK (f1 < 10), f2 int);
+ERROR HY000: Check constraint 't1_chk_2' refers to non-existing column 'f3'.
+CREATE TABLE t1(CHECK((f1 + f2) > 10), f1 int CHECK (f1 < 10), f2 int);
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHECK_CLAUSE
+t1_chk_1	f1 < 10
+t1_chk_2	(f1 + f2) > 10
+DROP TABLE t1;
+#------------------------------------------------------------------------
+# Forbidden constructs in CHECK constraints (3814..3817, 3822, 3823)
+#------------------------------------------------------------------------
+CREATE TABLE t1(f1 INT CHECK (f1 > RAND()));
+ERROR HY000: An expression of a check constraint 't1_chk_1' contains disallowed function: rand.
+CREATE TABLE t1(f1 INT CHECK (f1 > @x));
+ERROR HY000: An expression of a check constraint 't1_chk_1' cannot refer to a user or system variable.
+CREATE TABLE t1(f1 INT CHECK (f1 IN (SELECT 1)));
+ERROR HY000: An expression of a check constraint 't1_chk_1' contains disallowed function.
+CREATE TABLE t1(f1 INT PRIMARY KEY AUTO_INCREMENT, CHECK (f1 > 0));
+ERROR HY000: Check constraint 't1_chk_1' cannot refer to an auto-increment column.
+CREATE TABLE t1(c1 INT CHECK (c1 > 10), CONSTRAINT ck CHECK(c1 > 10));
+CREATE TABLE t2(c1 INT, CONSTRAINT ck CHECK(c1 > 10));
+ERROR HY000: Duplicate check constraint name 'ck'.
+ALTER TABLE t1 ADD CONSTRAINT CK CHECK(c1 > 10);
+ERROR HY000: Duplicate check constraint name 'CK'.
+DROP TABLE t1;
+#------------------------------------------------------------------------
+# CHECK enforcement: INSERT, UPDATE, IGNORE, ODKU, REPLACE, DEFAULT, NULL
+#------------------------------------------------------------------------
+CREATE TABLE t1(c1 INT DEFAULT 100 CHECK(c1 > 10));
+INSERT INTO t1 VALUES (1);
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+INSERT INTO t1 VALUES ();
+INSERT INTO t1 VALUES (NULL);
+SELECT * FROM t1 ORDER BY c1;
+c1
+NULL
+100
+DROP TABLE t1;
+CREATE TABLE t1(
+id INT PRIMARY KEY,
+c1 INT CHECK (c1 > 0),
+c2 INT,
+CONSTRAINT ck_sum CHECK (c1 + c2 <= 100)
+);
+INSERT INTO t1 VALUES (1, 10, 20), (2, NULL, 50);
+INSERT INTO t1 VALUES (3, 0, 10);
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+INSERT INTO t1 VALUES (4, 60, 50);
+ERROR HY000: Check constraint 'ck_sum' is violated.
+INSERT INTO t1 VALUES (5, 10, 10), (6, -1, 10);
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+SELECT * FROM t1 ORDER BY id;
+id	c1	c2
+1	10	20
+2	NULL	50
+INSERT IGNORE INTO t1 VALUES (5, 10, 10), (6, -1, 10), (7, 20, 30);
+SELECT * FROM t1 ORDER BY id;
+id	c1	c2
+1	10	20
+2	NULL	50
+5	10	10
+7	20	30
+UPDATE t1 SET c1 = -5 WHERE id = 1;
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+UPDATE IGNORE t1 SET c1 = -5 WHERE id = 1;
+SELECT * FROM t1 ORDER BY id;
+id	c1	c2
+1	10	20
+2	NULL	50
+5	10	10
+7	20	30
+INSERT INTO t1 VALUES (1, -5, 10) ON DUPLICATE KEY UPDATE c1 = 15;
+INSERT INTO t1 VALUES (1, 10, 10) ON DUPLICATE KEY UPDATE c1 = -5;
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+SELECT * FROM t1 WHERE id = 1;
+id	c1	c2
+1	15	20
+REPLACE INTO t1 VALUES (1, -1, 10);
+ERROR HY000: Check constraint 't1_chk_1' is violated.
+REPLACE INTO t1 VALUES (1, 25, 25);
+SELECT * FROM t1 WHERE id = 1;
+id	c1	c2
+1	25	25
+CREATE TRIGGER bi_t1 BEFORE INSERT ON t1 FOR EACH ROW
+SET NEW.c1 = IF(NEW.c1 <= 0, 1, NEW.c1);
+INSERT INTO t1 VALUES (8, -99, 10);
+SELECT * FROM t1 WHERE id = 8;
+id	c1	c2
+8	1	10
+DROP TRIGGER bi_t1;
+DROP TABLE t1;
+#------------------------------------------------------------------------
+# ENFORCED / NOT ENFORCED, ALTER CHECK, DROP CHECK, DROP/RENAME COLUMN
+#------------------------------------------------------------------------
+CREATE TABLE t1(
+f1 INT,
+f2 INT CHECK (f2 < 10),
+f3 INT CHECK (f3 < 10) NOT ENFORCED,
+CONSTRAINT ck CHECK (f1 > 10),
+CONSTRAINT ck_off CHECK (f1 < 50) NOT ENFORCED
+);
+SELECT CONSTRAINT_NAME, ENFORCED FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' AND CONSTRAINT_TYPE = 'CHECK'
+  ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	ENFORCED
+ck	YES
+ck_off	NO
+t1_chk_1	YES
+t1_chk_2	NO
+INSERT INTO t1 VALUES (100, 5, 99);
+ALTER TABLE t1 ALTER CHECK ck_off ENFORCED;
+ERROR HY000: Check constraint 'ck_off' is violated.
+UPDATE t1 SET f1 = 20 WHERE f1 = 100;
+ALTER TABLE t1 ALTER CHECK ck_off ENFORCED;
+INSERT INTO t1 VALUES (60, 5, 99);
+ERROR HY000: Check constraint 'ck_off' is violated.
+ALTER TABLE t1 ALTER CHECK ck NOT ENFORCED;
+SELECT CONSTRAINT_NAME, ENFORCED FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' AND CONSTRAINT_TYPE = 'CHECK'
+  ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	ENFORCED
+ck	NO
+ck_off	YES
+t1_chk_1	YES
+t1_chk_2	NO
+ALTER TABLE t1 DROP CHECK no_such_ck;
+ERROR HY000: Check constraint 'no_such_ck' is not found in the table.
+ALTER TABLE t1 ALTER CHECK no_such_ck ENFORCED;
+ERROR HY000: Check constraint 'no_such_ck' is not found in the table.
+ALTER TABLE t1 DROP CHECK ck_off;
+DROP TABLE t1;
+CREATE TABLE t1 (f1 INT CHECK (f1 < 10), f2 INT);
+ALTER TABLE t1 DROP COLUMN f1;
+ALTER TABLE t1 ADD COLUMN f1 INT CHECK (f1 < 10),
+ADD CONSTRAINT ck_sum CHECK (f1 + f2 < 10),
+ADD CONSTRAINT ck_f2 CHECK (f2 < 10);
+ALTER TABLE t1 DROP COLUMN f1;
+ERROR HY000: Check constraint 'ck_sum' uses column 'f1', hence column cannot be dropped or renamed.
+ALTER TABLE t1 RENAME COLUMN f1 TO f3;
+ERROR HY000: Check constraint 't1_chk_1' uses column 'f1', hence column cannot be dropped or renamed.
+ALTER TABLE t1 DROP CHECK ck_sum, DROP COLUMN f1;
+SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME
+ck_f2
+DROP TABLE t1;
+#------------------------------------------------------------------------
+# CREATE TABLE ... LIKE and TEMPORARY TABLE
+#------------------------------------------------------------------------
+CREATE TABLE t1 (a INT CHECK (a > 0));
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 VALUES (0);
+ERROR HY000: Check constraint 't2_chk_1' is violated.
+INSERT INTO t2 VALUES (5);
+SELECT * FROM t2;
+a
+5
+DROP TABLE t1, t2;
+CREATE TEMPORARY TABLE tmp_ck (a INT CHECK (a > 0));
+INSERT INTO tmp_ck VALUES (1);
+INSERT INTO tmp_ck VALUES (-1);
+ERROR HY000: Check constraint 'tmp_ck_chk_1' is violated.
+SELECT * FROM tmp_ck;
+a
+1
+DROP TEMPORARY TABLE tmp_ck;

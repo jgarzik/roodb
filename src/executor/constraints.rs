@@ -1328,7 +1328,7 @@ pub fn parse_check_expr(expr_sql: &str) -> ExecutorResult<sp::Expr> {
 }
 
 /// Walk a `CHECK` expression AST, enforcing MySQL 8.0's structural restrictions
-/// (errors 3814–3818, 1054) and collecting referenced [`ColumnDef::id`]s.
+/// (errors 3813–3820) and collecting referenced [`ColumnDef::id`]s.
 fn validate_check_ast(
     expr: &sp::Expr,
     table: &TableDef,
@@ -1344,18 +1344,18 @@ fn validate_check_ast(
         | sp::Expr::AnyOp { .. }
         | sp::Expr::AllOp { .. } => {
             return Err(ExecutorError::mysql(
-                3816,
+                3815,
                 "HY000",
-                format!("Check constraint '{check_name}' cannot contain subqueries."),
+                format!("An expression of a check constraint '{check_name}' contains disallowed function."),
             ));
         }
 
         sp::Expr::Value(val) => {
             if matches!(val.value, sp::Value::Placeholder(_)) {
                 return Err(ExecutorError::mysql(
-                    3815,
+                    3816,
                     "HY000",
-                    format!("Variables cannot be used in the check constraint '{check_name}'."),
+                    format!("An expression of a check constraint '{check_name}' cannot refer to a user or system variable."),
                 ));
             }
         }
@@ -1364,9 +1364,9 @@ fn validate_check_ast(
             let raw = ident.value.as_str();
             if raw.starts_with('@') {
                 return Err(ExecutorError::mysql(
-                    3815,
+                    3816,
                     "HY000",
-                    format!("Variables cannot be used in the check constraint '{check_name}'."),
+                    format!("An expression of a check constraint '{check_name}' cannot refer to a user or system variable."),
                 ));
             }
             // Some SQL keywords parsed as bare identifiers by sqlparser
@@ -1388,9 +1388,9 @@ fn validate_check_ast(
             if let Some(first) = idents.first() {
                 if first.value.starts_with('@') {
                     return Err(ExecutorError::mysql(
-                        3815,
+                        3816,
                         "HY000",
-                        format!("Variables cannot be used in the check constraint '{check_name}'."),
+                        format!("An expression of a check constraint '{check_name}' cannot refer to a user or system variable."),
                     ));
                 }
             }
@@ -1792,6 +1792,81 @@ fn validate_check_ast(
     Ok(())
 }
 
+fn is_boolean_check_expr(expr: &sp::Expr) -> bool {
+    match expr {
+        sp::Expr::Nested(inner) => is_boolean_check_expr(inner),
+        sp::Expr::Value(sp::ValueWithSpan {
+            value: sp::Value::Boolean(_) | sp::Value::Null,
+            ..
+        }) => true,
+        sp::Expr::UnaryOp {
+            op: sp::UnaryOperator::Not,
+            ..
+        } => true,
+        sp::Expr::BinaryOp { op, .. } => matches!(
+            op,
+            sp::BinaryOperator::Eq
+                | sp::BinaryOperator::NotEq
+                | sp::BinaryOperator::Lt
+                | sp::BinaryOperator::LtEq
+                | sp::BinaryOperator::Gt
+                | sp::BinaryOperator::GtEq
+                | sp::BinaryOperator::Spaceship
+                | sp::BinaryOperator::And
+                | sp::BinaryOperator::Or
+                | sp::BinaryOperator::Xor
+        ),
+        sp::Expr::IsNull(_)
+        | sp::Expr::IsNotNull(_)
+        | sp::Expr::IsTrue(_)
+        | sp::Expr::IsNotTrue(_)
+        | sp::Expr::IsFalse(_)
+        | sp::Expr::IsNotFalse(_)
+        | sp::Expr::IsUnknown(_)
+        | sp::Expr::IsNotUnknown(_)
+        | sp::Expr::InList { .. }
+        | sp::Expr::Between { .. }
+        | sp::Expr::Like { .. }
+        | sp::Expr::ILike { .. }
+        | sp::Expr::RLike { .. } => true,
+        sp::Expr::Function(func) => {
+            let fname = func
+                .name
+                .0
+                .last()
+                .map(|p| p.to_string().to_ascii_uppercase())
+                .unwrap_or_default();
+            matches!(
+                fname.as_str(),
+                "ISNULL"
+                    | "REGEXP_LIKE"
+                    | "JSON_VALID"
+                    | "JSON_CONTAINS"
+                    | "JSON_CONTAINS_PATH"
+                    | "JSON_OVERLAPS"
+                    | "JSON_SCHEMA_VALID"
+                    | "IS_IPV4"
+                    | "IS_IPV6"
+                    | "IS_IPV4_COMPAT"
+                    | "IS_IPV4_MAPPED"
+                    | "IS_UUID"
+                    | "NOT"
+            )
+        }
+        sp::Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().all(|c| is_boolean_check_expr(&c.result))
+                && else_result
+                    .as_ref()
+                    .is_none_or(|e| is_boolean_check_expr(e))
+        }
+        _ => false,
+    }
+}
+
 fn record_check_column(
     table: &TableDef,
     check_name: &str,
@@ -1799,25 +1874,25 @@ fn record_check_column(
     col_name: &str,
     referenced_cols: &mut Vec<u32>,
 ) -> ExecutorResult<()> {
-    let col = table.get_column_ci(col_name).ok_or_else(|| {
-        ExecutorError::mysql(
-            1054,
-            "42S22",
-            format!("Unknown column '{col_name}' in 'check constraint {check_name} expression'"),
-        )
-    })?;
     if let Some(inline_col) = inline_column {
-        if !col.name.eq_ignore_ascii_case(inline_col) {
+        if !col_name.eq_ignore_ascii_case(inline_col) {
             return Err(ExecutorError::mysql(
-                3818,
+                3813,
                 "HY000",
                 format!("Column check constraint '{check_name}' references other column."),
             ));
         }
     }
+    let col = table.get_column_ci(col_name).ok_or_else(|| {
+        ExecutorError::mysql(
+            3820,
+            "HY000",
+            format!("Check constraint '{check_name}' refers to non-existing column '{col_name}'."),
+        )
+    })?;
     if col.auto_increment {
         return Err(ExecutorError::mysql(
-            3817,
+            3818,
             "HY000",
             format!("Check constraint '{check_name}' cannot refer to an auto-increment column."),
         ));
@@ -1881,6 +1956,13 @@ pub fn validate_and_compile_check(
         catalog,
         &mut column_ids,
     )?;
+    if !is_boolean_check_expr(&ast) {
+        return Err(ExecutorError::mysql(
+            3812,
+            "HY000",
+            format!("An expression of non-boolean type specified to a check constraint '{name}'."),
+        ));
+    }
 
     // Reject referencing columns modified by a foreign key referential action (3823).
     for fk in &table.foreign_keys {
@@ -3027,7 +3109,7 @@ mod tests {
             3814
         );
 
-        // Variable -> 3815
+        // Variable -> 3816 (ER_CHECK_CONSTRAINT_VARIABLES)
         assert_eq!(
             mysql_code(
                 validate_and_compile_check(
@@ -3043,10 +3125,10 @@ mod tests {
                 )
                 .unwrap_err()
             ),
-            3815
+            3816
         );
 
-        // Subquery -> 3816
+        // Subquery -> 3815 (ER_CHECK_CONSTRAINT_FUNCTION_IS_NOT_ALLOWED)
         assert_eq!(
             mysql_code(
                 validate_and_compile_check(
@@ -3062,10 +3144,10 @@ mod tests {
                 )
                 .unwrap_err()
             ),
-            3816
+            3815
         );
 
-        // AUTO_INCREMENT column -> 3817
+        // AUTO_INCREMENT column -> 3818 (ER_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN)
         assert_eq!(
             mysql_code(
                 validate_and_compile_check(
@@ -3081,10 +3163,10 @@ mod tests {
                 )
                 .unwrap_err()
             ),
-            3817
+            3818
         );
 
-        // Inline column check referencing another column -> 3818
+        // Inline column check referencing another column -> 3813 (ER_COLUMN_CHECK_CONSTRAINT_REFERENCES_OTHER_COLUMN)
         assert_eq!(
             mysql_code(
                 validate_and_compile_check(
@@ -3100,7 +3182,7 @@ mod tests {
                 )
                 .unwrap_err()
             ),
-            3818
+            3813
         );
     }
 

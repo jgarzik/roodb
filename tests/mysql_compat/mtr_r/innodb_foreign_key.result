@@ -1,0 +1,110 @@
+#
+# Bug #19027905: duplicate foreign key constraint name
+#
+CREATE TABLE t1 (f1 INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (
+f1 INT PRIMARY KEY,
+CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1),
+CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1)
+) ENGINE=InnoDB;
+ERROR HY000: Duplicate foreign key constraint name 'c1'
+CREATE TABLE t2 (
+f1 INT PRIMARY KEY,
+CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1)
+) ENGINE=InnoDB;
+ALTER TABLE t2 ADD CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1);
+ERROR HY000: Duplicate foreign key constraint name 'c1'
+SET foreign_key_checks = 0;
+ALTER TABLE t2 ADD CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1);
+ERROR HY000: Duplicate foreign key constraint name 'c1'
+DROP TABLE t2, t1;
+#
+# Bug #20031243: parent/child DML with ON DELETE CASCADE ON UPDATE CASCADE
+#
+SET foreign_key_checks = 1;
+SHOW VARIABLES LIKE 'foreign_key_checks';
+Variable_name	Value
+foreign_key_checks	ON
+CREATE TABLE t1 (
+a INT NOT NULL,
+b INT NOT NULL,
+INDEX idx(a)
+) ENGINE=InnoDB;
+CREATE TABLE t2 (
+a INT KEY,
+b INT,
+INDEX ind(b),
+FOREIGN KEY (b) REFERENCES t1(a) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 80);
+INSERT INTO t1 VALUES (2, 81);
+INSERT INTO t1 VALUES (3, 82);
+INSERT INTO t1 VALUES (4, 83);
+INSERT INTO t1 VALUES (5, 84);
+INSERT INTO t2 VALUES (51, 1);
+INSERT INTO t2 VALUES (52, 2);
+INSERT INTO t2 VALUES (53, 3);
+INSERT INTO t2 VALUES (54, 4);
+INSERT INTO t2 VALUES (55, 5);
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	80
+2	81
+3	82
+4	83
+5	84
+SELECT a, b FROM t2 ORDER BY a;
+a	b
+51	1
+52	2
+53	3
+54	4
+55	5
+INSERT INTO t2 VALUES (56, 6);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `t2_ibfk_1` FOREIGN KEY (`b`) REFERENCES `t1` (`a`))
+UPDATE t2 SET b = 99 WHERE a = 51;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `t2_ibfk_1` FOREIGN KEY (`b`) REFERENCES `t1` (`a`))
+DELETE FROM t1 WHERE a = 1;
+UPDATE t1 SET a = 50 WHERE a = 5;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+2	81
+3	82
+4	83
+50	84
+SELECT a, b FROM t2 ORDER BY a;
+a	b
+52	2
+53	3
+54	4
+55	50
+DROP TABLE t2, t1;
+#
+# Bug #25976199: child created under foreign_key_checks=0 then parent created
+#
+SET foreign_key_checks = 0;
+CREATE TABLE child_table (
+c1 INT PRIMARY KEY,
+FOREIGN KEY (c1) REFERENCES parent_table(c1)
+);
+CREATE TABLE parent_table (c1 INT PRIMARY KEY);
+SET foreign_key_checks = 1;
+DROP TABLE parent_table;
+ERROR HY000: Cannot drop table 'parent_table' referenced by a foreign key constraint 'child_table_ibfk_1' on table 'child_table'.
+DROP TABLE child_table;
+DROP TABLE parent_table;
+#
+# InnoDB S-lock on referenced parent row during uncommitted child INSERT
+#
+CREATE TABLE lp (id INT PRIMARY KEY);
+CREATE TABLE lc (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES lp(id));
+INSERT INTO lp VALUES (1);
+BEGIN;
+INSERT INTO lc VALUES (10, 1);
+SET innodb_lock_wait_timeout = 1;
+DELETE FROM lp WHERE id = 1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+COMMIT;
+DELETE FROM lp WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`lc`, CONSTRAINT `lc_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `lp` (`id`))
+DROP TABLE lc, lp;
