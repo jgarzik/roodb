@@ -1353,6 +1353,7 @@ impl LogicalPlan {
                 | LogicalPlan::CreateIndex { .. }
                 | LogicalPlan::DropIndex { .. }
                 | LogicalPlan::CreateDatabase { .. }
+                | LogicalPlan::AlterDatabase { .. }
                 | LogicalPlan::DropDatabase { .. }
         )
     }

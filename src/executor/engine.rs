@@ -131,6 +131,8 @@ pub struct ExecutorEngine {
     raft_node: Option<Arc<RaftNode>>,
     /// User variables
     user_variables: UserVariables,
+    /// Session connection collation (used for bare string literals)
+    connection_collation: crate::collation::CollationId,
 }
 
 impl ExecutorEngine {
@@ -149,6 +151,7 @@ impl ExecutorEngine {
             txn_context,
             raft_node: None,
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
     }
 
@@ -168,6 +171,7 @@ impl ExecutorEngine {
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
     }
 
@@ -186,7 +190,14 @@ impl ExecutorEngine {
             txn_context,
             raft_node: None,
             user_variables,
+            connection_collation: crate::collation::CollationId::DEFAULT,
         }
+    }
+
+    /// Attach the session's `collation_connection`.
+    pub fn with_collation(mut self, collation: crate::collation::CollationId) -> Self {
+        self.connection_collation = collation;
+        self
     }
 
     /// Attach a session's temporary table store so temporary table layouts
@@ -215,14 +226,14 @@ impl ExecutorEngine {
 
     /// Build an executor tree from a physical plan
     pub fn build(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
-        let compiled = CompiledPlan::compile(plan);
+        let compiled = CompiledPlan::compile_with_collation(plan, self.connection_collation);
         self.build_compiled(&compiled, empty_params())
     }
 
     /// Build an executor tree, first materializing any subquery expressions in the plan.
     /// Use this instead of `build()` when the plan may contain scalar or IN subqueries.
     pub async fn build_async(&self, plan: PhysicalPlan) -> ExecutorResult<Box<dyn Executor>> {
-        let compiled = CompiledPlan::compile(plan);
+        let compiled = CompiledPlan::compile_with_collation(plan, self.connection_collation);
         self.build_compiled_async(&compiled, empty_params()).await
     }
 
@@ -566,7 +577,9 @@ impl ExecutorEngine {
         let resolved_stmt = ResolvedStatement::Select(query.clone());
         let logical = LogicalPlanBuilder::build(resolved_stmt)
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
-        let optimized = crate::planner::optimizer::Optimizer::new().optimize(logical);
+        let optimized =
+            crate::planner::optimizer::Optimizer::with_collation(self.connection_collation)
+                .optimize(logical);
         let temp_map = self.temp.as_ref().and_then(|t| t.table_defs_snapshot());
         let catalog_read = self.catalog.read();
         let physical = PhysicalPlanner::plan_with_temp(optimized, &catalog_read, temp_map.as_ref())
@@ -585,7 +598,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Datum> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -630,7 +643,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Vec<Datum>> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -662,7 +675,7 @@ impl ExecutorEngine {
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<bool> {
         let physical = self.plan_subquery(query)?;
-        let compiled = CompiledPlan::compile(physical);
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
         let mut executor = self
             .build_compiled_async(&compiled, Arc::clone(params))
             .await?;
@@ -1156,7 +1169,7 @@ impl ExecutorEngine {
                 let mut group_collations = Vec::with_capacity(group_by.len());
                 for g in group_by {
                     compiled_group.push(Self::take_expr(exprs, cursor));
-                    group_collations.push(g.expr_collation(crate::collation::CollationId::DEFAULT));
+                    group_collations.push(g.expr_collation(self.connection_collation));
                 }
                 let mut compiled_aggs = Vec::with_capacity(aggregates.len());
                 for (agg, _) in aggregates {
@@ -1164,12 +1177,9 @@ impl ExecutorEngine {
                     for _ in &agg.args {
                         args.push(Self::take_expr(exprs, cursor));
                     }
-                    let agg_col = agg
-                        .args
-                        .first()
-                        .map_or(crate::collation::CollationId::DEFAULT, |a| {
-                            a.expr_collation(crate::collation::CollationId::DEFAULT)
-                        });
+                    let agg_col = agg.args.first().map_or(self.connection_collation, |a| {
+                        a.expr_collation(self.connection_collation)
+                    });
                     compiled_aggs.push(CompiledAggregate::from_parts(
                         agg.name.clone(),
                         args,
@@ -1199,7 +1209,7 @@ impl ExecutorEngine {
                     compiled.push((
                         Self::take_expr(exprs, cursor),
                         *asc,
-                        expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                        expr.expr_collation(self.connection_collation),
                     ));
                 }
                 Ok(Box::new(
@@ -1224,7 +1234,7 @@ impl ExecutorEngine {
 
             PhysicalPlan::HashDistinct { input } => {
                 let cols: Vec<crate::collation::CollationId> = input
-                    .output_columns()
+                    .output_columns_with_collation(self.connection_collation)
                     .into_iter()
                     .map(|c| c.collation)
                     .collect();
@@ -1234,7 +1244,7 @@ impl ExecutorEngine {
 
             PhysicalPlan::Union { left, right, all } => {
                 let union_cols: Vec<crate::collation::CollationId> = plan
-                    .output_columns()
+                    .output_columns_with_collation(self.connection_collation)
                     .into_iter()
                     .map(|c| c.collation)
                     .collect();
@@ -1252,11 +1262,9 @@ impl ExecutorEngine {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
                 for (_, name, args, partition_by, order_by, _) in window_funcs {
-                    let arg_collation = args
-                        .first()
-                        .map_or(crate::collation::CollationId::DEFAULT, |a| {
-                            a.expr_collation(crate::collation::CollationId::DEFAULT)
-                        });
+                    let arg_collation = args.first().map_or(self.connection_collation, |a| {
+                        a.expr_collation(self.connection_collation)
+                    });
                     let mut c_args = Vec::with_capacity(args.len());
                     for _ in args {
                         c_args.push(Self::take_expr(exprs, cursor));
@@ -1265,15 +1273,14 @@ impl ExecutorEngine {
                     let mut part_collations = Vec::with_capacity(partition_by.len());
                     for p in partition_by {
                         c_part.push(Self::take_expr(exprs, cursor));
-                        part_collations
-                            .push(p.expr_collation(crate::collation::CollationId::DEFAULT));
+                        part_collations.push(p.expr_collation(self.connection_collation));
                     }
                     let mut c_order = Vec::with_capacity(order_by.len());
                     for (o, asc) in order_by {
                         c_order.push((
                             Self::take_expr(exprs, cursor),
                             *asc,
-                            o.expr_collation(crate::collation::CollationId::DEFAULT),
+                            o.expr_collation(self.connection_collation),
                         ));
                     }
                     compiled_wfs.push(CompiledWindowFunc {
@@ -1416,7 +1423,7 @@ impl ExecutorEngine {
                     compiled_order.push((
                         Self::take_expr(exprs, cursor),
                         *asc,
-                        o.expr_collation(crate::collation::CollationId::DEFAULT),
+                        o.expr_collation(self.connection_collation),
                     ));
                 }
                 Ok(Box::new(
@@ -1478,7 +1485,7 @@ impl ExecutorEngine {
                     compiled_order.push((
                         Self::take_expr(exprs, cursor),
                         *asc,
-                        o.expr_collation(crate::collation::CollationId::DEFAULT),
+                        o.expr_collation(self.connection_collation),
                     ));
                 }
                 Ok(Box::new(

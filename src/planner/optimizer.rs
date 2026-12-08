@@ -372,7 +372,17 @@ impl FilterMerge {
 /// - Deduplicates identical pure conjuncts/disjuncts.
 /// - Preserves 3VL semantics, `@var :=` side effects, nondeterministic
 ///   functions, and observable errors via strict purity guards.
-pub struct PredicateNormalize;
+pub struct PredicateNormalize {
+    connection_collation: CollationId,
+}
+
+impl Default for PredicateNormalize {
+    fn default() -> Self {
+        Self {
+            connection_collation: CollationId::DEFAULT,
+        }
+    }
+}
 
 impl OptimizationRule for PredicateNormalize {
     fn name(&self) -> &'static str {
@@ -385,7 +395,14 @@ impl OptimizationRule for PredicateNormalize {
 }
 
 impl PredicateNormalize {
+    pub fn with_collation(connection_collation: CollationId) -> Self {
+        Self {
+            connection_collation,
+        }
+    }
+
     fn transform(&self, plan: LogicalPlan) -> LogicalPlan {
+        let cc = self.connection_collation;
         match plan {
             LogicalPlan::Scan {
                 table,
@@ -395,13 +412,13 @@ impl PredicateNormalize {
             } => LogicalPlan::Scan {
                 table,
                 columns,
-                filter: filter.map(normalize_filter_predicate),
+                filter: filter.map(|p| normalize_filter_predicate_with_collation(p, cc)),
                 index_hints,
             },
 
             LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
                 input: Box::new(self.transform(*input)),
-                predicate: normalize_filter_predicate(predicate),
+                predicate: normalize_filter_predicate_with_collation(predicate, cc),
             },
 
             LogicalPlan::Project { input, expressions } => LogicalPlan::Project {
@@ -416,7 +433,7 @@ impl PredicateNormalize {
                 condition,
             } => {
                 let condition = if join_type == JoinType::Inner {
-                    condition.map(normalize_filter_predicate)
+                    condition.map(|p| normalize_filter_predicate_with_collation(p, cc))
                 } else {
                     condition
                 };
@@ -988,6 +1005,14 @@ fn structural_key(root: &ResolvedExpr) -> Option<String> {
 
 /// Public entry point for iterative filter-context predicate normalization.
 pub fn normalize_filter_predicate(root: ResolvedExpr) -> ResolvedExpr {
+    normalize_filter_predicate_with_collation(root, CollationId::DEFAULT)
+}
+
+/// Filter-context predicate normalization with explicit connection collation.
+pub fn normalize_filter_predicate_with_collation(
+    root: ResolvedExpr,
+    conn_col: CollationId,
+) -> ResolvedExpr {
     enum Frame {
         Enter(ResolvedExpr),
         BuildAnd(usize),
@@ -1022,20 +1047,20 @@ pub fn normalize_filter_predicate(root: ResolvedExpr) -> ResolvedExpr {
                     }
                 }
                 other => {
-                    let simplified = simplify_leaf_filter(other);
+                    let simplified = simplify_leaf_filter(other, conn_col);
                     values.push(simplified);
                 }
             },
             Frame::BuildOr(n) => {
                 let start = values.len() - n;
                 let disjuncts: Vec<ResolvedExpr> = values.drain(start..).collect();
-                let res = simplify_or(disjuncts, &mut budget);
+                let res = simplify_or(disjuncts, &mut budget, conn_col);
                 values.push(res);
             }
             Frame::BuildAnd(n) => {
                 let start = values.len() - n;
                 let conjuncts: Vec<ResolvedExpr> = values.drain(start..).collect();
-                let res = simplify_and(conjuncts, &mut budget);
+                let res = simplify_and(conjuncts, &mut budget, conn_col);
                 values.push(res);
             }
         }
@@ -1046,7 +1071,7 @@ pub fn normalize_filter_predicate(root: ResolvedExpr) -> ResolvedExpr {
         .unwrap_or(ResolvedExpr::Literal(Literal::Boolean(true)))
 }
 
-fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
+fn simplify_leaf_filter(expr: ResolvedExpr, conn_col: CollationId) -> ResolvedExpr {
     match expr {
         ResolvedExpr::InList {
             expr: lhs,
@@ -1080,9 +1105,9 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
             }
 
             let mut attrs = Vec::with_capacity(list.len() + 1);
-            attrs.push(lhs.collation_attr(CollationId::DEFAULT));
+            attrs.push(lhs.collation_attr(conn_col));
             for item in &list {
-                attrs.push(item.collation_attr(CollationId::DEFAULT));
+                attrs.push(item.collation_attr(conn_col));
             }
             let Ok(in_attr) = crate::collation::derive_collation_many(&attrs, "IN", true) else {
                 return ResolvedExpr::InList {
@@ -1162,9 +1187,9 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                     {
                         if let Ok(btw_attr) = crate::collation::derive_collation_many(
                             &[
-                                lhs.collation_attr(CollationId::DEFAULT),
-                                low.collation_attr(CollationId::DEFAULT),
-                                high.collation_attr(CollationId::DEFAULT),
+                                lhs.collation_attr(conn_col),
+                                low.collation_attr(conn_col),
+                                high.collation_attr(conn_col),
                             ],
                             "BETWEEN",
                             true,
@@ -1214,12 +1239,9 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                         return ResolvedExpr::Literal(Literal::Boolean(false));
                     }
                     if value_family(&ld) == value_family(&rd) {
-                        if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
-                            &left,
-                            &right,
-                            "=",
-                            CollationId::DEFAULT,
-                        ) {
+                        if let Ok(cmp_col) =
+                            ResolvedExpr::comparison_collation(&left, &right, "=", conn_col)
+                        {
                             let cmp = ld.sql_cmp(&rd, cmp_col);
                             let res = match op {
                                 BinaryOp::Eq => cmp.is_eq(),
@@ -1259,6 +1281,7 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
 /// a `?` placeholder.
 fn extract_col_eq_const_or_param(
     expr: &ResolvedExpr,
+    conn_col: CollationId,
 ) -> Option<(ResolvedColumn, ResolvedExpr, Option<Datum>)> {
     let ResolvedExpr::BinaryOp {
         left,
@@ -1279,7 +1302,7 @@ fn extract_col_eq_const_or_param(
     if let ResolvedExpr::Column(col) = left.as_ref() {
         if !col.is_outer_ref {
             if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
-                && ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT).ok()
+                && ResolvedExpr::comparison_collation(left, right, "=", conn_col).ok()
                     != Some(col.collation)
             {
                 return None;
@@ -1292,7 +1315,7 @@ fn extract_col_eq_const_or_param(
     if let ResolvedExpr::Column(col) = right.as_ref() {
         if !col.is_outer_ref {
             if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
-                && ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT).ok()
+                && ResolvedExpr::comparison_collation(left, right, "=", conn_col).ok()
                     != Some(col.collation)
             {
                 return None;
@@ -1311,6 +1334,7 @@ type ConstOrParamItem = (ResolvedExpr, Option<Datum>);
 /// every item is a constant datum or `?` placeholder.
 fn extract_col_in_consts_or_params(
     expr: &ResolvedExpr,
+    conn_col: CollationId,
 ) -> Option<(ResolvedColumn, Vec<ConstOrParamItem>)> {
     let ResolvedExpr::InList {
         expr: lhs,
@@ -1330,7 +1354,7 @@ fn extract_col_in_consts_or_params(
     let is_str = matches!(col.data_type, DataType::Varchar(_) | DataType::Text);
     for item in list {
         if is_str
-            && ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT).ok()
+            && ResolvedExpr::comparison_collation(lhs, item, "IN", conn_col).ok()
                 != Some(col.collation)
         {
             return None;
@@ -1352,7 +1376,11 @@ struct OrInGroup {
     slot_index: usize,
 }
 
-fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr {
+fn simplify_or(
+    disjuncts: Vec<ResolvedExpr>,
+    budget: &mut usize,
+    conn_col: CollationId,
+) -> ResolvedExpr {
     if disjuncts.is_empty() {
         return ResolvedExpr::Literal(Literal::Boolean(false));
     }
@@ -1393,7 +1421,7 @@ fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr
             _ => {}
         }
 
-        if let Some((col, val_expr, const_opt)) = extract_col_eq_const_or_param(&d) {
+        if let Some((col, val_expr, const_opt)) = extract_col_eq_const_or_param(&d, conn_col) {
             if let Some(ref datum) = const_opt {
                 if datum.is_null() {
                     continue;
@@ -1428,7 +1456,7 @@ fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr
                 }
                 continue;
             }
-        } else if let Some((col, items)) = extract_col_in_consts_or_params(&d) {
+        } else if let Some((col, items)) = extract_col_in_consts_or_params(&d, conn_col) {
             let g_idx = if let Some(&idx) = col_to_group.get(&col.index) {
                 idx
             } else {
@@ -1860,7 +1888,7 @@ enum ConstColPred {
     },
 }
 
-fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
+fn classify_const_col_pred(expr: &ResolvedExpr, conn_col: CollationId) -> Option<ConstColPred> {
     match expr {
         ResolvedExpr::BinaryOp {
             left, op, right, ..
@@ -1868,13 +1896,7 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             if let ResolvedExpr::Column(col) = left.as_ref() {
                 if !col.is_outer_ref {
                     if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
-                        && ResolvedExpr::comparison_collation(
-                            left,
-                            right,
-                            "=",
-                            CollationId::DEFAULT,
-                        )
-                        .ok()
+                        && ResolvedExpr::comparison_collation(left, right, "=", conn_col).ok()
                             != Some(col.collation)
                     {
                         return None;
@@ -1923,13 +1945,7 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             if let ResolvedExpr::Column(col) = right.as_ref() {
                 if !col.is_outer_ref {
                     if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
-                        && ResolvedExpr::comparison_collation(
-                            left,
-                            right,
-                            "=",
-                            CollationId::DEFAULT,
-                        )
-                        .ok()
+                        && ResolvedExpr::comparison_collation(left, right, "=", conn_col).ok()
                             != Some(col.collation)
                     {
                         return None;
@@ -1992,8 +2008,7 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             let is_str = matches!(col.data_type, DataType::Varchar(_) | DataType::Text);
             for item in list {
                 if is_str
-                    && ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT)
-                        .ok()
+                    && ResolvedExpr::comparison_collation(lhs, item, "IN", conn_col).ok()
                         != Some(col.collation)
                 {
                     return None;
@@ -2021,16 +2036,9 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             let ld = try_const_datum(low)?;
             let hd = try_const_datum(high)?;
             if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
-                && (ResolvedExpr::comparison_collation(lhs, low, "BETWEEN", CollationId::DEFAULT)
-                    .ok()
+                && (ResolvedExpr::comparison_collation(lhs, low, "BETWEEN", conn_col).ok()
                     != Some(col.collation)
-                    || ResolvedExpr::comparison_collation(
-                        lhs,
-                        high,
-                        "BETWEEN",
-                        CollationId::DEFAULT,
-                    )
-                    .ok()
+                    || ResolvedExpr::comparison_collation(lhs, high, "BETWEEN", conn_col).ok()
                         != Some(col.collation))
             {
                 return None;
@@ -2050,7 +2058,11 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
     }
 }
 
-fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr {
+fn simplify_and(
+    conjuncts: Vec<ResolvedExpr>,
+    budget: &mut usize,
+    conn_col: CollationId,
+) -> ResolvedExpr {
     if conjuncts.is_empty() {
         return ResolvedExpr::Literal(Literal::Boolean(true));
     }
@@ -2084,7 +2096,7 @@ fn simplify_and(conjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExp
             _ => {}
         }
 
-        if let Some(pred) = classify_const_col_pred(&c) {
+        if let Some(pred) = classify_const_col_pred(&c, conn_col) {
             let contradicted = match pred {
                 ConstColPred::Eq(col, d, e) => {
                     let dom = domains
@@ -2175,11 +2187,16 @@ impl Default for Optimizer {
 impl Optimizer {
     /// Create a new optimizer with default rules
     pub fn new() -> Self {
+        Self::with_collation(CollationId::DEFAULT)
+    }
+
+    /// Create a new optimizer using `connection_collation` for constant folding.
+    pub fn with_collation(connection_collation: CollationId) -> Self {
         Self {
             rules: vec![
                 Box::new(FilterMerge),
                 Box::new(PredicatePushdown),
-                Box::new(PredicateNormalize),
+                Box::new(PredicateNormalize::with_collation(connection_collation)),
             ],
         }
     }

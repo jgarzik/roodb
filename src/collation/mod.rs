@@ -1090,4 +1090,33 @@ mod tests {
         );
         assert_eq!(CharsetId::from_name("utf8"), Some(CharsetId::Utf8mb3));
     }
+
+    #[test]
+    fn uca_pad_space_like_prefix_handles_unicode_spaces_and_ignorables() {
+        let c = CollationId::Utf8mb4UnicodeCi;
+        for &(prefix, cand) in &[
+            ("a\u{00A0}", "a\u{00A0}"),
+            ("a\u{00A0}", "a\u{00A0}z"),
+            ("a\u{3000}", "a\u{3000}"),
+            ("a \u{0301}", "a \u{0301}b"),
+            ("a \0", "a \0"),
+        ] {
+            let pat = format!("{prefix}%");
+            assert!(c.like_match(cand, &pat, '\\'));
+            if let Some((lower, upper, _)) = c.like_prefix_bounds(prefix) {
+                let mut k = Vec::new();
+                c.sort_key(cand, &mut k);
+                assert!(
+                    k >= lower,
+                    "matching {cand:?} for {pat:?} had key {k:02X?} < lower {lower:02X?}"
+                );
+                if let Some(ref hi) = upper {
+                    assert!(
+                        k < *hi,
+                        "matching {cand:?} for {pat:?} had key {k:02X?} >= upper {hi:02X?}"
+                    );
+                }
+            }
+        }
+    }
 }

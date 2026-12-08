@@ -2210,10 +2210,14 @@ impl AlterTable {
             ));
         }
 
-        if alter_ops_add_index(&self.ops)
+        if (alter_ops_add_index(&self.ops)
+            || recollated_secondary_index_ids(&old_def, &new_def)
+                .is_some_and(|ids| !ids.is_empty()))
             && table_has_live_rows(new_def.id, self.mvcc.inner().as_ref()).await?
         {
-            return Err(needs_rebuild("adding an index to a non-empty table"));
+            return Err(needs_rebuild(
+                "adding or recollating an index on a non-empty table",
+            ));
         }
 
         // Tightening a column from NULL to NOT NULL must verify existing rows

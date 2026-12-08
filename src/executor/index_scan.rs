@@ -155,11 +155,18 @@ impl SecondaryIndexScanner {
         if !self.pk_parts.is_empty() {
             let mut spos = 0;
             for pk in &self.pk_parts {
-                let (datum, consumed) = key::decode_part(&suffix[spos..], &pk.data_type, false)?;
-                if pk.col_index < values.len() {
-                    values[pk.col_index] = datum;
+                if !pk.is_prefix_truncated() && key::is_decodable(&pk.data_type, pk.collation) {
+                    let (datum, consumed) =
+                        key::decode_part(&suffix[spos..], &pk.data_type, pk.descending)?;
+                    if pk.col_index < values.len() {
+                        values[pk.col_index] = datum;
+                    }
+                    spos += consumed;
+                } else {
+                    let (consumed, _) =
+                        key::skip_part(&suffix[spos..], &pk.data_type, pk.descending)?;
+                    spos += consumed;
                 }
-                spos += consumed;
             }
             if spos != suffix.len() {
                 return None;

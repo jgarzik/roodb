@@ -589,6 +589,98 @@ async fn test_metadata_show_info_schema_and_session_vars() {
         .unwrap();
     assert_eq!(cc_gen, "utf8mb4_general_ci");
 
+    // @@GLOBAL.collation_connection stays at server default; SET GLOBAL does not alter current session
+    let cc_global: String = conn
+        .query_first("SELECT @@GLOBAL.collation_connection")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cc_global, "utf8mb4_0900_ai_ci");
+    conn.query_drop("SET GLOBAL collation_connection = 'utf8mb4_bin'")
+        .await
+        .unwrap();
+    let cc_still_gen: String = conn
+        .query_first("SELECT @@collation_connection")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cc_still_gen, "utf8mb4_general_ci");
+
+    // Optimizer constant folding and UNION DISTINCT respect session collation_connection
+    conn.query_drop("SET collation_connection = 'utf8mb4_bin'")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE col_opt_t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO col_opt_t VALUES (1)")
+        .await
+        .unwrap();
+    let folded: Vec<i32> = conn
+        .query("SELECT id FROM col_opt_t WHERE 'a' = 'A'")
+        .await
+        .unwrap();
+    assert!(folded.is_empty());
+    let union_bin: Vec<String> = conn.query("SELECT 'a' UNION SELECT 'A'").await.unwrap();
+    assert_eq!(union_bin.len(), 2);
+
+    // Explicit collation conflicts inside CONCAT and CASE return ER 1267
+    let e_concat = conn
+        .query_drop("SELECT CONCAT('a' COLLATE utf8mb4_bin, 'b' COLLATE utf8mb4_0900_ai_ci)")
+        .await
+        .unwrap_err();
+    assert_eq!(mysql_err_code(&e_concat), 1267);
+    let e_case = conn
+        .query_drop(
+            "SELECT CASE WHEN 1 THEN 'a' COLLATE utf8mb4_bin ELSE 'b' COLLATE utf8mb4_0900_ai_ci END",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mysql_err_code(&e_case), 1267);
+
+    // Temporary table ALTER TABLE MODIFY COLUMN COLLATE rebuilds secondary indexes
+    conn.query_drop(
+        "CREATE TEMPORARY TABLE col_tmp_reb (
+            id INT PRIMARY KEY,
+            s VARCHAR(16) COLLATE utf8mb4_bin,
+            UNIQUE KEY uq_s (s)
+        )",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO col_tmp_reb VALUES (1, 'Abc'), (2, 'abc')")
+        .await
+        .unwrap();
+    let e_tmp_dup = conn
+        .query_drop(
+            "ALTER TABLE col_tmp_reb MODIFY COLUMN s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mysql_err_code(&e_tmp_dup), 1062);
+    conn.query_drop("DELETE FROM col_tmp_reb WHERE id = 2")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "ALTER TABLE col_tmp_reb MODIFY COLUMN s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci",
+    )
+    .await
+    .unwrap();
+    let tmp_found: Vec<i32> = conn
+        .query("SELECT id FROM col_tmp_reb WHERE s = 'ABC'")
+        .await
+        .unwrap();
+    assert_eq!(tmp_found, vec![1]);
+
+    // Malformed SHOW/SET syntax with single quote or UTF-8 must not panic server
+    let _ = conn.query_drop("SHOW COLLATION LIKE '").await;
+    let _ = conn.query_drop("SET ééééé = 1").await;
+    let e_missing_col = conn
+        .query_drop("SET NAMES utf8mb4 COLLATE")
+        .await
+        .unwrap_err();
+    assert_eq!(mysql_err_code(&e_missing_col), 1064);
+
     // Invalid collation in SET -> ER 1273; invalid charset in SET NAMES -> ER 1115
     let e1 = conn
         .query_drop("SET collation_connection = 'no_such_collation'")

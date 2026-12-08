@@ -496,8 +496,16 @@ pub enum PhysicalPlan {
 }
 
 impl PhysicalPlan {
-    /// Get the output columns of this plan node
+    /// Get the output columns of this plan node using default connection collation.
     pub fn output_columns(&self) -> Vec<OutputColumn> {
+        self.output_columns_with_collation(crate::collation::CollationId::DEFAULT)
+    }
+
+    /// Get the output columns of this plan node using `conn_col` for bare literals.
+    pub fn output_columns_with_collation(
+        &self,
+        conn_col: crate::collation::CollationId,
+    ) -> Vec<OutputColumn> {
         match self {
             PhysicalPlan::TableScan { columns, .. }
             | PhysicalPlan::PointGet { columns, .. }
@@ -506,7 +514,7 @@ impl PhysicalPlan {
             | PhysicalPlan::MultiRange { columns, .. }
             | PhysicalPlan::Empty { columns } => columns.clone(),
 
-            PhysicalPlan::Filter { input, .. } => input.output_columns(),
+            PhysicalPlan::Filter { input, .. } => input.output_columns_with_collation(conn_col),
 
             PhysicalPlan::Project { expressions, .. } => expressions
                 .iter()
@@ -516,15 +524,15 @@ impl PhysicalPlan {
                     name: alias.clone(),
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
-                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    collation: expr.expr_collation(conn_col),
                 })
                 .collect(),
 
             PhysicalPlan::NestedLoopJoin { left, right, .. }
             | PhysicalPlan::HashJoin { left, right, .. } => {
-                let mut cols = left.output_columns();
+                let mut cols = left.output_columns_with_collation(conn_col);
                 let offset = cols.len();
-                for mut col in right.output_columns() {
+                for mut col in right.output_columns_with_collation(conn_col) {
                     col.id += offset;
                     cols.push(col);
                 }
@@ -544,7 +552,7 @@ impl PhysicalPlan {
                         name: format!("group_{}", i),
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
-                        collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                        collation: expr.expr_collation(conn_col),
                     })
                     .collect();
                 let offset = cols.len();
@@ -554,12 +562,12 @@ impl PhysicalPlan {
                             crate::collation::CollationId::Binary
                         } else if let Some(first_arg) = agg.args.first() {
                             if matches!(agg.result_type, DataType::Varchar(_) | DataType::Text) {
-                                first_arg.expr_collation(crate::collation::CollationId::DEFAULT)
+                                first_arg.expr_collation(conn_col)
                             } else {
-                                crate::collation::CollationId::DEFAULT
+                                conn_col
                             }
                         } else {
-                            crate::collation::CollationId::DEFAULT
+                            conn_col
                         };
                     cols.push(OutputColumn {
                         id: offset + i,
@@ -572,12 +580,12 @@ impl PhysicalPlan {
                 cols
             }
 
-            PhysicalPlan::Sort { input, .. } => input.output_columns(),
-            PhysicalPlan::Limit { input, .. } => input.output_columns(),
-            PhysicalPlan::HashDistinct { input } => input.output_columns(),
+            PhysicalPlan::Sort { input, .. } => input.output_columns_with_collation(conn_col),
+            PhysicalPlan::Limit { input, .. } => input.output_columns_with_collation(conn_col),
+            PhysicalPlan::HashDistinct { input } => input.output_columns_with_collation(conn_col),
             PhysicalPlan::Union { left, right, .. } => {
-                let mut cols = left.output_columns();
-                let rcols = right.output_columns();
+                let mut cols = left.output_columns_with_collation(conn_col);
+                let rcols = right.output_columns_with_collation(conn_col);
                 for (lc, rc) in cols.iter_mut().zip(rcols.iter()) {
                     if matches!(lc.data_type, DataType::Varchar(_) | DataType::Text)
                         && matches!(rc.data_type, DataType::Varchar(_) | DataType::Text)
@@ -593,8 +601,8 @@ impl PhysicalPlan {
                 }
                 cols
             }
-            PhysicalPlan::Materialize { input } => input.output_columns(),
-            PhysicalPlan::Window { input, .. } => input.output_columns(),
+            PhysicalPlan::Materialize { input } => input.output_columns_with_collation(conn_col),
+            PhysicalPlan::Window { input, .. } => input.output_columns_with_collation(conn_col),
             PhysicalPlan::SingleRow => vec![],
 
             // DML/DDL operations don't produce query output
@@ -872,6 +880,7 @@ impl PhysicalPlan {
                 | PhysicalPlan::CreateIndex { .. }
                 | PhysicalPlan::DropIndex { .. }
                 | PhysicalPlan::CreateDatabase { .. }
+                | PhysicalPlan::AlterDatabase { .. }
                 | PhysicalPlan::DropDatabase { .. }
         )
     }

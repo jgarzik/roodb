@@ -3548,6 +3548,47 @@ impl<'a> Resolver<'a> {
                     });
                 }
 
+                // Validate collation compatibility across string-combining/comparing functions
+                if matches!(
+                    name.as_str(),
+                    "CONCAT"
+                        | "CONCAT_WS"
+                        | "COALESCE"
+                        | "IFNULL"
+                        | "IF"
+                        | "NULLIF"
+                        | "GREATEST"
+                        | "LEAST"
+                        | "STRCMP"
+                        | "FIELD"
+                        | "FIND_IN_SET"
+                        | "LOCATE"
+                        | "POSITION"
+                        | "INSTR"
+                        | "REPLACE"
+                ) {
+                    let check_args: &[ResolvedExpr] = match name.as_str() {
+                        "IF" if args.len() >= 3 => &args[1..3],
+                        "LOCATE" | "POSITION" if args.len() >= 2 => &args[..2],
+                        _ => &args,
+                    };
+                    let for_cmp = matches!(
+                        name.as_str(),
+                        "NULLIF"
+                            | "STRCMP"
+                            | "FIELD"
+                            | "FIND_IN_SET"
+                            | "LOCATE"
+                            | "POSITION"
+                            | "INSTR"
+                    );
+                    let attrs: Vec<_> = check_args
+                        .iter()
+                        .map(|a| a.collation_attr(self.connection_collation))
+                        .collect();
+                    crate::collation::derive_collation_many(&attrs, &name, for_cmp)?;
+                }
+
                 Ok(ResolvedExpr::Function {
                     name,
                     args,
@@ -3709,6 +3750,24 @@ impl<'a> Resolver<'a> {
                     .map(|e| self.resolve_expr(e, scope))
                     .transpose()?
                     .map(Box::new);
+
+                // Validate collation compatibility across CASE operand/conditions and result branches
+                if let Some(ref op_expr) = resolved_operand {
+                    let mut cmp_attrs = Vec::with_capacity(resolved_conditions.len() + 1);
+                    cmp_attrs.push(op_expr.collation_attr(self.connection_collation));
+                    for c in &resolved_conditions {
+                        cmp_attrs.push(c.collation_attr(self.connection_collation));
+                    }
+                    crate::collation::derive_collation_many(&cmp_attrs, "CASE", true)?;
+                }
+                let mut res_attrs: Vec<_> = resolved_results
+                    .iter()
+                    .map(|r| r.collation_attr(self.connection_collation))
+                    .collect();
+                if let Some(ref er) = resolved_else {
+                    res_attrs.push(er.collation_attr(self.connection_collation));
+                }
+                crate::collation::derive_collation_many(&res_attrs, "CASE", false)?;
 
                 // Infer result type from all result branches
                 let result_type = infer_case_result_type(&resolved_results, &resolved_else);

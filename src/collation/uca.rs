@@ -389,27 +389,30 @@ pub(crate) fn uca_like_prefix_primary_weights(
     if prefix.is_empty() {
         return false;
     }
-    // Check if the last codepoint could start a contraction with a following char.
-    if let Some(last_ch) = prefix.chars().next_back() {
-        let last_cp = last_ch as u32;
-        if table.starts_contraction(last_cp) {
-            return false;
-        }
+    // Check if the trailing codepoints of `prefix` are a proper prefix of any
+    // multi-codepoint contraction (length 2 or 3).
+    if table.ends_with_contraction_prefix(prefix) {
+        return false;
     }
     if pad_space {
-        // For PAD SPACE, trim trailing spaces so `'a '` is not excluded from `'a %'`
-        // and encode without the end-of-string `[S, 0x80]` marker.
+        // For PAD SPACE, strip trailing spaces and trailing primary-space
+        // weights (including non-ASCII Unicode spaces like U+00A0/U+3000 or
+        // space followed by primary-ignorable chars) before encoding without
+        // the end-of-string `[S, 0x80]` marker.
         let trimmed = prefix.trim_end_matches(' ');
         if trimmed.is_empty() {
             return false;
         }
         let mut ces = Vec::new();
         collect_ces(trimmed, &mut ces);
-        let primaries: Vec<u16> = ces
+        let mut primaries: Vec<u16> = ces
             .iter()
             .map(|ce| ce.primary())
             .filter(|&p| p != 0)
             .collect();
+        while primaries.last() == Some(&SPACE_UCA_PRIMARY) {
+            primaries.pop();
+        }
         if primaries.is_empty() {
             return false;
         }
@@ -440,6 +443,50 @@ impl UcaTable {
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => return true,
             }
+        }
+        false
+    }
+
+    /// Returns true if the final 1 or 2 codepoints of `prefix` form a proper
+    /// prefix of any UCA contraction (covering both 2- and 3-codepoint contractions).
+    fn ends_with_contraction_prefix(&self, prefix: &str) -> bool {
+        let mut iter = prefix.chars().rev();
+        let Some(last) = iter.next() else {
+            return false;
+        };
+        if self.starts_contraction(last as u32) {
+            return true;
+        }
+        let Some(prev) = iter.next() else {
+            return false;
+        };
+        let first = prev as u32;
+        let second = last as u32;
+        let mut lo = 0usize;
+        let mut hi = self.contraction_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let key = read_u32(self.contractions_off + mid * 12);
+            if key < first {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut idx = lo;
+        while idx < self.contraction_count {
+            let rec_off = self.contractions_off + idx * 12;
+            if read_u32(rec_off) != first {
+                break;
+            }
+            let cp_ref = read_u32(rec_off + 4) as usize;
+            let cp_off = cp_ref >> 8;
+            let rest_len = cp_ref & 0xFF;
+            // A contraction of length >= 3 has rest_len >= 2; check if its 2nd cp matches `second`.
+            if rest_len >= 2 && read_u32(self.contr_cps_off + cp_off * 4) == second {
+                return true;
+            }
+            idx += 1;
         }
         false
     }
