@@ -389,8 +389,36 @@ SELECT RELEASE_LOCK(3) = 1 AS expect_1;
 SELECT RELEASE_ALL_LOCKS() = 0 AS expect_1;
 SELECT COUNT(*) AS `COUNT(*)` FROM t1;
 
-# [RooDB-skip] FT-12.2, FT-12.3: an error in a trigger body (3058, SIGNAL
-#   9999) is reported as 1105
+--echo # FT-12.2: GET_LOCK in an INSERT TRIGGER loses against a MDL lock request.
+connection default;
+DELETE FROM t1;
+SELECT GET_LOCK(2,0);
+
+connection con1;
+let $stmt= INSERT INTO t1 VALUES(1),(2),(3);
+--echo # Send statement and reap result later.
+--send
+eval $stmt;
+
+connection default;
+let $wait_condition= SELECT COUNT(*) > 0 FROM information_schema.processlist
+                     WHERE info LIKE 'SET @aux%' AND state = 'User lock';
+source include/wait_condition.inc;
+RENAME TABLE t1 TO t1x;
+RENAME TABLE t1x TO t1;
+
+connection con1;
+--echo # Reap result of "$stmt".
+--error ER_USER_LOCK_DEADLOCK
+reap;
+
+SELECT RELEASE_ALL_LOCKS();
+SELECT COUNT(*) AS `COUNT(*)` FROM t1;
+
+connection default;
+SELECT RELEASE_ALL_LOCKS();
+
+# [RooDB-skip] FT-12.3: trigger body uses SIGNAL SQLSTATE (not yet implemented)
 DROP TRIGGER trig_t1_ins;
 
 # [RooDB-skip] FT-12.4: INSERT ... SELECT evaluates every source row before

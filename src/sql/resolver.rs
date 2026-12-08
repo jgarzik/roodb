@@ -1376,6 +1376,15 @@ impl<'a> Resolver<'a> {
 
             // Fill in the specified values at their correct positions
             let is_multi_row = values_rows_ref.len() > 1;
+            let defer_not_null = insert.ignore
+                || !self
+                    .catalog
+                    .get_triggers(
+                        &table,
+                        crate::catalog::TriggerTiming::Before,
+                        crate::catalog::TriggerEvent::Insert,
+                    )
+                    .is_empty();
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
 
@@ -1397,8 +1406,10 @@ impl<'a> Resolver<'a> {
                 };
 
                 // Check NOT NULL constraint for explicitly specified NULL values.
-                // MySQL: single-row INSERT → error 1048; multi-row → convert to default.
+                // MySQL: single-row INSERT → error 1048; multi-row → convert to default;
+                // BEFORE INSERT triggers and INSERT IGNORE defer to RowMutator::enforce_not_null.
                 if !is_multi_row
+                    && !defer_not_null
                     && !nullable
                     && matches!(resolved_expr, ResolvedExpr::Literal(Literal::Null))
                 {
@@ -1428,7 +1439,7 @@ impl<'a> Resolver<'a> {
                         // Apply column DEFAULT for unspecified columns
                         let default_literal = parse_default_value(default_expr);
                         full_row[idx] = ResolvedExpr::Literal(default_literal);
-                    } else if !col_def.nullable {
+                    } else if !col_def.nullable && !defer_not_null {
                         return Err(SqlError::InvalidOperation(format!(
                             "Column '{}' cannot be NULL and was not specified",
                             col_def.name
@@ -2493,6 +2504,7 @@ impl<'a> Resolver<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            suppressed_cols: scope.suppressed_cols.iter().copied().collect(),
         };
 
         Ok(ResolvedStatement::MultiUpdate {
@@ -2989,6 +3001,7 @@ impl<'a> Resolver<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            suppressed_cols: scope.suppressed_cols.iter().copied().collect(),
         };
 
         Ok(ResolvedStatement::MultiDelete {
@@ -3164,6 +3177,9 @@ impl<'a> Resolver<'a> {
                     scope.add_table(&alias, &join.table.name, table_def);
                 }
             }
+            scope
+                .suppressed_cols
+                .extend(result.suppressed_cols.iter().copied());
 
             let order_col_count = Self::select_column_count(&result.columns);
             if let sp::OrderByKind::Expressions(exprs) = &order_by.kind {
@@ -3508,6 +3524,7 @@ impl<'a> Resolver<'a> {
                     order_by: Vec::new(), // Filled in by resolve_query
                     limit: None,
                     offset: None,
+                    suppressed_cols: scope.suppressed_cols.into_iter().collect(),
                 })
             }
             sp::SetExpr::Query(inner_query) => {

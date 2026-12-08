@@ -18,6 +18,7 @@ a
 drop table t1|
 drop procedure bug8850|
 drop procedure if exists bug10656_create_index|
+drop procedure if exists bug10656_myjoin|
 drop procedure if exists bug10656_truncate_table|
 CREATE TABLE t3 (
 `ID` int default NULL,
@@ -36,12 +37,18 @@ begin
 create index bug10656_my_index on t3 (ID);
 end|
 call bug10656_create_index()|
+create procedure bug10656_myjoin()
+begin
+update t3, t4 set t3.txt = t4.txt where t3.id = t4.id;
+end|
+call bug10656_myjoin()|
 create procedure bug10656_truncate_table()
 begin
 truncate table t3;
 end|
 call bug10656_truncate_table()|
 drop procedure bug10656_create_index|
+drop procedure bug10656_myjoin|
 drop procedure bug10656_truncate_table|
 drop table t3, t4|
 create table t3 (

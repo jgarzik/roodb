@@ -670,6 +670,10 @@ pub struct ResolvedSelect {
     pub order_by: Vec<ResolvedOrderByItem>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// Global column indices suppressed by `JOIN ... USING` / `NATURAL JOIN`
+    /// so `ORDER BY` (resolved against a fresh scope) applies the same
+    /// unqualified column deduplication as the `SELECT` body.
+    pub suppressed_cols: Vec<usize>,
 }
 
 /// Resolved statement

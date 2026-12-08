@@ -2030,6 +2030,10 @@ impl QueryEngine {
             trigger_depth: self.trigger_depth + 1,
             active_tables: Arc::new(active_tables),
             read_only_txn: self.session.active.read_only,
+            activity: self
+                .connections
+                .get(u64::from(self.connection_id))
+                .map(|e| e.activity),
         })
     }
 

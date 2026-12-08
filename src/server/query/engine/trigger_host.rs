@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use sqlparser::ast as sp;
 
 use crate::catalog::{Catalog, TableName, TriggerDef, TriggerEvent, TriggerTiming};
@@ -61,9 +61,37 @@ pub(super) struct EngineTriggerHost {
     /// Any write to a table in this set raises MySQL error 1442.
     pub active_tables: Arc<HashSet<TableName>>,
     pub read_only_txn: bool,
+    /// Owning connection's processlist activity slot (so `PROCESSLIST.Info`
+    /// reflects the active trigger body statement, matching MySQL).
+    pub activity: Option<Arc<Mutex<crate::server::connections::Activity>>>,
+}
+
+/// RAII guard that updates `PROCESSLIST.Info` for the duration of one trigger
+/// body statement and restores the previous statement text on exit/drop.
+struct ActivityInfoGuard {
+    activity: Option<Arc<Mutex<crate::server::connections::Activity>>>,
+    prev: Option<Arc<str>>,
+}
+
+impl Drop for ActivityInfoGuard {
+    fn drop(&mut self) {
+        if let Some(ref act) = self.activity {
+            act.lock().info = self.prev.take();
+        }
+    }
 }
 
 impl EngineTriggerHost {
+    fn push_activity_info(&self, stmt_sql: &str) -> ActivityInfoGuard {
+        let prev = self.activity.as_ref().map(|act| {
+            let mut guard = act.lock();
+            guard.info.replace(Arc::from(stmt_sql))
+        });
+        ActivityInfoGuard {
+            activity: self.activity.clone(),
+            prev: prev.flatten(),
+        }
+    }
     fn resolve_definer_privileges(
         &self,
         definer: &crate::sql::AccountId,
@@ -331,6 +359,7 @@ impl EngineTriggerHost {
             trigger_depth: self.trigger_depth + 1,
             active_tables: child_active,
             read_only_txn: self.read_only_txn,
+            activity: self.activity.clone(),
         });
 
         let engine = ExecutorEngine::with_raft(
@@ -415,6 +444,7 @@ impl TriggerHost for EngineTriggerHost {
             let mut savepoints: Vec<(String, crate::txn::write_set::Mark)> = Vec::new();
 
             for stmt in trigger.statements() {
+                let _info_guard = self.push_activity_info(&stmt.to_string());
                 if let Some(items) = split_trigger_set(stmt) {
                     for item in items {
                         match item {

@@ -34,8 +34,8 @@ drop table t1, t2, t3;
 create table t1 ( a int not null auto_increment, primary key(a));
 create table t2 ( a int not null auto_increment, primary key(a));
 lock tables t1 write, t2 read;
-# [RooDB-skip] the two multi-table DELETEs allowed here: the comma and
-#   USING forms do not run yet (roadmap MTD); the refusals below come first
+delete from t1 using t1,t2 where t1.a=t2.a;
+delete t1 from t1,t2 where t1.a=t2.a;
 --error 1099
 delete from t2 using t1,t2 where t1.a=t2.a;
 --error 1099
@@ -344,8 +344,16 @@ DROP TABLE t1;
 --echo # CONCURRENT INFILE".
 --echo #
 
-# [RooDB-skip] a trigger that updates its own table (1442), and
-#   UPDATE LOW_PRIORITY
+CREATE TABLE t1 (f1 INT, f2 INT) ENGINE = MEMORY;
+CREATE TRIGGER t1_ai AFTER INSERT ON t1 FOR EACH ROW
+  UPDATE LOW_PRIORITY t1 SET f2 = 7;
+
+--echo # Statement below should fail with ER_CANT_UPDATE_USED_TABLE_IN_SF_OR_TRG
+--echo # error instead of failing on assertion in table-level locking subsystem.
+--error ER_CANT_UPDATE_USED_TABLE_IN_SF_OR_TRG
+INSERT INTO t1(f1) VALUES(0);
+
+DROP TABLE t1;
 
 
 --echo #

@@ -43,7 +43,7 @@ drop procedure bug8850|
 #
 --disable_warnings
 drop procedure if exists bug10656_create_index|
-# [RooDB-skip] bug10656_myjoin: multi-table UPDATE (roadmap MTD)
+drop procedure if exists bug10656_myjoin|
 drop procedure if exists bug10656_truncate_table|
 --enable_warnings
 
@@ -70,6 +70,11 @@ begin
 end|
 call bug10656_create_index()|
 
+create procedure bug10656_myjoin()
+begin
+  update t3, t4 set t3.txt = t4.txt where t3.id = t4.id;
+end|
+call bug10656_myjoin()|
 
 create procedure bug10656_truncate_table()
 begin
@@ -79,6 +84,7 @@ call bug10656_truncate_table()|
 
 
 drop procedure bug10656_create_index|
+drop procedure bug10656_myjoin|
 drop procedure bug10656_truncate_table|
 drop table t3, t4|
 
