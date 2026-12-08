@@ -82,10 +82,6 @@ pub struct QueryEngine {
     /// How many BEGINs are open, where transactions nest. Meaningful only
     /// while a transaction is open; see `transaction_depth`.
     nested_begins: u32,
-    /// The locking the statement now being run asked for with FOR UPDATE /
-    /// FOR SHARE, if it did. Set when the statement is parsed, used when it
-    /// is executed.
-    read_lock: Option<crate::executor::context::ReadLock>,
     /// The statement being run is a query whose rows nobody receives
     /// (`SET @x = ...` runs as `SELECT @x := ...`): a result set it makes
     /// is reported as an OK.
@@ -134,32 +130,30 @@ pub struct QueryEngine {
 
 /// How a statement uses the tables of its plan, for their metadata
 /// locks (the table it writes, if any, is locked for writing besides).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TableUse {
     /// Their definitions alone (`SHOW CREATE TABLE`, `SHOW INDEX`).
     Definition,
     /// Their rows, read.
     Read,
-    /// Their rows, read and locked for update (`FOR UPDATE`). A read `FOR
-    /// SHARE` (and SERIALIZABLE's plain read) is `Read`, as in MySQL: it
-    /// takes `SR`, which `LOCK TABLES ... READ` lets in.
-    LockingRead,
+    /// Their rows, where the listed tables are read and locked for update
+    /// (`FOR UPDATE`) and take `SW`, while all other tables take `SR`.
+    /// A read `FOR SHARE` (and SERIALIZABLE's plain read) is `Read`, as in
+    /// MySQL: it takes `SR`, which `LOCK TABLES ... READ` lets in.
+    LockingRead(Vec<TableName>),
 }
 
 impl TableUse {
-    fn reading(read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
-        if read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive) {
-            TableUse::LockingRead
-        } else {
-            TableUse::Read
-        }
-    }
-
-    fn of(plan: &PhysicalPlan, read_lock: Option<&crate::executor::context::ReadLock>) -> Self {
+    fn of(plan: &PhysicalPlan) -> Self {
         if plan.reads_definition_only() {
             TableUse::Definition
         } else {
-            TableUse::reading(read_lock)
+            let exclusive = plan.exclusive_lock_tables();
+            if exclusive.is_empty() {
+                TableUse::Read
+            } else {
+                TableUse::LockingRead(exclusive)
+            }
         }
     }
 }
@@ -214,90 +208,6 @@ enum Ran {
     /// It was not: the catalog changed between planning and locking.
     /// Nothing was done or sent; the statement is to be planned again.
     Stale,
-}
-
-/// The locking a statement asks for with `FOR UPDATE` / `FOR SHARE`, if it
-/// is a query that does.
-///
-/// A table named after `OF` is named as the query knows it: by its alias if
-/// it has one. The names are resolved here to the tables themselves, which
-/// is what the executors that take the locks know. A name the query does
-/// not have is an error (MySQL error 3568).
-fn read_lock_of(
-    stmt: &sqlparser::ast::Statement,
-) -> Result<Option<crate::executor::context::ReadLock>, String> {
-    use crate::executor::context::{LockWait, ReadLock};
-    use sqlparser::ast::{LockType, NonBlock, SetExpr, Statement, TableFactor};
-
-    let Statement::Query(query) = stmt else {
-        return Ok(None);
-    };
-    let Some(first) = query.locks.first() else {
-        return Ok(None);
-    };
-    // The tables of the query: (name it goes by, table).
-    let mut tables: Vec<(String, String)> = Vec::new();
-    if let SetExpr::Select(select) = query.body.as_ref() {
-        let mut add = |factor: &TableFactor| {
-            if let TableFactor::Table { name, alias, .. } = factor {
-                let table = name.to_string().trim_matches('`').to_string();
-                let known_as = alias
-                    .as_ref()
-                    .map_or_else(|| table.clone(), |a| a.name.value.clone());
-                tables.push((known_as, table));
-            }
-        };
-        for from in &select.from {
-            add(&from.relation);
-            for join in &from.joins {
-                add(&join.relation);
-            }
-        }
-    }
-    // FOR UPDATE wins over FOR SHARE if both are given.
-    let mode = if query
-        .locks
-        .iter()
-        .any(|lock| matches!(lock.lock_type, LockType::Update))
-    {
-        crate::txn::LockMode::Exclusive
-    } else {
-        crate::txn::LockMode::Shared
-    };
-    let wait = match first.nonblock {
-        None => LockWait::Wait,
-        Some(NonBlock::Nowait) => LockWait::NoWait,
-        Some(NonBlock::SkipLocked) => LockWait::SkipLocked,
-    };
-    // `OF t1, t2` limits the locking to those tables; without it every
-    // table the query reads is locked.
-    let mut of = Vec::new();
-    for lock in &query.locks {
-        match &lock.of {
-            Some(name) => {
-                let name = name.to_string().trim_matches('`').to_string();
-                match tables
-                    .iter()
-                    .find(|(known_as, _)| known_as.eq_ignore_ascii_case(&name))
-                {
-                    Some((_, table)) => of.push(table.clone()),
-                    None => {
-                        return Err(format!("Unresolved table name `{name}` in locking clause."))
-                    }
-                }
-            }
-            None => {
-                of.clear();
-                break;
-            }
-        }
-    }
-    Ok(Some(ReadLock {
-        mode,
-        wait,
-        of,
-        of_tables: Vec::new(),
-    }))
 }
 
 /// Whether a plan is a query that returns rows (rather than a statement
@@ -641,7 +551,6 @@ impl QueryEngine {
             functions_seen: None,
             begin_commits_open: true,
             nested_begins: 0,
-            read_lock: None,
             rows_as_ok: false,
             implicit_txn: None,
             autocommit_statement: false,
@@ -729,10 +638,20 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// A statement a client sent is starting: a `KILL QUERY` that came
-    /// while none was running has nothing to interrupt.
+    /// A statement a client sent is starting: clear any stale `KILL QUERY`
+    /// signal and freeze the statement start timestamp so `NOW()`,
+    /// `CURRENT_TIMESTAMP`, `UNIX_TIMESTAMP()`, etc. return a constant value
+    /// throughout the statement while `SYSDATE()` remains live.
     fn start_statement(&mut self) {
         self.interrupt.take(reason::KILL_QUERY);
+        let now_micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as i64;
+        self.session
+            .user_variables()
+            .write()
+            .insert("__sys_stmt_ts_micros".to_string(), Datum::Int(now_micros));
     }
 }
 
@@ -894,10 +813,6 @@ impl QueryEngine {
                 "prepared statement vanished".to_string(),
             ));
         };
-        self.read_lock = match read_lock_of(&ps.parsed_stmt) {
-            Ok(read_lock) => read_lock,
-            Err(message) => return self.send_error(3568, "HY000", &message).await,
-        };
         let Some((compiled, required_privileges, plan_use)) = cached else {
             // Cache miss: build the plan from the AST with placeholders kept
             let parsed_stmt = ps.parsed_stmt.clone();
@@ -1002,7 +917,7 @@ impl QueryEngine {
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
             let required_privileges: Arc<[crate::sql::PrivilegeRequirement]> = self
-                .extract_required_privileges(&resolved, &catalog_guard, self.read_lock.is_some())
+                .extract_required_privileges(&resolved, &catalog_guard)
                 .into();
 
             TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
@@ -1272,6 +1187,10 @@ impl QueryEngine {
         if std::mem::take(&mut self.ran_as_transaction) && self.session.current_txn.is_none() {
             self.session.next_transaction = Default::default();
         }
+        self.session
+            .user_variables()
+            .write()
+            .remove("__sys_stmt_ts_micros");
         self.replans = 0;
         self.registration.idle(self.session.database.as_deref());
     }
@@ -1279,7 +1198,6 @@ impl QueryEngine {
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
         self.sync_functions();
-        self.read_lock = None;
 
         // Handle MySQL account, role, grant, revoke, SET PASSWORD/ROLE, and
         // SHOW GRANTS/PRIVILEGES BEFORE transaction/SET variable parsing so
@@ -1406,11 +1324,6 @@ impl QueryEngine {
 
         // Handle ALTER CLUSTER
         if let Some(()) = self.try_handle_alter_cluster(sql).await? {
-            return Ok(());
-        }
-
-        // Handle UNION queries by executing each side and concatenating results
-        if let Some(()) = self.try_handle_union(sql).await? {
             return Ok(());
         }
 
@@ -1710,10 +1623,6 @@ impl QueryEngine {
             }
             Intercept::Continue(stmt) => *stmt,
         };
-        self.read_lock = match read_lock_of(&stmt) {
-            Ok(read_lock) => read_lock,
-            Err(message) => return self.send_error(3568, "HY000", &message).await,
-        };
 
         // Resolve, type check, and plan while holding catalog lock
         // Use closure to return Result and ensure guard is dropped before await
@@ -1730,11 +1639,7 @@ impl QueryEngine {
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
             // Extract required privileges from resolved statement before consuming it
-            let required_privileges = self.extract_required_privileges(
-                &resolved,
-                &catalog_guard,
-                self.read_lock.is_some(),
-            );
+            let required_privileges = self.extract_required_privileges(&resolved, &catalog_guard);
 
             // Type check
             TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
@@ -1865,10 +1770,9 @@ impl QueryEngine {
         &self,
         stmt: &crate::planner::logical::ResolvedStatement,
         catalog: &Catalog,
-        locking_read: bool,
     ) -> Vec<crate::sql::PrivilegeRequirement> {
         let db = self.session.database.as_deref().unwrap_or("");
-        required_privileges_for_stmt(stmt, &self.temp, catalog, db, locking_read)
+        required_privileges_for_stmt(stmt, &self.temp, catalog, db)
     }
 
     /// Build a runtime [`TriggerHost`] for a DML statement whose tables are `active_tables`.
@@ -1961,14 +1865,15 @@ impl QueryEngine {
 
         // Check if this is DDL (no MVCC needed)
         let is_ddl = plan.is_ddl();
+        let locking_read = plan.has_locking_read();
         // A secondary reads. Anything that writes or locks is the
         // primary's to do.
-        if (is_ddl || !returns_rows || self.read_lock.is_some()) && self.read_only() {
+        if (is_ddl || !returns_rows || locking_read) && self.read_only() {
             return self
                 .send_error(1290, states::GENERAL_ERROR, NOT_PRIMARY)
                 .await;
         }
-        if !is_ddl && self.writes_in_read_only(plan, plan_use, self.read_lock.as_ref()) {
+        if !is_ddl && self.writes_in_read_only(plan) {
             let e = read_only_transaction_error();
             return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
@@ -1992,9 +1897,8 @@ impl QueryEngine {
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
-            let read_lock = self.read_lock.clone();
             self.autocommit_statement = commits.is_some();
-            let begun = self.begin_statement(!returns_rows, read_lock);
+            let begun = self.begin_statement(!returns_rows, locking_read);
             self.autocommit_statement = false;
             let (context, implicit) = begun?;
             (Some(context), implicit)
@@ -2099,7 +2003,7 @@ impl QueryEngine {
                 _ => self.lock_owner(),
             };
             let write_targets = plan.write_targets();
-            let how = TableUse::of(plan, self.read_lock.as_ref());
+            let how = TableUse::of(plan);
             self.lock_used(owner, plan_use, &write_targets, how).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
@@ -2122,7 +2026,8 @@ impl QueryEngine {
                 *stale = true;
                 return Ok(());
             }
-            if returns_rows && self.read_lock.is_none() && !plan.reads_catalog() {
+            if returns_rows && !plan.reads_catalog() && (!locking_read || plan.has_unlocked_scan())
+            {
                 if let Some(context) = txn_context.as_mut() {
                     self.consistent_read(context, plan_use).await?;
                 }
@@ -4659,17 +4564,11 @@ impl QueryEngine {
     /// included), gaps too. An autocommit read outside a transaction
     /// locks nothing, nor does a secondary, which takes no locks at all:
     /// its transaction reads one snapshot instead (`keeps_snapshot`).
-    fn serializable_lock(&self) -> Option<crate::executor::context::ReadLock> {
-        use crate::executor::context::{LockWait, ReadLock};
+    fn serializable_default_lock(&self) -> Option<crate::executor::context::ScanLock> {
         (self.session.current_txn.is_some()
             && self.session.active.isolation == IsolationLevel::Serializable
             && !self.read_only())
-        .then(|| ReadLock {
-            mode: crate::txn::LockMode::Shared,
-            wait: LockWait::Wait,
-            of: Vec::new(),
-            of_tables: Vec::new(),
-        })
+        .then_some(crate::executor::context::ScanLock::SHARED_WAIT)
     }
 
     /// The open transaction's snapshot, taken now if it has none yet.
@@ -4811,29 +4710,30 @@ impl QueryEngine {
     fn begin_statement(
         &mut self,
         writes: bool,
-        read_lock: Option<crate::executor::context::ReadLock>,
+        locking_read: bool,
     ) -> ProtocolResult<(TransactionContext, Option<u64>)> {
         self.ensure_transaction()?;
         let writes_to = self.session.writes().clone();
-        let read_lock = match read_lock {
-            None if !writes => self.serializable_lock(),
-            given => given,
+        let default_read = if writes {
+            None
+        } else {
+            self.serializable_default_lock()
         };
         // The open transaction, or the implicit one of the statement this
         // one is nested in.
         if let Some(txn_id) = self.session.current_txn.or(self.implicit_txn) {
             let read_view = self.statement_view();
             let context = TransactionContext::in_write_set(txn_id, read_view, writes_to)
-                .with_locks(self.lock_handle(read_lock));
+                .with_locks(self.lock_handle(default_read));
             return Ok((context, None));
         }
-        if writes || read_lock.is_some() {
+        if writes || locking_read || default_read.is_some() {
             let traits = self.next_traits(None);
             let txn = self.begin_txn(traits)?;
             self.implicit_txn = Some(txn.txn_id);
             let read_view = self.statement_view();
             let context = TransactionContext::in_write_set(txn.txn_id, read_view, writes_to)
-                .with_locks(self.lock_handle(read_lock));
+                .with_locks(self.lock_handle(default_read));
             return Ok((context, Some(txn.txn_id)));
         }
         let read_view = self.statement_view();
@@ -4866,11 +4766,11 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// The row locking a statement of this session does; `read` is the
-    /// statement's `FOR UPDATE` / `FOR SHARE`, if it has one.
+    /// The row locking a statement of this session does; `default_read` is the
+    /// session-wide implicit lock for `SERIALIZABLE` plain reads.
     fn lock_handle(
         &self,
-        read: Option<crate::executor::context::ReadLock>,
+        default_read: Option<crate::executor::context::ScanLock>,
     ) -> crate::executor::context::LockHandle {
         crate::executor::context::LockHandle {
             manager: self.txn_manager.locks().clone(),
@@ -4881,7 +4781,8 @@ impl QueryEngine {
                 self.session.active.isolation,
                 IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
             ),
-            read,
+            default_read,
+            shared_tables: Vec::new(),
         }
     }
 
@@ -4933,12 +4834,13 @@ impl QueryEngine {
                 .or_insert(mode);
         };
         for (name, _) in plan_use.used.iter() {
-            let mode = if how == TableUse::Definition {
-                crate::txn::MdlMode::Metadata
-            } else if how == TableUse::LockingRead || write_targets.contains(name) {
-                crate::txn::MdlMode::SharedWrite
-            } else {
-                crate::txn::MdlMode::Shared
+            let mode = match &how {
+                TableUse::Definition => crate::txn::MdlMode::Metadata,
+                TableUse::LockingRead(locked) if locked.contains(name) => {
+                    crate::txn::MdlMode::SharedWrite
+                }
+                _ if write_targets.contains(name) => crate::txn::MdlMode::SharedWrite,
+                _ => crate::txn::MdlMode::Shared,
             };
             upgrade(&mut to_lock, name.clone(), mode);
         }
@@ -5634,7 +5536,7 @@ impl QueryEngine {
             let resolved = resolver
                 .resolve(stmt)
                 .map_err(|e| QueryError::new(codes::ER_UNKNOWN_ERROR, "HY000", e.to_string()))?;
-            self.extract_required_privileges(&resolved, &catalog, false)
+            self.extract_required_privileges(&resolved, &catalog)
         };
         if let Err(e) = self.authorize_requirements(&required) {
             return Err(QueryError::new(e.code, e.sql_state, e.message));
@@ -5783,12 +5685,7 @@ impl QueryEngine {
     /// Whether `plan`, run in a read-only transaction, is refused with
     /// 1792: it changes a lasting table, or locks one's rows `FOR UPDATE`
     /// (temporary tables are the session's own and exempt, as in MySQL).
-    fn writes_in_read_only(
-        &self,
-        plan: &PhysicalPlan,
-        plan_use: &PlanUse,
-        read_lock: Option<&crate::executor::context::ReadLock>,
-    ) -> bool {
+    fn writes_in_read_only(&self, plan: &PhysicalPlan) -> bool {
         // Account changes are schema changes in MySQL: they commit, then
         // are checked against the session's setting.
         if matches!(
@@ -5813,364 +5710,13 @@ impl QueryEngine {
             _ => None,
         };
         if let Some(table) = target {
-            return !self.temp.is_temp_table(table);
-        }
-        read_lock.is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
-            && plan_use
-                .used
-                .iter()
-                .any(|(name, _)| !self.temp.is_temp_table(name))
-    }
-
-    /// Handle UNION queries by parsing with sqlparser, executing each side,
-    /// and concatenating results.
-    async fn try_handle_union(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
-        // Quick zero-allocation check before expensive parsing
-        let has_union = sql
-            .as_bytes()
-            .windows(7)
-            .any(|w| w.eq_ignore_ascii_case(b" UNION "));
-        if !has_union {
-            return Ok(None);
-        }
-
-        // Parse with sqlparser to detect UNION
-        let stmt = match crate::sql::Parser::parse_one(sql) {
-            Ok(stmt) => stmt,
-            Err(_) => return Ok(None),
-        };
-
-        // Check if it's a UNION query
-        let is_union = match &stmt {
-            sqlparser::ast::Statement::Query(q) => {
-                matches!(
-                    q.body.as_ref(),
-                    sqlparser::ast::SetExpr::SetOperation { .. }
-                )
-            }
-            _ => false,
-        };
-
-        if !is_union {
-            return Ok(None);
-        }
-        let read_lock = match read_lock_of(&stmt) {
-            Ok(read_lock) => read_lock,
-            Err(message) => {
-                return self
-                    .send_error(3568, "HY000", &message)
-                    .await
-                    .map(|_| Some(()))
-            }
-        };
-        let locking_read = read_lock.is_some();
-        // Each side's tables, as a plain read (or `FOR UPDATE`) uses them.
-        let side_use = TableUse::reading(read_lock.as_ref());
-
-        // Extract the parts of the UNION by splitting the SQL
-        // This is a simplified approach — split on UNION keyword
-        let union_re = regex::Regex::new(r"(?i)\bUNION\s+(ALL\s+)?").unwrap();
-        let parts: Vec<&str> = union_re.split(sql.trim().trim_end_matches(';')).collect();
-
-        if parts.len() < 2 {
-            return Ok(None);
-        }
-
-        // Execute first query to get columns and initial rows
-        let first_sql = parts[0].trim();
-        let (plan, plan_use, first_privs) = {
-            let temp_map = self.temp.table_defs_snapshot();
-            let catalog_guard = self.catalog.read();
-            let stmt = crate::sql::Parser::parse_one(first_sql).map_err(ProtocolError::Sql)?;
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(ProtocolError::Sql)?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            let privs = self.extract_required_privileges(&resolved, &catalog_guard, locking_read);
-            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
-                .map_err(ProtocolError::Sql)?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
-            let optimized =
-                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
-            let plan =
-                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
-                    .map_err(ProtocolError::Planner)?;
-            (plan, plan_use, privs)
-        };
-        let first_auth = match self.authorize_requirements(&first_privs) {
-            Ok(a) => a,
-            Err(e) => return self.send_authz_error(&e).await.map(Some),
-        };
-        self.lock_used_now(
-            &first_auth,
-            &plan_use,
-            &[],
-            TableUse::reading(read_lock.as_ref()),
-        )
-        .await?;
-
-        let columns = plan.output_columns_with_collation(self.session.collation_connection);
-        let mvcc = self.mvcc.clone();
-
-        // A locking read FOR UPDATE of a lasting table, in a read-only
-        // transaction: 1792.
-        if self.statement_read_only()
-            && read_lock
-                .as_ref()
-                .is_some_and(|lock| lock.mode == crate::txn::LockMode::Exclusive)
-            && plan_use
-                .used
-                .iter()
-                .any(|(name, _)| !self.temp.is_temp_table(name))
-        {
-            let e = read_only_transaction_error();
-            return self
-                .send_error(e.code, &e.sqlstate, &e.message)
-                .await
-                .map(Some);
-        }
-        // Every side of the UNION reads in the statement's transaction.
-        let start = self.statement_start();
-        let (mut txn_context, implicit_txn_id) = self.begin_statement(false, read_lock)?;
-        if !locking_read {
-            self.consistent_read(&mut txn_context, &plan_use).await?;
-        }
-        let mut txn_context = Some(txn_context);
-
-        // Execute first query
-        let compiled_first = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-            plan,
-            self.session.collation_connection,
-        );
-        self.populate_plan_sysvars(&compiled_first);
-        let engine = ExecutorEngine::with_raft(
-            mvcc.clone(),
-            self.catalog.clone(),
-            txn_context.clone(),
-            self.raft_node.clone(),
-            self.session.user_variables(),
-        )
-        .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list_for(&plan_use))
-        .with_privileges(self.info_schema_privileges(&plan_use))
-        .with_collation(self.session.collation_connection);
-        let mut executor = engine
-            .build_compiled_async(&compiled_first, Arc::from([] as [Datum; 0]))
-            .await?;
-        executor.open().await?;
-        let mut all_rows = crate::executor::collect_rows(executor.as_mut()).await?;
-        executor.close().await?;
-
-        // Execute remaining parts and collect rows
-        for part in &parts[1..] {
-            let part_sql = part.trim();
-            if part_sql.is_empty() {
-                continue;
-            }
-            // A part that names something that does not exist fails the
-            // whole statement; it is not quietly left out of the result.
-            let planned = {
-                let temp_map = self.temp.table_defs_snapshot();
-                let catalog_guard = self.catalog.read();
-                let stmt = match crate::sql::Parser::parse_one(part_sql) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let resolver = crate::sql::Resolver::new(&catalog_guard)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                match resolver.resolve(stmt) {
-                    Ok(resolved) => {
-                        let plan_use = PlanUse::of(&resolver, &catalog_guard);
-                        let privs = self.extract_required_privileges(
-                            &resolved,
-                            &catalog_guard,
-                            locking_read,
-                        );
-                        match crate::sql::TypeChecker::check_with_mode(
-                            &resolved,
-                            self.session.sql_mode(),
-                        ) {
-                            Err(e) => Err(e),
-                            Ok(()) => {
-                                let logical = match LogicalPlanBuilder::build(resolved) {
-                                    Ok(l) => l,
-                                    Err(_) => continue,
-                                };
-                                let optimized =
-                                    Optimizer::with_collation(self.session.collation_connection)
-                                        .optimize(logical);
-                                match PhysicalPlanner::plan_with_temp(
-                                    optimized,
-                                    &catalog_guard,
-                                    temp_map.as_ref(),
-                                ) {
-                                    Ok(p) => Ok((p, plan_use, privs)),
-                                    Err(_) => continue,
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            let (plan, part_plan_use) = match planned {
-                Ok((plan, plan_use, part_privs)) => {
-                    let part_auth = match self.authorize_requirements(&part_privs) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            self.abandon_statement(start).await;
-                            return self.send_authz_error(&e).await.map(Some);
-                        }
-                    };
-                    self.lock_used_now(
-                        &part_auth,
-                        &plan_use,
-                        &[],
-                        if plan.reads_definition_only() {
-                            TableUse::Definition
-                        } else {
-                            side_use
-                        },
-                    )
-                    .await?;
-                    if !locking_read {
-                        if let Some(context) = txn_context.as_mut() {
-                            self.consistent_read(context, &plan_use).await?;
-                        }
-                    }
-                    (plan, plan_use)
-                }
-                Err(e) => {
-                    // The statement is over: what its first sides locked is
-                    // given back.
-                    self.abandon_statement(start).await;
-                    return self.send_sql_error(&e).await.map(|_| Some(()));
-                }
-            };
-
-            // Validate column count matches first SELECT
-            let part_cols = plan.output_columns_with_collation(self.session.collation_connection);
-            if part_cols.len() != columns.len() {
-                self.abandon_statement(start).await;
-                return self
-                    .send_error(
-                        1222,
-                        "21000",
-                        "The used SELECT statements have a different number of columns",
-                    )
-                    .await
-                    .map(|_| Some(()));
-            }
-
-            let compiled_part = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-                plan,
-                self.session.collation_connection,
-            );
-            self.populate_plan_sysvars(&compiled_part);
-            let engine = ExecutorEngine::with_raft(
-                mvcc.clone(),
-                self.catalog.clone(),
-                txn_context.clone(),
-                self.raft_node.clone(),
-                self.session.user_variables(),
-            )
-            .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list_for(&part_plan_use))
-            .with_privileges(self.info_schema_privileges(&part_plan_use))
-            .with_collation(self.session.collation_connection);
-            let mut executor = engine
-                .build_compiled_async(&compiled_part, Arc::from([] as [Datum; 0]))
-                .await?;
-            executor.open().await?;
-            all_rows.extend(crate::executor::collect_rows(executor.as_mut()).await?);
-            executor.close().await?;
-        }
-
-        // Check if DISTINCT (UNION without ALL)
-        let is_all = sql
-            .as_bytes()
-            .windows(9)
-            .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
-        let union_collations: Vec<crate::collation::CollationId> =
-            columns.iter().map(|c| c.collation).collect();
-        if !is_all {
-            // UNION DISTINCT: remove duplicate rows using canonical keys
-            let mut seen = std::collections::HashSet::new();
-            all_rows.retain(|row| {
-                let key = crate::executor::key::CanonicalKey::from_row_collated(
-                    row.values(),
-                    &union_collations,
-                );
-                seen.insert(key)
-            });
-        }
-
-        // Apply trailing ORDER BY to the combined UNION result
-        // Extract ORDER BY from the parsed statement (sqlparser already parsed it)
-        if let sqlparser::ast::Statement::Query(q) = &stmt {
-            // Apply ORDER BY from the full UNION query
-            if let Some(ref order_by) = q.order_by {
-                if let sqlparser::ast::OrderByKind::Expressions(ref exprs) = order_by.kind {
-                    let col_names: Vec<String> =
-                        columns.iter().map(|c| c.name.to_uppercase()).collect();
-                    all_rows.sort_by(|a, b| {
-                        for ob_expr in exprs {
-                            let col_idx = match &ob_expr.expr {
-                                sqlparser::ast::Expr::Identifier(ident) => col_names
-                                    .iter()
-                                    .position(|n| n.eq_ignore_ascii_case(&ident.value)),
-                                sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                                    value: sqlparser::ast::Value::Number(n, _),
-                                    ..
-                                }) => n.parse::<usize>().ok().map(|i| i - 1),
-                                _ => None,
-                            };
-                            if let Some(idx) = col_idx {
-                                let va = a.get_opt(idx).unwrap_or(&Datum::Null);
-                                let vb = b.get_opt(idx).unwrap_or(&Datum::Null);
-                                let col = union_collations
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(crate::collation::CollationId::DEFAULT);
-                                let ord = va.cmp_collated(vb, col);
-                                let ord = if ob_expr.options.asc == Some(false) {
-                                    ord.reverse()
-                                } else {
-                                    ord
-                                };
-                                if ord != std::cmp::Ordering::Equal {
-                                    return ord;
-                                }
-                            }
-                        }
-                        std::cmp::Ordering::Equal
-                    });
-                }
-            }
-
-            // Apply LIMIT
-            if let Some(sqlparser::ast::LimitClause::LimitOffset {
-                limit:
-                    Some(sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                        value: sqlparser::ast::Value::Number(ref n, _),
-                        ..
-                    })),
-                ..
-            }) = q.limit_clause
-            {
-                if let Ok(limit) = n.parse::<usize>() {
-                    all_rows.truncate(limit);
-                }
+            if !self.temp.is_temp_table(table) {
+                return true;
             }
         }
-
-        if let Some(txn_id) = implicit_txn_id {
-            self.end_implicit_txn(txn_id, false).await?;
-        }
-
-        // Send result set
-        self.send_collected_result_set(&columns, all_rows).await?;
-        Ok(Some(()))
+        plan.exclusive_lock_tables()
+            .iter()
+            .any(|name| !self.temp.is_temp_table(name))
     }
 
     /// Clean up temporary tables when the connection closes.
@@ -6284,12 +5830,11 @@ impl QueryEngine {
                         )
                         .into(),
                     );
-                    required_privileges
-                        .extend(self.extract_required_privileges(source, &catalog, false));
+                    required_privileges.extend(self.extract_required_privileges(source, &catalog));
                 }
                 _ => {
                     required_privileges
-                        .extend(self.extract_required_privileges(&resolved, &catalog, false));
+                        .extend(self.extract_required_privileges(&resolved, &catalog));
                 }
             }
             crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())?;
@@ -6494,7 +6039,7 @@ impl QueryEngine {
             self.populate_plan_sysvars(&compiled);
             // The source query reads in the session's transaction; the rows
             // it gives go to the session's own storage, not through Raft.
-            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, None)?;
+            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, false)?;
             debug_assert!(
                 implicit_txn_id.is_none(),
                 "a plain read opens no transaction"
@@ -7954,7 +7499,7 @@ impl QueryEngine {
             } else {
                 match res {
                     Ok(resolved) => {
-                        reqs.extend(self.extract_required_privileges(&resolved, &catalog, false));
+                        reqs.extend(self.extract_required_privileges(&resolved, &catalog));
                         Ok(())
                     }
                     Err(e) => Err(Ok(e)),
@@ -8669,7 +8214,7 @@ impl QueryEngine {
             return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
         let start = self.statement_start();
-        let (txn_context, implicit_txn_id) = self.begin_statement(true, None)?;
+        let (txn_context, implicit_txn_id) = self.begin_statement(true, false)?;
         let mut txn_context = txn_context.current();
 
         // Acquire shared metadata lock on permanent tables before reading schema.
@@ -10014,8 +9559,6 @@ impl QueryEngine {
         let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
         self.check_locked_tables(&stmt).map_err(|e| e.message)?;
 
-        let read_lock = read_lock_of(&stmt)?;
-        let locking_read = read_lock.is_some();
         let (plan, plan_use, reqs) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
@@ -10023,7 +9566,7 @@ impl QueryEngine {
                 .for_session(temp_map.as_ref(), self.session.database.clone());
             let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            let reqs = self.extract_required_privileges(&resolved, &catalog_guard, locking_read);
+            let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
             crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
                 .map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
@@ -10034,16 +9577,17 @@ impl QueryEngine {
                     .map_err(|e| e.to_string())?;
             (plan, plan_use, reqs)
         };
+        let locking_read = plan.has_locking_read();
         let auth = self.authorize_requirements(&reqs).map_err(|e| e.message)?;
-        self.lock_used_now(&auth, &plan_use, &[], TableUse::reading(read_lock.as_ref()))
+        self.lock_used_now(&auth, &plan_use, &[], TableUse::of(&plan))
             .await
             .map_err(|e| e.to_string())?;
 
         let start = self.statement_start();
         let (mut txn_context, implicit_txn_id) = self
-            .begin_statement(false, read_lock)
+            .begin_statement(false, locking_read)
             .map_err(|e| e.to_string())?;
-        if !locking_read {
+        if !locking_read || plan.has_unlocked_scan() {
             self.consistent_read(&mut txn_context, &plan_use)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -10181,13 +9725,12 @@ impl QueryEngine {
         // change landed between planning and locking (while holding the newly
         // acquired MDL so the retry cannot race again).
         let mut replans = 0u8;
-        let (plan, plan_use, sp_deferred_temps, is_ddl, read_lock) = loop {
+        let (plan, plan_use, sp_deferred_temps, is_ddl) = loop {
             let stmt = match crate::sql::Parser::parse_one(sql) {
                 Ok(s) => s,
                 Err(e) => return Err(e.to_string()),
             };
             self.check_locked_tables(&stmt).map_err(|e| e.message)?;
-            let read_lock = read_lock_of(&stmt)?;
 
             let (plan, plan_use, reqs) = {
                 let temp_map = self.temp.table_defs_snapshot();
@@ -10196,11 +9739,7 @@ impl QueryEngine {
                     .for_session(temp_map.as_ref(), self.session.database.clone());
                 let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
                 let plan_use = PlanUse::of(&resolver, &catalog_guard);
-                let reqs = self.extract_required_privileges(
-                    &resolved,
-                    &catalog_guard,
-                    read_lock.is_some(),
-                );
+                let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
                 crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
                     .map_err(|e| e.to_string())?;
                 let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
@@ -10248,7 +9787,7 @@ impl QueryEngine {
                 self.lock_schema_change(&auth, &names)
                     .await
                     .map_err(|e| e.to_string())?;
-                break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock);
+                break (plan, plan_use, sp_deferred_temps, is_ddl);
             } else {
                 if let Some(commits) = commits_around(&plan) {
                     if self.trigger_depth > 0 {
@@ -10259,20 +9798,15 @@ impl QueryEngine {
                         return Err(read_only_transaction_error().message);
                     }
                 }
-                if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
+                if self.writes_in_read_only(&plan) {
                     return Err(read_only_transaction_error().message);
                 }
                 let write_targets = plan.write_targets();
                 match self
-                    .lock_used_now(
-                        &auth,
-                        &plan_use,
-                        &write_targets,
-                        TableUse::of(&plan, read_lock.as_ref()),
-                    )
+                    .lock_used_now(&auth, &plan_use, &write_targets, TableUse::of(&plan))
                     .await
                 {
-                    Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl, read_lock),
+                    Ok(()) => break (plan, plan_use, sp_deferred_temps, is_ddl),
                     Err(ProtocolError::Sql(crate::sql::SqlError::TableDefinitionChanged))
                         if replans < MAX_REPLANS =>
                     {
@@ -10301,9 +9835,12 @@ impl QueryEngine {
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
-            let plain_read = returns_rows(&plan) && read_lock.is_none() && !plan.reads_catalog();
+            let locking_read = plan.has_locking_read();
+            let plain_read = returns_rows(&plan)
+                && !plan.reads_catalog()
+                && (!locking_read || plan.has_unlocked_scan());
             self.autocommit_statement = commits_around(&plan).is_some();
-            let begun = self.begin_statement(!returns_rows(&plan), read_lock);
+            let begun = self.begin_statement(!returns_rows(&plan), locking_read);
             self.autocommit_statement = false;
             let (mut context, implicit) = begun.map_err(|e| e.to_string())?;
             if plain_read {
@@ -10881,19 +10418,18 @@ pub(super) fn required_privileges_for_stmt(
     temp: &SessionStorage,
     catalog: &Catalog,
     db: &str,
-    locking_read: bool,
 ) -> Vec<crate::sql::PrivilegeRequirement> {
     use crate::planner::logical::ResolvedStatement;
     use crate::sql::PrivilegeRequirement as PR;
 
-    let select_from = |select: &crate::planner::logical::ResolvedSelect, locking: bool| {
+    let select_from = |select: &crate::planner::logical::ResolvedSelect| {
         let mut required = Vec::new();
-        select_privileges(select, temp, catalog, db, locking, &mut required);
+        select_privileges(select, temp, catalog, db, &mut required);
         required
     };
 
     match stmt {
-        ResolvedStatement::Select(select) => select_from(select, locking_read),
+        ResolvedStatement::Select(select) => select_from(select),
         ResolvedStatement::Insert {
             table,
             replace,
@@ -10940,9 +10476,7 @@ pub(super) fn required_privileges_for_stmt(
             for (_, expr) in on_duplicate {
                 expr_privileges(expr, temp, catalog, db, &mut privs);
             }
-            privs.extend(required_privileges_for_stmt(
-                source, temp, catalog, db, false,
-            ));
+            privs.extend(required_privileges_for_stmt(source, temp, catalog, db));
             privs
         }
         ResolvedStatement::Update {
@@ -11061,12 +10595,11 @@ pub(super) fn required_privileges_for_stmt(
                 .chain(source.joins.iter().map(|j| &j.table))
             {
                 if tr.inner_query.is_some() {
-                    select_privileges(
+                    query_privileges(
                         tr.inner_query.as_deref().unwrap(),
                         temp,
                         catalog,
                         db,
-                        false,
                         &mut privs,
                     );
                 } else if let Some(ref tbl) = tr.table {
@@ -11132,12 +10665,11 @@ pub(super) fn required_privileges_for_stmt(
                 .chain(source.joins.iter().map(|j| &j.table))
             {
                 if tr.inner_query.is_some() {
-                    select_privileges(
+                    query_privileges(
                         tr.inner_query.as_deref().unwrap(),
                         temp,
                         catalog,
                         db,
-                        false,
                         &mut privs,
                     );
                 } else if let Some(ref tbl) = tr.table {
@@ -11161,9 +10693,7 @@ pub(super) fn required_privileges_for_stmt(
         }
         ResolvedStatement::CreateTableAs { name, source, .. } => {
             let mut privs: Vec<PR> = vec![RequiredPrivilege::create_table(&name.database).into()];
-            privs.extend(required_privileges_for_stmt(
-                source, temp, catalog, db, false,
-            ));
+            privs.extend(required_privileges_for_stmt(source, temp, catalog, db));
             privs
         }
         ResolvedStatement::CreateTable { name, .. } => {
@@ -11346,24 +10876,51 @@ pub(super) fn required_privileges_for_stmt(
             .filter(|table| !temp.is_temp_table(table))
             .map(|table| RequiredPrivilege::select(&table.database, &table.table).into())
             .collect(),
-        ResolvedStatement::Union { left, right, .. } => {
-            let mut privs = select_from(left, locking_read);
-            privs.extend(required_privileges_for_stmt(
-                right,
-                temp,
-                catalog,
-                db,
-                locking_read,
-            ));
+        ResolvedStatement::Union(u) => {
+            let mut privs = Vec::new();
+            union_privileges(u, temp, catalog, db, &mut privs);
             privs
         }
         ResolvedStatement::Explain { inner, .. } => {
-            required_privileges_for_stmt(inner, temp, catalog, db, false)
+            required_privileges_for_stmt(inner, temp, catalog, db)
         }
     }
 }
 
-/// SELECT (and locking-read UPDATE|DELETE|LOCK TABLES when `locking_read`)
+/// Extract privileges for a `ResolvedQuery` (`SELECT` or `UNION`).
+fn query_privileges(
+    query: &crate::planner::logical::ResolvedQuery,
+    temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
+    required: &mut Vec<crate::sql::PrivilegeRequirement>,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            select_privileges(select, temp, catalog, session_db, required);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            union_privileges(u, temp, catalog, session_db, required);
+        }
+    }
+}
+
+/// Extract privileges for a `ResolvedUnion`.
+fn union_privileges(
+    union: &crate::planner::logical::ResolvedUnion,
+    temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
+    required: &mut Vec<crate::sql::PrivilegeRequirement>,
+) {
+    query_privileges(&union.left, temp, catalog, session_db, required);
+    query_privileges(&union.right, temp, catalog, session_db, required);
+    for item in &union.order_by {
+        expr_privileges(&item.expr, temp, catalog, session_db, required);
+    }
+}
+
+/// SELECT (and locking-read UPDATE|DELETE|LOCK TABLES when `table_ref.scan_lock.is_some()`)
 /// on every permanent table and view a query reads from, in its FROM clause,
 /// joins, and all subqueries inside expressions.
 ///
@@ -11375,7 +10932,6 @@ fn select_privileges(
     temp: &SessionStorage,
     catalog: &Catalog,
     session_db: &str,
-    locking_read: bool,
     required: &mut Vec<crate::sql::PrivilegeRequirement>,
 ) {
     let refs = select
@@ -11383,6 +10939,7 @@ fn select_privileges(
         .iter()
         .chain(select.joins.iter().map(|join| &join.table));
     for table_ref in refs {
+        let locking_read = table_ref.scan_lock.is_some();
         if let (Some(vs), Some(inner)) = (&table_ref.view_security, &table_ref.inner_query) {
             required.push(RequiredPrivilege::select(&vs.view.database, &vs.view.table).into());
             if locking_read {
@@ -11393,14 +10950,7 @@ fn select_privileges(
                 ]));
             }
             let mut inner_reqs = Vec::new();
-            select_privileges(
-                inner,
-                temp,
-                catalog,
-                &vs.view.database,
-                locking_read,
-                &mut inner_reqs,
-            );
+            query_privileges(inner, temp, catalog, &vs.view.database, &mut inner_reqs);
             match vs.sql_security {
                 crate::sql::SqlSecurity::Definer => {
                     required.push(crate::sql::PrivilegeRequirement::AsViewDefiner {
@@ -11435,9 +10985,7 @@ fn select_privileges(
                     }
                 }
             }
-            (None, Some(inner)) => {
-                select_privileges(inner, temp, catalog, session_db, locking_read, required)
-            }
+            (None, Some(inner)) => query_privileges(inner, temp, catalog, session_db, required),
             // DUAL
             (None, None) => {}
         }
@@ -11484,7 +11032,12 @@ fn expr_privileges(
         | E::BooleanTest { expr, .. }
         | E::Cast { expr, .. }
         | E::Collate { expr, .. } => expr_privileges(expr, temp, catalog, session_db, required),
-        E::Function { name, args, .. } => {
+        E::Function {
+            name,
+            args,
+            order_by,
+            ..
+        } => {
             let lower = name.to_ascii_lowercase();
             let (fn_db, fn_name) = match lower.split_once('.') {
                 Some((d, n)) => (d, n),
@@ -11512,6 +11065,9 @@ fn expr_privileges(
             }
             for arg in args {
                 expr_privileges(arg, temp, catalog, session_db, required);
+            }
+            for (ob, _) in order_by {
+                expr_privileges(ob, temp, catalog, session_db, required);
             }
         }
         E::InList { expr, list, .. } => {
@@ -11545,11 +11101,11 @@ fn expr_privileges(
             }
         }
         E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
-            select_privileges(query, temp, catalog, session_db, false, required)
+            query_privileges(query, temp, catalog, session_db, required)
         }
         E::InSubquery { expr, query, .. } => {
             expr_privileges(expr, temp, catalog, session_db, required);
-            select_privileges(query, temp, catalog, session_db, false, required);
+            query_privileges(query, temp, catalog, session_db, required);
         }
         E::WindowFunction {
             args,

@@ -8,7 +8,6 @@ use parking_lot::RwLock;
 
 use crate::catalog::Catalog;
 use crate::planner::logical::builder::LogicalPlanBuilder;
-use crate::planner::logical::ResolvedStatement;
 use crate::planner::physical::PhysicalPlanner;
 use crate::planner::PhysicalPlan;
 use crate::raft::RaftNode;
@@ -30,7 +29,7 @@ use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
 use super::error::{ExecutorError, ExecutorResult};
 use super::exec_expr::{
-    empty_params, select_has_outer_refs, CompiledPlan, ExecExpr, PreparedInSet, SubqueryTest,
+    empty_params, query_has_outer_refs, CompiledPlan, ExecExpr, PreparedInSet, SubqueryTest,
 };
 use super::explain_exec::ExplainExecutor;
 use super::filter::Filter;
@@ -72,18 +71,18 @@ impl std::fmt::Debug for StatementEnv {
 impl StatementEnv {
     /// `query` with the outer query's columns taken from `row`.
     fn for_row(
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
-    ) -> crate::planner::logical::ResolvedSelect {
+    ) -> crate::planner::logical::ResolvedQuery {
         let mut bound = query.clone();
-        super::eval::substitute_outer_refs_in_select(&mut bound, row);
+        super::eval::substitute_outer_refs_in_query(&mut bound, row);
         bound
     }
 
     /// The one value of `query` for the outer row `row`.
     pub(crate) async fn scalar(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<Datum> {
         let bound = Self::for_row(query, row);
@@ -95,7 +94,7 @@ impl StatementEnv {
     /// Whether `query` has rows for the outer row `row`.
     pub(crate) async fn exists(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<bool> {
         let bound = Self::for_row(query, row);
@@ -107,7 +106,7 @@ impl StatementEnv {
     /// The values of `query` for the outer row `row`.
     pub(crate) async fn values(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         row: &super::row::Row,
     ) -> ExecutorResult<Vec<Datum>> {
         let bound = Self::for_row(query, row);
@@ -366,7 +365,7 @@ impl ExecutorEngine {
             }
             match expr {
                 ExecExpr::ScalarSubquery { query } => {
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::Scalar,
                             query: query.clone(),
@@ -387,7 +386,7 @@ impl ExecutorEngine {
                     collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
@@ -410,7 +409,7 @@ impl ExecutorEngine {
                     })
                 }
                 ExecExpr::ExistsSubquery { query, negated } => {
-                    if select_has_outer_refs(query) {
+                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::Exists { negated: *negated },
                             query: query.clone(),
@@ -612,13 +611,12 @@ impl ExecutorEngine {
         })
     }
 
-    /// Plan a subquery from a ResolvedSelect into a PhysicalPlan (sync helper).
+    /// Plan a subquery from a ResolvedQuery (SELECT or UNION) into a PhysicalPlan.
     fn plan_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
     ) -> ExecutorResult<PhysicalPlan> {
-        let resolved_stmt = ResolvedStatement::Select(query.clone());
-        let logical = LogicalPlanBuilder::build(resolved_stmt)
+        let logical = LogicalPlanBuilder::build_query(query.clone())
             .map_err(|e| ExecutorError::Internal(format!("Subquery planning failed: {}", e)))?;
         let optimized =
             crate::planner::optimizer::Optimizer::with_collation(self.connection_collation)
@@ -637,7 +635,7 @@ impl ExecutorEngine {
     /// Returns an error if the subquery returns more than one row.
     async fn execute_scalar_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Datum> {
         let physical = self.plan_subquery(query)?;
@@ -682,7 +680,7 @@ impl ExecutorEngine {
     /// Execute an IN subquery and return all result values as a Vec<Datum>.
     async fn execute_in_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<Vec<Datum>> {
         let physical = self.plan_subquery(query)?;
@@ -714,7 +712,7 @@ impl ExecutorEngine {
     /// Execute an EXISTS subquery and return whether any rows exist.
     async fn execute_exists_subquery(
         &self,
-        query: &crate::planner::logical::ResolvedSelect,
+        query: &crate::planner::logical::ResolvedQuery,
         params: &Arc<[Datum]>,
     ) -> ExecutorResult<bool> {
         let physical = self.plan_subquery(query)?;
@@ -909,6 +907,7 @@ impl ExecutorEngine {
                 filter,
                 required_cols,
                 include_storage_key,
+                scan_lock,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 if crate::catalog::info_schema::is_info_schema_db(&table.database) {
@@ -944,7 +943,8 @@ impl ExecutorEngine {
                         schema_types,
                         required_cols.clone(),
                     )
-                    .with_storage_key(*include_storage_key),
+                    .with_storage_key(*include_storage_key)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -959,6 +959,7 @@ impl ExecutorEngine {
                 key_type,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let key_expr = Self::take_expr(exprs, cursor);
                 let rem_filter = remaining_filter
@@ -995,7 +996,8 @@ impl ExecutorEngine {
                         rem_filter,
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1010,6 +1012,7 @@ impl ExecutorEngine {
                 key_types,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let mut compiled_keys = Vec::with_capacity(keys.len());
                 for tuple in keys {
@@ -1057,7 +1060,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1076,6 +1080,7 @@ impl ExecutorEngine {
                 remaining_filter,
                 key_type,
                 required_cols,
+                scan_lock,
             } => {
                 let start_expr = start_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let end_expr = end_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
@@ -1119,7 +1124,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                     )
                     .with_secondary_schema(sec_schema, pk_parts, *covering)
-                    .with_reverse(*reverse),
+                    .with_reverse(*reverse)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1133,6 +1139,7 @@ impl ExecutorEngine {
                 key_schema,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let compiled_source =
                     range_source.take_compiled(&mut || Self::take_expr(exprs, cursor));
@@ -1158,7 +1165,8 @@ impl ExecutorEngine {
                         required_cols.clone(),
                     )
                     .with_covering(pk_parts, *covering)
-                    .with_reverse(*reverse),
+                    .with_reverse(*reverse)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1286,16 +1294,27 @@ impl ExecutorEngine {
                     for _ in &agg.args {
                         args.push(Self::take_expr(exprs, cursor));
                     }
+                    let mut order_by = Vec::with_capacity(agg.order_by.len());
+                    for (ob, asc) in &agg.order_by {
+                        order_by.push((
+                            Self::take_expr(exprs, cursor),
+                            *asc,
+                            ob.expr_collation(self.connection_collation),
+                        ));
+                    }
                     let agg_col = agg.args.first().map_or(self.connection_collation, |a| {
                         a.expr_collation(self.connection_collation)
                     });
-                    compiled_aggs.push(CompiledAggregate::from_parts(
-                        agg.name.clone(),
-                        args,
-                        agg.distinct,
-                        agg.separator.clone(),
-                        agg_col,
-                    ));
+                    compiled_aggs.push(
+                        CompiledAggregate::from_parts(
+                            agg.name.clone(),
+                            args,
+                            agg.distinct,
+                            agg.separator.clone(),
+                            agg_col,
+                        )
+                        .with_order_by(order_by),
+                    );
                 }
                 Ok(Box::new(HashAggregate::from_compiled(
                     input_exec,
@@ -1370,22 +1389,22 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
-                for (_, name, args, partition_by, order_by, _) in window_funcs {
-                    let arg_collation = args.first().map_or(self.connection_collation, |a| {
+                for wf in window_funcs {
+                    let arg_collation = wf.args.first().map_or(self.connection_collation, |a| {
                         a.expr_collation(self.connection_collation)
                     });
-                    let mut c_args = Vec::with_capacity(args.len());
-                    for _ in args {
+                    let mut c_args = Vec::with_capacity(wf.args.len());
+                    for _ in &wf.args {
                         c_args.push(Self::take_expr(exprs, cursor));
                     }
-                    let mut c_part = Vec::with_capacity(partition_by.len());
-                    let mut part_collations = Vec::with_capacity(partition_by.len());
-                    for p in partition_by {
+                    let mut c_part = Vec::with_capacity(wf.partition_by.len());
+                    let mut part_collations = Vec::with_capacity(wf.partition_by.len());
+                    for p in &wf.partition_by {
                         c_part.push(Self::take_expr(exprs, cursor));
                         part_collations.push(p.expr_collation(self.connection_collation));
                     }
-                    let mut c_order = Vec::with_capacity(order_by.len());
-                    for (o, asc) in order_by {
+                    let mut c_order = Vec::with_capacity(wf.order_by.len());
+                    for (o, asc) in &wf.order_by {
                         c_order.push((
                             Self::take_expr(exprs, cursor),
                             *asc,
@@ -1393,12 +1412,13 @@ impl ExecutorEngine {
                         ));
                     }
                     compiled_wfs.push(CompiledWindowFunc {
-                        name: name.clone(),
+                        name: wf.name.clone(),
                         args: c_args,
                         arg_collation,
                         partition_by: c_part,
                         partition_collations: part_collations,
                         order_by: c_order,
+                        frame: wf.frame,
                     });
                 }
                 Ok(Box::new(Window::from_compiled(
@@ -1642,12 +1662,7 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            ctx.with_read_lock(super::context::ReadLock {
-                                mode: crate::txn::LockMode::Shared,
-                                wait: super::context::LockWait::Wait,
-                                of: Vec::new(),
-                                of_tables: non_target_tables.clone(),
-                            })
+                            ctx.with_shared_tables(non_target_tables.clone())
                         } else {
                             ctx
                         };
@@ -1689,12 +1704,7 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            ctx.with_read_lock(super::context::ReadLock {
-                                mode: crate::txn::LockMode::Shared,
-                                wait: super::context::LockWait::Wait,
-                                of: Vec::new(),
-                                of_tables: non_target_tables.clone(),
-                            })
+                            ctx.with_shared_tables(non_target_tables.clone())
                         } else {
                             ctx
                         };
@@ -2339,6 +2349,7 @@ mod tests {
             filter: None,
             required_cols: None,
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let mut exec = engine.build(plan).unwrap();
@@ -2396,6 +2407,7 @@ mod tests {
             }),
             required_cols: Some(vec![0]),
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let project = PhysicalPlan::Project {
@@ -2448,6 +2460,7 @@ mod tests {
             filter: None,
             required_cols: None,
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let limit = PhysicalPlan::Limit {

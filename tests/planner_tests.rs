@@ -136,18 +136,22 @@ fn test_plan_select_with_limit() {
     let catalog = test_catalog();
     let physical = plan_query(&catalog, "SELECT * FROM users LIMIT 10 OFFSET 5");
 
-    // Should be: Limit -> Project -> TableScan
+    // Should be: Project -> Limit -> TableScan
+    // (Limit before Project so projections are not evaluated for rows skipped by OFFSET or past LIMIT)
     match physical {
-        PhysicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            assert_eq!(limit, Some(10));
-            assert_eq!(offset, Some(5));
-            assert!(matches!(*input, PhysicalPlan::Project { .. }));
-        }
-        _ => panic!("Expected Limit"),
+        PhysicalPlan::Project { input, .. } => match *input {
+            PhysicalPlan::Limit {
+                input,
+                limit,
+                offset,
+            } => {
+                assert_eq!(limit, Some(10));
+                assert_eq!(offset, Some(5));
+                assert!(matches!(*input, PhysicalPlan::TableScan { .. }));
+            }
+            _ => panic!("Expected Limit under Project"),
+        },
+        _ => panic!("Expected Project"),
     }
 }
 

@@ -368,6 +368,11 @@ TIERS = {
         "mts_diagnostics_sysvars",            # DiagnosticsArea, SHOW WARNINGS/ERRORS, typed SysVar, @@var exprs, lossless DO
         "mts_autoinc_group_by",               # AUTO_INCREMENT bounds/step/unsigned, DEFAULT CURRENT_TIMESTAMP, ONLY_FULL_GROUP_BY
     ],
+    47: [
+        "mts_locking_reads",                  # per-scan ScanLock: subquery isolation, FOR UPDATE/SHARE OF, NOWAIT/SKIP LOCKED, views, 3568
+        "mts_union_subquery",                 # unified ResolvedQuery: mixed UNION/ALL, derived/CTE/view/IN/EXISTS/scalar UNION, correlated IN 3VL
+        "mts_window_agg",                     # GROUP_CONCAT(DISTINCT/ORDER BY), JSON_OBJECTAGG(k,v)+3158, ROWS/RANGE window frames, PERCENT_RANK/CUME_DIST/NTH_VALUE, statement NOW()/LIMIT
+    ],
 }
 
 

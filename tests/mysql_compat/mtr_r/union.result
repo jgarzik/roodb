@@ -8,6 +8,9 @@ a	b
 1	a
 2	b
 3	c
+4	d
+5	f
+6	e
 select a,b from t1 union all select a,b from t2 order by a,b;
 a	b
 1	a

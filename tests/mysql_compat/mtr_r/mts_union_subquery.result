@@ -1,0 +1,87 @@
+# MTS Pillar 2: Unified ResolvedQuery UNION and correlated IN subqueries
+DROP VIEW IF EXISTS vu;
+DROP TABLE IF EXISTS a, b, o, i;
+CREATE TABLE a (id INT PRIMARY KEY, v INT);
+CREATE TABLE b (id INT PRIMARY KEY, v INT);
+INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO b VALUES (2, 20), (3, 30), (4, 40);
+# --- Left-associative mixed UNION ALL / UNION DISTINCT ---
+SELECT 1 AS x UNION ALL SELECT 2 UNION DISTINCT SELECT 2 ORDER BY x;
+x
+1
+2
+SELECT 1 AS x UNION DISTINCT SELECT 1 UNION ALL SELECT 1;
+x
+1
+1
+# --- Parenthesized per-branch LIMIT + global ORDER BY / LIMIT / OFFSET ---
+(SELECT id, v FROM a ORDER BY id DESC LIMIT 2)
+UNION ALL
+(SELECT id, v FROM b ORDER BY id ASC LIMIT 2)
+ORDER BY id ASC LIMIT 2 OFFSET 1;
+id	v
+2	20
+3	30
+# --- UNION in derived table, CTE, and VIEW ---
+SELECT id, COUNT(*) AS cnt
+FROM (SELECT id FROM a UNION ALL SELECT id FROM b) d
+GROUP BY id ORDER BY id;
+id	cnt
+1	1
+2	2
+3	2
+4	1
+WITH u AS (SELECT id FROM a UNION SELECT id FROM b)
+SELECT id FROM u ORDER BY id;
+id
+1
+2
+3
+4
+CREATE VIEW vu AS SELECT id FROM a UNION SELECT id FROM b;
+SELECT id FROM vu ORDER BY id DESC;
+id
+4
+3
+2
+1
+# --- UNION inside IN, EXISTS, and scalar subqueries ---
+SELECT id FROM a
+WHERE id IN (SELECT 1 UNION SELECT 3)
+AND EXISTS (SELECT 1 FROM b WHERE id = 99 UNION SELECT 1 FROM b WHERE id = 4)
+ORDER BY id;
+id
+1
+3
+SELECT (SELECT 10 UNION SELECT 20 ORDER BY 1 DESC LIMIT 1) AS top_val;
+top_val
+20
+# --- Error 1222 on mismatched column counts ---
+SELECT 1, 2 UNION SELECT 3;
+ERROR 21000: The used SELECT statements have a different number of columns
+# --- Correlated IN / NOT IN with exact SQL 3VL NULL semantics ---
+CREATE TABLE o (id INT PRIMARY KEY, grp INT, val INT);
+CREATE TABLE i (grp INT, val INT);
+INSERT INTO o VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 3, NULL), (5, 2, 99);
+INSERT INTO i VALUES (1, 10), (1, 30), (2, NULL), (2, 50);
+SELECT o.id,
+o.val IN (SELECT i.val FROM i WHERE i.grp = o.grp) AS in_res,
+o.val NOT IN (SELECT i.val FROM i WHERE i.grp = o.grp) AS not_in_res
+FROM o ORDER BY o.id;
+id	in_res	not_in_res
+1	1	0
+2	0	1
+3	NULL	NULL
+4	0	1
+5	NULL	NULL
+SELECT o.id FROM o
+WHERE o.val IN (
+SELECT i.val FROM i WHERE i.grp = o.grp
+UNION
+SELECT 20 WHERE o.grp = 1
+) ORDER BY o.id;
+id
+1
+2
+DROP VIEW vu;
+DROP TABLE a, b, o, i;

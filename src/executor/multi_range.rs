@@ -14,7 +14,7 @@ use crate::server::session::UserVariables;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::MvccStorage;
 
-use super::context::{RowStream, TransactionContext};
+use super::context::{RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
@@ -38,6 +38,7 @@ pub struct MultiRange {
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
     txn_context: Option<TransactionContext>,
+    scan_lock: Option<ScanLock>,
     user_variables: UserVariables,
     required_cols: Option<Vec<usize>>,
     stream: Option<RowStream>,
@@ -74,6 +75,7 @@ impl MultiRange {
             params,
             mvcc,
             txn_context,
+            scan_lock: None,
             user_variables,
             required_cols,
             stream: None,
@@ -101,6 +103,13 @@ impl MultiRange {
     #[must_use]
     pub fn with_reverse(mut self, reverse: bool) -> Self {
         self.reverse = reverse;
+        self
+    }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
         self
     }
 }
@@ -137,6 +146,7 @@ impl Executor for MultiRange {
                 &prefix,
                 &end,
                 self.reverse,
+                self.scan_lock,
             )
             .await?
         } else {
@@ -152,20 +162,23 @@ impl Executor for MultiRange {
         };
 
         if !self.key_schema.is_primary() {
-            self.secondary_scanner = Some(SecondaryIndexScanner::new(
-                self.table.clone(),
-                self.layout.clone(),
-                self.key_schema.clone(),
-                self.pk_parts.clone(),
-                self.covering,
-                self.remaining_filter.clone(),
-                Arc::clone(&self.params),
-                Arc::clone(&self.mvcc),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-                self.required_cols.as_deref(),
-                stream,
-            )?);
+            self.secondary_scanner = Some(
+                SecondaryIndexScanner::new(
+                    self.table.clone(),
+                    self.layout.clone(),
+                    self.key_schema.clone(),
+                    self.pk_parts.clone(),
+                    self.covering,
+                    self.remaining_filter.clone(),
+                    Arc::clone(&self.params),
+                    Arc::clone(&self.mvcc),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    self.required_cols.as_deref(),
+                    stream,
+                )?
+                .with_scan_lock(self.scan_lock),
+            );
             return Ok(());
         }
 

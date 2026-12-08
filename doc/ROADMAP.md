@@ -75,19 +75,6 @@ upgrade ever needs a dump and reload.
 Run the MySQL test suite shipped with Debian and Ubuntu and fix what it
 finds. Known already, from an audit of SQL.md against a running server:
 
-**Wrong results**
-- `FOR UPDATE` / `FOR SHARE` count only on the outermost query: one in a
-  subquery or derived table locks no rows (InnoDB locks that block's
-  rows), and the outer query's clause is applied to every scan of the
-  statement by table name. The clause belongs on the scans of its own
-  query block, set when the plan is built.
-- `UNION DISTINCT` drops its right-hand side.
-- `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
-  `UNION` uses only its first `SELECT`.
-- `GROUP_CONCAT` ignores `ORDER BY` and `DISTINCT`; `JSON_OBJECTAGG` returns
-  nulls; `PERCENT_RANK`, `CUME_DIST`, `NTH_VALUE` return NULL; a running
-  `SUM() OVER (ORDER BY ...)` returns the partition total.
-
 **Statements**
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
@@ -171,8 +158,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - An unknown command byte closes the connection without an error packet.
 - `XA` transactions.
 - `FLUSH TABLES WITH READ LOCK`.
-- A projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
-  fixed for a statement.
 
 ## OPT — Deep CPU and adaptive performance
 

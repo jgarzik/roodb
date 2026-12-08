@@ -18,7 +18,7 @@ use crate::storage::traits::merge_key_ranges;
 use crate::storage::DEFAULT_SCAN_CHUNK_BYTES;
 use crate::txn::{LockMode, MvccStorage};
 
-use super::context::{LockedRow, RowStream, TransactionContext};
+use super::context::{LockWait, LockedRow, RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
@@ -56,6 +56,7 @@ pub struct SecondaryIndexScanner {
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
     txn_context: Option<TransactionContext>,
+    scan_lock: Option<ScanLock>,
     user_variables: UserVariables,
     stream: RowStream,
     decoder: SelectiveDecoder,
@@ -115,6 +116,7 @@ impl SecondaryIndexScanner {
             params,
             mvcc,
             txn_context,
+            scan_lock: None,
             user_variables,
             stream,
             decoder,
@@ -124,6 +126,13 @@ impl SecondaryIndexScanner {
             prefix_buf: Vec::with_capacity(64),
             stream_done: false,
         })
+    }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
+        self
     }
 
     /// Decode a covering row directly from a secondary index key
@@ -209,15 +218,12 @@ impl SecondaryIndexScanner {
     /// `LIMIT` queries never over-lock extra rows), restoring index order and
     /// filtering.
     async fn fill_batch(&mut self) -> ExecutorResult<bool> {
-        let locking_read = self
+        let effective_lock = self
             .txn_context
             .as_ref()
-            .is_some_and(|ctx| ctx.read_locks(&self.table));
-        let skip_locked = locking_read
-            && self
-                .txn_context
-                .as_ref()
-                .is_some_and(|ctx| ctx.is_skip_locked());
+            .and_then(|ctx| ctx.effective_scan_lock(self.scan_lock, &self.table));
+        let locking_read = effective_lock.is_some();
+        let skip_locked = effective_lock.is_some_and(|l| l.wait == LockWait::SkipLocked);
         let batch_cap = if skip_locked {
             1
         } else {
@@ -349,7 +355,7 @@ impl SecondaryIndexScanner {
         let mut row_map: HashMap<Vec<u8>, (Vec<u8>, bool)> =
             HashMap::with_capacity(unique_keys.len());
         if let Some(ref ctx) = self.txn_context {
-            if locking_read {
+            if let Some(lock) = effective_lock {
                 // Lock order: secondary index entries were already locked by
                 // `self.stream`; now lock their clustered rows in ascending
                 // clustered-key order. On any error (NOWAIT, timeout, deadlock),
@@ -358,7 +364,7 @@ impl SecondaryIndexScanner {
                 unique_keys.sort();
                 unique_keys.dedup();
                 for rk in unique_keys {
-                    match ctx.locked_read(&self.mvcc, &rk).await {
+                    match ctx.locked_read(&self.mvcc, &rk, lock).await {
                         Ok(LockedRow::Row { data, new_lock }) => {
                             row_map.insert(rk, (data, new_lock));
                         }
@@ -548,7 +554,8 @@ impl SecondaryIndexScanner {
         let emit_cap = if self
             .txn_context
             .as_ref()
-            .is_some_and(|c| c.is_skip_locked())
+            .and_then(|c| c.effective_scan_lock(self.scan_lock, &self.table))
+            .is_some_and(|l| l.wait == LockWait::SkipLocked)
         {
             1
         } else {

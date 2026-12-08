@@ -23,24 +23,49 @@ pub struct LockHandle {
     /// Whether ranges that were read are locked against inserts (REPEATABLE
     /// READ) or only the rows themselves (READ COMMITTED).
     pub gap_locks: bool,
-    /// Set for a locking read (`SELECT ... FOR UPDATE` / `FOR SHARE`): the
-    /// rows the statement reads are locked too.
-    pub read: Option<ReadLock>,
+    /// Default lock applied to every read scan that has no explicit per-scan
+    /// [`ScanLock`] (used for `SERIALIZABLE` isolation).
+    pub default_read: Option<ScanLock>,
+    /// Non-target joined tables that acquire `S` locks during join-driven
+    /// multi-table DML under `REPEATABLE READ` (empty for all normal queries).
+    pub shared_tables: Vec<crate::catalog::TableName>,
 }
 
-/// The locking a `SELECT ... FOR UPDATE` / `FOR SHARE` asks for.
-#[derive(Debug, Clone)]
-pub struct ReadLock {
+/// Compact 2-byte per-scan locking-read directive resolved once per query block
+/// (`FOR UPDATE` / `FOR SHARE [NOWAIT | SKIP LOCKED]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLock {
     pub mode: LockMode,
     pub wait: LockWait,
-    /// Tables named after `OF`, lower-cased; empty means every table read
-    /// (unless `of_tables` is non-empty).
-    pub of: Vec<String>,
-    /// Fully qualified tables (`database` + `table`) to lock (used by
-    /// multi-table DML so cross-database tables with identical names don't
-    /// collide with target tables).
-    pub of_tables: Vec<crate::catalog::TableName>,
 }
+
+impl ScanLock {
+    pub const SHARED_WAIT: Self = Self {
+        mode: LockMode::Shared,
+        wait: LockWait::Wait,
+    };
+    pub const EXCLUSIVE_WAIT: Self = Self {
+        mode: LockMode::Exclusive,
+        wait: LockWait::Wait,
+    };
+
+    /// Merge two locking directives on the same table reference: `Exclusive`
+    /// wins over `Shared`, and non-blocking modifiers (`NoWait` / `SkipLocked`)
+    /// take precedence if present.
+    pub const fn merge(self, other: Self) -> Self {
+        let mode = match (self.mode, other.mode) {
+            (LockMode::Exclusive, _) | (_, LockMode::Exclusive) => LockMode::Exclusive,
+            _ => LockMode::Shared,
+        };
+        let wait = match (self.wait, other.wait) {
+            (LockWait::Wait, w) => w,
+            (w, _) => w,
+        };
+        Self { mode, wait }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Option<ScanLock>>() <= 2);
 
 /// What a locking read does about a row another transaction has locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,12 +217,12 @@ impl TransactionContext {
         self
     }
 
-    /// Attach a [`ReadLock`] onto an existing `LockHandle` (used by join-driven
-    /// multi-table DML to take InnoDB `S` locks on non-target joined tables under
-    /// `REPEATABLE READ`).
-    pub fn with_read_lock(mut self, read: ReadLock) -> Self {
+    /// Attach non-target shared-lock tables onto an existing `LockHandle` (used
+    /// by join-driven multi-table DML to take InnoDB `S` locks on non-target
+    /// joined tables under `REPEATABLE READ`).
+    pub fn with_shared_tables(mut self, tables: Vec<crate::catalog::TableName>) -> Self {
         if let Some(ref mut locks) = self.locks {
-            locks.read = Some(read);
+            locks.shared_tables = tables;
         }
         self
     }
@@ -221,25 +246,37 @@ impl TransactionContext {
         }
     }
 
-    /// Whether this statement is a locking read of `table`.
-    pub fn read_locks(&self, table: &crate::catalog::TableName) -> bool {
-        self.locks
-            .as_ref()
-            .and_then(|locks| locks.read.as_ref())
-            .is_some_and(|read| {
-                if !read.of_tables.is_empty() {
-                    return read.of_tables.iter().any(|t| t == table);
-                }
-                // `OF` names tables as the query wrote them; `table` is the
-                // catalog's name, with its database.
-                read.of.is_empty() || read.of.iter().any(|t| t.eq_ignore_ascii_case(&table.table))
-            })
+    /// Resolve the effective [`ScanLock`] for a scan of `table`:
+    /// 1. Explicit per-scan `scan_lock` (2-byte `Copy`, zero allocation/comparison),
+    /// 2. Transaction-wide `default_read` (`SERIALIZABLE`),
+    /// 3. Multi-table DML `shared_tables` (`REPEATABLE READ` joined read tables).
+    pub fn effective_scan_lock(
+        &self,
+        scan_lock: Option<ScanLock>,
+        table: &crate::catalog::TableName,
+    ) -> Option<ScanLock> {
+        let locks = self.locks.as_ref()?;
+        if let Some(lock) = scan_lock {
+            return Some(lock);
+        }
+        if let Some(default_lock) = locks.default_read {
+            return Some(default_lock);
+        }
+        if !locks.shared_tables.is_empty() && locks.shared_tables.iter().any(|t| t == table) {
+            return Some(ScanLock::SHARED_WAIT);
+        }
+        None
     }
 
-    /// For a locking read: lock the row at `key` and return it as it stands
-    /// now. A row this transaction wrote itself is returned as it left it;
-    /// it holds that row already.
-    pub async fn locked_read(&self, mvcc: &MvccStorage, key: &[u8]) -> ExecutorResult<LockedRow> {
+    /// For a locking read: lock the row at `key` using `lock` and return it as
+    /// it stands now. A row this transaction wrote itself is returned as it
+    /// left it; it holds that row already.
+    pub async fn locked_read(
+        &self,
+        mvcc: &MvccStorage,
+        key: &[u8],
+        lock: ScanLock,
+    ) -> ExecutorResult<LockedRow> {
         match self.get_buffered(key) {
             Some(Some(own)) => {
                 return Ok(LockedRow::Row {
@@ -250,11 +287,7 @@ impl TransactionContext {
             Some(None) => return Ok(LockedRow::Missing { new_lock: false }),
             None => {}
         }
-        let Some((locks, read)) = self
-            .locks
-            .as_ref()
-            .and_then(|locks| locks.read.as_ref().map(|read| (locks, read)))
-        else {
+        let Some(locks) = self.locks.as_ref() else {
             return Ok(match mvcc.get_current(key).await? {
                 Some((data, _)) => LockedRow::Row {
                     data,
@@ -263,16 +296,16 @@ impl TransactionContext {
                 None => LockedRow::Missing { new_lock: false },
             });
         };
-        let new_lock = match read.wait {
+        let new_lock = match lock.wait {
             LockWait::Wait => locks
                 .manager
-                .lock_record(self.txn_id, key, read.mode, locks.timeout)
+                .lock_record(self.txn_id, key, lock.mode, locks.timeout)
                 .await
                 .map_err(lock_error)?,
             LockWait::NoWait | LockWait::SkipLocked => {
-                match locks.manager.try_lock_record(self.txn_id, key, read.mode) {
+                match locks.manager.try_lock_record(self.txn_id, key, lock.mode) {
                     Some(new_lock) => new_lock,
-                    None if read.wait == LockWait::NoWait => return Err(ExecutorError::LockNoWait),
+                    None if lock.wait == LockWait::NoWait => return Err(ExecutorError::LockNoWait),
                     None => return Ok(LockedRow::Skipped),
                 }
             }
@@ -295,6 +328,7 @@ impl TransactionContext {
         end: &[u8],
         low: &[u8],
         high: &[u8],
+        lock: ScanLock,
     ) -> ExecutorResult<Vec<KeyValue>> {
         if self.locks_gaps() {
             // The gap reaches from the last row before the range to the
@@ -332,7 +366,7 @@ impl TransactionContext {
             if self.is_buffered(&key) {
                 continue;
             }
-            match self.locked_read(mvcc, &key).await? {
+            match self.locked_read(mvcc, &key, lock).await? {
                 LockedRow::Row { data, .. } => rows.push((key, data)),
                 LockedRow::Missing { new_lock: true } => self.unlock_record(&key),
                 LockedRow::Missing { new_lock: false } | LockedRow::Skipped => {}
@@ -412,14 +446,6 @@ impl TransactionContext {
     /// read stays as it was (REPEATABLE READ), or only the rows it changes.
     pub fn locks_gaps(&self) -> bool {
         self.locks.as_ref().is_some_and(|locks| locks.gap_locks)
-    }
-
-    /// Whether the active locking read specifies `SKIP LOCKED`.
-    pub fn is_skip_locked(&self) -> bool {
-        self.locks
-            .as_ref()
-            .and_then(|locks| locks.read.as_ref())
-            .is_some_and(|read| read.wait == LockWait::SkipLocked)
     }
 
     /// Whether an insert at `key` would currently be blocked by another
@@ -617,8 +643,9 @@ impl TransactionContext {
     }
 
     /// Open a bounded streaming scan over `[start, end)` within table range
-    /// `[low, high)` (locking gaps/rows when `read_locks(table)` is true),
+    /// `[low, high)` (locking gaps/rows when `effective_scan_lock` is `Some`),
     /// merging the write set in ascending key order.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_row_stream(
         &self,
         table: &crate::catalog::TableName,
@@ -627,8 +654,9 @@ impl TransactionContext {
         end: Vec<u8>,
         low: &[u8],
         high: &[u8],
+        scan_lock: Option<ScanLock>,
     ) -> ExecutorResult<RowStream> {
-        self.open_row_stream_ordered(table, mvcc, (start, end), (low, high), false)
+        self.open_row_stream_ordered(table, mvcc, (start, end), (low, high), false, scan_lock)
             .await
     }
 
@@ -641,6 +669,7 @@ impl TransactionContext {
         (start, end): (Vec<u8>, Vec<u8>),
         (low, high): (&[u8], &[u8]),
         reverse: bool,
+        scan_lock: Option<ScanLock>,
     ) -> ExecutorResult<RowStream> {
         let mut buffered_vec = self.get_buffered_for_range(&start, &end);
         if reverse {
@@ -648,7 +677,7 @@ impl TransactionContext {
         }
         let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = buffered_vec.into();
 
-        if self.read_locks(table) {
+        if let Some(effective_lock) = self.effective_scan_lock(scan_lock, table) {
             if self.locks_gaps() {
                 let before = if start.as_slice() <= low {
                     low.to_vec()
@@ -684,6 +713,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
+                    scan_lock: effective_lock,
                 })),
                 buffered,
                 source_done: false,
@@ -760,6 +790,7 @@ impl TransactionContext {
         keys: &[Vec<u8>],
         low: &[u8],
         high: &[u8],
+        lock: ScanLock,
     ) -> ExecutorResult<Vec<KeyValue>> {
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -768,11 +799,7 @@ impl TransactionContext {
         sorted.sort();
         sorted.dedup();
 
-        let Some((locks, read)) = self
-            .locks
-            .as_ref()
-            .and_then(|locks| locks.read.as_ref().map(|read| (locks, read)))
-        else {
+        let Some(locks) = self.locks.as_ref() else {
             return self.multi_get_visible(mvcc, &sorted).await;
         };
 
@@ -799,7 +826,7 @@ impl TransactionContext {
                 None => {}
             }
 
-            match locks.manager.try_lock_record(self.txn_id, key, read.mode) {
+            match locks.manager.try_lock_record(self.txn_id, key, lock.mode) {
                 Some(new_lock) => {
                     if new_lock {
                         acquired_locks.push(key.clone());
@@ -808,7 +835,7 @@ impl TransactionContext {
                     batch_keys.push(key.clone());
                     batch_new_locks.push(new_lock);
                 }
-                None => match read.wait {
+                None => match lock.wait {
                     LockWait::NoWait => {
                         unwind_locks(&acquired_locks);
                         return Err(ExecutorError::LockNoWait);
@@ -832,7 +859,7 @@ impl TransactionContext {
                         }
                         let new_lock = match locks
                             .manager
-                            .lock_record(self.txn_id, key, read.mode, locks.timeout)
+                            .lock_record(self.txn_id, key, lock.mode, locks.timeout)
                             .await
                             .map_err(lock_error)
                         {
@@ -1107,7 +1134,7 @@ impl TransactionContext {
 
     /// Open a bounded streaming scan over multiple key ranges within table span
     /// `[low, high)`, merging the write set in ascending key order and acquiring
-    /// gap/record locks when `read_locks(table)` is true.
+    /// gap/record locks when `effective_scan_lock` is `Some`.
     pub async fn open_multi_range_stream(
         &self,
         table: &crate::catalog::TableName,
@@ -1115,13 +1142,15 @@ impl TransactionContext {
         ranges: Vec<KeyRange>,
         low: &[u8],
         high: &[u8],
+        scan_lock: Option<ScanLock>,
     ) -> ExecutorResult<RowStream> {
-        self.open_multi_range_stream_ordered(table, mvcc, ranges, low, high, false)
+        self.open_multi_range_stream_ordered(table, mvcc, ranges, low, high, false, scan_lock)
             .await
     }
 
     /// Open a streaming multi-range scan in ascending (`reverse = false`) or
     /// descending (`reverse = true`) key order.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_multi_range_stream_ordered(
         &self,
         table: &crate::catalog::TableName,
@@ -1130,6 +1159,7 @@ impl TransactionContext {
         low: &[u8],
         high: &[u8],
         reverse: bool,
+        scan_lock: Option<ScanLock>,
     ) -> ExecutorResult<RowStream> {
         let merged = merge_key_ranges(ranges);
         if merged.is_empty() {
@@ -1151,7 +1181,7 @@ impl TransactionContext {
         }
         let buffered: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = buffered_vec.into();
 
-        if self.read_locks(table) {
+        if let Some(effective_lock) = self.effective_scan_lock(scan_lock, table) {
             let mut others: Vec<Vec<u8>> = Vec::new();
             for range in &merged {
                 let s = range.start.as_deref().unwrap_or(low);
@@ -1192,6 +1222,7 @@ impl TransactionContext {
                     pending_candidates: VecDeque::new(),
                     raw_done: false,
                     reverse,
+                    scan_lock: effective_lock,
                 })),
                 buffered,
                 source_done: false,
@@ -1242,6 +1273,7 @@ struct LockingScanState {
     pending_candidates: VecDeque<Vec<u8>>,
     raw_done: bool,
     reverse: bool,
+    scan_lock: ScanLock,
 }
 
 impl LockingScanState {
@@ -1249,7 +1281,7 @@ impl LockingScanState {
         &mut self,
         max_bytes: usize,
     ) -> ExecutorResult<Vec<(Vec<u8>, Vec<u8>, bool)>> {
-        let one_by_one = self.ctx.is_skip_locked();
+        let one_by_one = self.scan_lock.wait == LockWait::SkipLocked;
         loop {
             if self.pending_candidates.is_empty() {
                 let raw = if self.raw_done {
@@ -1303,7 +1335,7 @@ impl LockingScanState {
                 if self.ctx.is_buffered(&key) {
                     continue;
                 }
-                match self.ctx.locked_read(&self.mvcc, &key).await {
+                match self.ctx.locked_read(&self.mvcc, &key, self.scan_lock).await {
                     Ok(LockedRow::Row { data, new_lock }) => {
                         out.push((key, data, new_lock));
                         if one_by_one {
@@ -1563,12 +1595,8 @@ mod tests {
                 manager: Arc::clone(&lock_mgr),
                 timeout: Duration::from_secs(5),
                 gap_locks: true,
-                read: Some(ReadLock {
-                    mode: LockMode::Exclusive,
-                    wait: LockWait::Wait,
-                    of: Vec::new(),
-                    of_tables: Vec::new(),
-                }),
+                default_read: None,
+                shared_tables: Vec::new(),
             })
         };
 
@@ -1593,14 +1621,14 @@ mod tests {
 
             let h1 = tokio::spawn(async move {
                 let res = ctx1
-                    .locked_multi_get(&m1, &forward, b"k\x00", b"k\xff")
+                    .locked_multi_get(&m1, &forward, b"k\x00", b"k\xff", ScanLock::EXCLUSIVE_WAIT)
                     .await;
                 lm1.release_all(ctx1.txn_id);
                 res
             });
             let h2 = tokio::spawn(async move {
                 let res = ctx2
-                    .locked_multi_get(&m2, &reversed, b"k\x00", b"k\xff")
+                    .locked_multi_get(&m2, &reversed, b"k\x00", b"k\xff", ScanLock::EXCLUSIVE_WAIT)
                     .await;
                 lm2.release_all(ctx2.txn_id);
                 res
@@ -1655,7 +1683,8 @@ mod tests {
                 manager: Arc::clone(&lock_mgr),
                 timeout: Duration::from_secs(5),
                 gap_locks: true,
-                read: None,
+                default_read: None,
+                shared_tables: Vec::new(),
             },
         );
 

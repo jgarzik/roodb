@@ -359,7 +359,8 @@ fn test_view_order_by_limit_preserved() {
         let inner = table_ref
             .inner_query
             .as_ref()
-            .expect("view should have inner_query");
+            .expect("view should have inner_query")
+            .leftmost_select();
         // The inner query should preserve ORDER BY and LIMIT
         assert!(
             !inner.order_by.is_empty(),

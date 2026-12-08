@@ -29,7 +29,7 @@ diffs under `target/mtr-rejects/` so the git tree stays clean.
 python3 tests/mysql_compat/run_mysql_tests.py
 python3 tests/mysql_compat/run_mysql_tests.py --profile fast --jobs 8
 
-# Curated official MySQL tests (200 unique tests across 46 tiers)
+# Curated official MySQL tests (203 unique tests across 47 tiers)
 python3 tests/mysql_compat/run_mtr_tests.py                       # parallel, checked against mtr_baseline.json
 python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2            # specific tiers
 python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op      # filter by name
@@ -101,11 +101,12 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 | 44 | consistent_snapshot, trans_read_only, lock_tables_lost_commit, commit, user_lock, innodb_consistent, temp_table_savepoint, lock, implicit_commit, sp_trans, lock_multi, deadlock_detect | Transactions and locking: snapshots, isolation, completion, savepoints, read-only, implicit commits, GET_LOCK, LOCK TABLES across sessions, deadlock detection on and off |
 | 45 | check_constraints, foreign_key, innodb_foreign_key | CHECK and FOREIGN KEY constraints: MySQL 8.0 validation error codes, ENFORCED/NOT ENFORCED, RESTRICT/CASCADE/SET NULL, self-ref/composite FKs, foreign_key_checks=0 re-binding, RENAME/rebuild, I_S metadata, LOCK TABLES prelocking, InnoDB S-locks |
 | 46 | mts_strict_mode, mts_diagnostics_sysvars, mts_autoinc_group_by | MTS Pillar 1: typed `SqlMode`, `ColumnTypeMeta` (schema v10) strict/non-strict coercion, `ZEROFILL` + warning 1681, `DiagnosticsArea` (`SHOW WARNINGS/ERRORS/COUNT`, `max_error_count`, lossless `DO`), typed `SysVar` registry + `@@var` expressions + strict `SET`, `AUTO_INCREMENT` bounds/increment/offset/unsigned/1467, `DEFAULT CURRENT_TIMESTAMP` + `SET timestamp`, `ONLY_FULL_GROUP_BY` (1055/1140) + PK functional dependency + first-row mode |
+| 47 | mts_locking_reads, mts_union_subquery, mts_window_agg | MTS Pillar 2: per-scan 2-byte `ScanLock` (subqueries, derived tables, views, mixed `FOR UPDATE OF`/`FOR SHARE OF`, error 3568), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch/global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)`, `JSON_OBJECTAGG` + error 3158, O(N) `ROWS`/`RANGE` window frames + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs `SYSDATE()`, `LIMIT` skipping projection evaluation |
 
 ## Current Status
 
-**200 curated MySQL test extracts across 46 tiers: 188 match their
-recorded result (94.0%), 12 are expected xfails** (`run_mtr_tests.py` gates regressions
+**203 curated MySQL test extracts across 47 tiers: 193 match their
+recorded result (95.1%), 10 are expected xfails** (`run_mtr_tests.py` gates regressions
 against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
 
 Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
@@ -358,6 +359,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | Correlated subquery aggregates | Correlated subqueries with AVG/SUM/COUNT/MIN/MAX now use full planner pipeline |
 | FOREIGN KEY & CHECK constraints | Typed ID-bound `ForeignKeyDef`/`CheckConstraintDef` (`CURRENT_SCHEMA_VERSION = 9`), `INFORMATION_SCHEMA.CHECK_CONSTRAINTS`, `foreign_key_checks`, auto-child indexing, `RowMutator` runtime enforcement (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`, InnoDB `S`/`X` row locks, `MultiGet` prefetch, `LOCK TABLES WRITE` child prelocking, depth-15 cascade limit), MySQL 8.0 error codes `1451`/`1452`/`1553`/`1701`/`1822`–`1830`/`3730`/`3734`/`3780`/`3812`–`3823`/`3940`/`3959` |
 | MTS Pillar 1 (strict mode, diagnostics, sysvars, coercion, AUTO_INCREMENT, ONLY_FULL_GROUP_BY) | Typed `SqlMode` bitflags, unified `DiagnosticsArea` (`SHOW WARNINGS/ERRORS [LIMIT]`, typed `BIGINT` `SHOW COUNT(*) WARNINGS\|ERRORS`, `@@warning_count`/`@@error_count`, `max_error_count`, error recording across queries and `COM_STMT_PREPARE`, lossless `DO`), typed `SysVar` registry + general `@@var` expression evaluation + strict `SET` (1193/1228/1229/1231/1232/1238), `ColumnTypeMeta` (`CURRENT_SCHEMA_VERSION = 10`) + unified strict/non-strict coercion engine + `ZEROFILL` + warning 1681, `AUTO_INCREMENT` bounds/increment/offset/unsigned/1467 + `DEFAULT CURRENT_TIMESTAMP` + `SET timestamp`, `ONLY_FULL_GROUP_BY` (1055/1140) + PK functional dependency + deterministic first-row non-grouped column capture |
+| MTS Pillar 2 (query / planner / executor core correctness) | Per-scan 2-byte `Copy` `ScanLock` replacing global `ReadLock` (locking reads in subqueries, derived tables, views, `UNION` branches, and mixed `FOR UPDATE OF`/`FOR SHARE OF`), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (deleting `try_handle_union`; supporting derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch + global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with exact 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)` multi-arg + collation sorting, `JSON_OBJECTAGG(k, v)` + error 3158, O(N) `ROWS`/`RANGE` window frames (default running `RANGE` with `ORDER BY`, prefix sums, monotonic deque `MIN`/`MAX`) + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs live `SYSDATE()`, and `LIMIT` pushed beneath `Project` so skipped/past-LIMIT projections are not evaluated |
 
 ## Remaining Parser/Type Gaps (discovered by testing)
 - `0b` prefix binary literals (sqlparser limitation)

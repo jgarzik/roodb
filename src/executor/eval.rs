@@ -3645,37 +3645,33 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::String(p.format_date()))
         }
         "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_datetime()))
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
         "SYSDATE" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = system_now_parts();
-            Ok(Datum::String(p.format_datetime()))
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
         "CURTIME" | "CURRENT_TIME" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_time()))
+            Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_DATE" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
+            let p = session_now_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
         "UTC_TIME" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
-            Ok(Datum::String(p.format_time()))
+            let fsp = parse_fsp_arg(args, name)?;
+            let p = session_now_parts(vars);
+            Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_TIMESTAMP" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let p = DateTimeParts::from_unix_seconds(now.as_secs() as i64);
-            Ok(Datum::String(p.format_datetime()))
+            let fsp = parse_fsp_arg(args, name)?;
+            let p = session_now_parts(vars);
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
 
         // ── Date/time format-string functions ──
@@ -4070,15 +4066,8 @@ pub(crate) fn eval_function_upper(
         // ── Conversion/constructor functions ──
         "UNIX_TIMESTAMP" => {
             if args.is_empty() {
-                // 0-arg: current Unix timestamp (respects SET timestamp)
-                if let Some(secs) = session_override_unix_secs(vars) {
-                    return Ok(Datum::Int(secs));
-                }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                return Ok(Datum::Int(now as i64));
+                // 0-arg: current Unix timestamp (respects SET timestamp and statement-fixed clock)
+                return Ok(Datum::Int(session_now_unix_secs(vars)));
             }
             if args.len() != 1 {
                 return Err(ExecutorError::InvalidOperation(
@@ -5696,8 +5685,27 @@ impl DateTimeParts {
         format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
     }
 
+    fn format_time_fsp(&self, fsp: u8) -> String {
+        if fsp == 0 {
+            self.format_time()
+        } else {
+            let frac = format!("{:06}", self.microsecond);
+            format!(
+                "{:02}:{:02}:{:02}.{}",
+                self.hour,
+                self.minute,
+                self.second,
+                &frac[..fsp as usize]
+            )
+        }
+    }
+
     fn format_datetime(&self) -> String {
         format!("{} {}", self.format_date(), self.format_time())
+    }
+
+    fn format_datetime_fsp(&self, fsp: u8) -> String {
+        format!("{} {}", self.format_date(), self.format_time_fsp(fsp))
     }
 
     fn format_with_time(&self, include_time: bool) -> String {
@@ -5900,20 +5908,71 @@ fn parse_time_parts(s: &str) -> Option<DateTimeParts> {
     })
 }
 
-/// Get system time as DateTimeParts
-fn session_override_unix_secs(vars: Option<&UserVariables>) -> Option<i64> {
+fn parse_fsp_arg(args: &[Datum], fn_name: &str) -> ExecutorResult<u8> {
+    if args.is_empty() {
+        return Ok(0);
+    }
+    let Some(n) = args[0].as_int() else {
+        return Err(ExecutorError::Mysql {
+            code: 1426,
+            state: "42000",
+            message: format!(
+                "Too-big precision specified for '{}'. Maximum is 6.",
+                fn_name.to_ascii_lowercase()
+            ),
+        });
+    };
+    if !(0..=6).contains(&n) {
+        return Err(ExecutorError::Mysql {
+            code: 1426,
+            state: "42000",
+            message: format!(
+                "Too-big precision {} specified for '{}'. Maximum is 6.",
+                n,
+                fn_name.to_ascii_lowercase()
+            ),
+        });
+    }
+    Ok(n as u8)
+}
+
+/// Explicit `SET timestamp = ...` override if active, otherwise the
+/// statement-fixed start timestamp (`__sys_stmt_ts_micros`), otherwise `None`.
+fn session_fixed_unix_micros(vars: Option<&UserVariables>) -> Option<i64> {
     let r = vars?.read();
     match r.get("__sys_timestamp") {
-        Some(Datum::Float(f)) if f.is_finite() => Some(f.trunc() as i64),
-        Some(Datum::Int(i)) => Some(*i),
-        Some(Datum::UnsignedInt(u)) => Some(*u as i64),
+        Some(Datum::Float(f)) if f.is_finite() => {
+            return Some((f * 1_000_000.0).round() as i64);
+        }
+        Some(Datum::Int(i)) => return Some(i.saturating_mul(1_000_000)),
+        Some(Datum::UnsignedInt(u)) => {
+            return Some((*u as i64).saturating_mul(1_000_000));
+        }
+        _ => {}
+    }
+    match r.get("__sys_stmt_ts_micros") {
+        Some(Datum::Int(micros)) => Some(*micros),
         _ => None,
     }
 }
 
+fn session_now_unix_secs(vars: Option<&UserVariables>) -> i64 {
+    if let Some(micros) = session_fixed_unix_micros(vars) {
+        return micros.div_euclid(1_000_000);
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
-    if let Some(secs) = session_override_unix_secs(vars) {
-        return DateTimeParts::from_unix_seconds(secs);
+    if let Some(micros) = session_fixed_unix_micros(vars) {
+        let secs = micros.div_euclid(1_000_000);
+        let sub_micros = micros.rem_euclid(1_000_000) as u32;
+        let mut parts = DateTimeParts::from_unix_seconds(secs);
+        parts.microsecond = sub_micros;
+        return parts;
     }
     system_now_parts()
 }
@@ -6779,14 +6838,56 @@ fn aes_ecb_decrypt(ciphertext: &[u8], key: &[u8]) -> Option<Vec<u8>> {
 
 /// Basic JSON Schema validation (Draft 4 subset).
 /// Checks: type, properties, required, items, minimum, maximum, minLength, maxLength, enum.
-/// Substitute outer-ref column references in a ResolvedSelect's filter
+/// Substitute outer-ref column references throughout a `ResolvedQuery` (`SELECT` or `UNION`)
+/// with literal values from the given outer row.
+pub(crate) fn substitute_outer_refs_in_query(
+    query: &mut crate::planner::logical::ResolvedQuery,
+    row: &super::row::Row,
+) {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(select) => {
+            substitute_outer_refs_in_select(select, row);
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            substitute_outer_refs_in_query(&mut u.left, row);
+            substitute_outer_refs_in_query(&mut u.right, row);
+            for ob in &mut u.order_by {
+                substitute_outer_refs(&mut ob.expr, row);
+            }
+        }
+    }
+}
+
+/// Substitute outer-ref column references in a ResolvedSelect
 /// with literal values from the given row.
 pub(crate) fn substitute_outer_refs_in_select(
     select: &mut crate::planner::logical::ResolvedSelect,
     row: &super::row::Row,
 ) {
+    for tbl in &mut select.from {
+        if let Some(ref mut inner) = tbl.inner_query {
+            substitute_outer_refs_in_query(inner, row);
+        }
+    }
+    for join in &mut select.joins {
+        if let Some(ref mut inner) = join.table.inner_query {
+            substitute_outer_refs_in_query(inner, row);
+        }
+        if let Some(ref mut cond) = join.condition {
+            substitute_outer_refs(cond, row);
+        }
+    }
     if let Some(ref mut filter) = select.filter {
         substitute_outer_refs(filter, row);
+    }
+    for g in &mut select.group_by {
+        substitute_outer_refs(g, row);
+    }
+    if let Some(ref mut having) = select.having {
+        substitute_outer_refs(having, row);
+    }
+    for ob in &mut select.order_by {
+        substitute_outer_refs(&mut ob.expr, row);
     }
     for item in &mut select.columns {
         if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
@@ -6807,13 +6908,19 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
             substitute_outer_refs(left, row);
             substitute_outer_refs(right, row);
         }
-        ResolvedExpr::UnaryOp { expr: inner, .. } => substitute_outer_refs(inner, row),
-        ResolvedExpr::Function { args, .. } => {
+        ResolvedExpr::UnaryOp { expr: inner, .. }
+        | ResolvedExpr::IsNull { expr: inner, .. }
+        | ResolvedExpr::BooleanTest { expr: inner, .. }
+        | ResolvedExpr::Cast { expr: inner, .. }
+        | ResolvedExpr::Collate { expr: inner, .. } => substitute_outer_refs(inner, row),
+        ResolvedExpr::Function { args, order_by, .. } => {
             for arg in args {
                 substitute_outer_refs(arg, row);
             }
+            for (ob, _) in order_by {
+                substitute_outer_refs(ob, row);
+            }
         }
-        ResolvedExpr::IsNull { expr: inner, .. } => substitute_outer_refs(inner, row),
         ResolvedExpr::InList { expr, list, .. } => {
             substitute_outer_refs(expr, row);
             for item in list {
@@ -6845,6 +6952,29 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
             }
             if let Some(e) = else_result {
                 substitute_outer_refs(e, row);
+            }
+        }
+        ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
+            substitute_outer_refs_in_query(query, row);
+        }
+        ResolvedExpr::InSubquery { expr, query, .. } => {
+            substitute_outer_refs(expr, row);
+            substitute_outer_refs_in_query(query, row);
+        }
+        ResolvedExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                substitute_outer_refs(a, row);
+            }
+            for p in partition_by {
+                substitute_outer_refs(p, row);
+            }
+            for (o, _) in order_by {
+                substitute_outer_refs(o, row);
             }
         }
         _ => {}
@@ -7296,6 +7426,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("HELLO"));
@@ -7327,6 +7458,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("yes"));
@@ -7345,6 +7477,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("no"));
@@ -7363,6 +7496,7 @@ mod tests {
             distinct: false,
             result_type: DataType::Text,
             separator: None,
+            order_by: Vec::new(),
         };
         let result = eval(&expr, &row).unwrap();
         assert_eq!(result.as_str(), Some("no"));
@@ -7378,6 +7512,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(1));
 
@@ -7388,6 +7523,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(0));
     }
@@ -7405,6 +7541,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(2));
 
@@ -7418,6 +7555,7 @@ mod tests {
             distinct: false,
             result_type: DataType::BigInt,
             separator: None,
+            order_by: Vec::new(),
         };
         assert_eq!(eval(&expr, &row).unwrap().as_int(), Some(1));
     }
