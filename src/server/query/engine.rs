@@ -2191,17 +2191,24 @@ impl QueryEngine {
                         affected += 1;
                     }
                     // Check for last_insert_id in second datum (from auto_increment)
-                    if let Some(Datum::Int(id)) = row.get_opt(1) {
-                        last_insert_id = *id as u64;
+                    match row.get_opt(1) {
+                        Some(Datum::Int(id)) => last_insert_id = *id as u64,
+                        Some(Datum::UnsignedInt(id)) => last_insert_id = *id,
+                        _ => {}
                     }
                 }
             }
             executor.close().await?;
+            for diag in executor.take_diagnostics() {
+                self.session
+                    .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
+            }
             for temp_name in deferred_temp_drops {
                 self.drop_own_temp_table(&temp_name);
             }
             if is_ddl {
                 self.after_locked_schema_change(plan).await;
+                self.emit_ddl_deprecation_warnings(plan);
             }
 
             // The statement's changes, and its triggers', are in the
@@ -2242,6 +2249,63 @@ impl QueryEngine {
                 status,
             );
             Ok(())
+        }
+    }
+
+    /// Emit MySQL 8.0 deprecation warnings (1681) for integer display widths
+    /// and `ZEROFILL` attributes declared in `CREATE TABLE` / `ALTER TABLE`.
+    fn emit_ddl_deprecation_warnings(&mut self, plan: &PhysicalPlan) {
+        let mut emit_for = |data_type: &crate::catalog::DataType,
+                            meta: &crate::catalog::ColumnTypeMeta| {
+            if meta.has_deprecated_int_display_width(data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "Integer display width is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if meta.zerofill {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "The ZEROFILL attribute is deprecated and will be removed in a future release. \
+                     Use the LPAD function to zero-pad numbers, or store the formatted numbers in \
+                     a CHAR column."
+                        .to_string(),
+                );
+            }
+        };
+
+        match plan {
+            PhysicalPlan::CreateTable { columns, .. } => {
+                for col in columns {
+                    emit_for(&col.data_type, &col.type_meta);
+                }
+            }
+            PhysicalPlan::AlterTable { ops, .. } => {
+                for op in ops {
+                    match op {
+                        crate::planner::logical::AlterTableOp::AddColumn { column, .. } => {
+                            emit_for(&column.data_type, &column.type_meta);
+                        }
+                        crate::planner::logical::AlterTableOp::ModifyColumn {
+                            data_type,
+                            type_meta,
+                            ..
+                        }
+                        | crate::planner::logical::AlterTableOp::ChangeColumn {
+                            data_type,
+                            type_meta,
+                            ..
+                        } => {
+                            emit_for(data_type, type_meta);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3157,6 +3221,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: false,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 1,
@@ -3164,6 +3229,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 2,
@@ -3171,6 +3237,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 3,
@@ -3178,6 +3245,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(10),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 4,
@@ -3185,6 +3253,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 5,
@@ -3192,6 +3261,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 6,
@@ -3199,6 +3269,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 7,
@@ -3206,6 +3277,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 8,
@@ -3213,6 +3285,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 9,
@@ -3220,6 +3293,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 10,
@@ -3227,6 +3301,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 11,
@@ -3234,6 +3309,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 12,
@@ -3241,6 +3317,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 13,
@@ -3248,6 +3325,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 14,
@@ -3255,6 +3333,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 15,
@@ -3262,6 +3341,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 16,
@@ -3269,6 +3349,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
             crate::planner::logical::OutputColumn {
                 id: 17,
@@ -3276,6 +3357,7 @@ impl QueryEngine {
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
                 collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                type_meta: Default::default(),
             },
         ];
         self.send_collected_result_set(&columns, rows).await
@@ -6720,6 +6802,7 @@ impl QueryEngine {
                     data_type: data_type.clone(),
                     nullable: true,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 },
             )
             .collect();
@@ -6749,6 +6832,7 @@ impl QueryEngine {
                 data_type: DataType::Varchar(255),
                 nullable: true,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })
             .collect();
 
@@ -11721,6 +11805,7 @@ mod tests {
             data_type: DataType::Int,
             nullable: false,
             collation: crate::collation::CollationId::Binary,
+            type_meta: Default::default(),
         }];
 
         let cases: Vec<(ExecutorError, u16, &str)> = vec![

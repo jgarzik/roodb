@@ -667,6 +667,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -706,6 +707,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         })];
 
         let aggregates = vec![(
@@ -720,6 +722,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -769,6 +772,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 })],
                 distinct: true, // COUNT(DISTINCT c)
                 result_type: DataType::BigInt,
@@ -813,6 +817,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 })],
                 distinct: true, // SUM(DISTINCT c)
                 result_type: DataType::Double,
@@ -852,6 +857,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
 
         let aggregates = vec![
@@ -922,6 +928,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let aggregates = vec![(
             AggregateFunc {

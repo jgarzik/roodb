@@ -133,6 +133,8 @@ pub struct ResolvedColumn {
     pub is_outer_ref: bool,
     /// Column collation (`CollationId::Binary` for Blob/Geometry; table/column collation for strings).
     pub collation: crate::collation::CollationId,
+    /// Fine-grained MySQL type metadata (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
+    pub type_meta: crate::catalog::ColumnTypeMeta,
 }
 
 /// Resolved expression with type information
@@ -756,6 +758,7 @@ pub enum AlterTableOp {
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
+        type_meta: crate::catalog::ColumnTypeMeta,
     },
     ChangeColumn {
         old_name: String,
@@ -768,6 +771,7 @@ pub enum AlterTableOp {
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
+        type_meta: crate::catalog::ColumnTypeMeta,
     },
     RenameColumn {
         old_name: String,
@@ -1385,6 +1389,7 @@ impl LogicalPlan {
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    type_meta: Default::default(),
                 })
                 .collect(),
 
@@ -1412,6 +1417,7 @@ impl LogicalPlan {
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
                         collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                        type_meta: Default::default(),
                     })
                     .collect();
                 let offset = cols.len();
@@ -1434,6 +1440,7 @@ impl LogicalPlan {
                         data_type: agg.result_type.clone(),
                         nullable: true, // Aggregates can be NULL for empty groups
                         collation,
+                        type_meta: Default::default(),
                     });
                 }
                 cols

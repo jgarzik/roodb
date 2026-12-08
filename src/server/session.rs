@@ -724,6 +724,10 @@ impl Session {
 
     /// Sync evaluator user-variable mirrors from `self.sql_mode`.
     pub fn sync_sql_mode_flags(&self) {
+        self.user_variables.write().insert(
+            "__sys_sql_mode_bits".to_string(),
+            Datum::Int(i64::from(self.sql_mode.bits())),
+        );
         crate::executor::eval::set_no_unsigned_subtraction(
             &self.user_variables,
             self.sql_mode.contains(SqlMode::NO_UNSIGNED_SUBTRACTION),

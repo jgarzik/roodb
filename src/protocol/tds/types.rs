@@ -923,6 +923,7 @@ mod tests {
                 data_type: DataType::Int,
                 nullable: false,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             },
             OutputColumn {
                 id: 1,
@@ -930,6 +931,7 @@ mod tests {
                 data_type: DataType::Varchar(50),
                 nullable: true,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
         ];
         let mut buf = Vec::new();
@@ -955,6 +957,7 @@ mod tests {
             data_type,
             nullable: true,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         };
         let columns = [
             column("ok", DataType::Int),

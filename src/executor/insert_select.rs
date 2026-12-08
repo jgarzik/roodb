@@ -71,6 +71,10 @@ pub struct InsertSelect {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     /// Compiled CHECK and FOREIGN KEY constraints for this table
     constraints: TableConstraints,
+    /// Running 1-based row number for error/warning messages
+    row_num: u64,
+    /// Diagnostic warnings/notes accumulated during INSERT ... SELECT
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 impl InsertSelect {
@@ -116,6 +120,8 @@ impl InsertSelect {
             indexes: TableIndexes::default(),
             trigger_host: None,
             constraints: TableConstraints::empty(),
+            row_num: 0,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -166,6 +172,9 @@ impl InsertSelect {
         source_row: Row,
         strict: StrictFlags,
     ) -> ExecutorResult<()> {
+        self.row_num += 1;
+        let row_num = self.row_num;
+        let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
         // Build a full-width row with NULLs for all table columns
         let mut datums: Vec<Datum> = vec![Datum::Null; self.columns.len()];
 
@@ -177,9 +186,20 @@ impl InsertSelect {
                 } else {
                     Datum::Null
                 };
-                if target_idx < self.columns.len() {
-                    datums[target_idx] =
-                        super::eval::coerce_to_column_type(d, &self.columns[target_idx].data_type)?;
+                if let Some(col) = self.columns.get(target_idx) {
+                    let outcome = super::coerce::coerce_for_column(
+                        d,
+                        &col.data_type,
+                        &col.type_meta,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode,
+                            ignore: self.ignore,
+                        },
+                    )?;
+                    self.diagnostics.extend(outcome.diagnostics);
+                    datums[target_idx] = outcome.value;
                 }
             }
         } else {
@@ -190,7 +210,19 @@ impl InsertSelect {
                 } else {
                     Datum::Null
                 };
-                datums[col_idx] = super::eval::coerce_to_column_type(d, &col.data_type)?;
+                let outcome = super::coerce::coerce_for_column(
+                    d,
+                    &col.data_type,
+                    &col.type_meta,
+                    super::coerce::CoerceContext {
+                        col_name: &col.name,
+                        row_num,
+                        sql_mode,
+                        ignore: self.ignore,
+                    },
+                )?;
+                self.diagnostics.extend(outcome.diagnostics);
+                datums[col_idx] = outcome.value;
             }
         }
 
@@ -312,13 +344,21 @@ impl InsertSelect {
             user_variables: &self.user_variables,
             strict,
             check_storage_when_unlocked: false,
-            collect_warnings: false,
+            collect_warnings: self.ignore || !self.on_duplicate.is_empty(),
             prefetched_parents: None,
         };
 
         let outcome = mutator
             .insert_row(row, row_id, auto_next, &opts, ctx)
             .await?;
+        for (code, msg) in outcome.warnings {
+            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Warning,
+                code,
+                sqlstate: "01000".to_string(),
+                message: msg,
+            });
+        }
         if let Some(explicit_id) = outcome.explicit_last_insert_id {
             self.last_insert_id = explicit_id;
         } else if outcome.inserted {
@@ -337,6 +377,8 @@ impl InsertSelect {
 impl Executor for InsertSelect {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
+        self.row_num = 0;
+        self.diagnostics.clear();
         self.done = false;
         self.source.open().await
     }
@@ -408,5 +450,9 @@ impl Executor for InsertSelect {
 
     fn is_ignore_duplicates(&self) -> bool {
         self.ignore
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }

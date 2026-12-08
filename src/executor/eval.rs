@@ -1498,6 +1498,15 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 Ok(Datum::Int(rounded as i64))
             }
             Datum::Bool(b) => Ok(Datum::Int(if *b { 1 } else { 0 })),
+            Datum::Decimal { value, scale } => {
+                let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
+                if rounded < i128::from(i64::MIN) || rounded > i128::from(i64::MAX) {
+                    return Err(ExecutorError::DataOutOfRange(
+                        "BIGINT value is out of range".to_string(),
+                    ));
+                }
+                Ok(Datum::Int(rounded as i64))
+            }
             Datum::String(s) => {
                 let trimmed = s.trim();
                 // Try direct i64 parse
@@ -1532,6 +1541,10 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             Datum::Int(i) => Ok(Datum::UnsignedInt(*i as u64)),
             Datum::Float(f) => Ok(Datum::UnsignedInt(f.round() as u64)),
             Datum::Bool(b) => Ok(Datum::UnsignedInt(if *b { 1 } else { 0 })),
+            Datum::Decimal { value, scale } => {
+                let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
+                Ok(Datum::UnsignedInt(rounded as i64 as u64))
+            }
             Datum::String(s) => {
                 let trimmed = s.trim();
                 // Try direct u64 parse
@@ -1577,7 +1590,23 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             }
             _ => Ok(Datum::Float(0.0)),
         },
-        DataType::Varchar(_) | DataType::Text => Ok(Datum::String(val.to_display_string())),
+        DataType::Varchar(max_len) => {
+            let mut s = match val {
+                Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                other => other.to_display_string(),
+            };
+            if s.chars().count() > *max_len as usize {
+                s = s.chars().take(*max_len as usize).collect();
+            }
+            Ok(Datum::String(s))
+        }
+        DataType::Text => {
+            let s = match val {
+                Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                other => other.to_display_string(),
+            };
+            Ok(Datum::String(s))
+        }
         DataType::Boolean => Ok(Datum::Bool(val.as_bool().unwrap_or(false))),
         DataType::Bit(w) => {
             let mask = if *w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -7061,6 +7090,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         })
     }
 

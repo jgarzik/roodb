@@ -25,6 +25,65 @@ fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
         .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_uppercase() == b))
 }
 
+/// Replace standalone `ZEROFILL` keywords outside string/backtick literals with
+/// `COMMENT '__roodb_zerofill__'` so `sqlparser` preserves the column attribute.
+fn replace_zerofill_outside_quotes(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + 8 <= bytes.len()
+            && bytes[i..i + 8].eq_ignore_ascii_case(b"ZEROFILL")
+            && (i > 0 && bytes[i - 1].is_ascii_whitespace())
+            && (i + 8 == bytes.len()
+                || !(bytes[i + 8].is_ascii_alphanumeric() || bytes[i + 8] == b'_'))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+            buf.push_str(&sql[last..i]);
+            buf.push_str("COMMENT '");
+            buf.push_str(ZEROFILL_SENTINEL);
+            buf.push('\'');
+            i += 8;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Sentinel comment payload emitted by the SQL preprocessor to preserve
+/// MySQL's `ZEROFILL` column attribute through `sqlparser`.
+pub const ZEROFILL_SENTINEL: &str = "__roodb_zerofill__";
 /// Sentinel comment payloads emitted by `normalize_index_syntax` for
 /// `VISIBLE` / `INVISIBLE` index options (which `sqlparser` 0.61 does not
 /// parse directly inside `parse_index_options`).
@@ -327,8 +386,6 @@ impl Parser {
         static RE_FLUSH_TABLE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)^(\s*FLUSH\s+(?:LOCAL\s+|NO_WRITE_TO_BINLOG\s+)?TABLE)\b").unwrap()
         });
-        static RE_ZEROFILL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\s+ZEROFILL\b").unwrap());
         static RE_BLOB_SIZE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\b(BLOB|TEXT)\s*\(\s*\d+\s*\)").unwrap());
         static RE_LONG_BYTE: LazyLock<Regex> =
@@ -448,9 +505,10 @@ impl Parser {
             }
         }
 
-        // MySQL ZEROFILL display attribute
+        // MySQL ZEROFILL display attribute — preserve via sentinel COMMENT so the
+        // resolver sets `ColumnTypeMeta { zerofill: true, unsigned: true }` and emits 1681.
         if contains_ascii_ci(&cur, "ZEROFILL") {
-            if let Cow::Owned(s) = RE_ZEROFILL.replace_all(&cur, "") {
+            if let Cow::Owned(s) = replace_zerofill_outside_quotes(&cur) {
                 cur = Cow::Owned(s);
             }
         }

@@ -2343,6 +2343,7 @@ mod tests {
                 data_type: DataType::Int,
                 nullable: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             }],
             filter: None,
             index_hints: Vec::new(),
@@ -2360,6 +2361,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         })
     }
 
@@ -2724,6 +2726,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let int_col = ResolvedExpr::Column(ResolvedColumn {
             table: "t".to_string(),
@@ -2734,6 +2737,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
 
         // ts BETWEEN '20200201' AND '2020-12-01' must NOT fold to FALSE
@@ -2844,6 +2848,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let div_zero = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

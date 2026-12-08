@@ -164,6 +164,7 @@ pub async fn execute_load_data(
             default_value: c.default.clone(),
             is_outer_ref: false,
             collation: c.effective_collation(),
+            type_meta: c.type_meta,
         })
         .collect();
     let mutator = RowMutator::new(
@@ -271,18 +272,23 @@ pub async fn execute_load_data(
                         }
                         Err(e) => return Err(e),
                     };
-                    let col_type = &table_def.columns[*col_idx].data_type;
-                    let coerced = match coerce_to_column_type(raw.clone(), col_type) {
-                        Ok(d) => d,
-                        Err(ExecutorError::DataOutOfRange(msg))
-                            if is_ignore || !strict.strict_trans_tables =>
-                        {
-                            report.warnings.push((1264, msg));
-                            clamp_to_type_boundary(&raw, col_type)
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    eval_row.set(*col_idx, coerced)?;
+                    let col_def = &table_def.columns[*col_idx];
+                    let sql_mode = super::coerce::sql_mode_from_vars(user_variables);
+                    let outcome = super::coerce::coerce_for_column(
+                        raw,
+                        &col_def.data_type,
+                        &col_def.type_meta,
+                        super::coerce::CoerceContext {
+                            col_name: &col_def.name,
+                            row_num,
+                            sql_mode,
+                            ignore: is_ignore,
+                        },
+                    )?;
+                    for d in outcome.diagnostics {
+                        report.warnings.push((d.code, d.message));
+                    }
+                    eval_row.set(*col_idx, outcome.value)?;
                 }
                 datums = (0..table_def.columns.len())
                     .map(|i| eval_row.get(i).cloned().unwrap_or(Datum::Null))

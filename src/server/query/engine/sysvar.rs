@@ -406,6 +406,7 @@ impl QueryEngine {
                 data_type: var.data_type(),
                 nullable: var.is_nullable(),
                 collation: CollationId::DEFAULT,
+                type_meta: Default::default(),
             });
         }
 

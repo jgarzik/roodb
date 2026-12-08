@@ -452,6 +452,7 @@ impl LogicalPlanBuilder {
                         default_value: None,
                         is_outer_ref: false,
                         collation: col,
+                        type_meta: Default::default(),
                     });
                 }
             }
@@ -493,6 +494,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col,
+                                        type_meta: Default::default(),
                                     }),
                                     name,
                                 ));
@@ -614,6 +616,7 @@ impl LogicalPlanBuilder {
                 data_type: data_type.clone(),
                 nullable: *nullable,
                 collation: *collation,
+                type_meta: Default::default(),
             })
             .collect();
 
@@ -624,6 +627,7 @@ impl LogicalPlanBuilder {
                 data_type: DataType::Blob,
                 nullable: true,
                 collation: crate::collation::CollationId::Binary,
+                type_meta: Default::default(),
             });
         }
 
@@ -990,6 +994,7 @@ impl LogicalPlanBuilder {
                                 is_outer_ref: false,
                                 collation: expr
                                     .expr_collation(crate::collation::CollationId::DEFAULT),
+                                type_meta: Default::default(),
                             });
                             expressions.push((col_ref, name));
                         } else {
@@ -1040,6 +1045,7 @@ impl LogicalPlanBuilder {
                     default_value: None,
                     is_outer_ref: false,
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    type_meta: Default::default(),
                 });
             }
         }
@@ -1057,6 +1063,7 @@ impl LogicalPlanBuilder {
                 default_value: None,
                 is_outer_ref: false,
                 collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                type_meta: Default::default(),
             });
         }
 
@@ -1464,6 +1471,7 @@ impl LogicalPlanBuilder {
                     default_value: None,
                     is_outer_ref: false,
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    type_meta: Default::default(),
                 });
             }
         }
@@ -1529,6 +1537,7 @@ impl LogicalPlanBuilder {
                         default_value: None,
                         is_outer_ref: false,
                         collation: col.collation,
+                        type_meta: Default::default(),
                     })
                 } else {
                     expr.clone()
@@ -1830,6 +1839,7 @@ impl LogicalPlanBuilder {
                             default_value: None,
                             is_outer_ref: false,
                             collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                            type_meta: Default::default(),
                         });
                     }
                     output_idx += 1;
@@ -1860,6 +1870,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col.collation,
+                                        type_meta: Default::default(),
                                     });
                                 }
                             }
@@ -1882,6 +1893,7 @@ impl LogicalPlanBuilder {
                                         default_value: None,
                                         is_outer_ref: false,
                                         collation: col.collation,
+                                        type_meta: Default::default(),
                                     });
                                 }
                                 output_idx += 1;

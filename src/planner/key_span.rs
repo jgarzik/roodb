@@ -2866,6 +2866,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::Binary,
+            type_meta: Default::default(),
         })
     }
 

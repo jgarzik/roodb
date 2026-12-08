@@ -869,6 +869,7 @@ impl ExecutorEngine {
                     default_value: c.default.clone(),
                     is_outer_ref: false,
                     collation: c.effective_collation(),
+                    type_meta: c.type_meta,
                 })
                 .collect()
         };
@@ -2324,6 +2325,7 @@ mod tests {
                     data_type: DataType::Int,
                     nullable: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 1,
@@ -2331,6 +2333,7 @@ mod tests {
                     data_type: DataType::Varchar(100),
                     nullable: true,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 },
             ],
             filter: None,
@@ -2364,6 +2367,7 @@ mod tests {
                     data_type: DataType::Int,
                     nullable: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 },
                 OutputColumn {
                     id: 1,
@@ -2371,6 +2375,7 @@ mod tests {
                     data_type: DataType::Varchar(100),
                     nullable: true,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 },
             ],
             filter: Some(ResolvedExpr::BinaryOp {
@@ -2383,6 +2388,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 })),
                 op: BinaryOp::Gt,
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -2404,6 +2410,7 @@ mod tests {
                     default_value: None,
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 }),
                 "id".to_string(),
             )],
@@ -2436,6 +2443,7 @@ mod tests {
                 data_type: DataType::Int,
                 nullable: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             }],
             filter: None,
             required_cols: None,

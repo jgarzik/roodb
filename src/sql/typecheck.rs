@@ -342,11 +342,12 @@ fn types_compatible(target: &DataType, source: &DataType) -> bool {
         // String literals can be assigned to timestamps
         (DataType::Timestamp, DataType::Text) | (DataType::Timestamp, DataType::Varchar(_)) => true,
 
-        // Integer literals can be booleans (0/1)
-        (DataType::Boolean, DataType::TinyInt)
-        | (DataType::Boolean, DataType::SmallInt)
-        | (DataType::Boolean, DataType::Int)
-        | (DataType::Boolean, DataType::BigInt) => true,
+        // Integer literals can be booleans (0/1), and booleans/comparisons can
+        // be stored into any numeric or string column (MySQL stores 0/1).
+        (DataType::Boolean, b) if b.is_numeric() => true,
+        (a, DataType::Boolean) if a.is_numeric() || a.is_string() => true,
+        // Numeric literals/expressions (e.g. YYYYMMDD or CURRENT_TIMESTAMP) into timestamps
+        (DataType::Timestamp, b) if b.is_numeric() => true,
 
         // Bit is numeric-compatible and accepts Blob (hex literals)
         (DataType::Bit(_), b) if b.is_numeric() => true,

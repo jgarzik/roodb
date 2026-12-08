@@ -1,0 +1,1333 @@
+//! Unified MySQL 8.0 strict / non-strict column coercion and validation.
+//!
+//! Every DML and DDL-rebuild path flows column values through
+//! [`coerce_for_column`] so range checks, length checks, `DECIMAL(p,s)`
+//! rescaling and trailing-zero preservation, `YEAR` conversion, `BINARY(n)`
+//! padding, `BIT(m)` bounds, and strict vs non-strict/`IGNORE` warnings are
+//! enforced identically everywhere.
+
+use crate::catalog::{ColumnTypeMeta, DataType};
+use crate::server::session::UserVariables;
+use crate::sql::{DiagnosticCondition, DiagnosticLevel, SqlMode};
+
+use super::datum::Datum;
+use super::error::{ExecutorError, ExecutorResult};
+
+/// Read the active session [`SqlMode`] from `UserVariables`.
+///
+/// Live sessions always mirror the full bitmask under `"__sys_sql_mode_bits"`.
+/// Low-level unit tests with an empty `UserVariables` fall back to
+/// [`super::eval::StrictFlags`] so legacy unit tests remain unaffected.
+pub fn sql_mode_from_vars(vars: &UserVariables) -> SqlMode {
+    let r = vars.read();
+    if let Some(Datum::Int(bits)) = r.get("__sys_sql_mode_bits") {
+        return SqlMode::from_bits_truncate(*bits as u32);
+    }
+    drop(r);
+    let flags = super::eval::StrictFlags::from_vars(vars);
+    let mut mode = SqlMode::EMPTY;
+    if flags.strict_trans_tables {
+        mode.insert(SqlMode::STRICT_TRANS_TABLES);
+    }
+    if flags.no_unsigned_subtraction {
+        mode.insert(SqlMode::NO_UNSIGNED_SUBTRACTION);
+    }
+    if flags.error_for_division_by_zero {
+        mode.insert(SqlMode::ERROR_FOR_DIVISION_BY_ZERO);
+    }
+    mode
+}
+
+/// Context for coercing a value into a specific table column.
+#[derive(Debug, Clone, Copy)]
+pub struct CoerceContext<'a> {
+    pub col_name: &'a str,
+    pub row_num: u64,
+    pub sql_mode: SqlMode,
+    pub ignore: bool,
+}
+
+impl<'a> CoerceContext<'a> {
+    /// Whether conversion errors must abort the statement (MySQL 8.0 strict mode
+    /// without `IGNORE`).
+    #[inline]
+    pub const fn is_strict(&self) -> bool {
+        self.sql_mode.is_strict() && !self.ignore
+    }
+}
+
+/// Result of coercing a single datum for a target column.
+#[derive(Debug, Clone)]
+pub struct CoercionOutcome {
+    pub value: Datum,
+    pub diagnostics: Vec<DiagnosticCondition>,
+}
+
+impl CoercionOutcome {
+    #[inline]
+    fn clean(value: Datum) -> Self {
+        Self {
+            value,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn with_diag(value: Datum, level: DiagnosticLevel, code: u16, message: String) -> Self {
+        Self {
+            value,
+            diagnostics: vec![DiagnosticCondition {
+                level,
+                code,
+                sqlstate: "01000".to_string(),
+                message,
+            }],
+        }
+    }
+}
+
+/// Coerce and validate `datum` for storage in a column of `(data_type, meta)`.
+///
+/// `Datum::Null` passes through unchanged (NOT NULL checks run after
+/// `AUTO_INCREMENT` and `BEFORE` triggers).
+pub fn coerce_for_column(
+    datum: Datum,
+    data_type: &DataType,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    if datum.is_null() {
+        return Ok(CoercionOutcome::clean(Datum::Null));
+    }
+
+    match data_type {
+        DataType::SmallInt if meta.is_year => coerce_year(datum, ctx),
+        DataType::TinyInt
+        | DataType::SmallInt
+        | DataType::Int
+        | DataType::BigInt
+        | DataType::BigIntUnsigned => coerce_integer(datum, data_type, meta, ctx),
+        DataType::Decimal { precision, scale } => {
+            coerce_decimal(datum, *precision, *scale, meta, ctx)
+        }
+        DataType::Float | DataType::Double => coerce_float(datum, data_type, meta, ctx),
+        DataType::Varchar(max_chars) => coerce_string(datum, Some(*max_chars), ctx),
+        DataType::Text => coerce_string(datum, None, ctx),
+        DataType::Blob => coerce_blob(datum, meta, ctx),
+        DataType::Bit(width) => coerce_bit(datum, *width, ctx),
+        DataType::Boolean => coerce_boolean(datum, ctx),
+        DataType::Timestamp => coerce_timestamp(datum, ctx),
+        DataType::Json | DataType::Geometry => Ok(CoercionOutcome::clean(datum)),
+    }
+}
+
+/// Round `value / 10^scale` half-away-from-zero in exact `i128` arithmetic.
+/// Returns `(rounded, had_nonzero_fraction)`.
+pub(crate) fn round_decimal_to_i128(value: i128, scale: u8) -> (i128, bool) {
+    if scale == 0 {
+        return (value, false);
+    }
+    if scale >= 39 {
+        return (0, value != 0);
+    }
+    let divisor = 10i128.pow(u32::from(scale));
+    let half = divisor / 2;
+    let q = value / divisor;
+    let r = value % divisor;
+    let had_frac = r != 0;
+    let rounded = if r.abs() >= half {
+        if value >= 0 {
+            q + 1
+        } else {
+            q - 1
+        }
+    } else {
+        q
+    };
+    (rounded, had_frac)
+}
+
+/// Parse a string into an integer for column insertion, matching MySQL's
+/// integer/decimal/float prefix parsing and distinguishing clean values,
+/// trailing-garbage truncation (1265/1366), and invalid strings (1366).
+enum ParsedNum {
+    Exact(i128),
+    /// Parsed leading prefix, but non-whitespace trailing characters remained.
+    Truncated(i128),
+    /// Exceeded `i128` magnitude; sign is `negative`.
+    Overflow {
+        negative: bool,
+    },
+    /// Not a valid numeric prefix at all.
+    Invalid,
+}
+
+fn parse_string_to_i128(raw: &str) -> ParsedNum {
+    let s = raw.trim();
+    if s.is_empty() {
+        return ParsedNum::Invalid;
+    }
+
+    // Fast path: pure signed integer
+    if let Ok(v) = s.parse::<i128>() {
+        return ParsedNum::Exact(v);
+    }
+
+    // Scan MySQL numeric prefix: optional sign, digits, optional `.digits`, optional `e/E[+-]digits`
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut negative = false;
+    if bytes[i] == b'-' {
+        negative = true;
+        i += 1;
+    } else if bytes[i] == b'+' {
+        i += 1;
+    }
+    let num_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_end = i;
+    let mut has_dot = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        has_dot = true;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    let digit_count = (int_end - num_start) + if has_dot { i - int_end - 1 } else { 0 };
+    if digit_count == 0 {
+        return ParsedNum::Invalid;
+    }
+    let mut has_exp = false;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > exp_start {
+            has_exp = true;
+        } else {
+            i = save;
+        }
+    }
+    let prefix = &s[..i];
+    let has_trailing = !s[i..].trim().is_empty();
+
+    // Parse exact decimal when there is no exponent
+    if !has_exp {
+        let val = if !has_dot {
+            match prefix.parse::<i128>() {
+                Ok(v) => v,
+                Err(_) => return ParsedNum::Overflow { negative },
+            }
+        } else if let Some((unscaled, scale)) = parse_exact_decimal_prefix(prefix) {
+            round_decimal_to_i128(unscaled, scale).0
+        } else {
+            // Too many digits for i128: fall back to f64
+            match prefix.parse::<f64>() {
+                Ok(f) if f.is_finite() => {
+                    let r = f.round();
+                    if r < i128::MIN as f64 || r > i128::MAX as f64 {
+                        return ParsedNum::Overflow { negative: r < 0.0 };
+                    }
+                    r as i128
+                }
+                _ => return ParsedNum::Overflow { negative },
+            }
+        };
+        return if has_trailing {
+            ParsedNum::Truncated(val)
+        } else {
+            ParsedNum::Exact(val)
+        };
+    }
+
+    // Scientific notation via f64
+    match prefix.parse::<f64>() {
+        Ok(f) if f.is_finite() => {
+            let r = f.round();
+            if r < i128::MIN as f64 || r > i128::MAX as f64 {
+                ParsedNum::Overflow { negative: r < 0.0 }
+            } else if has_trailing {
+                ParsedNum::Truncated(r as i128)
+            } else {
+                ParsedNum::Exact(r as i128)
+            }
+        }
+        _ => ParsedNum::Overflow { negative },
+    }
+}
+
+/// Parse an optional-sign decimal string `[+-]digits[.digits]` into `(unscaled, scale)`
+/// if it fits in `i128` without precision loss.
+pub(crate) fn parse_exact_decimal_prefix(prefix: &str) -> Option<(i128, u8)> {
+    let s = prefix.trim();
+    let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = u8::try_from(frac_part.len()).ok()?;
+    let int_trimmed = int_part.trim_start_matches('0');
+    let mut digits = String::with_capacity(int_trimmed.len() + frac_part.len() + 1);
+    if negative {
+        digits.push('-');
+    }
+    digits.push_str(int_trimmed);
+    digits.push_str(frac_part);
+    let digit_body = digits.strip_prefix('-').unwrap_or(&digits);
+    let trimmed_body = digit_body.trim_start_matches('0');
+    if trimmed_body.is_empty() {
+        return Some((0, scale));
+    }
+    let unscaled = digits.parse::<i128>().ok()?;
+    Some((unscaled, scale))
+}
+
+fn make_int_datum(val: i128, data_type: &DataType) -> Datum {
+    match data_type {
+        DataType::BigIntUnsigned => Datum::UnsignedInt(val as u64),
+        _ => Datum::Int(val as i64),
+    }
+}
+
+fn coerce_integer(
+    datum: Datum,
+    data_type: &DataType,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let (min, max) = meta
+        .int_bounds(data_type)
+        .unwrap_or((i64::MIN as i128, i64::MAX as i128));
+    let mut diags: Vec<DiagnosticCondition> = Vec::new();
+
+    let raw_val: i128 = match datum {
+        Datum::Int(i) => i128::from(i),
+        Datum::UnsignedInt(u) => i128::from(u),
+        Datum::Bool(b) => i128::from(b),
+        Datum::Decimal { value, scale } => round_decimal_to_i128(value, scale).0,
+        Datum::Float(f) => {
+            if !f.is_finite() {
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(
+                        1264,
+                        "22003",
+                        format!(
+                            "Out of range value for column '{}' at row {}",
+                            ctx.col_name, ctx.row_num
+                        ),
+                    ));
+                }
+                let clamped = if f.is_sign_negative() { min } else { max };
+                return Ok(CoercionOutcome::with_diag(
+                    make_int_datum(clamped, data_type),
+                    DiagnosticLevel::Warning,
+                    1264,
+                    format!(
+                        "Out of range value for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ));
+            }
+            let r = f.round();
+            if r < min as f64 {
+                i128::MIN
+            } else if r > max as f64 {
+                i128::MAX
+            } else {
+                r as i128
+            }
+        }
+        Datum::Bit { value, .. } => i128::from(value),
+        Datum::Bytes(b) => {
+            if b.len() > 8 && b[..b.len() - 8].iter().any(|&x| x != 0) {
+                i128::MAX
+            } else {
+                let mut v = 0u64;
+                for &byte in b.iter().skip(b.len().saturating_sub(8)) {
+                    v = (v << 8) | u64::from(byte);
+                }
+                i128::from(v)
+            }
+        }
+        Datum::String(ref s) => match parse_string_to_i128(s) {
+            ParsedNum::Exact(v) => v,
+            ParsedNum::Truncated(v) => {
+                let msg = format!(
+                    "Incorrect integer value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                diags.push(DiagnosticCondition {
+                    level: DiagnosticLevel::Warning,
+                    code: 1265,
+                    sqlstate: "01000".to_string(),
+                    message: format!(
+                        "Data truncated for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                });
+                v
+            }
+            ParsedNum::Overflow { negative } => {
+                if negative {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                }
+            }
+            ParsedNum::Invalid => {
+                let msg = format!(
+                    "Incorrect integer value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                return Ok(CoercionOutcome::with_diag(
+                    make_int_datum(0i128.clamp(min, max), data_type),
+                    DiagnosticLevel::Warning,
+                    1366,
+                    msg,
+                ));
+            }
+        },
+        Datum::Timestamp(ts) => i128::from(ts),
+        Datum::Json(ref j) => {
+            if let Some(i) = j.as_i64() {
+                i128::from(i)
+            } else if let Some(u) = j.as_u64() {
+                i128::from(u)
+            } else if let Some(f) = j.as_f64() {
+                f.round() as i128
+            } else {
+                0
+            }
+        }
+        Datum::Geometry(_) | Datum::Null => 0,
+    };
+
+    if raw_val < min || raw_val > max {
+        let msg = format!(
+            "Out of range value for column '{}' at row {}",
+            ctx.col_name, ctx.row_num
+        );
+        if ctx.is_strict() {
+            return Err(ExecutorError::mysql(1264, "22003", msg));
+        }
+        let clamped = raw_val.clamp(min, max);
+        diags.push(DiagnosticCondition {
+            level: DiagnosticLevel::Warning,
+            code: 1264,
+            sqlstate: "01000".to_string(),
+            message: msg,
+        });
+        return Ok(CoercionOutcome {
+            value: make_int_datum(clamped, data_type),
+            diagnostics: diags,
+        });
+    }
+
+    Ok(CoercionOutcome {
+        value: make_int_datum(raw_val, data_type),
+        diagnostics: diags,
+    })
+}
+
+fn coerce_year(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    let invalid = |ctx: CoerceContext<'_>| -> ExecutorResult<CoercionOutcome> {
+        let msg = format!(
+            "Out of range value for column '{}' at row {}",
+            ctx.col_name, ctx.row_num
+        );
+        if ctx.is_strict() {
+            Err(ExecutorError::mysql(1264, "22003", msg))
+        } else {
+            Ok(CoercionOutcome::with_diag(
+                Datum::Int(0),
+                DiagnosticLevel::Warning,
+                1264,
+                msg,
+            ))
+        }
+    };
+
+    let year_opt: Option<i64> = match datum {
+        Datum::Int(i) => match i {
+            0 => Some(0),
+            1..=69 => Some(2000 + i),
+            70..=99 => Some(1900 + i),
+            1901..=2155 => Some(i),
+            _ => None,
+        },
+        Datum::UnsignedInt(u) => match u {
+            0 => Some(0),
+            1..=69 => Some(2000 + u as i64),
+            70..=99 => Some(1900 + u as i64),
+            1901..=2155 => Some(u as i64),
+            _ => None,
+        },
+        Datum::Decimal { value, scale } => {
+            let v = round_decimal_to_i128(value, scale).0;
+            match v {
+                0 => Some(0),
+                1..=69 => Some(2000 + v as i64),
+                70..=99 => Some(1900 + v as i64),
+                1901..=2155 => Some(v as i64),
+                _ => None,
+            }
+        }
+        Datum::Float(f) if f.is_finite() => {
+            let v = f.round() as i64;
+            match v {
+                0 => Some(0),
+                1..=69 => Some(2000 + v),
+                70..=99 => Some(1900 + v),
+                1901..=2155 => Some(v),
+                _ => None,
+            }
+        }
+        Datum::String(ref s) => {
+            let trimmed = s.trim();
+            if trimmed == "0000" {
+                Some(0)
+            } else if trimmed == "0" || trimmed == "00" {
+                // MySQL YEAR: string '0' or '00' converts to 2000; numeric 0 stays 0.
+                Some(2000)
+            } else if let Ok(v) = trimmed.parse::<i64>() {
+                match v {
+                    1..=69 if trimmed.len() <= 2 => Some(2000 + v),
+                    70..=99 if trimmed.len() <= 2 => Some(1900 + v),
+                    1901..=2155 => Some(v),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Datum::Bool(b) => Some(if b { 2001 } else { 0 }),
+        _ => None,
+    };
+
+    match year_opt {
+        Some(y) => Ok(CoercionOutcome::clean(Datum::Int(y))),
+        None => invalid(ctx),
+    }
+}
+
+/// Rescale `(value, src_scale)` to `target_scale`, checking `precision` and `unsigned`.
+fn coerce_decimal(
+    datum: Datum,
+    precision: u8,
+    scale: u8,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let max_unscaled: i128 = if precision == 0 {
+        0
+    } else if precision <= 38 {
+        10i128.pow(u32::from(precision)) - 1
+    } else {
+        i128::MAX
+    };
+    let min_unscaled: i128 = if meta.unsigned { 0 } else { -max_unscaled };
+    let mut diags: Vec<DiagnosticCondition> = Vec::new();
+
+    // Parse source into `(unscaled, src_scale)` or handle overflow directly.
+    let parsed: Result<(i128, u8), bool> = match datum {
+        Datum::Decimal { value, scale: s } => Ok((value, s)),
+        Datum::Int(i) => Ok((i128::from(i), 0)),
+        Datum::UnsignedInt(u) => Ok((i128::from(u), 0)),
+        Datum::Bool(b) => Ok((i128::from(b), 0)),
+        Datum::Bit { value, .. } => Ok((i128::from(value), 0)),
+        Datum::Bytes(b) => {
+            let mut v = 0u64;
+            for &byte in b.iter().skip(b.len().saturating_sub(8)) {
+                v = (v << 8) | u64::from(byte);
+            }
+            Ok((i128::from(v), 0))
+        }
+        Datum::Float(f) => {
+            if !f.is_finite() {
+                Err(f.is_sign_negative())
+            } else {
+                let factor = 10f64.powi(i32::from(scale));
+                let scaled = (f * factor).round();
+                if scaled < min_unscaled as f64 {
+                    Err(true)
+                } else if scaled > max_unscaled as f64 {
+                    Err(false)
+                } else {
+                    Ok((scaled as i128, scale))
+                }
+            }
+        }
+        Datum::String(ref s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                let msg = format!(
+                    "Incorrect decimal value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                return Ok(CoercionOutcome::with_diag(
+                    Datum::Decimal { value: 0, scale },
+                    DiagnosticLevel::Warning,
+                    1366,
+                    msg,
+                ));
+            }
+            if let Some((u, sc)) = parse_exact_decimal_prefix(trimmed) {
+                Ok((u, sc))
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                if !f.is_finite() {
+                    Err(f.is_sign_negative())
+                } else {
+                    let factor = 10f64.powi(i32::from(scale));
+                    let scaled = (f * factor).round();
+                    if scaled < min_unscaled as f64 {
+                        Err(true)
+                    } else if scaled > max_unscaled as f64 {
+                        Err(false)
+                    } else {
+                        Ok((scaled as i128, scale))
+                    }
+                }
+            } else {
+                // Check leading numeric prefix
+                match parse_string_to_i128(trimmed) {
+                    ParsedNum::Exact(v) => Ok((v, 0)),
+                    ParsedNum::Truncated(v) => {
+                        let msg = format!(
+                            "Incorrect decimal value: '{}' for column '{}' at row {}",
+                            s, ctx.col_name, ctx.row_num
+                        );
+                        if ctx.is_strict() {
+                            return Err(ExecutorError::mysql(1366, "HY000", msg));
+                        }
+                        diags.push(DiagnosticCondition {
+                            level: DiagnosticLevel::Warning,
+                            code: 1265,
+                            sqlstate: "01000".to_string(),
+                            message: format!(
+                                "Data truncated for column '{}' at row {}",
+                                ctx.col_name, ctx.row_num
+                            ),
+                        });
+                        Ok((v, 0))
+                    }
+                    ParsedNum::Overflow { negative } => Err(negative),
+                    ParsedNum::Invalid => {
+                        let msg = format!(
+                            "Incorrect decimal value: '{}' for column '{}' at row {}",
+                            s, ctx.col_name, ctx.row_num
+                        );
+                        if ctx.is_strict() {
+                            return Err(ExecutorError::mysql(1366, "HY000", msg));
+                        }
+                        return Ok(CoercionOutcome::with_diag(
+                            Datum::Decimal { value: 0, scale },
+                            DiagnosticLevel::Warning,
+                            1366,
+                            msg,
+                        ));
+                    }
+                }
+            }
+        }
+        _ => Ok((0, 0)),
+    };
+
+    let rescaled: Result<i128, bool> = match parsed {
+        Err(neg) => Err(neg),
+        Ok((val, src_scale)) => {
+            if src_scale == scale {
+                Ok(val)
+            } else if src_scale < scale {
+                let diff = u32::from(scale - src_scale);
+                match 10i128.checked_pow(diff).and_then(|f| val.checked_mul(f)) {
+                    Some(v) => Ok(v),
+                    None => Err(val < 0),
+                }
+            } else {
+                let diff = src_scale - scale;
+                let (rounded, had_frac) = round_decimal_to_i128(val, diff);
+                if had_frac {
+                    // MySQL 8.0: fractional truncation of DECIMAL produces Note 1265
+                    // (does not fail even in strict mode).
+                    diags.push(DiagnosticCondition {
+                        level: DiagnosticLevel::Note,
+                        code: 1265,
+                        sqlstate: "01000".to_string(),
+                        message: format!(
+                            "Data truncated for column '{}' at row {}",
+                            ctx.col_name, ctx.row_num
+                        ),
+                    });
+                }
+                Ok(rounded)
+            }
+        }
+    };
+
+    match rescaled {
+        Ok(v) if v >= min_unscaled && v <= max_unscaled => Ok(CoercionOutcome {
+            value: Datum::Decimal { value: v, scale },
+            diagnostics: diags,
+        }),
+        Ok(v) => {
+            let msg = format!(
+                "Out of range value for column '{}' at row {}",
+                ctx.col_name, ctx.row_num
+            );
+            if ctx.is_strict() {
+                return Err(ExecutorError::mysql(1264, "22003", msg));
+            }
+            let clamped = v.clamp(min_unscaled, max_unscaled);
+            diags.push(DiagnosticCondition {
+                level: DiagnosticLevel::Warning,
+                code: 1264,
+                sqlstate: "01000".to_string(),
+                message: msg,
+            });
+            Ok(CoercionOutcome {
+                value: Datum::Decimal {
+                    value: clamped,
+                    scale,
+                },
+                diagnostics: diags,
+            })
+        }
+        Err(negative) => {
+            let msg = format!(
+                "Out of range value for column '{}' at row {}",
+                ctx.col_name, ctx.row_num
+            );
+            if ctx.is_strict() {
+                return Err(ExecutorError::mysql(1264, "22003", msg));
+            }
+            let clamped = if negative { min_unscaled } else { max_unscaled };
+            diags.push(DiagnosticCondition {
+                level: DiagnosticLevel::Warning,
+                code: 1264,
+                sqlstate: "01000".to_string(),
+                message: msg,
+            });
+            Ok(CoercionOutcome {
+                value: Datum::Decimal {
+                    value: clamped,
+                    scale,
+                },
+                diagnostics: diags,
+            })
+        }
+    }
+}
+
+fn coerce_float(
+    datum: Datum,
+    data_type: &DataType,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let mut diags = Vec::new();
+    let val: f64 = match datum {
+        Datum::Float(f) => f,
+        Datum::Int(i) => i as f64,
+        Datum::UnsignedInt(u) => u as f64,
+        Datum::Bool(b) => {
+            if b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Datum::Decimal { value, scale } => value as f64 / 10f64.powi(i32::from(scale)),
+        Datum::Bit { value, .. } => value as f64,
+        Datum::String(ref s) => {
+            let trimmed = s.trim();
+            if let Ok(f) = trimmed.parse::<f64>() {
+                f
+            } else {
+                let msg = format!(
+                    "Incorrect double value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                diags.push(DiagnosticCondition {
+                    level: DiagnosticLevel::Warning,
+                    code: 1366,
+                    sqlstate: "01000".to_string(),
+                    message: msg,
+                });
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+
+    let max_abs = match data_type {
+        DataType::Float => f32::MAX as f64,
+        _ => f64::MAX,
+    };
+    let out_of_range = !val.is_finite() || val.abs() > max_abs || (meta.unsigned && val < 0.0);
+    if out_of_range {
+        let msg = format!(
+            "Out of range value for column '{}' at row {}",
+            ctx.col_name, ctx.row_num
+        );
+        if ctx.is_strict() {
+            return Err(ExecutorError::mysql(1264, "22003", msg));
+        }
+        let clamped = if meta.unsigned && val < 0.0 {
+            0.0
+        } else if val.is_sign_negative() {
+            -max_abs
+        } else {
+            max_abs
+        };
+        diags.push(DiagnosticCondition {
+            level: DiagnosticLevel::Warning,
+            code: 1264,
+            sqlstate: "01000".to_string(),
+            message: msg,
+        });
+        return Ok(CoercionOutcome {
+            value: Datum::Float(clamped),
+            diagnostics: diags,
+        });
+    }
+
+    Ok(CoercionOutcome {
+        value: Datum::Float(val),
+        diagnostics: diags,
+    })
+}
+
+fn coerce_string(
+    datum: Datum,
+    max_chars: Option<u32>,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let s = match datum {
+        Datum::String(s) => s,
+        Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+        Datum::Bool(b) => if b { "1" } else { "0" }.to_string(),
+        other => other.to_display_string(),
+    };
+
+    if let Some(limit) = max_chars {
+        let limit = limit as usize;
+        let char_count = s.chars().count();
+        if char_count > limit {
+            let truncated: String = s.chars().take(limit).collect();
+            let overflow_tail = &s[truncated.len()..];
+            // MySQL 8.0: excess trailing spaces are truncated with Note/Warning 1265
+            // even in strict mode; non-space overflow errors with 1406 in strict mode.
+            let only_spaces = overflow_tail.chars().all(|c| c == ' ');
+            if !only_spaces && ctx.is_strict() {
+                return Err(ExecutorError::mysql(
+                    1406,
+                    "22001",
+                    format!(
+                        "Data too long for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ));
+            }
+            let level = if only_spaces {
+                DiagnosticLevel::Note
+            } else {
+                DiagnosticLevel::Warning
+            };
+            return Ok(CoercionOutcome::with_diag(
+                Datum::String(truncated),
+                level,
+                1265,
+                format!(
+                    "Data truncated for column '{}' at row {}",
+                    ctx.col_name, ctx.row_num
+                ),
+            ));
+        }
+    }
+
+    Ok(CoercionOutcome::clean(Datum::String(s)))
+}
+
+fn coerce_blob(
+    datum: Datum,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let mut bytes = match datum {
+        Datum::Bytes(b) => b,
+        Datum::String(s) => s.into_bytes(),
+        other => other.to_display_string().into_bytes(),
+    };
+
+    if let Some(max_bytes) = meta.binary_len {
+        let limit = max_bytes as usize;
+        if bytes.len() > limit {
+            if ctx.is_strict() {
+                return Err(ExecutorError::mysql(
+                    1406,
+                    "22001",
+                    format!(
+                        "Data too long for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ));
+            }
+            bytes.truncate(limit);
+            return Ok(CoercionOutcome::with_diag(
+                Datum::Bytes(bytes),
+                DiagnosticLevel::Warning,
+                1265,
+                format!(
+                    "Data truncated for column '{}' at row {}",
+                    ctx.col_name, ctx.row_num
+                ),
+            ));
+        }
+        if meta.fixed_binary && bytes.len() < limit {
+            bytes.resize(limit, 0u8);
+        }
+    }
+
+    Ok(CoercionOutcome::clean(Datum::Bytes(bytes)))
+}
+
+fn coerce_bit(datum: Datum, width: u8, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    let mask = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let val_opt: Option<u64> = match datum {
+        Datum::Bit { value, .. } => (value <= mask).then_some(value),
+        Datum::Int(i) => {
+            if i < 0 || (i as u64) > mask {
+                None
+            } else {
+                Some(i as u64)
+            }
+        }
+        Datum::UnsignedInt(u) => (u <= mask).then_some(u),
+        Datum::Bool(b) => Some(u64::from(b)),
+        Datum::Bytes(ref b) => {
+            if b.len() > 8 && b[..b.len() - 8].iter().any(|&x| x != 0) {
+                None
+            } else {
+                let mut padded = [0u8; 8];
+                let take = b.len().min(8);
+                padded[8 - take..].copy_from_slice(&b[b.len() - take..]);
+                let v = u64::from_be_bytes(padded);
+                (v <= mask).then_some(v)
+            }
+        }
+        Datum::String(ref s) => {
+            let b = s.as_bytes();
+            if b.len() > 8 && b[..b.len() - 8].iter().any(|&x| x != 0) {
+                None
+            } else {
+                let mut padded = [0u8; 8];
+                let take = b.len().min(8);
+                padded[8 - take..].copy_from_slice(&b[b.len() - take..]);
+                let v = u64::from_be_bytes(padded);
+                (v <= mask).then_some(v)
+            }
+        }
+        _ => Some(0),
+    };
+
+    match val_opt {
+        Some(v) => Ok(CoercionOutcome::clean(Datum::Bit { value: v, width })),
+        None => {
+            if ctx.is_strict() {
+                Err(ExecutorError::mysql(
+                    1406,
+                    "22001",
+                    format!(
+                        "Data too long for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ))
+            } else {
+                Ok(CoercionOutcome::with_diag(
+                    Datum::Bit { value: mask, width },
+                    DiagnosticLevel::Warning,
+                    1264,
+                    format!(
+                        "Out of range value for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    match datum {
+        Datum::Bool(b) => Ok(CoercionOutcome::clean(Datum::Bool(b))),
+        Datum::Int(i) => Ok(CoercionOutcome::clean(Datum::Bool(i != 0))),
+        Datum::UnsignedInt(u) => Ok(CoercionOutcome::clean(Datum::Bool(u != 0))),
+        Datum::Decimal { value, .. } => Ok(CoercionOutcome::clean(Datum::Bool(value != 0))),
+        Datum::Float(f) => Ok(CoercionOutcome::clean(Datum::Bool(f != 0.0))),
+        Datum::String(ref s) => match parse_string_to_i128(s) {
+            ParsedNum::Exact(v) => Ok(CoercionOutcome::clean(Datum::Bool(v != 0))),
+            ParsedNum::Truncated(v) => {
+                if ctx.is_strict() {
+                    Err(ExecutorError::mysql(
+                        1366,
+                        "HY000",
+                        format!(
+                            "Incorrect integer value: '{}' for column '{}' at row {}",
+                            s, ctx.col_name, ctx.row_num
+                        ),
+                    ))
+                } else {
+                    Ok(CoercionOutcome::with_diag(
+                        Datum::Bool(v != 0),
+                        DiagnosticLevel::Warning,
+                        1265,
+                        format!(
+                            "Data truncated for column '{}' at row {}",
+                            ctx.col_name, ctx.row_num
+                        ),
+                    ))
+                }
+            }
+            ParsedNum::Overflow { .. } => Ok(CoercionOutcome::clean(Datum::Bool(true))),
+            ParsedNum::Invalid => {
+                let msg = format!(
+                    "Incorrect integer value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    Err(ExecutorError::mysql(1366, "HY000", msg))
+                } else {
+                    Ok(CoercionOutcome::with_diag(
+                        Datum::Bool(false),
+                        DiagnosticLevel::Warning,
+                        1366,
+                        msg,
+                    ))
+                }
+            }
+        },
+        other => Ok(CoercionOutcome::clean(Datum::Bool(
+            other.as_bool().unwrap_or(false),
+        ))),
+    }
+}
+
+fn coerce_timestamp(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    match datum {
+        Datum::Timestamp(_) | Datum::Int(_) | Datum::UnsignedInt(_) => {
+            Ok(CoercionOutcome::clean(datum))
+        }
+        Datum::String(ref s) => {
+            let trimmed = s.trim();
+            // Accept ISO/MySQL date & datetime strings; check basic validity.
+            if is_plausible_temporal_string(trimmed, ctx.sql_mode) {
+                Ok(CoercionOutcome::clean(datum))
+            } else {
+                let msg = format!(
+                    "Incorrect datetime value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    Err(ExecutorError::mysql(1292, "22007", msg))
+                } else {
+                    Ok(CoercionOutcome::with_diag(
+                        Datum::String("0000-00-00 00:00:00".to_string()),
+                        DiagnosticLevel::Warning,
+                        1292,
+                        msg,
+                    ))
+                }
+            }
+        }
+        other => Ok(CoercionOutcome::clean(other)),
+    }
+}
+
+fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    // Zero date check
+    let is_zero_date =
+        s == "0000-00-00" || s == "0000-00-00 00:00:00" || s.starts_with("0000-00-00 00:00:00.");
+    if is_zero_date {
+        return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
+    }
+    // Must start with ASCII digits (YYYY-MM-DD, YYYYMMDD, YY-MM-DD, etc.)
+    let bytes = s.as_bytes();
+    if bytes.len() < 6 || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    // Check YYYY-MM-DD [HH:MM:SS[.fff]] calendar and clock bounds when hyphenated
+    let mut split_dt = s.splitn(2, [' ', 'T']);
+    let date_part = split_dt.next().unwrap_or(s);
+    let time_part = split_dt.next();
+    let parts: Vec<&str> = date_part.split(['-', '/', '.']).collect();
+    if parts.len() == 3 {
+        let Ok(year) = parts[0].parse::<u32>() else {
+            return false;
+        };
+        let Ok(month) = parts[1].parse::<u32>() else {
+            return false;
+        };
+        let Ok(day) = parts[2].parse::<u32>() else {
+            return false;
+        };
+        if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
+            return false;
+        }
+        if month > 12 || day > 31 {
+            return false;
+        }
+        if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
+            let max_day = days_in_month(year, month);
+            if day > max_day {
+                return false;
+            }
+        }
+        if let Some(tp) = time_part {
+            let tp = tp.trim();
+            if !tp.is_empty() {
+                let hms = tp.split('.').next().unwrap_or(tp);
+                let tparts: Vec<&str> = hms.split(':').collect();
+                if tparts.len() != 3 {
+                    return false;
+                }
+                let Ok(h) = tparts[0].parse::<u32>() else {
+                    return false;
+                };
+                let Ok(m) = tparts[1].parse::<u32>() else {
+                    return false;
+                };
+                let Ok(sec) = tparts[2].parse::<u32>() else {
+                    return false;
+                };
+                if h > 23 || m > 59 || sec > 59 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // Compact numeric YYYYMMDD / YYYYMMDDHHMMSS
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strict_ctx() -> CoerceContext<'static> {
+        CoerceContext {
+            col_name: "c",
+            row_num: 1,
+            sql_mode: SqlMode::DEFAULT,
+            ignore: false,
+        }
+    }
+
+    fn non_strict_ctx() -> CoerceContext<'static> {
+        CoerceContext {
+            col_name: "c",
+            row_num: 1,
+            sql_mode: SqlMode::EMPTY,
+            ignore: false,
+        }
+    }
+
+    #[test]
+    fn decimal_into_integer_rounds_instead_of_zero() {
+        let meta = ColumnTypeMeta::default();
+        let res = coerce_for_column(
+            Datum::Decimal {
+                value: 1275,
+                scale: 2,
+            },
+            &DataType::Int,
+            &meta,
+            strict_ctx(),
+        )
+        .unwrap();
+        assert_eq!(res.value, Datum::Int(13));
+
+        let neg = coerce_for_column(
+            Datum::Decimal {
+                value: -25,
+                scale: 1,
+            },
+            &DataType::Int,
+            &meta,
+            strict_ctx(),
+        )
+        .unwrap();
+        assert_eq!(neg.value, Datum::Int(-3));
+    }
+
+    #[test]
+    fn decimal_rescaling_preserves_trailing_zeros_and_checks_precision() {
+        let meta = ColumnTypeMeta::default();
+        let dt = DataType::Decimal {
+            precision: 6,
+            scale: 3,
+        };
+        let res = coerce_for_column(
+            Datum::Decimal {
+                value: 10055,
+                scale: 2,
+            },
+            &dt,
+            &meta,
+            strict_ctx(),
+        )
+        .unwrap();
+        assert_eq!(
+            res.value,
+            Datum::Decimal {
+                value: 100550,
+                scale: 3
+            }
+        );
+        assert_eq!(res.value.to_display_string(), "100.550");
+        assert!(res.diagnostics.is_empty());
+
+        // Precision overflow (1000.000 exceeds DECIMAL(6,3) max 999.999)
+        let err = coerce_for_column(Datum::Int(1000), &dt, &meta, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1264, .. }));
+
+        // Non-strict clamps to 999.999 with warning 1264
+        let clamped = coerce_for_column(Datum::Int(1000), &dt, &meta, non_strict_ctx()).unwrap();
+        assert_eq!(clamped.value.to_display_string(), "999.999");
+        assert_eq!(clamped.diagnostics[0].code, 1264);
+    }
+
+    #[test]
+    fn integer_range_checks_signed_and_unsigned() {
+        let signed = ColumnTypeMeta::default();
+        let unsigned = ColumnTypeMeta {
+            unsigned: true,
+            ..Default::default()
+        };
+        // TINYINT signed: -128..127
+        assert!(
+            coerce_for_column(Datum::Int(128), &DataType::TinyInt, &signed, strict_ctx()).is_err()
+        );
+        let clamped = coerce_for_column(
+            Datum::Int(128),
+            &DataType::TinyInt,
+            &signed,
+            non_strict_ctx(),
+        )
+        .unwrap();
+        assert_eq!(clamped.value, Datum::Int(127));
+        assert_eq!(clamped.diagnostics[0].code, 1264);
+
+        // TINYINT UNSIGNED: 0..255
+        let ok = coerce_for_column(Datum::Int(200), &DataType::TinyInt, &unsigned, strict_ctx())
+            .unwrap();
+        assert_eq!(ok.value, Datum::Int(200));
+        assert!(
+            coerce_for_column(Datum::Int(-1), &DataType::TinyInt, &unsigned, strict_ctx()).is_err()
+        );
+
+        // MEDIUMINT signed: -8388608..8388607
+        let med = ColumnTypeMeta {
+            medium_int: true,
+            ..Default::default()
+        };
+        assert!(
+            coerce_for_column(Datum::Int(8_388_608), &DataType::Int, &med, strict_ctx()).is_err()
+        );
+        assert!(
+            coerce_for_column(Datum::Int(8_388_607), &DataType::Int, &med, strict_ctx()).is_ok()
+        );
+    }
+
+    #[test]
+    fn varchar_length_checks_and_trailing_spaces() {
+        let meta = ColumnTypeMeta::default();
+        let dt = DataType::Varchar(4);
+
+        // Too long in strict mode -> 1406
+        let err =
+            coerce_for_column(Datum::String("abcde".into()), &dt, &meta, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1406, .. }));
+
+        // Non-strict truncates with warning 1265
+        let trunc =
+            coerce_for_column(Datum::String("abcde".into()), &dt, &meta, non_strict_ctx()).unwrap();
+        assert_eq!(trunc.value, Datum::String("abcd".into()));
+        assert_eq!(trunc.diagnostics[0].code, 1265);
+
+        // Excess trailing spaces allowed in strict mode with Note 1265
+        let sp =
+            coerce_for_column(Datum::String("abcd   ".into()), &dt, &meta, strict_ctx()).unwrap();
+        assert_eq!(sp.value, Datum::String("abcd".into()));
+        assert_eq!(sp.diagnostics[0].level, DiagnosticLevel::Note);
+        assert_eq!(sp.diagnostics[0].code, 1265);
+    }
+
+    #[test]
+    fn bool_coercion_into_int_column() {
+        let meta = ColumnTypeMeta::default();
+        let t = coerce_for_column(Datum::Bool(true), &DataType::Int, &meta, strict_ctx()).unwrap();
+        assert_eq!(t.value, Datum::Int(1));
+        let f = coerce_for_column(Datum::Bool(false), &DataType::Int, &meta, strict_ctx()).unwrap();
+        assert_eq!(f.value, Datum::Int(0));
+    }
+}

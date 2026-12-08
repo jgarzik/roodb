@@ -94,6 +94,12 @@ impl SqlMode {
         self.0
     }
 
+    /// Reconstruct from raw bits, masking to known flags.
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & ((1 << 19) - 1))
+    }
+
     /// True if no modes are set.
     #[inline]
     pub const fn is_empty(self) -> bool {

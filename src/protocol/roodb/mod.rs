@@ -631,6 +631,7 @@ where
                     data_type: crate::catalog::DataType::Varchar(255),
                     nullable: true,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 };
                 let def = ColumnDefinition41::from_output_column(&col, "", &schema);
                 self.out().packet(&def.encode());
@@ -653,6 +654,7 @@ where
                     data_type: crate::catalog::DataType::Varchar(255),
                     nullable: true,
                     collation: crate::collation::CollationId::DEFAULT,
+                    type_meta: Default::default(),
                 };
                 let def = ColumnDefinition41::from_output_column(&col, "", &schema);
                 self.out().packet(&def.encode());

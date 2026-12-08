@@ -1043,6 +1043,7 @@ impl FkRuntimeHost {
                 default_value: c.default.clone(),
                 is_outer_ref: false,
                 collation: c.effective_collation(),
+                type_meta: c.type_meta,
             })
             .collect();
         let pk_indices: Vec<usize> = child_def

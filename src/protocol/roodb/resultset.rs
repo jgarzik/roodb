@@ -47,6 +47,19 @@ impl ColumnDefinition41 {
             }
             _ => crate::collation::CollationId::Binary.id(),
         };
+        let mut flags = datatype_flags(&col.data_type, col.nullable);
+        if col.type_meta.unsigned {
+            flags |= super::types::column_flags::UNSIGNED;
+        }
+        if col.type_meta.zerofill {
+            flags |= super::types::column_flags::ZEROFILL | super::types::column_flags::UNSIGNED;
+        }
+        let column_length = col
+            .type_meta
+            .effective_zerofill_width(&col.data_type)
+            .or(col.type_meta.display_width)
+            .map(u32::from)
+            .unwrap_or_else(|| datatype_column_length(&col.data_type));
         ColumnDefinition41 {
             catalog: "def".to_string(),
             schema: schema.to_string(),
@@ -55,10 +68,13 @@ impl ColumnDefinition41 {
             name: col.name.clone(),
             org_name: col.name.clone(),
             character_set,
-            column_length: datatype_column_length(&col.data_type),
+            column_length,
             column_type: datatype_to_protocol(&col.data_type),
-            flags: datatype_flags(&col.data_type, col.nullable),
-            decimals: 0,
+            flags,
+            decimals: match col.data_type {
+                crate::catalog::DataType::Decimal { scale, .. } => scale,
+                _ => 0,
+            },
         }
     }
 
@@ -233,6 +249,32 @@ pub fn encode_text_row(row: &Row) -> Vec<u8> {
     buf
 }
 
+/// Encode a result set row (text protocol), applying `ZEROFILL` zero-padding
+/// when any column carries `type_meta.zerofill`.
+pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
+    if columns.is_empty() {
+        return encode_text_row(row);
+    }
+    let mut buf = Vec::new();
+    for (idx, datum) in row.iter().enumerate() {
+        if let Some(col) = columns.get(idx) {
+            if let Some(width) = col.type_meta.effective_zerofill_width(&col.data_type) {
+                if !datum.is_null() {
+                    let s = datum.to_display_string();
+                    let w = width as usize;
+                    if s.len() < w && !s.starts_with('-') {
+                        let padded = format!("{}{}", "0".repeat(w - s.len()), s);
+                        buf.extend_from_slice(&encode_length_encoded_string(&padded));
+                        continue;
+                    }
+                }
+            }
+        }
+        buf.extend_from_slice(&datum_to_text_bytes(datum));
+    }
+    buf
+}
+
 /// Encode column count packet
 pub fn encode_column_count(count: u64) -> Vec<u8> {
     encode_length_encoded_int(count)
@@ -257,6 +299,7 @@ mod tests {
             data_type: DataType::Int,
             nullable: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         };
 
         let def = ColumnDefinition41::from_output_column(&col, "users", "test");

@@ -369,6 +369,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -380,6 +381,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             result_type: DataType::Boolean,
         };
@@ -436,6 +438,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -447,6 +450,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             })),
             result_type: DataType::Boolean,
         };

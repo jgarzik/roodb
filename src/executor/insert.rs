@@ -75,6 +75,8 @@ pub struct Insert {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     /// Compiled CHECK and FOREIGN KEY constraints for this table
     constraints: TableConstraints,
+    /// Diagnostic warnings/notes accumulated during INSERT execution
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 impl Insert {
@@ -154,6 +156,7 @@ impl Insert {
             indexes: TableIndexes::default(),
             trigger_host: None,
             constraints: TableConstraints::empty(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -311,7 +314,9 @@ impl Executor for Insert {
             None
         };
 
+        let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
         'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
+            let row_num = (row_idx + 1) as u64;
             if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
                 super::cancel::yield_checkpoint().await?;
             }
@@ -329,21 +334,21 @@ impl Executor for Insert {
                     }
                     Err(e) => return Err(e),
                 };
-                // Coerce value to match column type (e.g. Bytes → Bit)
-                // In non-strict mode (sql_mode lacks STRICT_TRANS_TABLES), clamp
-                // overflows to MIN/MAX with a warning instead of erroring.
-                let datum = if col_idx < self.columns.len() {
-                    let col_type = &self.columns[col_idx].data_type;
-                    match super::eval::coerce_to_column_type(datum.clone(), col_type) {
-                        Ok(d) => d,
-                        Err(super::error::ExecutorError::DataOutOfRange(_))
-                            if !strict.strict_trans_tables =>
-                        {
-                            // Non-strict mode: clamp overflow to type boundary
-                            super::eval::clamp_to_type_boundary(&datum, col_type)
-                        }
-                        Err(e) => return Err(e),
-                    }
+                // Unified strict/non-strict column coercion & validation.
+                let datum = if let Some(col) = self.columns.get(col_idx) {
+                    let outcome = super::coerce::coerce_for_column(
+                        datum,
+                        &col.data_type,
+                        &col.type_meta,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode,
+                            ignore: self.ignore,
+                        },
+                    )?;
+                    self.diagnostics.extend(outcome.diagnostics);
+                    outcome.value
                 } else {
                     datum
                 };
@@ -475,13 +480,21 @@ impl Executor for Insert {
                 user_variables: &self.user_variables,
                 strict,
                 check_storage_when_unlocked: false,
-                collect_warnings: false,
+                collect_warnings: self.ignore || !self.on_duplicate.is_empty(),
                 prefetched_parents: prefetched_parents.as_ref(),
             };
 
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
+            for (code, msg) in outcome.warnings {
+                self.diagnostics.push(crate::sql::DiagnosticCondition {
+                    level: crate::sql::DiagnosticLevel::Warning,
+                    code,
+                    sqlstate: "01000".to_string(),
+                    message: msg,
+                });
+            }
             if let Some(explicit_id) = outcome.explicit_last_insert_id {
                 self.last_insert_id = explicit_id;
             } else if outcome.inserted {
@@ -510,6 +523,10 @@ impl Executor for Insert {
 
     fn is_ignore_duplicates(&self) -> bool {
         self.ignore
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 
@@ -555,6 +572,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
             ResolvedColumn {
                 table: "users".to_string(),
@@ -565,6 +583,7 @@ mod tests {
                 default_value: None,
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
+                type_meta: Default::default(),
             },
         ];
 
@@ -620,6 +639,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
         }];
         let values = vec![vec![ResolvedExpr::Literal(Literal::String(
             "hello".to_string(),

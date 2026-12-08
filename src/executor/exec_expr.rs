@@ -3115,6 +3115,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let regex_expr = ResolvedExpr::Function {
             name: "REGEXP".to_string(),
@@ -3172,6 +3173,7 @@ mod tests {
             default_value: None,
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
+            type_meta: Default::default(),
         });
         let in_expr = ResolvedExpr::InList {
             expr: Box::new(col),
