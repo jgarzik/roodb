@@ -2092,8 +2092,11 @@ pub(crate) fn eval_function_upper(
                         result.extend_from_slice(b);
                         has_binary = true;
                     }
-                    Datum::Bit { value, .. } => {
-                        result.extend_from_slice(value.to_string().as_bytes())
+                    Datum::Bit { value, width } => {
+                        let byte_len = ((*width as usize).max(1)).div_ceil(8);
+                        let be = value.to_be_bytes();
+                        result.extend_from_slice(&be[8 - byte_len..]);
+                        has_binary = true;
                     }
                     Datum::Null => return Ok(Datum::Null),
                     _ => result.extend_from_slice(arg.to_display_string().as_bytes()),
@@ -2425,9 +2428,16 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::String(
-                args[0].to_display_string().chars().rev().collect(),
-            ))
+            match &args[0] {
+                Datum::Bytes(b) => {
+                    let mut rev = b.clone();
+                    rev.reverse();
+                    Ok(Datum::Bytes(rev))
+                }
+                other => Ok(Datum::String(
+                    other.to_display_string().chars().rev().collect(),
+                )),
+            }
         }
 
         "REPEAT" => {

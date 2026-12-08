@@ -324,6 +324,21 @@ impl Datum {
             (Datum::String(s), Datum::String(p)) => {
                 Some(Datum::Bool(collation.like_match(s, p, '\\')))
             }
+            (Datum::Bytes(s), Datum::String(p)) => {
+                let s_str = String::from_utf8_lossy(s);
+                Some(Datum::Bool(CollationId::Binary.like_match(&s_str, p, '\\')))
+            }
+            (Datum::String(s), Datum::Bytes(p)) => {
+                let p_str = String::from_utf8_lossy(p);
+                Some(Datum::Bool(CollationId::Binary.like_match(s, &p_str, '\\')))
+            }
+            (Datum::Bytes(s), Datum::Bytes(p)) => {
+                let s_str = String::from_utf8_lossy(s);
+                let p_str = String::from_utf8_lossy(p);
+                Some(Datum::Bool(
+                    CollationId::Binary.like_match(&s_str, &p_str, '\\'),
+                ))
+            }
             _ => {
                 let s = self.to_display_string();
                 let p = pattern.to_display_string();
@@ -858,6 +873,8 @@ impl Datum {
                 | Datum::Decimal { .. }
                 | Datum::Bool(_),
             ) => return super::key::compare_numeric_and_string(other, text).reverse(),
+            (Datum::Bytes(a), Datum::String(b)) => return a.as_slice().cmp(b.as_bytes()),
+            (Datum::String(a), Datum::Bytes(b)) => return a.as_bytes().cmp(b.as_slice()),
             _ => {}
         }
         self.cmp_collated(other, collation)

@@ -5066,7 +5066,10 @@ impl<'a> Resolver<'a> {
                 expr, data_type, ..
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
-                let target_type = convert_data_type(data_type)?;
+                let target_type = match data_type {
+                    sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
+                    _ => convert_data_type(data_type)?,
+                };
                 Ok(ResolvedExpr::Cast {
                     expr: Box::new(resolved_expr),
                     target_type,
@@ -5310,7 +5313,10 @@ impl<'a> Resolver<'a> {
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
                 if let Some(dt) = data_type {
-                    let target_type = convert_data_type(dt)?;
+                    let target_type = match dt {
+                        sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
+                        _ => convert_data_type(dt)?,
+                    };
                     Ok(ResolvedExpr::Cast {
                         expr: Box::new(resolved_expr),
                         target_type,

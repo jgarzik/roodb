@@ -7,7 +7,7 @@ SELECT @@version_comment;
 RooDB
 SELECT @@max_allowed_packet;
 @@max_allowed_packet
-16777216
+67108864
 SELECT @@character_set_client;
 @@character_set_client
 utf8mb4
@@ -19,7 +19,7 @@ SELECT @@autocommit;
 1
 SELECT @@sql_mode;
 @@sql_mode
-ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES
+ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
 SELECT @@transaction_isolation;
 @@transaction_isolation
 REPEATABLE-READ

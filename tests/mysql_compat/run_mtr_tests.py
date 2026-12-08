@@ -363,6 +363,11 @@ TIERS = {
         "foreign_key",                        # FOREIGN KEY constraints: DDL/DML, cascades, FKC=0, LOCK TABLES
         "innodb_foreign_key",                 # InnoDB FK: duplicate names, cascades, FKC=0 rebind, S-locks
     ],
+    46: [
+        "mts_strict_mode",                    # sql_mode bitflags, ColumnTypeMeta, strict/non-strict coercion, ZEROFILL, 1681
+        "mts_diagnostics_sysvars",            # DiagnosticsArea, SHOW WARNINGS/ERRORS, typed SysVar, @@var exprs, lossless DO
+        "mts_autoinc_group_by",               # AUTO_INCREMENT bounds/step/unsigned, DEFAULT CURRENT_TIMESTAMP, ONLY_FULL_GROUP_BY
+    ],
 }
 
 

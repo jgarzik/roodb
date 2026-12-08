@@ -1,3 +1,4 @@
+SET sql_mode = 'NO_ENGINE_SUBSTITUTION';
 CREATE TABLE t1 (
 id int NOT NULL,
 min_value decimal(20,10) DEFAULT '0.0000000000' NOT NULL,
@@ -23,6 +24,9 @@ INSERT INTO t1 VALUES ("0.0"),("-0.0"),("+0.0"),("01.0"),("+01.0"),("-01.0");
 INSERT INTO t1 VALUES ("-.1"),("+.1"),(".1");
 INSERT INTO t1 VALUES ("00000000000001"),("+0000000000001"),("-0000000000001");
 INSERT INTO t1 VALUES ("+111111111.11"),("111111111.11"),("-11111111.11");
+Warnings:
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 2
 SELECT * FROM t1;
 a
 0.00
@@ -37,8 +41,8 @@ a
 1.00
 1.00
 -1.00
-111111111.11
-111111111.11
+99999999.99
+99999999.99
 -11111111.11
 DROP TABLE t1;
 CREATE TABLE t1 (a decimal(10,2));
@@ -46,42 +50,53 @@ INSERT INTO t1 VALUES (0.0),("-0.0"),(+0.0),(01.0),(+01.0),(-01.0);
 INSERT INTO t1 VALUES (-.1),(+.1),(.1);
 INSERT INTO t1 VALUES (00000000000001),(+0000000000001),(-0000000000001);
 INSERT INTO t1 VALUES (+111111111.11),(111111111.11),(-11111111.11);
+Warnings:
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 2
 SELECT * FROM t1;
 a
-0.0
 0.00
-0.0
-1.0
-1.0
--1.0
--0.1
-0.1
-0.1
+0.00
+0.00
 1.00
 1.00
 -1.00
-111111111.11
-111111111.11
+-0.10
+0.10
+0.10
+1.00
+1.00
+-1.00
+99999999.99
+99999999.99
 -11111111.11
 DROP TABLE t1;
 CREATE TABLE t1 (a decimal);
 INSERT INTO t1 VALUES (-99999999999999),(-1),('+1'),('01'),('+00000000000001'),('+12345678901'),(99999999999999);
+Warnings:
+Warning	1264	Out of range value for column 'a' at row 1
+Warning	1264	Out of range value for column 'a' at row 6
+Warning	1264	Out of range value for column 'a' at row 7
 SELECT * FROM t1;
 a
--99999999999999
+-9999999999
 -1
 1
 1
 1
-12345678901
-99999999999999
+9999999999
+9999999999
 DROP TABLE t1;
 CREATE TABLE t1 (a decimal(10,5), b decimal(10,1));
 INSERT INTO t1 VALUES (123.12345, 123.12345);
+Warnings:
+Note	1265	Data truncated for column 'b' at row 1
 UPDATE t1 SET b = a;
+Warnings:
+Note	1265	Data truncated for column 'b' at row 1
 SELECT * FROM t1;
 a	b
-123.12345	123.12345
+123.12345	123.1
 DROP TABLE t1;
 CREATE TABLE t1 (d decimal(64,0));
 INSERT INTO t1 VALUES (1);
@@ -130,3 +145,4 @@ CAST(1.5 AS DECIMAL(10,2)) < CAST(2.50 AS DECIMAL(10,2))
 SELECT CAST(3.0 AS DECIMAL(10,2)) > CAST(2.50 AS DECIMAL(10,2));
 CAST(3.0 AS DECIMAL(10,2)) > CAST(2.50 AS DECIMAL(10,2))
 1
+SET sql_mode = default;

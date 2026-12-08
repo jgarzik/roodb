@@ -278,10 +278,10 @@ d	l421
 d	p422
 select a1,a2,b,max(c),min(c) from t1 where (a2 = 'a') and (b = 'b') group by a1;
 a1	a2	b	MAX(c)	MIN(c)
-a	h112	e112	h112	e112
-b	h212	e212	h212	e212
-c	h312	e312	h312	e312
-d	h412	e412	h412	e412
+a	a	b	h112	e112
+b	a	b	h212	e212
+c	a	b	h312	e312
+d	a	b	h412	e412
 select a1,max(c),min(c)      from t1 where (a2 = 'a') and (b = 'b') group by a1;
 a1	MAX(c)	MIN(c)
 a	h112	e112
@@ -290,24 +290,24 @@ c	h312	e312
 d	h412	e412
 select a1,a2,b,       max(c) from t1 where (b = 'b') group by a1,a2;
 a1	a2	b	MAX(c)
-a	a	h112	h112
-a	b	p122	p122
-b	a	h212	h212
-b	b	p222	p222
-c	a	h312	h312
-c	b	p322	p322
-d	a	h412	h412
-d	b	p422	p422
+a	a	b	h112
+a	b	b	p122
+b	a	b	h212
+b	b	b	p222
+c	a	b	h312
+c	b	b	p322
+d	a	b	h412
+d	b	b	p422
 select a1,a2,b,min(c),max(c) from t1 where (b = 'b') group by a1,a2;
 a1	a2	b	MIN(c)	MAX(c)
-a	a	e112	e112	h112
-a	b	m122	m122	p122
-b	a	e212	e212	h212
-b	b	m222	m222	p222
-c	a	e312	e312	h312
-c	b	m322	m322	p322
-d	a	e412	e412	h412
-d	b	m422	m422	p422
+a	a	b	e112	h112
+a	b	b	m122	p122
+b	a	b	e212	h212
+b	b	b	m222	p222
+c	a	b	e312	h312
+c	b	b	m322	p322
+d	a	b	e412	h412
+d	b	b	m422	p422
 select a1,a2, max(c)         from t1 where (b = 'b') group by a1,a2;
 a1	a2	MAX(c)
 a	a	h112
@@ -320,13 +320,15 @@ d	a	h412
 d	b	p422
 select a1,a2,b,min(c),max(c) from t1 where a1 = 'a' and (a2 = 'a') and (b = 'b') group by a1;
 a1	a2	b	MIN(c)	MAX(c)
-a	e112	h112	e112	h112
+a	a	b	e112	h112
+SET sql_mode = '';
 select a1,a2,b,min(c),max(c) from t1 where (a1 = 'b' or a1 = 'd' or a1 = 'a' or a1 = 'c') and (a2 > 'a') and (b = 'b') group by a1;
 a1	a2	b	MIN(c)	MAX(c)
-a	m122	p122	m122	p122
-b	m222	p222	m222	p222
-c	m322	p322	m322	p322
-d	m422	p422	m422	p422
+a	b	b	m122	p122
+b	b	b	m222	p222
+c	b	b	m322	p322
+d	b	b	m422	p422
+SET sql_mode = default;
 select a1,min(c),max(c) from t1 where a1 = 'a' group by a1,a2,b;
 a1	MIN(c)	MAX(c)
 a	a111	d111

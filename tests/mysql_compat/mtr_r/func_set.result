@@ -93,7 +93,21 @@ INSERT INTO t1 VALUES
 SELECT 'using string   ' AS param, FIND_IN_SET('foxtrot', s) AS f, s FROM t1
 UNION
 SELECT 'using column  ', FIND_IN_SET(c, s), s FROM t1;
+param	f	s
+using string   	3	bravo,delta,foxtrot
+using string   	1	foxtrot
+using string   	0	alpha
+using column  	3	bravo,delta,foxtrot
+using column  	1	foxtrot
+using column  	0	alpha
 SELECT 'invalid string   ' AS param, FIND_IN_SET('zulu', s) AS f, s FROM t1
 UNION
 SELECT 'invalid column  ', FIND_IN_SET(z, s), s FROM t1;
+param	f	s
+invalid string   	0	bravo,delta,foxtrot
+invalid string   	0	foxtrot
+invalid string   	0	alpha
+invalid column  	0	bravo,delta,foxtrot
+invalid column  	0	foxtrot
+invalid column  	0	alpha
 DROP TABLE t1;

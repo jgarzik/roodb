@@ -4,7 +4,7 @@ DROP DATABASE IF EXISTS test_db;
 CREATE TABLE t1 (a INT);
 CREATE TABLE IF NOT EXISTS t1 (a INT);
 CREATE TABLE t1 (a INT);
-ERROR 42S01: internal error: table 't1' already exists
+ERROR 42S01: internal error: table 'test.t1' already exists
 INSERT INTO t1 VALUES (1), (2), (3);
 SELECT * FROM t1 ORDER BY a;
 a

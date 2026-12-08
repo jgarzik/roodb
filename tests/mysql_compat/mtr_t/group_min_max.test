@@ -136,8 +136,10 @@ select a1,a2, max(c)         from t1 where (b = 'b') group by a1,a2;
 
 --sorted_result
 select a1,a2,b,min(c),max(c) from t1 where a1 = 'a' and (a2 = 'a') and (b = 'b') group by a1;
+SET sql_mode = '';
 --sorted_result
 select a1,a2,b,min(c),max(c) from t1 where (a1 = 'b' or a1 = 'd' or a1 = 'a' or a1 = 'c') and (a2 > 'a') and (b = 'b') group by a1;
+SET sql_mode = default;
 --sorted_result
 select a1,min(c),max(c) from t1 where a1 = 'a' group by a1,a2,b;
 

@@ -1,0 +1,118 @@
+#------------------------------------------------------------------------
+# AUTO_INCREMENT: increment/offset, NO_AUTO_VALUE_ON_ZERO, exhaustion (1467)
+#------------------------------------------------------------------------
+CREATE TABLE t_ai_step (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(10));
+SET SESSION auto_increment_increment = 5, SESSION auto_increment_offset = 2;
+INSERT INTO t_ai_step (v) VALUES ('a'), ('b'), ('c');
+SELECT LAST_INSERT_ID();
+LAST_INSERT_ID()
+2
+SELECT * FROM t_ai_step ORDER BY id;
+id	v
+2	a
+7	b
+12	c
+SET SESSION auto_increment_increment = 3, SESSION auto_increment_offset = 10;
+INSERT INTO t_ai_step (v) VALUES ('d'), ('e');
+SELECT * FROM t_ai_step ORDER BY id;
+id	v
+2	a
+7	b
+12	c
+13	d
+16	e
+SET SESSION auto_increment_increment = DEFAULT, SESSION auto_increment_offset = DEFAULT;
+DROP TABLE t_ai_step;
+CREATE TABLE t_ai_zero (id INT PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_zero VALUES (0);
+SELECT * FROM t_ai_zero;
+id
+1
+SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+INSERT INTO t_ai_zero VALUES (0);
+SELECT * FROM t_ai_zero ORDER BY id;
+id
+0
+1
+SET sql_mode = DEFAULT;
+DROP TABLE t_ai_zero;
+CREATE TABLE t_ai_tiny (id TINYINT PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_tiny VALUES (126);
+INSERT INTO t_ai_tiny VALUES (NULL);
+INSERT INTO t_ai_tiny VALUES (NULL);
+ERROR HY000: Failed to read auto-increment value from storage engine
+SELECT * FROM t_ai_tiny ORDER BY id;
+id
+126
+127
+DROP TABLE t_ai_tiny;
+CREATE TABLE t_ai_bigu (id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT);
+INSERT INTO t_ai_bigu VALUES (18446744073709551614);
+INSERT INTO t_ai_bigu VALUES (NULL);
+SELECT LAST_INSERT_ID();
+LAST_INSERT_ID()
+18446744073709551615
+INSERT INTO t_ai_bigu VALUES (NULL);
+ERROR HY000: Failed to read auto-increment value from storage engine
+SELECT * FROM t_ai_bigu ORDER BY id;
+id
+18446744073709551614
+18446744073709551615
+DROP TABLE t_ai_bigu;
+#------------------------------------------------------------------------
+# DEFAULT CURRENT_TIMESTAMP and SET timestamp
+#------------------------------------------------------------------------
+SET timestamp = 1700000000;
+SELECT UNIX_TIMESTAMP(), NOW(), CURDATE(), CURTIME();
+UNIX_TIMESTAMP()	NOW()	CURDATE()	CURTIME()
+1700000000	2023-11-14 22:13:20	2023-11-14	22:13:20
+CREATE TABLE t_ts (
+id INT PRIMARY KEY,
+created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO t_ts (id) VALUES (1);
+INSERT INTO t_ts VALUES (2, DEFAULT);
+SET timestamp = 1700003600;
+INSERT INTO t_ts (id) VALUES (3);
+SELECT * FROM t_ts ORDER BY id;
+id	created
+1	2023-11-14 22:13:20
+2	2023-11-14 22:13:20
+3	2023-11-14 23:13:20
+SET timestamp = DEFAULT;
+DROP TABLE t_ts;
+#------------------------------------------------------------------------
+# ONLY_FULL_GROUP_BY (1140 / 1055), PK functional dependency, first-row mode
+#------------------------------------------------------------------------
+CREATE TABLE t_gb (
+id INT PRIMARY KEY,
+grp INT NOT NULL,
+val VARCHAR(10),
+UNIQUE KEY uq_val (val)
+);
+INSERT INTO t_gb VALUES (1, 10, 'alpha'), (2, 10, 'beta'), (3, 20, 'gamma');
+SELECT val, COUNT(*) FROM t_gb;
+ERROR 42000: In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 't_gb.val'; this is incompatible with sql_mode=only_full_group_by
+SELECT ANY_VALUE(val), COUNT(*) FROM t_gb;
+ANY_VALUE(val)	COUNT(NULL)
+alpha	3
+SELECT grp, val FROM t_gb GROUP BY grp;
+ERROR 42000: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 't_gb.val' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+SELECT id, grp, val FROM t_gb GROUP BY id ORDER BY id;
+id	grp	val
+1	10	alpha
+2	10	beta
+3	20	gamma
+SELECT grp, val, COUNT(*) FROM t_gb WHERE val = 'alpha' GROUP BY grp;
+grp	val	COUNT(NULL)
+10	alpha	1
+SET sql_mode = '';
+SELECT grp, val, COUNT(*) FROM t_gb GROUP BY grp ORDER BY grp;
+grp	val	COUNT(NULL)
+10	alpha	2
+20	gamma	1
+SELECT val, COUNT(*) FROM t_gb;
+val	COUNT(NULL)
+alpha	3
+SET sql_mode = DEFAULT;
+DROP TABLE t_gb;

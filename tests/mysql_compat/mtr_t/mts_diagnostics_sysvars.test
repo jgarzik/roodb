@@ -1,0 +1,71 @@
+#
+# MTS Pillar 1: Unified DiagnosticsArea (SHOW WARNINGS/ERRORS/COUNT,
+# @@warning_count, @@error_count, max_error_count, lossless DO) and
+# typed SysVar registry (general @@var expressions, strict SET, SHOW VARIABLES).
+#
+
+--echo #------------------------------------------------------------------------
+--echo # DiagnosticsArea: SHOW WARNINGS/ERRORS/COUNT, LIMIT, @@warning_count/@@error_count
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_diag (a TINYINT);
+INSERT IGNORE INTO t_diag VALUES (200), (300), (-200);
+SHOW COUNT(*) WARNINGS;
+SHOW COUNT(*) ERRORS;
+SHOW WARNINGS;
+SHOW WARNINGS LIMIT 2;
+SHOW WARNINGS LIMIT 1, 1;
+SELECT @@warning_count, @@error_count;
+
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_diag VALUES (200);
+SHOW COUNT(*) ERRORS;
+SHOW ERRORS;
+SHOW WARNINGS;
+SELECT @@warning_count, @@error_count;
+
+# max_error_count caps stored diagnostics while @@warning_count reflects total
+SET max_error_count = 1;
+INSERT IGNORE INTO t_diag VALUES (200), (300), (400);
+SHOW COUNT(*) WARNINGS;
+SHOW WARNINGS;
+SELECT @@warning_count;
+SET max_error_count = DEFAULT;
+DROP TABLE t_diag;
+
+--echo #------------------------------------------------------------------------
+--echo # Lossless DO error propagation
+--echo #------------------------------------------------------------------------
+DO 1 + 1;
+--error ER_NO_SUCH_TABLE
+DO (SELECT a FROM nonexistent_do_table);
+
+--echo #------------------------------------------------------------------------
+--echo # Typed SysVar registry: strict SET errors (1193/1228/1229/1238)
+--echo #------------------------------------------------------------------------
+--error ER_UNKNOWN_SYSTEM_VARIABLE
+SET @@no_such_sysvar = 1;
+--error ER_UNKNOWN_SYSTEM_VARIABLE
+SELECT @@no_such_sysvar;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@version = 'fake';
+--error ER_GLOBAL_VARIABLE
+SET SESSION max_connections = 100;
+--error ER_LOCAL_VARIABLE
+SET GLOBAL timestamp = 100;
+
+--echo #------------------------------------------------------------------------
+--echo # General @@var evaluation inside arbitrary expressions and WHERE clauses
+--echo #------------------------------------------------------------------------
+SET SESSION transaction_read_only = 0;
+SELECT @@transaction_read_only = 0, @@session.transaction_read_only != 1, @@global.autocommit + 10;
+
+CREATE TABLE t_sv (id INT PRIMARY KEY);
+INSERT INTO t_sv VALUES (0), (1), (2);
+SELECT id FROM t_sv WHERE id = @@transaction_read_only;
+SET SESSION transaction_read_only = 1;
+SELECT id FROM t_sv WHERE id = @@transaction_read_only;
+SET SESSION transaction_read_only = 0;
+DROP TABLE t_sv;
+
+SHOW SESSION VARIABLES LIKE 'sql_mode';
+SHOW GLOBAL VARIABLES LIKE 'auto_increment_%';

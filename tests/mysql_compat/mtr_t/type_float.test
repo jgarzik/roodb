@@ -4,7 +4,6 @@
 #
 
 # [RooDB-skip] --let $DEFAULT_ENGINE = ... (line 2)
-# [RooDB-skip] SET sql_mode = ... (line 8)
 # [RooDB-skip] show full columns (lines 17, 66)
 # [RooDB-skip] show create table (lines 49, 134)
 # [RooDB-skip] CREATE TABLE ... SELECT (lines 44, 129, 141-153)
@@ -24,6 +23,8 @@
 # [RooDB-skip] UNSIGNED on FLOAT/DOUBLE deprecation tests (lines 451-503)
 # [RooDB-skip] Float overflow at line 242+ (too strict)
 # [RooDB-skip] format() and group_concat() (lines 316-329)
+
+SET sql_mode = 'NO_ENGINE_SUBSTITUTION';
 
 #
 # Basic float expressions
@@ -202,3 +203,4 @@ SELECT * FROM t1 ORDER BY f;
 DROP TABLE t1;
 
 --echo # End of type_float tests
+SET sql_mode = default;

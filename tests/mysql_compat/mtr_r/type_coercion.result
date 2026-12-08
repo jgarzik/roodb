@@ -1,16 +1,16 @@
 DROP TABLE IF EXISTS t1;
 SELECT 1 = '1';
 1 = '1'
-0
+1
 SELECT 1 = '1.0';
 1 = '1.0'
-0
+1
 SELECT 1 = '1abc';
 1 = '1abc'
-0
+1
 SELECT 0 = 'abc';
 0 = 'abc'
-0
+1
 SELECT 1 < '2';
 1 < '2'
 1
@@ -22,7 +22,7 @@ SELECT '10' < 9;
 0
 SELECT 10 < '9';
 10 < '9'
-1
+0
 SELECT '5' + 3;
 '5' + 3
 8
@@ -86,15 +86,20 @@ INSERT INTO t1 VALUES (3, 3.00, 'abc', '2025-12-31');
 INSERT INTO t1 VALUES (100, 100.00, '100', '2025-01-15');
 SELECT i FROM t1 WHERE i = '2' ORDER BY i;
 i
+2
 SELECT i FROM t1 WHERE i > '1' ORDER BY i;
 i
+2
+3
+100
 SELECT v FROM t1 WHERE v = 100 ORDER BY v;
 v
+100
+100
 SELECT v FROM t1 WHERE v > 50 ORDER BY i;
 v
 100
 200
-abc
 100
 SELECT i, d, i + d AS sum_id, i * d AS prod_id FROM t1 ORDER BY i;
 i	d	sum_id	prod_id
@@ -110,6 +115,9 @@ abc	0	10
 100	100	110
 SELECT i FROM t1 WHERE i BETWEEN '1' AND '3' ORDER BY i;
 i
+1
+2
+3
 SELECT i FROM t1 WHERE d BETWEEN 1 AND 3 ORDER BY i;
 i
 1
@@ -117,14 +125,17 @@ i
 3
 SELECT i FROM t1 WHERE i IN ('1', '3', '100') ORDER BY i;
 i
+1
+3
+100
 SELECT i FROM t1 WHERE d IN (1.50, 3.00) ORDER BY i;
 i
 1
 3
 SELECT i, CASE i WHEN '1' THEN 'one' WHEN '2' THEN 'two' ELSE 'other' END AS word FROM t1 ORDER BY i;
 i	word
-1	other
-2	other
+1	one
+2	two
 3	other
 100	other
 SELECT dt FROM t1 WHERE dt = '2025-01-15' ORDER BY dt;

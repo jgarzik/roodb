@@ -36,9 +36,11 @@ DROP TABLE t5;
 # INSERT IGNORE with subquery
 CREATE TABLE t6 (a CHAR(1));
 INSERT IGNORE INTO t6 (SELECT 'hello world');
+Warnings:
+Warning	1265	Data truncated for column 'a' at row 1
 SELECT * FROM t6;
 a
-hello world
+h
 DROP TABLE t6;
 # ABS on various types
 SELECT ABS(-42);

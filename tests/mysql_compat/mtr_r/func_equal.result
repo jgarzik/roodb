@@ -13,7 +13,7 @@ select "A"<=>"B","A"<=>NULL,NULL<=>"A";
 0	0	0
 select 0<=>0.0, 0.0<=>0E0, 0E0<=>"0", 10.0<=>1E1, 10<=>10.0, 10<=>1E1;
 0 <=> 0.0	0.0 <=> 0	0 <=> '0'	10.0 <=> 10	10 <=> 10.0	10 <=> 10
-1	1	0	1	1	1
+1	1	1	1	1	1
 select 1.0<=>0E1,10<=>NULL,NULL<=>0.0, NULL<=>0E0;
 1.0 <=> 0	10 <=> NULL	NULL <=> 0.0	NULL <=> 0
 0	0	0	0
@@ -37,8 +37,10 @@ create table t1 (a bigint unsigned);
 insert into t1 values (4828532208463511553);
 select * from t1 where a = '4828532208463511553';
 a
+4828532208463511553
 select * from t1 where a in ('4828532208463511553');
 a
+4828532208463511553
 drop table t1;
 # 33790919: Null-safe compare works incorrectly with TIMESTAMP in trigger
 CREATE TABLE t1(id INT, ts TIMESTAMP NULL DEFAULT NULL);

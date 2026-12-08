@@ -26,6 +26,7 @@ pub mod lifecycle;
 pub mod lock_tables;
 pub mod locking;
 pub mod metadata_locks;
+pub mod mts_pillar1;
 pub mod prepared;
 pub mod processlist;
 pub mod protocol_tests;

@@ -19,5 +19,5 @@ replace into t1 values (126,"first updated");
 select * from t1;
 a	b
 63	middle
-126	first
+126	first updated
 drop table t1;

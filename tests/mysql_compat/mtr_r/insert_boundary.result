@@ -96,7 +96,7 @@ DROP TABLE t1;
 CREATE TABLE t1 (id INT PRIMARY KEY, name VARCHAR(20));
 INSERT INTO t1 VALUES (1, 'first');
 INSERT INTO t1 VALUES (1, 'duplicate');
-ERROR 23000: Raft error: Raft error: Duplicate key: row in 't1' already exists
+ERROR 23000: Duplicate entry '1' for key 'test.t1.PRIMARY'
 SELECT * FROM t1;
 id	name
 1	first
@@ -123,14 +123,16 @@ DROP TABLE t1, t2;
 CREATE TABLE t1 (a INT, b DECIMAL(10,2), c VARCHAR(20));
 INSERT INTO t1 VALUES ('5', '3.14', 42);
 INSERT INTO t1 VALUES ('10', '2.718', 100);
+Warnings:
+Note	1265	Data truncated for column 'b' at row 1
 SELECT * FROM t1 ORDER BY a;
 a	b	c
 5	3.14	42
-10	2.71	100
+10	2.72	100
 SELECT a + 1, b + 1.0, CONCAT(c, '_suffix') FROM t1 ORDER BY a;
 a + 1	b + 1.0	CONCAT(c,'_suffix')
 6	4.14	42_suffix
-11	3.71	100_suffix
+11	3.72	100_suffix
 DROP TABLE t1;
 CREATE TABLE t1 (a VARCHAR(10), b VARCHAR(10));
 INSERT INTO t1 VALUES ('', NULL);

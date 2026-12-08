@@ -80,6 +80,8 @@ id	c1	c2
 1	10	20
 2	NULL	50
 INSERT IGNORE INTO t1 VALUES (5, 10, 10), (6, -1, 10), (7, 20, 30);
+Warnings:
+Warning	3819	Check constraint 't1_chk_1' is violated.
 SELECT * FROM t1 ORDER BY id;
 id	c1	c2
 1	10	20
@@ -89,6 +91,8 @@ id	c1	c2
 UPDATE t1 SET c1 = -5 WHERE id = 1;
 ERROR HY000: Check constraint 't1_chk_1' is violated.
 UPDATE IGNORE t1 SET c1 = -5 WHERE id = 1;
+Warnings:
+Warning	3819	Check constraint 't1_chk_1' is violated.
 SELECT * FROM t1 ORDER BY id;
 id	c1	c2
 1	10	20

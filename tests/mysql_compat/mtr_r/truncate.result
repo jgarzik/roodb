@@ -14,9 +14,9 @@ SELECT * FROM t1;
 a	b	c1
 DROP TABLE t1;
 SELECT count(*) FROM t1;
-ERROR 42S02: Table 't1' not found
+ERROR 42S02: Table 'test.t1' not found
 TRUNCATE non_existing_table;
-ERROR 42S02: Table 'non_existing_table' not found
+ERROR 42S02: Table 'test.non_existing_table' not found
 CREATE TABLE t1 (a integer NOT NULL PRIMARY KEY);
 INSERT INTO t1 (a) VALUES (1),(2);
 TRUNCATE TABLE t1;

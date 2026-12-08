@@ -1,0 +1,119 @@
+#
+# MTS Pillar 1: Typed sql_mode, ColumnTypeMeta, strict/non-strict coercion,
+# ZEROFILL, warning 1681, and CAST(hex AS CHAR) (MySQL 8.0 exact semantics).
+#
+
+--echo #------------------------------------------------------------------------
+--echo # sql_mode parsing, composites, DEFAULT, and error 1231
+--echo #------------------------------------------------------------------------
+SELECT @@sql_mode;
+
+--error ER_WRONG_VALUE_FOR_VAR
+SET sql_mode = 'NO_SUCH_SQL_MODE';
+
+SET sql_mode = 'ANSI';
+SELECT @@sql_mode;
+
+SET sql_mode = 'TRADITIONAL';
+SELECT @@sql_mode;
+
+SET sql_mode = '';
+SELECT @@sql_mode;
+
+SET sql_mode = DEFAULT;
+SELECT @@sql_mode;
+
+--echo #------------------------------------------------------------------------
+--echo # Integer signed/unsigned/MEDIUMINT bounds: strict (1264) vs non-strict/IGNORE
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_int (
+  ti TINYINT,
+  tiu TINYINT UNSIGNED,
+  si SMALLINT,
+  siu SMALLINT UNSIGNED,
+  mi MEDIUMINT,
+  miu MEDIUMINT UNSIGNED,
+  i INT,
+  iu INT UNSIGNED
+);
+
+INSERT INTO t_int VALUES (127, 255, 32767, 65535, 8388607, 16777215, 2147483647, 4294967295);
+INSERT INTO t_int VALUES (-128, 0, -32768, 0, -8388608, 0, -2147483648, 0);
+
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_int (ti) VALUES (128);
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_int (tiu) VALUES (-1);
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_int (mi) VALUES (8388608);
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_int (miu) VALUES (16777216);
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_int (iu) VALUES (-5);
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t_int (i) VALUES ('not_a_number');
+
+# INSERT IGNORE clamps with warnings
+INSERT IGNORE INTO t_int VALUES (200, -5, 40000, -1, 9000000, -2, 3000000000, -9);
+SELECT * FROM t_int ORDER BY ti;
+
+# Non-strict mode clamps with warnings
+SET sql_mode = '';
+INSERT INTO t_int (ti, tiu, mi, miu) VALUES (-200, 999, -9000000, 99999999);
+SELECT ti, tiu, mi, miu FROM t_int WHERE ti = -128 AND tiu = 255;
+SET sql_mode = DEFAULT;
+DROP TABLE t_int;
+
+--echo #------------------------------------------------------------------------
+--echo # DECIMAL(p,s) scale, trailing zeros, rounding (Note 1265), overflow (1264)
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_dec (id INT PRIMARY KEY, d DECIMAL(6,3), du DECIMAL(6,2) UNSIGNED);
+INSERT INTO t_dec VALUES (1, 100.55, 12.3);
+INSERT INTO t_dec VALUES (2, 1.2346, 9.995);
+SELECT * FROM t_dec ORDER BY id;
+
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_dec VALUES (3, 1000.000, 1.00);
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_dec VALUES (4, 1.000, -0.01);
+
+INSERT IGNORE INTO t_dec VALUES (5, 12345.67, -5.5);
+SELECT * FROM t_dec WHERE id = 5;
+DROP TABLE t_dec;
+
+--echo #------------------------------------------------------------------------
+--echo # VARCHAR / CHAR / BINARY / VARBINARY length, padding, trailing spaces
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_str (id INT PRIMARY KEY, v VARCHAR(4), b BINARY(3), vb VARBINARY(3));
+INSERT INTO t_str VALUES (1, 'abcd', 0x61, 0x61);
+INSERT INTO t_str VALUES (2, 'ab   ', 0x616263, 0x6162);
+SELECT id, v, LENGTH(v), HEX(b), HEX(vb) FROM t_str ORDER BY id;
+
+--error ER_DATA_TOO_LONG
+INSERT INTO t_str (id, v) VALUES (3, 'abcde');
+--error ER_DATA_TOO_LONG
+INSERT INTO t_str (id, vb) VALUES (4, 0x01020304);
+
+INSERT IGNORE INTO t_str VALUES (5, 'abcdef', 0x01020304, 0x01020304);
+SELECT id, v, HEX(b), HEX(vb) FROM t_str WHERE id = 5;
+DROP TABLE t_str;
+
+--echo #------------------------------------------------------------------------
+--echo # YEAR, BIT, ZEROFILL + warning 1681, and CAST(X'6869' AS CHAR)
+--echo #------------------------------------------------------------------------
+CREATE TABLE t_misc (
+  id INT(5) ZEROFILL PRIMARY KEY,
+  y YEAR,
+  b BIT(4)
+);
+INSERT INTO t_misc VALUES (42, 70, b'1010'), (7, 69, 15);
+SELECT id, y, b+0 FROM t_misc ORDER BY id;
+
+--error ER_WARN_DATA_OUT_OF_RANGE
+INSERT INTO t_misc VALUES (100, 1899, 1);
+--error ER_DATA_TOO_LONG
+INSERT INTO t_misc VALUES (101, 2024, 16);
+DROP TABLE t_misc;
+
+SELECT CAST(X'6869' AS CHAR), CAST(X'686921' AS CHAR(2));
+SELECT CAST(123.45 AS SIGNED), CAST(123.45 AS UNSIGNED);
