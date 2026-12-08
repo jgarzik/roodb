@@ -2585,8 +2585,18 @@ pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>)
 
     let mut parts = Vec::new();
 
+    let tbl_cs = td.default_collation.charset();
     for col in &td.columns {
         let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
+        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+            let col_coll = col.effective_collation();
+            if col_coll != td.default_collation {
+                if col_coll.charset() != tbl_cs {
+                    col_str.push_str(&format!(" CHARACTER SET {}", col_coll.charset().sql_name()));
+                }
+                col_str.push_str(&format!(" COLLATE {}", col_coll.sql_name()));
+            }
+        }
         if !col.nullable {
             col_str.push_str(" NOT NULL");
         }
@@ -2693,8 +2703,19 @@ pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>)
         Some(n) if n > 1 => format!(" AUTO_INCREMENT={n}"),
         _ => String::new(),
     };
+    let charset_opt = if td.default_collation == crate::collation::CollationId::Utf8mb40900AiCi
+        || td.default_collation != tbl_cs.default_collation()
+    {
+        format!(
+            " DEFAULT CHARSET={} COLLATE={}",
+            tbl_cs.sql_name(),
+            td.default_collation.sql_name()
+        )
+    } else {
+        format!(" DEFAULT CHARSET={}", tbl_cs.sql_name())
+    };
     format!(
-        "{create_kw} `{}` (\n  {}\n) ENGINE=RooDB{auto_inc_opt} DEFAULT CHARSET=utf8mb4",
+        "{create_kw} `{}` (\n  {}\n) ENGINE=RooDB{auto_inc_opt}{charset_opt}",
         td.name.table,
         parts.join(",\n  ")
     )

@@ -900,7 +900,8 @@ impl QueryEngine {
         let cached = match &ps.cached_plan {
             Some(cp)
                 if cp.schema_version == self.catalog.read().schema_version()
-                    && cp.temp_version == self.temp.schema_version() =>
+                    && cp.temp_version == self.temp.schema_version()
+                    && cp.collation_connection == self.session.collation_connection =>
             {
                 Some((
                     Arc::clone(&cp.compiled),
@@ -1039,7 +1040,8 @@ impl QueryEngine {
             let schema_version = catalog_guard.schema_version();
 
             let resolver = Resolver::new_with_placeholders(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let resolved = resolver
                 .resolve(parsed_stmt.clone())
                 .map_err(PlanError::Sql)?;
@@ -1058,7 +1060,12 @@ impl QueryEngine {
             let physical =
                 PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                     .map_err(PlanError::Planner)?;
-            let compiled = Arc::new(crate::executor::exec_expr::CompiledPlan::compile(physical));
+            let compiled = Arc::new(
+                crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+                    physical,
+                    self.session.collation_connection,
+                ),
+            );
 
             Ok((
                 compiled,
@@ -1085,6 +1092,7 @@ impl QueryEngine {
                 temp_version,
                 used: Arc::clone(&plan_use.used),
                 uses_temp: plan_use.uses_temp,
+                collation_connection: self.session.collation_connection,
             });
         }
 
@@ -1665,7 +1673,8 @@ impl QueryEngine {
             let catalog_guard = self.catalog.read();
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -1741,7 +1750,10 @@ impl QueryEngine {
     /// Execute a plan, reporting an execution failure to the client as a
     /// statement error. The session stays usable.
     async fn run_plan(&mut self, plan: PhysicalPlan, plan_use: PlanUse) -> ProtocolResult<Ran> {
-        let compiled = crate::executor::exec_expr::CompiledPlan::compile(plan);
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
         self.run_compiled_plan(
             &compiled,
             crate::executor::exec_expr::empty_params(),
@@ -3270,7 +3282,7 @@ impl QueryEngine {
                 Datum::Null,
                 Datum::Null,
                 Datum::Null,
-                Datum::String("utf8mb4_bin".to_string()),
+                Datum::String(def.default_collation.sql_name().to_string()),
                 Datum::Null,
                 Datum::String(String::new()),
                 Datum::String(String::new()),
@@ -3568,6 +3580,210 @@ impl QueryEngine {
                 }
             }
             return self.send_ok().await.map(Some);
+        }
+
+        // SET NAMES <charset> [COLLATE <collation>] / SET NAMES DEFAULT
+        if let Some(after_names) = strip_prefix_ci_ws(sql_trimmed, "SET NAMES") {
+            let rest = after_names.trim().trim_end_matches(';').trim();
+            if rest.eq_ignore_ascii_case("DEFAULT") {
+                self.session.collation_connection = crate::collation::CollationId::DEFAULT;
+                self.session.character_set_client = crate::collation::CharsetId::Utf8mb4;
+                self.session.character_set_results = Some(crate::collation::CharsetId::Utf8mb4);
+                return self.send_ok().await.map(Some);
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(&raw_cs) = tokens.first() {
+                let cs_name = raw_cs.trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                let cs = match crate::collation::CharsetId::from_name(cs_name) {
+                    Some(cs) => cs,
+                    None => {
+                        return self
+                            .send_error(
+                                1115,
+                                "42000",
+                                &format!("Unknown character set: '{cs_name}'"),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                };
+                let col = if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("COLLATE") {
+                    let col_name = tokens[2].trim_matches(|c| c == '\'' || c == '"' || c == '`');
+                    if col_name.eq_ignore_ascii_case("DEFAULT") {
+                        cs.default_collation()
+                    } else {
+                        match crate::collation::CollationId::from_name(col_name) {
+                            Some(c) if c.charset() == cs => c,
+                            Some(c) => {
+                                return self
+                                    .send_error(
+                                        1253,
+                                        "42000",
+                                        &format!(
+                                            "COLLATION '{}' is not valid for CHARACTER SET '{}'",
+                                            c.sql_name(),
+                                            cs.sql_name()
+                                        ),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                            None => {
+                                return self
+                                    .send_error(
+                                        1273,
+                                        "HY000",
+                                        &format!("Unknown collation: '{col_name}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    }
+                } else {
+                    cs.default_collation()
+                };
+                self.session.collation_connection = col;
+                self.session.character_set_client = cs;
+                self.session.character_set_results = Some(cs);
+                return self.send_ok().await.map(Some);
+            }
+        }
+
+        // SET CHARACTER SET <cs> / SET CHARSET <cs>
+        if let Some(after_cs) = strip_prefix_ci_ws(sql_trimmed, "SET CHARACTER SET")
+            .or_else(|| strip_prefix_ci_ws(sql_trimmed, "SET CHARSET"))
+        {
+            let cs_name = after_cs
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            let cs = if cs_name.eq_ignore_ascii_case("DEFAULT") {
+                crate::collation::CharsetId::Utf8mb4
+            } else {
+                match crate::collation::CharsetId::from_name(cs_name) {
+                    Some(cs) => cs,
+                    None => {
+                        return self
+                            .send_error(
+                                1115,
+                                "42000",
+                                &format!("Unknown character set: '{cs_name}'"),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
+            };
+            let db_col = self
+                .session
+                .database
+                .as_deref()
+                .map(|db| self.catalog.read().database_collation(db))
+                .unwrap_or(crate::collation::CollationId::DEFAULT);
+            self.session.character_set_client = cs;
+            self.session.character_set_results = Some(cs);
+            self.session.collation_connection = db_col;
+            return self.send_ok().await.map(Some);
+        }
+
+        // SET [SESSION|GLOBAL|@@] collation_connection / character_set_{client,connection,results} = val
+        if let Some((var_name, raw_val)) = parse_set_charset_var(sql_trimmed) {
+            let val = raw_val
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            match var_name {
+                "collation_connection" => {
+                    let col = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CollationId::DEFAULT
+                    } else {
+                        match crate::collation::CollationId::from_name(val) {
+                            Some(c) => c,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1273,
+                                        "HY000",
+                                        &format!("Unknown collation: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    self.session.collation_connection = col;
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_connection" => {
+                    let cs = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CharsetId::Utf8mb4
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => cs,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    self.session.collation_connection = cs.default_collation();
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_client" => {
+                    let cs = if val.eq_ignore_ascii_case("DEFAULT") {
+                        crate::collation::CharsetId::Utf8mb4
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => cs,
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    };
+                    self.session.character_set_client = cs;
+                    return self.send_ok().await.map(Some);
+                }
+                "character_set_results" => {
+                    if val.eq_ignore_ascii_case("NULL") {
+                        self.session.character_set_results = None;
+                    } else if val.eq_ignore_ascii_case("DEFAULT") {
+                        self.session.character_set_results =
+                            Some(crate::collation::CharsetId::Utf8mb4);
+                    } else {
+                        match crate::collation::CharsetId::from_name(val) {
+                            Some(cs) => self.session.character_set_results = Some(cs),
+                            None => {
+                                return self
+                                    .send_error(
+                                        1115,
+                                        "42000",
+                                        &format!("Unknown character set: '{val}'"),
+                                    )
+                                    .await
+                                    .map(Some);
+                            }
+                        }
+                    }
+                    return self.send_ok().await.map(Some);
+                }
+                _ => {}
+            }
         }
 
         // Catch-all: silently accept any other SET statement (SET NAMES, SET charset, etc.)
@@ -6527,6 +6743,63 @@ impl QueryEngine {
         }
         let sql_upper = sql_trimmed.to_uppercase();
 
+        // SHOW CREATE DATABASE / SCHEMA [IF NOT EXISTS] db
+        if sql_upper.starts_with("SHOW CREATE DATABASE ")
+            || sql_upper.starts_with("SHOW CREATE SCHEMA ")
+        {
+            let after_kw = if sql_upper.starts_with("SHOW CREATE DATABASE ") {
+                &sql_trimmed["SHOW CREATE DATABASE ".len()..]
+            } else {
+                &sql_trimmed["SHOW CREATE SCHEMA ".len()..]
+            }
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+            let (if_not_exists, raw_db) =
+                if let Some(rest) = strip_prefix_ci_ws(after_kw, "IF NOT EXISTS") {
+                    (true, rest.trim())
+                } else {
+                    (false, after_kw)
+                };
+            let db_name = raw_db
+                .trim_matches('`')
+                .trim_matches('"')
+                .trim_matches('\'');
+            let col_opt = if crate::catalog::info_schema::is_info_schema_db(db_name) {
+                Some((
+                    crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
+                    crate::collation::CollationId::Utf8mb3GeneralCi,
+                ))
+            } else {
+                let catalog = self.catalog.read();
+                if catalog.database_exists(db_name) {
+                    Some((db_name.to_string(), catalog.database_collation(db_name)))
+                } else {
+                    None
+                }
+            };
+            return match col_opt {
+                Some((db, col)) => {
+                    let ine = if if_not_exists {
+                        " /*!32312 IF NOT EXISTS*/"
+                    } else {
+                        ""
+                    };
+                    let ddl = format!(
+                        "CREATE DATABASE{ine} `{db}` /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */ /*!80016 DEFAULT ENCRYPTION='N' */",
+                        col.charset().sql_name(),
+                        col.sql_name()
+                    );
+                    self.send_custom_result_set(&["Database", "Create Database"], &[vec![db, ddl]])
+                        .await
+                        .map(Some)
+                }
+                None => self
+                    .send_error(1049, "42000", &format!("Unknown database '{db_name}'"))
+                    .await
+                    .map(Some),
+            };
+        }
         // SHOW DATABASES
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
             let databases = {
@@ -6627,7 +6900,9 @@ impl QueryEngine {
             }
         }
         // DESCRIBE / DESC / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
-        else if let Some((raw_table, trailing)) = parse_describe_target(sql_trimmed, &sql_upper) {
+        else if let Some((raw_table, trailing, full)) =
+            parse_describe_target(sql_trimmed, &sql_upper)
+        {
             // Optional trailing `{FROM | IN} db` (for SHOW COLUMNS FROM t FROM db)
             let trailing_upper = trailing.to_uppercase();
             let db_override = if let Some(after_kw) = trailing_upper
@@ -6652,24 +6927,47 @@ impl QueryEngine {
                 _ => self.table_name_parts(&parts)?,
             };
 
-            let result = if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
-                crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
-                    .map(|vt| describe_table(&vt.to_table_def()))
-            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
-                Some(describe_table(&temp_def))
-            } else {
-                let catalog = self.catalog.read();
-                catalog.get_table(&table_name).map(describe_table)
-            };
+            let table_def_opt =
+                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
+                    crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
+                        .map(|vt| vt.to_table_def())
+                } else if let Some(temp_def) = self.temp.get_table(&table_name) {
+                    Some(temp_def)
+                } else {
+                    let catalog = self.catalog.read();
+                    catalog.get_table(&table_name).cloned()
+                };
 
-            match result {
-                Some(rows) => self
-                    .send_custom_result_set(
+            match table_def_opt {
+                Some(td) if full => {
+                    let rows = describe_table_full(&td);
+                    use crate::catalog::DataType;
+                    self.send_typed_result_set(
+                        &[
+                            ("Field", DataType::Varchar(64)),
+                            ("Type", DataType::Text),
+                            ("Collation", DataType::Varchar(64)),
+                            ("Null", DataType::Varchar(3)),
+                            ("Key", DataType::Varchar(3)),
+                            ("Default", DataType::Text),
+                            ("Extra", DataType::Varchar(256)),
+                            ("Privileges", DataType::Varchar(154)),
+                            ("Comment", DataType::Text),
+                        ],
+                        rows,
+                    )
+                    .await
+                    .map(Some)
+                }
+                Some(td) => {
+                    let rows = describe_table(&td);
+                    self.send_custom_result_set(
                         &["Field", "Type", "Null", "Key", "Default", "Extra"],
                         &rows,
                     )
                     .await
-                    .map(Some),
+                    .map(Some)
+                }
                 None => self
                     .send_error(
                         codes::ER_NO_SUCH_TABLE,
@@ -6713,17 +7011,39 @@ impl QueryEngine {
                 .await
                 .map(Some)
         }
-        // SHOW COLLATION
+        // SHOW COLLATION [LIKE 'pattern' | WHERE ...]
         else if sql_upper.starts_with("SHOW COLLATION") {
-            let rows: Vec<Vec<String>> = vec![vec![
-                "utf8mb4_general_ci".to_string(),
-                "utf8mb4".to_string(),
-                "45".to_string(),
-                "Yes".to_string(),
-                "Yes".to_string(),
-                "1".to_string(),
-                "PAD SPACE".to_string(),
-            ]];
+            let like_pat = extract_show_like_pattern(sql_trimmed);
+            let where_charset = extract_show_where_eq(sql_trimmed, "Charset");
+            let rows: Vec<Vec<String>> = crate::collation::CollationId::ALL
+                .iter()
+                .filter(|col| {
+                    let name = col.sql_name();
+                    let cs = col.charset().sql_name();
+                    let like_ok = like_pat.as_deref().is_none_or(|p| {
+                        crate::collation::CollationId::DEFAULT.like_match(name, p, '\\')
+                    });
+                    let cs_ok = where_charset
+                        .as_deref()
+                        .is_none_or(|want| cs.eq_ignore_ascii_case(want));
+                    like_ok && cs_ok
+                })
+                .map(|col| {
+                    vec![
+                        col.sql_name().to_string(),
+                        col.charset().sql_name().to_string(),
+                        col.id().to_string(),
+                        if col.is_default_for_charset() {
+                            "Yes".to_string()
+                        } else {
+                            String::new()
+                        },
+                        "Yes".to_string(),
+                        col.sortlen().to_string(),
+                        col.pad_attribute().to_string(),
+                    ]
+                })
+                .collect();
             self.send_custom_result_set(
                 &[
                     "Collation",
@@ -6739,16 +7059,27 @@ impl QueryEngine {
             .await
             .map(Some)
         }
-        // SHOW CHARACTER SET
+        // SHOW CHARACTER SET [LIKE 'pattern']
         else if sql_upper.starts_with("SHOW CHARACTER SET")
             || sql_upper.starts_with("SHOW CHARSET")
         {
-            let rows: Vec<Vec<String>> = vec![vec![
-                "utf8mb4".to_string(),
-                "UTF-8 Unicode".to_string(),
-                "utf8mb4_general_ci".to_string(),
-                "4".to_string(),
-            ]];
+            let like_pat = extract_show_like_pattern(sql_trimmed);
+            let rows: Vec<Vec<String>> = crate::collation::CharsetId::ALL
+                .iter()
+                .filter(|cs| {
+                    like_pat.as_deref().is_none_or(|p| {
+                        crate::collation::CollationId::DEFAULT.like_match(cs.sql_name(), p, '\\')
+                    })
+                })
+                .map(|cs| {
+                    vec![
+                        cs.sql_name().to_string(),
+                        cs.description().to_string(),
+                        cs.default_collation().sql_name().to_string(),
+                        cs.max_len().to_string(),
+                    ]
+                })
+                .collect();
             self.send_custom_result_set(
                 &["Charset", "Description", "Default collation", "Maxlen"],
                 &rows,
@@ -6787,12 +7118,70 @@ impl QueryEngine {
         {
             self.execute_show_table_status(sql_trimmed).await.map(Some)
         }
-        // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST - return empty for compatibility
+        // SHOW VARIABLES / SHOW STATUS / SHOW PROCESSLIST
         else if sql_upper.starts_with("SHOW VARIABLES")
             || sql_upper.starts_with("SHOW SESSION VARIABLES")
             || sql_upper.starts_with("SHOW GLOBAL VARIABLES")
         {
-            let rows: Vec<Vec<String>> = Vec::new();
+            let rows: Vec<Vec<String>> = if let Some(pat) = extract_show_like_pattern(sql_trimmed) {
+                let db_col = self
+                    .session
+                    .database
+                    .as_deref()
+                    .map(|db| self.catalog.read().database_collation(db))
+                    .unwrap_or(crate::collation::CollationId::DEFAULT);
+                let vars = [
+                    (
+                        "character_set_client",
+                        self.session.character_set_client.sql_name().to_string(),
+                    ),
+                    (
+                        "character_set_connection",
+                        self.session
+                            .collation_connection
+                            .charset()
+                            .sql_name()
+                            .to_string(),
+                    ),
+                    (
+                        "character_set_database",
+                        db_col.charset().sql_name().to_string(),
+                    ),
+                    (
+                        "character_set_results",
+                        self.session
+                            .character_set_results
+                            .map(|cs| cs.sql_name().to_string())
+                            .unwrap_or_default(),
+                    ),
+                    (
+                        "character_set_server",
+                        crate::collation::CollationId::DEFAULT
+                            .charset()
+                            .sql_name()
+                            .to_string(),
+                    ),
+                    (
+                        "collation_connection",
+                        self.session.collation_connection.sql_name().to_string(),
+                    ),
+                    ("collation_database", db_col.sql_name().to_string()),
+                    (
+                        "collation_server",
+                        crate::collation::CollationId::DEFAULT
+                            .sql_name()
+                            .to_string(),
+                    ),
+                ];
+                vars.into_iter()
+                    .filter(|(k, _)| {
+                        crate::collation::CollationId::DEFAULT.like_match(k, &pat, '\\')
+                    })
+                    .map(|(k, v)| vec![k.to_string(), v])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.send_custom_result_set(&["Variable_name", "Value"], &rows)
                 .await
                 .map(Some)
@@ -7290,10 +7679,52 @@ impl QueryEngine {
                 "net_write_timeout" => Datum::String("60".to_string()),
                 "net_read_timeout" => Datum::String("30".to_string()),
                 "socket" => Datum::String("/tmp/roodb.sock".to_string()),
-                "character_set_client" => Datum::String("utf8mb4".to_string()),
-                "character_set_connection" => Datum::String("utf8mb4".to_string()),
-                "character_set_results" => Datum::String("utf8mb4".to_string()),
-                "collation_connection" => Datum::String("utf8mb4_general_ci".to_string()),
+                "character_set_client" => {
+                    Datum::String(self.session.character_set_client.sql_name().to_string())
+                }
+                "character_set_connection" => Datum::String(
+                    self.session
+                        .collation_connection
+                        .charset()
+                        .sql_name()
+                        .to_string(),
+                ),
+                "character_set_results" => self
+                    .session
+                    .character_set_results
+                    .map_or(Datum::Null, |cs| Datum::String(cs.sql_name().to_string())),
+                "collation_connection" => {
+                    Datum::String(self.session.collation_connection.sql_name().to_string())
+                }
+                "collation_database" => {
+                    let db_col = self
+                        .session
+                        .database
+                        .as_deref()
+                        .map(|db| self.catalog.read().database_collation(db))
+                        .unwrap_or(crate::collation::CollationId::DEFAULT);
+                    Datum::String(db_col.sql_name().to_string())
+                }
+                "character_set_database" => {
+                    let db_col = self
+                        .session
+                        .database
+                        .as_deref()
+                        .map(|db| self.catalog.read().database_collation(db))
+                        .unwrap_or(crate::collation::CollationId::DEFAULT);
+                    Datum::String(db_col.charset().sql_name().to_string())
+                }
+                "collation_server" => Datum::String(
+                    crate::collation::CollationId::DEFAULT
+                        .sql_name()
+                        .to_string(),
+                ),
+                "character_set_server" => Datum::String(
+                    crate::collation::CollationId::DEFAULT
+                        .charset()
+                        .sql_name()
+                        .to_string(),
+                ),
                 "sql_mode" => Datum::String(self.session.sql_mode_string()),
                 "time_zone" => Datum::String("SYSTEM".to_string()),
                 "system_time_zone" => Datum::String("UTC".to_string()),
@@ -8242,7 +8673,8 @@ impl QueryEngine {
             let indexes = TableIndexes::from_table_def(&table_def);
 
             let resolver = Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection);
             let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
             for (col_name, raw_expr) in &stmt.set_clauses {
                 let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
@@ -10031,6 +10463,144 @@ fn executor_error_code_and_state(
     }
 }
 
+/// Generate `SHOW FULL COLUMNS` rows from a `TableDef` (9 columns, preserving SQL NULLs).
+fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::row::Row> {
+    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::DataType;
+
+    let pk_col_ids: std::collections::HashSet<u32> = td
+        .primary_index()
+        .map(|idx| idx.parts.iter().map(|p| p.column_id).collect())
+        .unwrap_or_default();
+
+    let uni_col_ids: std::collections::HashSet<u32> = td
+        .indexes
+        .iter()
+        .filter(|idx| !idx.is_primary() && idx.unique && idx.is_public())
+        .flat_map(|idx| idx.parts.iter().map(|p| p.column_id))
+        .collect();
+
+    td.columns
+        .iter()
+        .map(|col| {
+            let type_str = data_type_to_string(&col.data_type);
+            let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+                Datum::String(col.effective_collation().sql_name().to_string())
+            } else {
+                Datum::Null
+            };
+            let null_str = if col.nullable { "YES" } else { "NO" };
+            let key = if pk_col_ids.contains(&col.id) {
+                "PRI"
+            } else if uni_col_ids.contains(&col.id) {
+                "UNI"
+            } else {
+                ""
+            };
+            let default = col
+                .default
+                .as_ref()
+                .map_or(Datum::Null, |d| Datum::String(d.clone()));
+            let extra = if col.auto_increment {
+                "auto_increment"
+            } else {
+                ""
+            };
+            crate::executor::row::Row::new(vec![
+                Datum::String(col.name.clone()),
+                Datum::String(type_str),
+                collation,
+                Datum::String(null_str.to_string()),
+                Datum::String(key.to_string()),
+                default,
+                Datum::String(extra.to_string()),
+                Datum::String("select,insert,update,references".to_string()),
+                Datum::String(String::new()),
+            ])
+        })
+        .collect()
+}
+
+/// Strip a case-insensitive keyword prefix followed by whitespace (or end of string).
+fn strip_prefix_ci_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let s = s.trim_start();
+    if s.len() >= kw.len() && s[..kw.len()].eq_ignore_ascii_case(kw) {
+        let rest = &s[kw.len()..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+/// Parse `SET [SESSION|GLOBAL|@@[SESSION.|GLOBAL.]] <var> = <val>` for charset/collation vars.
+fn parse_set_charset_var(sql_trimmed: &str) -> Option<(&'static str, &str)> {
+    let rest = strip_prefix_ci_ws(sql_trimmed, "SET")?;
+    let rest = strip_prefix_ci_ws(rest, "SESSION")
+        .or_else(|| strip_prefix_ci_ws(rest, "GLOBAL"))
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix("@@").unwrap_or(rest);
+    let rest = if rest.len() > 8 && rest[..8].eq_ignore_ascii_case("SESSION.") {
+        &rest[8..]
+    } else if rest.len() > 7 && rest[..7].eq_ignore_ascii_case("GLOBAL.") {
+        &rest[7..]
+    } else {
+        rest
+    };
+    let (lhs, rhs) = rest.split_once('=')?;
+    // Ignore multi-assignment SET statements with commas (let existing handler or parser handle them)
+    if rhs.contains(',') {
+        return None;
+    }
+    let var = match lhs.trim().to_ascii_lowercase().as_str() {
+        "collation_connection" => "collation_connection",
+        "character_set_connection" => "character_set_connection",
+        "character_set_client" => "character_set_client",
+        "character_set_results" => "character_set_results",
+        _ => return None,
+    };
+    Some((var, rhs))
+}
+
+/// Extract a trailing `LIKE 'pattern'` literal from a SHOW command.
+fn extract_show_like_pattern(sql_trimmed: &str) -> Option<String> {
+    let upper = sql_trimmed.to_ascii_uppercase();
+    let idx = upper.find(" LIKE ")?;
+    let after = sql_trimmed[idx + " LIKE ".len()..]
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if (after.starts_with('\'') && after.ends_with('\''))
+        || (after.starts_with('"') && after.ends_with('"'))
+    {
+        Some(after[1..after.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract a simple `WHERE <col> = 'val'` filter from a SHOW command.
+fn extract_show_where_eq(sql_trimmed: &str, col_name: &str) -> Option<String> {
+    let upper = sql_trimmed.to_ascii_uppercase();
+    let idx = upper.find(" WHERE ")?;
+    let after = sql_trimmed[idx + " WHERE ".len()..]
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let (lhs, rhs) = after.split_once('=')?;
+    if !lhs.trim().eq_ignore_ascii_case(col_name) {
+        return None;
+    }
+    let val = rhs.trim();
+    if (val.starts_with('\'') && val.ends_with('\''))
+        || (val.starts_with('"') && val.ends_with('"'))
+    {
+        Some(val[1..val.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
     use crate::catalog::system_tables::data_type_to_string;
@@ -10279,7 +10849,10 @@ fn extract_object_token(input: &str) -> (&str, &str) {
 /// Match `DESCRIBE`/`DESC` table forms (passing `DESC SELECT ...` and
 /// `DESCRIBE FORMAT=...` through to `EXPLAIN`) and
 /// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]`.
-fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&'a str, &'a str)> {
+fn parse_describe_target<'a>(
+    sql_trimmed: &'a str,
+    sql_upper: &str,
+) -> Option<(&'a str, &'a str, bool)> {
     // Strip leading `DESCRIBE ` / `DESC `
     if let Some(prefix_len) = if sql_upper.starts_with("DESCRIBE ") {
         Some("DESCRIBE ".len())
@@ -10314,7 +10887,7 @@ fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&
         if tok.is_empty() {
             return None;
         }
-        return Some((tok, trailing));
+        return Some((tok, trailing, false));
     }
 
     // Match `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} <target> [<trailing>]`
@@ -10331,16 +10904,19 @@ fn parse_describe_target<'a>(sql_trimmed: &'a str, sql_upper: &str) -> Option<(&
         }
     };
     rest = strip_kw(rest, "SHOW")?;
-    if let Some(after_full) = strip_kw(rest, "FULL") {
+    let full = if let Some(after_full) = strip_kw(rest, "FULL") {
         rest = after_full;
-    }
+        true
+    } else {
+        false
+    };
     rest = strip_kw(rest, "COLUMNS").or_else(|| strip_kw(rest, "FIELDS"))?;
     rest = strip_kw(rest, "FROM").or_else(|| strip_kw(rest, "IN"))?;
     let (tok, trailing) = extract_object_token(rest);
     if tok.is_empty() {
         return None;
     }
-    Some((tok, trailing))
+    Some((tok, trailing, full))
 }
 
 /// The parts of a name as written in a statement's text: `t`, `db.t`,

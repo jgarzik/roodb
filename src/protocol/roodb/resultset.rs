@@ -8,8 +8,7 @@ use crate::planner::logical::OutputColumn;
 use super::handshake::status_flags;
 use super::packet::{encode_length_encoded_int, encode_length_encoded_string};
 use super::types::{
-    charset, datatype_column_length, datatype_flags, datatype_to_protocol, datum_to_text_bytes,
-    ColumnType,
+    datatype_column_length, datatype_flags, datatype_to_protocol, datum_to_text_bytes, ColumnType,
 };
 
 /// Column definition packet (Protocol 4.1)
@@ -42,6 +41,12 @@ pub struct ColumnDefinition41 {
 impl ColumnDefinition41 {
     /// Create a column definition from an OutputColumn
     pub fn from_output_column(col: &OutputColumn, table: &str, schema: &str) -> Self {
+        let character_set = match col.data_type {
+            crate::catalog::DataType::Varchar(_) | crate::catalog::DataType::Text => {
+                col.collation.id()
+            }
+            _ => crate::collation::CollationId::Binary.id(),
+        };
         ColumnDefinition41 {
             catalog: "def".to_string(),
             schema: schema.to_string(),
@@ -49,7 +54,7 @@ impl ColumnDefinition41 {
             org_table: table.to_string(),
             name: col.name.clone(),
             org_name: col.name.clone(),
-            character_set: charset::UTF8MB4_GENERAL_CI as u16,
+            character_set,
             column_length: datatype_column_length(&col.data_type),
             column_type: datatype_to_protocol(&col.data_type),
             flags: datatype_flags(&col.data_type, col.nullable),

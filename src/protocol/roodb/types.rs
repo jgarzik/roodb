@@ -236,6 +236,7 @@ fn days_to_ymd(days: i64) -> (i32, u32, u32) {
 pub mod charset {
     pub const UTF8MB4_GENERAL_CI: u8 = 45;
     pub const BINARY: u8 = 63;
+    pub const UTF8MB4_0900_AI_CI: u8 = 255;
 }
 
 #[cfg(test)]

@@ -114,7 +114,7 @@ impl HandshakeV10 {
             auth_plugin_data_part2,
             capability_flags_lower: (capabilities & 0xFFFF) as u16,
             capability_flags_upper: ((capabilities >> 16) & 0xFFFF) as u16,
-            character_set: charset::UTF8MB4_GENERAL_CI,
+            character_set: charset::UTF8MB4_0900_AI_CI,
             status_flags: status_flags::SERVER_STATUS_AUTOCOMMIT,
             auth_plugin_name: AUTH_PLUGIN_NAME.to_string(),
         }
