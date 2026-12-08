@@ -3645,28 +3645,33 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::String(p.format_date()))
         }
         "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_datetime()))
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
         "SYSDATE" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = system_now_parts();
-            Ok(Datum::String(p.format_datetime()))
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
         "CURTIME" | "CURRENT_TIME" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_time()))
+            Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_DATE" => {
             let p = session_now_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
         "UTC_TIME" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_time()))
+            Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_TIMESTAMP" => {
+            let fsp = parse_fsp_arg(args, name)?;
             let p = session_now_parts(vars);
-            Ok(Datum::String(p.format_datetime()))
+            Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
 
         // ── Date/time format-string functions ──
@@ -5680,8 +5685,27 @@ impl DateTimeParts {
         format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
     }
 
+    fn format_time_fsp(&self, fsp: u8) -> String {
+        if fsp == 0 {
+            self.format_time()
+        } else {
+            let frac = format!("{:06}", self.microsecond);
+            format!(
+                "{:02}:{:02}:{:02}.{}",
+                self.hour,
+                self.minute,
+                self.second,
+                &frac[..fsp as usize]
+            )
+        }
+    }
+
     fn format_datetime(&self) -> String {
         format!("{} {}", self.format_date(), self.format_time())
+    }
+
+    fn format_datetime_fsp(&self, fsp: u8) -> String {
+        format!("{} {}", self.format_date(), self.format_time_fsp(fsp))
     }
 
     fn format_with_time(&self, include_time: bool) -> String {
@@ -5884,13 +5908,41 @@ fn parse_time_parts(s: &str) -> Option<DateTimeParts> {
     })
 }
 
+fn parse_fsp_arg(args: &[Datum], fn_name: &str) -> ExecutorResult<u8> {
+    if args.is_empty() {
+        return Ok(0);
+    }
+    let Some(n) = args[0].as_int() else {
+        return Err(ExecutorError::Mysql {
+            code: 1426,
+            state: "42000",
+            message: format!(
+                "Too-big precision specified for '{}'. Maximum is 6.",
+                fn_name.to_ascii_lowercase()
+            ),
+        });
+    };
+    if !(0..=6).contains(&n) {
+        return Err(ExecutorError::Mysql {
+            code: 1426,
+            state: "42000",
+            message: format!(
+                "Too-big precision {} specified for '{}'. Maximum is 6.",
+                n,
+                fn_name.to_ascii_lowercase()
+            ),
+        });
+    }
+    Ok(n as u8)
+}
+
 /// Explicit `SET timestamp = ...` override if active, otherwise the
 /// statement-fixed start timestamp (`__sys_stmt_ts_micros`), otherwise `None`.
 fn session_fixed_unix_micros(vars: Option<&UserVariables>) -> Option<i64> {
     let r = vars?.read();
     match r.get("__sys_timestamp") {
         Some(Datum::Float(f)) if f.is_finite() => {
-            return Some((f * 1_000_000.0).trunc() as i64);
+            return Some((f * 1_000_000.0).round() as i64);
         }
         Some(Datum::Int(i)) => return Some(i.saturating_mul(1_000_000)),
         Some(Datum::UnsignedInt(u)) => {
@@ -6861,9 +6913,12 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
         | ResolvedExpr::BooleanTest { expr: inner, .. }
         | ResolvedExpr::Cast { expr: inner, .. }
         | ResolvedExpr::Collate { expr: inner, .. } => substitute_outer_refs(inner, row),
-        ResolvedExpr::Function { args, .. } => {
+        ResolvedExpr::Function { args, order_by, .. } => {
             for arg in args {
                 substitute_outer_refs(arg, row);
+            }
+            for (ob, _) in order_by {
+                substitute_outer_refs(ob, row);
             }
         }
         ResolvedExpr::InList { expr, list, .. } => {

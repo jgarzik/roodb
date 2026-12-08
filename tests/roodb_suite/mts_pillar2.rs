@@ -553,3 +553,251 @@ async fn test_mts_p2_statement_now_and_limit_projection() {
     let still_two: i64 = c.query_first("SELECT @n").await.unwrap().unwrap();
     assert_eq!(still_two, 2);
 }
+
+#[tokio::test]
+async fn test_mts_p2_review_edge_cases() {
+    let srv = TestServer::start("mts_p2_review").await;
+    let mut c1 = srv.connect().await;
+    let mut c2 = srv.connect().await;
+
+    use_fresh_db(&mut c1, "p2rev").await;
+    c2.query_drop("USE p2rev").await.unwrap();
+
+    c1.query_drop("CREATE TABLE t1 (id INT PRIMARY KEY, v INT, INDEX idx_v (v))")
+        .await
+        .unwrap();
+    c1.query_drop("CREATE TABLE t2 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c1.query_drop("INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30)")
+        .await
+        .unwrap();
+    c1.query_drop("INSERT INTO t2 VALUES (1, 10), (2, 20), (3, 30)")
+        .await
+        .unwrap();
+
+    // 1. Empty-folded FOR UPDATE still rejected in READ ONLY transaction (1792)
+    c1.query_drop("CREATE TEMPORARY TABLE tmp_ro (id INT, v INT)")
+        .await
+        .unwrap();
+    c1.query_drop("START TRANSACTION READ ONLY").await.unwrap();
+    assert_eq!(
+        err_code(&mut c1, "SELECT * FROM t1 WHERE 1 = 0 FOR UPDATE").await,
+        1792
+    );
+    // Plain write to temp table is allowed in READ ONLY, but FOR UPDATE on permanent table is 1792
+    c1.query_drop("INSERT INTO tmp_ro SELECT id, v FROM t1")
+        .await
+        .unwrap();
+    assert_eq!(
+        err_code(
+            &mut c1,
+            "INSERT INTO tmp_ro SELECT id, v FROM t1 FOR UPDATE"
+        )
+        .await,
+        1792
+    );
+    c1.query_drop("ROLLBACK").await.unwrap();
+
+    // 2. LOCK TABLES READ rejects (SELECT ...) UNION (SELECT ...) FOR UPDATE (1099)
+    c1.query_drop("LOCK TABLES t1 READ, t2 READ").await.unwrap();
+    assert_eq!(
+        err_code(
+            &mut c1,
+            "(SELECT id FROM t1) UNION (SELECT id FROM t2) FOR UPDATE"
+        )
+        .await,
+        1099
+    );
+    c1.query_drop("UNLOCK TABLES").await.unwrap();
+
+    // 3. Schema-qualified FOR UPDATE OF p2rev.t1 + covering index disabled under FOR UPDATE
+    c1.query_drop("BEGIN").await.unwrap();
+    let _: Vec<i32> = c1
+        .query("SELECT v FROM p2rev.t1 WHERE v = 20 FOR UPDATE OF p2rev.t1")
+        .await
+        .unwrap();
+    c2.query_drop("BEGIN").await.unwrap();
+    assert_eq!(
+        err_code(&mut c2, "SELECT id FROM t1 WHERE id = 2 FOR UPDATE NOWAIT").await,
+        3572,
+        "covering secondary index must still lock clustered row under FOR UPDATE"
+    );
+    c2.query_drop("ROLLBACK").await.unwrap();
+    c1.query_drop("ROLLBACK").await.unwrap();
+
+    // 4. Parenthesized query with BOTH inner and outer ORDER BY / LIMIT
+    let paren: Vec<i32> = c1
+        .query("(SELECT id FROM t1 ORDER BY id DESC LIMIT 2) ORDER BY id ASC LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(paren, vec![2]);
+
+    // 5. CTAS over UNION widens column types across branches
+    c1.query_drop("CREATE TABLE ctas_u AS SELECT 1 AS x UNION SELECT 'hello'")
+        .await
+        .unwrap();
+    let mut ctas_rows: Vec<String> = c1.query("SELECT x FROM ctas_u").await.unwrap();
+    ctas_rows.sort();
+    assert_eq!(ctas_rows, vec!["1".to_string(), "hello".to_string()]);
+
+    // 6. Correlated UNION subquery ORDER BY referencing outer column
+    let corr_u: Vec<i32> = c1
+        .query(
+            "SELECT t1.id FROM t1 \
+             WHERE t1.id = (SELECT id FROM t2 WHERE id = 1 UNION SELECT id FROM t2 WHERE id = 2 \
+                            ORDER BY id = t1.id DESC LIMIT 1) \
+             ORDER BY t1.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(corr_u, vec![1, 2]);
+
+    // 7. Aggregate + Window ORDER BY alias / window-only ORDER BY / distinct GROUP_CONCAT ORDER BY
+    c1.query_drop("CREATE TABLE agw (dept VARCHAR(8), v INT)")
+        .await
+        .unwrap();
+    c1.query_drop("INSERT INTO agw VALUES ('a', 10), ('a', 30), ('b', 5), ('c', 20)")
+        .await
+        .unwrap();
+    let agw_rows: Vec<(String, i64, i64)> = c1
+        .query(
+            "SELECT dept, SUM(v) AS s, ROW_NUMBER() OVER (ORDER BY SUM(v) DESC) AS rn \
+             FROM agw GROUP BY dept ORDER BY rn",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agw_rows,
+        vec![
+            ("a".to_string(), 40, 1),
+            ("c".to_string(), 20, 2),
+            ("b".to_string(), 5, 3),
+        ]
+    );
+    let agw_only_ob: Vec<(String, i64)> = c1
+        .query(
+            "SELECT dept, SUM(v) AS s FROM agw GROUP BY dept \
+             ORDER BY ROW_NUMBER() OVER (ORDER BY SUM(v) ASC)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agw_only_ob,
+        vec![
+            ("b".to_string(), 5),
+            ("c".to_string(), 20),
+            ("a".to_string(), 40),
+        ]
+    );
+
+    // 8. GROUP_CONCAT(DISTINCT a, b) tuple deduplication (not concatenated string)
+    c1.query_drop("CREATE TABLE gct (a VARCHAR(8), b VARCHAR(8))")
+        .await
+        .unwrap();
+    c1.query_drop("INSERT INTO gct VALUES ('a', 'bc'), ('ab', 'c'), ('a', 'bc')")
+        .await
+        .unwrap();
+    let gct_res: String = c1
+        .query_first("SELECT GROUP_CONCAT(DISTINCT a, b ORDER BY a) FROM gct")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gct_res, "abc,abc");
+
+    // 9. Floating-point sliding SUM (zero cancellation) & BIGINT UNSIGNED 2^63 exact SUM
+    c1.query_drop("CREATE TABLE fwin (id INT PRIMARY KEY, v DOUBLE)")
+        .await
+        .unwrap();
+    let mut vals = vec!["(1, 1e18)".to_string()];
+    for i in 2..=20 {
+        vals.push(format!("({}, 1.0)", i));
+    }
+    c1.query_drop(format!("INSERT INTO fwin VALUES {}", vals.join(",")))
+        .await
+        .unwrap();
+    let last_slide: f64 = c1
+        .query_first(
+            "SELECT s FROM ( \
+                 SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 17 PRECEDING AND CURRENT ROW) AS s \
+                 FROM fwin \
+             ) d WHERE id = 20",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        (last_slide - 18.0).abs() < 1e-9,
+        "expected exact 18.0 without cancellation, got {last_slide}"
+    );
+
+    c1.query_drop("CREATE TABLE uwin (id INT PRIMARY KEY, v BIGINT UNSIGNED)")
+        .await
+        .unwrap();
+    c1.query_drop("INSERT INTO uwin VALUES (1, 9223372036854775808)")
+        .await
+        .unwrap();
+    let u_sum: u64 = c1
+        .query_first("SELECT SUM(v) OVER () FROM uwin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u_sum, 9223372036854775808u64);
+
+    // 10. Numeric RANGE with ORDER BY DESC + NULLs + BIGINT > 2^53 + error 3588
+    c1.query_drop("CREATE TABLE rdesc (id INT PRIMARY KEY, v BIGINT)")
+        .await
+        .unwrap();
+    c1.query_drop(
+        "INSERT INTO rdesc VALUES (1, 9007199254740992), (2, 9007199254740993), (3, NULL)",
+    )
+    .await
+    .unwrap();
+    let rdesc_rows: Vec<(i32, i64)> = c1
+        .query(
+            "SELECT id, COUNT(*) OVER (ORDER BY v DESC RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) \
+             FROM rdesc ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rdesc_rows, vec![(1, 1), (2, 1), (3, 1)]);
+
+    assert_eq!(
+        err_code(
+            &mut c1,
+            "SELECT SUM(v) OVER (ORDER BY id, v RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM rdesc"
+        )
+        .await,
+        3588
+    );
+
+    // 11. LEAD / LAG extreme offset, NULL offset, negative offset (3586)
+    let lead_lag: Vec<(i32, Option<i32>, Option<i32>)> = c1
+        .query(
+            "SELECT id, \
+                    LEAD(v, 9223372036854775807) OVER (ORDER BY id), \
+                    LAG(v, NULL) OVER (ORDER BY id) \
+             FROM t1 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lead_lag,
+        vec![(1, None, None), (2, None, None), (3, None, None)]
+    );
+    assert_eq!(
+        err_code(&mut c1, "SELECT LAG(v, -1) OVER (ORDER BY id) FROM t1").await,
+        3586
+    );
+
+    // 12. NOW(6) fractional seconds precision with SET timestamp
+    c1.query_drop("SET timestamp = 1700000000.123456")
+        .await
+        .unwrap();
+    let now6: String = c1.query_first("SELECT NOW(6)").await.unwrap().unwrap();
+    assert_eq!(now6, "2023-11-14 22:13:20.123456");
+    let now3: String = c1.query_first("SELECT NOW(3)").await.unwrap().unwrap();
+    assert_eq!(now3, "2023-11-14 22:13:20.123");
+    assert_eq!(err_code(&mut c1, "SELECT NOW(7)").await, 1426);
+    c1.query_drop("SET timestamp = DEFAULT").await.unwrap();
+}

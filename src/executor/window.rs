@@ -111,13 +111,13 @@ impl Window {
 
 /// Precompute peer-group `[peer_start[p], peer_end[p]]` (both inclusive) for
 /// every position `p` in a sorted partition of length `n`.
-fn compute_peer_groups<F>(
+fn compute_peer_groups<'a, F>(
     partition: &[usize],
     order_by: &[(Arc<ExecExpr>, bool, CollationId)],
     eval_row: &F,
 ) -> (Vec<usize>, Vec<usize>)
 where
-    F: Fn(&Arc<ExecExpr>, usize) -> Result<Datum, ()>,
+    F: Fn(&Arc<ExecExpr>, usize) -> &'a Datum,
 {
     let n = partition.len();
     if n == 0 {
@@ -136,9 +136,9 @@ where
             let a = partition[g_start];
             let b = partition[g_end + 1];
             let same = order_by.iter().all(|(expr, _, col)| {
-                let va = eval_row(expr, a).unwrap_or(Datum::Null);
-                let vb = eval_row(expr, b).unwrap_or(Datum::Null);
-                va.cmp_collated(&vb, *col).is_eq()
+                let va = eval_row(expr, a);
+                let vb = eval_row(expr, b);
+                va.cmp_collated(vb, *col).is_eq()
             });
             if same {
                 g_end += 1;
@@ -178,7 +178,7 @@ fn effective_frame(wf: &CompiledWindowFunc) -> WindowFrame {
 
 /// Precompute `[start[p], end_excl[p])` frame intervals for every position `p`
 /// in a sorted partition of length `n` in O(N) time.
-fn compute_frame_bounds<F>(
+fn compute_frame_bounds<'a, F>(
     partition: &[usize],
     order_by: &[(Arc<ExecExpr>, bool, CollationId)],
     peer_start: &[usize],
@@ -187,7 +187,7 @@ fn compute_frame_bounds<F>(
     eval_row: &F,
 ) -> Vec<(usize, usize)>
 where
-    F: Fn(&Arc<ExecExpr>, usize) -> Result<Datum, ()>,
+    F: Fn(&Arc<ExecExpr>, usize) -> &'a Datum,
 {
     let n = partition.len();
     let mut bounds = Vec::with_capacity(n);
@@ -255,117 +255,283 @@ where
                 }
             } else {
                 // Numeric RANGE with single ORDER BY expression: O(N) two-pointer sweep.
+                // Use exact i128 arithmetic when all non-NULL keys are Int/UnsignedInt
+                // (avoiding f64 precision loss for BIGINT > 2^53), and f64 otherwise.
                 let (ref ord_expr, asc, _) = order_by[0];
-                let ord_vals: Vec<Option<f64>> = partition
-                    .iter()
-                    .map(|&row_idx| {
-                        let d = eval_row(ord_expr, row_idx).unwrap_or(Datum::Null);
-                        d.as_float().or_else(|| d.as_int().map(|i| i as f64))
-                    })
-                    .collect();
+                let all_int_ord = partition.iter().all(|&row_idx| {
+                    let d = eval_row(ord_expr, row_idx);
+                    d.is_null() || matches!(d, Datum::Int(_) | Datum::UnsignedInt(_))
+                });
 
-                // Locate contiguous non-null slice (NULLs sort first in ASC, last in DESC).
-                let first_non_null = ord_vals.iter().position(|v| v.is_some()).unwrap_or(n);
-                let end_non_null = ord_vals
-                    .iter()
-                    .rposition(|v| v.is_some())
-                    .map_or(0, |i| i + 1);
+                if all_int_ord {
+                    let ord_vals: Vec<Option<i128>> = partition
+                        .iter()
+                        .map(|&row_idx| match eval_row(ord_expr, row_idx) {
+                            Datum::Int(i) => Some(i128::from(*i)),
+                            Datum::UnsignedInt(u) => Some(i128::from(*u)),
+                            _ => None,
+                        })
+                        .collect();
+                    let first_non_null = ord_vals.iter().position(|v| v.is_some()).unwrap_or(n);
+                    let end_non_null = ord_vals
+                        .iter()
+                        .rposition(|v| v.is_some())
+                        .map_or(0, |i| i + 1);
+                    let mut lo_ptr = first_non_null;
+                    let mut hi_ptr = first_non_null;
 
-                let mut lo_ptr = first_non_null;
-                let mut hi_ptr = first_non_null;
-
-                for p in 0..n {
-                    let Some(cur) = ord_vals[p] else {
-                        // In MySQL 8.0, NULLs only match peer NULLs under numeric RANGE offsets
-                        // unless bounded by UNBOUNDED PRECEDING / UNBOUNDED FOLLOWING.
+                    for p in 0..n {
+                        let Some(cur) = ord_vals[p] else {
+                            let s = match frame.start {
+                                WindowFrameBound::UnboundedPreceding => 0,
+                                WindowFrameBound::UnboundedFollowing => n,
+                                _ => peer_start[p],
+                            };
+                            let e = match frame.end {
+                                WindowFrameBound::UnboundedPreceding => 0,
+                                WindowFrameBound::UnboundedFollowing => n,
+                                _ => peer_end[p] + 1,
+                            };
+                            bounds.push(if s < e { (s, e) } else { (s.min(n), s.min(n)) });
+                            continue;
+                        };
                         let s = match frame.start {
                             WindowFrameBound::UnboundedPreceding => 0,
                             WindowFrameBound::UnboundedFollowing => n,
-                            _ => peer_start[p],
+                            WindowFrameBound::CurrentRow => peer_start[p],
+                            WindowFrameBound::Preceding(k) => {
+                                let k = i128::from(k);
+                                let target = if asc {
+                                    cur.saturating_sub(k)
+                                } else {
+                                    cur.saturating_add(k)
+                                };
+                                while lo_ptr < end_non_null {
+                                    let Some(v) = ord_vals[lo_ptr] else { break };
+                                    if if asc { v < target } else { v > target } {
+                                        lo_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                lo_ptr
+                            }
+                            WindowFrameBound::Following(k) => {
+                                let k = i128::from(k);
+                                let target = if asc {
+                                    cur.saturating_add(k)
+                                } else {
+                                    cur.saturating_sub(k)
+                                };
+                                while lo_ptr < end_non_null {
+                                    let Some(v) = ord_vals[lo_ptr] else { break };
+                                    if if asc { v < target } else { v > target } {
+                                        lo_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                lo_ptr
+                            }
                         };
                         let e = match frame.end {
                             WindowFrameBound::UnboundedPreceding => 0,
                             WindowFrameBound::UnboundedFollowing => n,
-                            _ => peer_end[p] + 1,
+                            WindowFrameBound::CurrentRow => peer_end[p] + 1,
+                            WindowFrameBound::Preceding(k) => {
+                                let k = i128::from(k);
+                                let target = if asc {
+                                    cur.saturating_sub(k)
+                                } else {
+                                    cur.saturating_add(k)
+                                };
+                                while hi_ptr < end_non_null {
+                                    let Some(v) = ord_vals[hi_ptr] else { break };
+                                    if if asc { v <= target } else { v >= target } {
+                                        hi_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                hi_ptr
+                            }
+                            WindowFrameBound::Following(k) => {
+                                let k = i128::from(k);
+                                let target = if asc {
+                                    cur.saturating_add(k)
+                                } else {
+                                    cur.saturating_sub(k)
+                                };
+                                while hi_ptr < end_non_null {
+                                    let Some(v) = ord_vals[hi_ptr] else { break };
+                                    if if asc { v <= target } else { v >= target } {
+                                        hi_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                hi_ptr
+                            }
                         };
-                        bounds.push(if s < e { (s, e) } else { (s.min(n), s.min(n)) });
-                        continue;
-                    };
+                        if s < e {
+                            bounds.push((s, e));
+                        } else {
+                            bounds.push((s.min(n), s.min(n)));
+                        }
+                    }
+                } else {
+                    let ord_vals: Vec<Option<f64>> = partition
+                        .iter()
+                        .map(|&row_idx| {
+                            let d = eval_row(ord_expr, row_idx);
+                            d.as_float().or_else(|| d.as_int().map(|i| i as f64))
+                        })
+                        .collect();
 
-                    let s = match frame.start {
-                        WindowFrameBound::UnboundedPreceding => 0,
-                        WindowFrameBound::UnboundedFollowing => n,
-                        WindowFrameBound::CurrentRow => peer_start[p],
-                        WindowFrameBound::Preceding(k) => {
-                            let target = if asc { cur - k as f64 } else { cur + k as f64 };
-                            while lo_ptr < end_non_null {
-                                let v = ord_vals[lo_ptr].unwrap();
-                                let before = if asc { v < target } else { v > target };
-                                if before {
-                                    lo_ptr += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            lo_ptr
-                        }
-                        WindowFrameBound::Following(k) => {
-                            let target = if asc { cur + k as f64 } else { cur - k as f64 };
-                            while lo_ptr < end_non_null {
-                                let v = ord_vals[lo_ptr].unwrap();
-                                let before = if asc { v < target } else { v > target };
-                                if before {
-                                    lo_ptr += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            lo_ptr
-                        }
-                    };
+                    let first_non_null = ord_vals.iter().position(|v| v.is_some()).unwrap_or(n);
+                    let end_non_null = ord_vals
+                        .iter()
+                        .rposition(|v| v.is_some())
+                        .map_or(0, |i| i + 1);
 
-                    let e = match frame.end {
-                        WindowFrameBound::UnboundedPreceding => 0,
-                        WindowFrameBound::UnboundedFollowing => n,
-                        WindowFrameBound::CurrentRow => peer_end[p] + 1,
-                        WindowFrameBound::Preceding(k) => {
-                            let target = if asc { cur - k as f64 } else { cur + k as f64 };
-                            while hi_ptr < end_non_null {
-                                let v = ord_vals[hi_ptr].unwrap();
-                                let within = if asc { v <= target } else { v >= target };
-                                if within {
-                                    hi_ptr += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            hi_ptr
-                        }
-                        WindowFrameBound::Following(k) => {
-                            let target = if asc { cur + k as f64 } else { cur - k as f64 };
-                            while hi_ptr < end_non_null {
-                                let v = ord_vals[hi_ptr].unwrap();
-                                let within = if asc { v <= target } else { v >= target };
-                                if within {
-                                    hi_ptr += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            hi_ptr
-                        }
-                    };
+                    let mut lo_ptr = first_non_null;
+                    let mut hi_ptr = first_non_null;
 
-                    if s < e {
-                        bounds.push((s, e));
-                    } else {
-                        bounds.push((s.min(n), s.min(n)));
+                    for p in 0..n {
+                        let Some(cur) = ord_vals[p] else {
+                            // In MySQL 8.0, NULLs only match peer NULLs under numeric RANGE offsets
+                            // unless bounded by UNBOUNDED PRECEDING / UNBOUNDED FOLLOWING.
+                            let s = match frame.start {
+                                WindowFrameBound::UnboundedPreceding => 0,
+                                WindowFrameBound::UnboundedFollowing => n,
+                                _ => peer_start[p],
+                            };
+                            let e = match frame.end {
+                                WindowFrameBound::UnboundedPreceding => 0,
+                                WindowFrameBound::UnboundedFollowing => n,
+                                _ => peer_end[p] + 1,
+                            };
+                            bounds.push(if s < e { (s, e) } else { (s.min(n), s.min(n)) });
+                            continue;
+                        };
+
+                        let s = match frame.start {
+                            WindowFrameBound::UnboundedPreceding => 0,
+                            WindowFrameBound::UnboundedFollowing => n,
+                            WindowFrameBound::CurrentRow => peer_start[p],
+                            WindowFrameBound::Preceding(k) => {
+                                let target = if asc { cur - k as f64 } else { cur + k as f64 };
+                                while lo_ptr < end_non_null {
+                                    let Some(v) = ord_vals[lo_ptr] else { break };
+                                    if if asc { v < target } else { v > target } {
+                                        lo_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                lo_ptr
+                            }
+                            WindowFrameBound::Following(k) => {
+                                let target = if asc { cur + k as f64 } else { cur - k as f64 };
+                                while lo_ptr < end_non_null {
+                                    let Some(v) = ord_vals[lo_ptr] else { break };
+                                    if if asc { v < target } else { v > target } {
+                                        lo_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                lo_ptr
+                            }
+                        };
+
+                        let e = match frame.end {
+                            WindowFrameBound::UnboundedPreceding => 0,
+                            WindowFrameBound::UnboundedFollowing => n,
+                            WindowFrameBound::CurrentRow => peer_end[p] + 1,
+                            WindowFrameBound::Preceding(k) => {
+                                let target = if asc { cur - k as f64 } else { cur + k as f64 };
+                                while hi_ptr < end_non_null {
+                                    let Some(v) = ord_vals[hi_ptr] else { break };
+                                    if if asc { v <= target } else { v >= target } {
+                                        hi_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                hi_ptr
+                            }
+                            WindowFrameBound::Following(k) => {
+                                let target = if asc { cur + k as f64 } else { cur - k as f64 };
+                                while hi_ptr < end_non_null {
+                                    let Some(v) = ord_vals[hi_ptr] else { break };
+                                    if if asc { v <= target } else { v >= target } {
+                                        hi_ptr += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                hi_ptr
+                            }
+                        };
+
+                        if s < e {
+                            bounds.push((s, e));
+                        } else {
+                            bounds.push((s.min(n), s.min(n)));
+                        }
                     }
                 }
             }
         }
     }
     bounds
+}
+
+/// O(N) two-stack sliding-window sum queue for `f64` values.
+/// Performs zero subtractions (eliminating catastrophic cancellation and
+/// `inf - inf = NaN`) in amortized O(1) time per element.
+struct SlidingSumQueue {
+    front: Vec<(f64, f64)>,
+    back: Vec<(f64, f64)>,
+}
+
+impl SlidingSumQueue {
+    fn new() -> Self {
+        Self {
+            front: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.front.clear();
+        self.back.clear();
+    }
+
+    fn push(&mut self, val: f64) {
+        let acc = self.back.last().map_or(val, |&(_, s)| s + val);
+        self.back.push((val, acc));
+    }
+
+    fn pop(&mut self) {
+        if self.front.is_empty() {
+            while let Some((v, _)) = self.back.pop() {
+                let acc = self.front.last().map_or(v, |&(_, s)| s + v);
+                self.front.push((v, acc));
+            }
+        }
+        self.front.pop();
+    }
+
+    fn sum(&self) -> f64 {
+        match (self.front.last(), self.back.last()) {
+            (Some(&(_, sf)), Some(&(_, sb))) => sf + sb,
+            (Some(&(_, sf)), None) => sf,
+            (None, Some(&(_, sb))) => sb,
+            (None, None) => 0.0,
+        }
+    }
 }
 
 /// Evaluate `MIN` (is_min = true) or `MAX` (is_min = false) over monotonically
@@ -466,7 +632,9 @@ impl Executor for Window {
         // Pre-evaluate every expression used by any window function into
         // contiguous per-expression columns (SoA layout).
         let strict = StrictFlags::from_vars(&self.user_variables);
-        let mut values: std::collections::HashMap<usize, Vec<Option<Datum>>> =
+        // Pre-evaluate every window expression (args, partition_by, order_by)
+        // once per input row in SoA columns, propagating runtime errors.
+        let mut values: std::collections::HashMap<usize, Vec<Datum>> =
             std::collections::HashMap::new();
         for wf in &self.window_funcs {
             let exprs = wf
@@ -482,13 +650,13 @@ impl Executor for Window {
                 let mut column = Vec::with_capacity(rows.len());
                 for row in &rows {
                     let ctx = EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
-                    column.push(eval!(expr, &ctx).ok());
+                    column.push(eval!(expr, &ctx)?);
                 }
                 values.insert(key, column);
             }
         }
-        let eval_row = |expr: &Arc<ExecExpr>, row: usize| -> Result<Datum, ()> {
-            values[&(Arc::as_ptr(expr) as usize)][row].clone().ok_or(())
+        let eval_row = |expr: &Arc<ExecExpr>, row: usize| -> &Datum {
+            &values[&(Arc::as_ptr(expr) as usize)][row]
         };
 
         for (wf_idx, wf) in self.window_funcs.iter().enumerate() {
@@ -508,7 +676,7 @@ impl Executor for Window {
                 for row in 0..rows.len() {
                     key_buf.clear();
                     for e in partition_by {
-                        key_buf.push(eval_row(e, row).unwrap_or(Datum::Null));
+                        key_buf.push(eval_row(e, row).clone());
                     }
                     let canonical =
                         CanonicalKey::from_row_collated(&key_buf, &wf.partition_collations);
@@ -526,9 +694,9 @@ impl Executor for Window {
                 for partition in &mut partitions {
                     partition.sort_by(|&a, &b| {
                         for (expr, ascending, col) in order_by {
-                            let va = eval_row(expr, a).unwrap_or(Datum::Null);
-                            let vb = eval_row(expr, b).unwrap_or(Datum::Null);
-                            let cmp = va.cmp_collated(&vb, *col);
+                            let va = eval_row(expr, a);
+                            let vb = eval_row(expr, b);
+                            let cmp = va.cmp_collated(vb, *col);
                             let cmp = if *ascending { cmp } else { cmp.reverse() };
                             if cmp != Ordering::Equal {
                                 return cmp;
@@ -592,8 +760,7 @@ impl Executor for Window {
                     "NTILE" => {
                         let buckets = if !args.is_empty() {
                             eval_row(&args[0], partition[0])
-                                .ok()
-                                .and_then(|d| d.as_int())
+                                .as_int()
                                 .unwrap_or(1)
                                 .max(1) as usize
                         } else {
@@ -615,33 +782,49 @@ impl Executor for Window {
                         }
                     }
                     "LEAD" | "LAG" => {
-                        let offset = if args.len() > 1 {
-                            eval_row(&args[1], partition[0])
-                                .ok()
-                                .and_then(|d| d.as_int())
-                                .unwrap_or(1) as isize
-                        } else {
-                            1
-                        };
                         for (pos, &row_idx) in partition.iter().enumerate() {
                             let default_val = if args.len() > 2 {
-                                eval_row(&args[2], row_idx).unwrap_or(Datum::Null)
+                                eval_row(&args[2], row_idx).clone()
                             } else {
                                 Datum::Null
                             };
-                            let target_pos = if name_upper == "LEAD" {
-                                pos as isize + offset
-                            } else {
-                                pos as isize - offset
-                            };
-                            let val =
-                                if target_pos >= 0 && (target_pos as usize) < n && !args.is_empty()
-                                {
-                                    eval_row(&args[0], partition[target_pos as usize])
-                                        .unwrap_or(default_val)
+                            let offset: Option<usize> = if args.len() > 1 {
+                                let off_d = eval_row(&args[1], row_idx);
+                                if off_d.is_null() {
+                                    None
                                 } else {
-                                    default_val
-                                };
+                                    let raw = off_d.as_int().unwrap_or(0);
+                                    if raw < 0 {
+                                        return Err(super::error::ExecutorError::Mysql {
+                                            code: 3586,
+                                            state: "HY000",
+                                            message: format!(
+                                                "Arguments of {} must be non-negative.",
+                                                name_upper.to_ascii_lowercase()
+                                            ),
+                                        });
+                                    }
+                                    Some(usize::try_from(raw).unwrap_or(usize::MAX))
+                                }
+                            } else {
+                                Some(1)
+                            };
+                            let val = match offset {
+                                None => Datum::Null,
+                                Some(off) => {
+                                    let target_pos = if name_upper == "LEAD" {
+                                        pos.checked_add(off)
+                                    } else {
+                                        pos.checked_sub(off)
+                                    };
+                                    match target_pos {
+                                        Some(tp) if tp < n && !args.is_empty() => {
+                                            eval_row(&args[0], partition[tp]).clone()
+                                        }
+                                        _ => default_val,
+                                    }
+                                }
+                            };
                             result_rows[row_idx][col_offset] = val;
                         }
                     }
@@ -661,7 +844,7 @@ impl Executor for Window {
                         );
                         let arg0: Vec<Datum> = partition
                             .iter()
-                            .map(|&r| eval_row(&args[0], r).unwrap_or(Datum::Null))
+                            .map(|&r| eval_row(&args[0], r).clone())
                             .collect();
                         for (pos, &row_idx) in partition.iter().enumerate() {
                             let (s, e) = bounds[pos];
@@ -672,10 +855,8 @@ impl Executor for Window {
                                     "FIRST_VALUE" => arg0[s].clone(),
                                     "LAST_VALUE" => arg0[e - 1].clone(),
                                     "NTH_VALUE" => {
-                                        let nth = args
-                                            .get(1)
-                                            .and_then(|a| eval_row(a, row_idx).ok())
-                                            .and_then(|d| d.as_int());
+                                        let nth =
+                                            args.get(1).and_then(|a| eval_row(a, row_idx).as_int());
                                         match nth {
                                             Some(k) if k >= 1 => {
                                                 let idx = s.saturating_add((k - 1) as usize);
@@ -727,7 +908,7 @@ impl Executor for Window {
                         // Contiguous SoA slice of arg0 values in partition order
                         let arg0: Vec<Datum> = partition
                             .iter()
-                            .map(|&r| eval_row(&args[0], r).unwrap_or(Datum::Null))
+                            .map(|&r| eval_row(&args[0], r).clone())
                             .collect();
 
                         match name_upper.as_str() {
@@ -748,9 +929,12 @@ impl Executor for Window {
                                 }
                             }
                             "SUM" | "AVG" => {
-                                let all_int = arg0
-                                    .iter()
-                                    .all(|d| d.is_null() || matches!(d, Datum::Int(_)));
+                                let all_int = arg0.iter().all(|d| {
+                                    d.is_null()
+                                        || matches!(d, Datum::Int(_) | Datum::UnsignedInt(_))
+                                });
+                                let any_unsigned =
+                                    arg0.iter().any(|d| matches!(d, Datum::UnsignedInt(_)));
                                 let mut cnt_prefix = Vec::with_capacity(n + 1);
                                 cnt_prefix.push(0i64);
                                 if all_int {
@@ -759,9 +943,16 @@ impl Executor for Window {
                                     let mut sum_acc = 0i128;
                                     let mut cnt_acc = 0i64;
                                     for d in &arg0 {
-                                        if let Datum::Int(i) = d {
-                                            sum_acc += i128::from(*i);
-                                            cnt_acc += 1;
+                                        match d {
+                                            Datum::Int(i) => {
+                                                sum_acc += i128::from(*i);
+                                                cnt_acc += 1;
+                                            }
+                                            Datum::UnsignedInt(u) => {
+                                                sum_acc += i128::from(*u);
+                                                cnt_acc += 1;
+                                            }
+                                            _ => {}
                                         }
                                         int_prefix.push(sum_acc);
                                         cnt_prefix.push(cnt_acc);
@@ -775,10 +966,22 @@ impl Executor for Window {
                                             let tot = int_prefix[e] - int_prefix[s];
                                             result_rows[row_idx][col_offset] =
                                                 if name_upper == "SUM" {
-                                                    if let Ok(i) = i64::try_from(tot) {
+                                                    if any_unsigned {
+                                                        if let Ok(u) = u64::try_from(tot) {
+                                                            Datum::UnsignedInt(u)
+                                                        } else {
+                                                            Datum::Decimal {
+                                                                value: tot,
+                                                                scale: 0,
+                                                            }
+                                                        }
+                                                    } else if let Ok(i) = i64::try_from(tot) {
                                                         Datum::Int(i)
                                                     } else {
-                                                        Datum::Float(tot as f64)
+                                                        Datum::Decimal {
+                                                            value: tot,
+                                                            scale: 0,
+                                                        }
                                                     }
                                                 } else {
                                                     Datum::Float(tot as f64 / cnt as f64)
@@ -787,45 +990,45 @@ impl Executor for Window {
                                     }
                                 } else {
                                     let mut f_vals: Vec<Option<f64>> = Vec::with_capacity(n);
-                                    let mut f_prefix = Vec::with_capacity(n + 1);
-                                    f_prefix.push(0.0f64);
-                                    let mut sum_acc = 0.0f64;
                                     let mut cnt_acc = 0i64;
                                     for d in &arg0 {
                                         let v =
                                             d.as_float().or_else(|| d.as_int().map(|i| i as f64));
-                                        if let Some(f) = v {
-                                            sum_acc += f;
+                                        if v.is_some() {
                                             cnt_acc += 1;
                                         }
                                         f_vals.push(v);
-                                        f_prefix.push(sum_acc);
                                         cnt_prefix.push(cnt_acc);
                                     }
+                                    let mut queue = SlidingSumQueue::new();
+                                    let mut win_s = 0usize;
+                                    let mut win_e = 0usize;
                                     for (pos, &row_idx) in partition.iter().enumerate() {
                                         let (s, e) = bounds[pos];
                                         let cnt = cnt_prefix[e] - cnt_prefix[s];
-                                        if cnt == 0 {
+                                        if cnt == 0 || s >= e {
                                             result_rows[row_idx][col_offset] = Datum::Null;
-                                        } else {
-                                            let tot = if s == 0 {
-                                                f_prefix[e]
-                                            } else if e - s <= 16 {
-                                                f_vals[s..e].iter().flatten().sum()
-                                            } else {
-                                                f_prefix[e] - f_prefix[s]
-                                            };
-                                            result_rows[row_idx][col_offset] =
-                                                if name_upper == "SUM" {
-                                                    if tot == (tot as i64) as f64 {
-                                                        Datum::Int(tot as i64)
-                                                    } else {
-                                                        Datum::Float(tot)
-                                                    }
-                                                } else {
-                                                    Datum::Float(tot / cnt as f64)
-                                                };
+                                            continue;
                                         }
+                                        if s < win_s || e < win_e || s >= win_e {
+                                            queue.clear();
+                                            win_s = s;
+                                            win_e = s;
+                                        }
+                                        while win_s < s {
+                                            queue.pop();
+                                            win_s += 1;
+                                        }
+                                        while win_e < e {
+                                            queue.push(f_vals[win_e].unwrap_or(0.0));
+                                            win_e += 1;
+                                        }
+                                        let tot = queue.sum();
+                                        result_rows[row_idx][col_offset] = if name_upper == "SUM" {
+                                            Datum::Float(tot)
+                                        } else {
+                                            Datum::Float(tot / cnt as f64)
+                                        };
                                     }
                                 }
                             }

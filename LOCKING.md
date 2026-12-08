@@ -300,7 +300,7 @@ MultiRange}` into the scan executors (`TableScan`, `RangeScan`, `MultiRange`,
 `TransactionContext::open_row_stream` / `open_multi_range_stream` /
 `locked_read` / `locked_multi_get`: gap first, then each row, each read as it
 stands after it is locked. In a `SERIALIZABLE` transaction, `QueryEngine`
-applies a default `ScanLock::share_wait()` fallback in `begin_statement` to
+applies a default `ScanLock::SHARED_WAIT` fallback in `begin_statement` to
 any unlocked read scan, except on a secondary, which takes no locks.
 `MultiGet` (and `UPDATE` / `DELETE` with `IN (...)` via
 `locked_multi_get_dml`) sorts and deduplicates storage keys before taking

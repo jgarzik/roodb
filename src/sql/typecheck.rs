@@ -170,9 +170,12 @@ impl TypeChecker {
             | ResolvedExpr::Collate { expr: inner, .. } => {
                 Self::check_expr_subqueries(inner, sql_mode)
             }
-            ResolvedExpr::Function { args, .. } => {
+            ResolvedExpr::Function { args, order_by, .. } => {
                 for a in args {
                     Self::check_expr_subqueries(a, sql_mode)?;
+                }
+                for (ob, _) in order_by {
+                    Self::check_expr_subqueries(ob, sql_mode)?;
                 }
                 Ok(())
             }

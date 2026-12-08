@@ -382,22 +382,28 @@ impl LogicalPlanBuilder {
                 .is_some_and(Self::expr_has_true_aggregate);
         let is_agg_query = !select.group_by.is_empty() || has_aggregates;
         let has_windows = Self::has_window_functions(&select.columns)
-            || (!is_agg_query
-                && select
-                    .order_by
-                    .iter()
-                    .any(|item| Self::expr_has_window_function(&item.expr)));
+            || select
+                .order_by
+                .iter()
+                .any(|item| Self::expr_has_window_function(&item.expr));
         let orig_columns_for_agg_order = if is_agg_query && has_windows {
             Some(select.columns.clone())
         } else {
             None
         };
+        let mut agg_sorted_before_project = false;
         if is_agg_query {
-            let all_aggs = Self::collect_all_aggregates(
+            let mut all_aggs = Self::collect_all_aggregates(
                 &select.group_by,
                 &select.columns,
                 select.having.as_ref(),
             );
+            if has_windows {
+                let next_idx = select.columns.len() + 1;
+                for item in &select.order_by {
+                    Self::collect_aggregates(&item.expr, next_idx, None, &mut all_aggs);
+                }
+            }
 
             plan = LogicalPlan::Aggregate {
                 input: Box::new(plan),
@@ -418,7 +424,7 @@ impl LogicalPlanBuilder {
                 // Keep plan at Aggregate (+ HAVING) so Window evaluates directly
                 // over [group_by..., all_aggs...]. Rewrite aggregate/group refs
                 // inside SELECT expressions (including inside window args/OVER)
-                // while preserving original column display names.
+                // and ORDER BY while preserving original column display names.
                 for (idx, item) in select.columns.iter_mut().enumerate() {
                     match item {
                         ResolvedSelectItem::Expr { expr, alias } => {
@@ -439,6 +445,11 @@ impl LogicalPlanBuilder {
                                 }
                             }
                         }
+                    }
+                }
+                if !select.distinct {
+                    for item in &mut select.order_by {
+                        item.expr = Self::rewrite_agg_refs(&item.expr, &select.group_by, &all_aggs);
                     }
                 }
             } else {
@@ -491,7 +502,7 @@ impl LogicalPlanBuilder {
                     }
                 }
             }
-            if !is_agg_query {
+            if !is_agg_query || !select.distinct {
                 for item in &mut select.order_by {
                     if Self::expr_has_window_function(&item.expr) {
                         Self::extract_and_rewrite_window_funcs(
@@ -512,6 +523,18 @@ impl LogicalPlanBuilder {
             }
 
             if is_agg_query {
+                if !select.distinct && !select.order_by.is_empty() {
+                    let order_by: Vec<_> = select
+                        .order_by
+                        .iter()
+                        .map(|item| (item.expr.clone(), item.ascending))
+                        .collect();
+                    plan = LogicalPlan::Sort {
+                        input: Box::new(plan),
+                        order_by,
+                    };
+                    agg_sorted_before_project = true;
+                }
                 plan = Self::build_project(plan, &select.columns)?;
             }
         }
@@ -554,7 +577,7 @@ impl LogicalPlanBuilder {
         }
 
         // 6. Apply ORDER BY for aggregate queries (after projection)
-        if !select.order_by.is_empty() && is_agg_query {
+        if !select.order_by.is_empty() && is_agg_query && !agg_sorted_before_project {
             let order_ref_cols = orig_columns_for_agg_order
                 .as_deref()
                 .unwrap_or(&select.columns);
@@ -1890,6 +1913,42 @@ impl LogicalPlanBuilder {
                 ResolvedExpr::ExistsSubquery { negated: na, .. },
                 ResolvedExpr::ExistsSubquery { negated: nb, .. },
             ) => na == nb,
+            (
+                ResolvedExpr::WindowFunction {
+                    name: na,
+                    args: aa,
+                    partition_by: pa,
+                    order_by: oa,
+                    frame: fa,
+                    ..
+                },
+                ResolvedExpr::WindowFunction {
+                    name: nb,
+                    args: ab,
+                    partition_by: pb,
+                    order_by: ob,
+                    frame: fb,
+                    ..
+                },
+            ) => {
+                na == nb
+                    && fa == fb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(x, y)| Self::exprs_equal(x, y))
+                    && pa.len() == pb.len()
+                    && pa
+                        .iter()
+                        .zip(pb.iter())
+                        .all(|(x, y)| Self::exprs_equal(x, y))
+                    && oa.len() == ob.len()
+                    && oa
+                        .iter()
+                        .zip(ob.iter())
+                        .all(|((xe, xa), (ye, ya))| xa == ya && Self::exprs_equal(xe, ye))
+            }
             _ => false,
         }
     }
@@ -1934,33 +1993,44 @@ impl LogicalPlanBuilder {
         aggs
     }
 
-    /// Check if two aggregate expressions match (same function and arguments)
+    /// Check if two aggregate expressions match (same function, distinct, separator,
+    /// order_by, and arguments).
     fn aggregates_match(a: &ResolvedExpr, b: &ResolvedExpr) -> bool {
         match (a, b) {
             (
                 ResolvedExpr::Function {
                     name: name_a,
                     args: args_a,
+                    distinct: distinct_a,
+                    separator: sep_a,
+                    order_by: ob_a,
                     ..
                 },
                 ResolvedExpr::Function {
                     name: name_b,
                     args: args_b,
+                    distinct: distinct_b,
+                    separator: sep_b,
+                    order_by: ob_b,
                     ..
                 },
             ) => {
-                if name_a.to_uppercase() != name_b.to_uppercase() {
-                    return false;
-                }
-                if args_a.len() != args_b.len() {
+                if name_a.to_uppercase() != name_b.to_uppercase()
+                    || distinct_a != distinct_b
+                    || sep_a != sep_b
+                    || args_a.len() != args_b.len()
+                    || ob_a.len() != ob_b.len()
+                {
                     return false;
                 }
                 args_a.iter().zip(args_b.iter()).all(|(aa, ab)| {
-                    // Simple structural match for arguments
                     Self::exprs_equal(aa, ab)
                         || (matches!(aa, ResolvedExpr::Literal(Literal::Null))
                             && matches!(ab, ResolvedExpr::Literal(Literal::Null)))
-                })
+                }) && ob_a
+                    .iter()
+                    .zip(ob_b.iter())
+                    .all(|((ea, asca), (eb, ascb))| asca == ascb && Self::exprs_equal(ea, eb))
             }
             _ => false,
         }
@@ -2134,31 +2204,39 @@ impl LogicalPlanBuilder {
         expr: &ResolvedExpr,
         columns: &[ResolvedSelectItem],
     ) -> ResolvedExpr {
-        // First check if the whole expression matches a SELECT item (handles
-        // aggregate functions like sum(b) referenced by alias in ORDER BY/HAVING)
-        if Self::expr_has_aggregate(expr) {
+        // First check if the whole expression matches any SELECT item (handles
+        // aggregate functions, window functions, and aliased expressions in ORDER BY).
+        {
             let mut output_idx = 0usize;
             for item in columns {
-                if let ResolvedSelectItem::Expr {
-                    expr: sel_expr,
-                    alias,
-                } = item
-                {
-                    if Self::aggregates_match(expr, sel_expr) {
-                        let name = alias.clone().unwrap_or_default();
-                        return ResolvedExpr::Column(ResolvedColumn {
-                            table: String::new(),
-                            name,
-                            index: output_idx,
-                            data_type: expr.data_type(),
-                            nullable: true,
-                            default_value: None,
-                            is_outer_ref: false,
-                            collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
-                            type_meta: Default::default(),
-                        });
+                match item {
+                    ResolvedSelectItem::Expr {
+                        expr: sel_expr,
+                        alias,
+                    } => {
+                        if Self::exprs_equal(expr, sel_expr)
+                            || (Self::expr_has_aggregate(expr)
+                                && Self::aggregates_match(expr, sel_expr))
+                        {
+                            let name = alias.clone().unwrap_or_default();
+                            return ResolvedExpr::Column(ResolvedColumn {
+                                table: String::new(),
+                                name,
+                                index: output_idx,
+                                data_type: expr.data_type(),
+                                nullable: true,
+                                default_value: None,
+                                is_outer_ref: false,
+                                collation: expr
+                                    .expr_collation(crate::collation::CollationId::DEFAULT),
+                                type_meta: Default::default(),
+                            });
+                        }
+                        output_idx += 1;
                     }
-                    output_idx += 1;
+                    ResolvedSelectItem::Columns(cols) => {
+                        output_idx += cols.len();
+                    }
                 }
             }
         }

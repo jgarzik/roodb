@@ -94,30 +94,69 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
         blocks_of: Vec<usize>,
         /// The query blocks being visited, innermost last.
         open: Vec<usize>,
+        /// Maps each visited `sp::Query` address to its assigned block id so
+        /// `FOR UPDATE` on a `UNION` propagates to its direct branch blocks.
+        query_blocks: std::collections::HashMap<usize, usize>,
         next_block: usize,
         ctes: Vec<String>,
+    }
+    fn collect_direct_union_blocks(
+        body: &sp::SetExpr,
+        query_blocks: &std::collections::HashMap<usize, usize>,
+        out: &mut Vec<usize>,
+    ) {
+        match body {
+            sp::SetExpr::SetOperation { left, right, .. } => {
+                collect_direct_union_blocks(left, query_blocks, out);
+                collect_direct_union_blocks(right, query_blocks, out);
+            }
+            sp::SetExpr::Query(inner) => {
+                if let Some(&b) = query_blocks.get(&(inner.as_ref() as *const sp::Query as usize)) {
+                    out.push(b);
+                }
+                collect_direct_union_blocks(&inner.body, query_blocks, out);
+            }
+            _ => {}
+        }
     }
     impl Visitor for Collect {
         type Break = ();
         fn post_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
             let block = self.open.pop().unwrap_or(0);
-            // FOR UPDATE writes the tables of its own query block (or
-            // those after OF), not those of a subquery inside it.
-            for lock in &query.locks {
-                if lock.lock_type != sp::LockType::Update {
-                    continue;
+            // FOR UPDATE writes the tables of its own query block (and direct
+            // UNION branch blocks), not those of subqueries or derived tables.
+            if query
+                .locks
+                .iter()
+                .any(|l| l.lock_type == sp::LockType::Update)
+            {
+                let mut target_blocks = vec![block];
+                if matches!(
+                    query.body.as_ref(),
+                    sp::SetExpr::SetOperation { .. } | sp::SetExpr::Query(_)
+                ) {
+                    collect_direct_union_blocks(
+                        &query.body,
+                        &self.query_blocks,
+                        &mut target_blocks,
+                    );
                 }
-                let of = lock.of.as_ref().map(last_part);
-                for (u, b) in self.uses.iter_mut().zip(&self.blocks_of) {
-                    let named = match &of {
-                        None => true,
-                        Some(key) => match &u.alias {
-                            Some(alias) => alias == key,
-                            None => last_part(&u.name) == *key,
-                        },
-                    };
-                    if *b == block && named {
-                        u.write = true;
+                for lock in &query.locks {
+                    if lock.lock_type != sp::LockType::Update {
+                        continue;
+                    }
+                    let of = lock.of.as_ref().map(last_part);
+                    for (u, b) in self.uses.iter_mut().zip(&self.blocks_of) {
+                        let named = match &of {
+                            None => true,
+                            Some(key) => match &u.alias {
+                                Some(alias) => alias == key,
+                                None => last_part(&u.name) == *key,
+                            },
+                        };
+                        if target_blocks.contains(b) && named {
+                            u.write = true;
+                        }
                     }
                 }
             }
@@ -126,6 +165,8 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
         fn pre_visit_query(&mut self, query: &sp::Query) -> ControlFlow<()> {
             self.next_block += 1;
             self.open.push(self.next_block);
+            self.query_blocks
+                .insert(query as *const sp::Query as usize, self.next_block);
             if let Some(with) = &query.with {
                 self.ctes.extend(
                     with.cte_tables
@@ -151,6 +192,7 @@ fn uses_of(stmt: &sp::Statement) -> Vec<Use> {
         uses: Vec::new(),
         blocks_of: Vec::new(),
         open: Vec::new(),
+        query_blocks: std::collections::HashMap::new(),
         next_block: 0,
         ctes: Vec::new(),
     };

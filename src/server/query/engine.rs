@@ -5710,7 +5710,9 @@ impl QueryEngine {
             _ => None,
         };
         if let Some(table) = target {
-            return !self.temp.is_temp_table(table);
+            if !self.temp.is_temp_table(table) {
+                return true;
+            }
         }
         plan.exclusive_lock_tables()
             .iter()
@@ -11030,7 +11032,12 @@ fn expr_privileges(
         | E::BooleanTest { expr, .. }
         | E::Cast { expr, .. }
         | E::Collate { expr, .. } => expr_privileges(expr, temp, catalog, session_db, required),
-        E::Function { name, args, .. } => {
+        E::Function {
+            name,
+            args,
+            order_by,
+            ..
+        } => {
             let lower = name.to_ascii_lowercase();
             let (fn_db, fn_name) = match lower.split_once('.') {
                 Some((d, n)) => (d, n),
@@ -11058,6 +11065,9 @@ fn expr_privileges(
             }
             for arg in args {
                 expr_privileges(arg, temp, catalog, session_db, required);
+            }
+            for (ob, _) in order_by {
+                expr_privileges(ob, temp, catalog, session_db, required);
             }
         }
         E::InList { expr, list, .. } => {

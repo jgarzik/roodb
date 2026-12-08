@@ -1619,9 +1619,12 @@ fn collect_resolved_expr_columns_inner(
                     stack.push(op);
                 }
             }
-            ResolvedExpr::Function { args, .. } => {
+            ResolvedExpr::Function { args, order_by, .. } => {
                 for a in args {
                     stack.push(a);
+                }
+                for (ob, _) in order_by {
+                    stack.push(ob);
                 }
             }
             ResolvedExpr::WindowFunction {
@@ -1679,9 +1682,12 @@ fn collect_sysvars_in_resolved_expr(
             | ResolvedExpr::BooleanTest { expr, .. }
             | ResolvedExpr::Cast { expr, .. }
             | ResolvedExpr::Collate { expr, .. } => stack.push(expr),
-            ResolvedExpr::Function { args, .. } => {
+            ResolvedExpr::Function { args, order_by, .. } => {
                 for a in args {
                     stack.push(a);
+                }
+                for (ob, _) in order_by {
+                    stack.push(ob);
                 }
             }
             ResolvedExpr::InList { expr, list, .. } => {

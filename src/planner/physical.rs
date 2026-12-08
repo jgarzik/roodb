@@ -203,8 +203,13 @@ pub enum PhysicalPlan {
         scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
-    /// Proven-empty result set (0 rows, zero storage I/O)
-    Empty { columns: Vec<OutputColumn> },
+    /// Proven-empty result set (0 rows, zero storage I/O).
+    /// Retains `(table, scan_lock)` when folded from a locking scan so read-only
+    /// (1792), secondary (1290), and `SharedWrite` MDL checks still apply.
+    Empty {
+        columns: Vec<OutputColumn>,
+        locked_table: Option<Box<(TableName, crate::executor::context::ScanLock)>>,
+    },
 
     /// Filter rows based on a predicate
     Filter {
@@ -567,7 +572,7 @@ impl PhysicalPlan {
             | PhysicalPlan::MultiGet { columns, .. }
             | PhysicalPlan::RangeScan { columns, .. }
             | PhysicalPlan::MultiRange { columns, .. }
-            | PhysicalPlan::Empty { columns } => columns.clone(),
+            | PhysicalPlan::Empty { columns, .. } => columns.clone(),
 
             PhysicalPlan::Filter { input, .. } => input.output_columns_with_collation(conn_col),
 
@@ -988,9 +993,10 @@ impl PhysicalPlan {
         fn select_lock_mode(sel: &crate::planner::logical::ResolvedSelect) -> Option<LockMode> {
             let mut acc = None;
             for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
-                acc = merge(acc, t.scan_lock.map(|l| l.mode));
                 if let Some(ref inner) = t.inner_query {
                     acc = merge(acc, query_lock_mode(inner));
+                } else {
+                    acc = merge(acc, t.scan_lock.map(|l| l.mode));
                 }
             }
             for j in &sel.joins {
@@ -1029,8 +1035,11 @@ impl PhysicalPlan {
                 | ResolvedExpr::IsNull { expr, .. }
                 | ResolvedExpr::BooleanTest { expr, .. }
                 | ResolvedExpr::Collate { expr, .. } => expr_lock_mode(expr),
-                ResolvedExpr::Function { args, .. } => {
-                    args.iter().fold(None, |a, e| merge(a, expr_lock_mode(e)))
+                ResolvedExpr::Function { args, order_by, .. } => {
+                    let acc = args.iter().fold(None, |a, e| merge(a, expr_lock_mode(e)));
+                    order_by
+                        .iter()
+                        .fold(acc, |a, (e, _)| merge(a, expr_lock_mode(e)))
                 }
                 ResolvedExpr::Case {
                     operand,
@@ -1083,22 +1092,47 @@ impl PhysicalPlan {
                 scan_lock.map(|l| l.mode),
                 filter.as_ref().and_then(expr_lock_mode),
             ),
+            PhysicalPlan::Empty { locked_table, .. } => {
+                locked_table.as_deref().map(|(_, l)| l.mode)
+            }
             PhysicalPlan::PointGet {
+                key_value,
                 remaining_filter,
                 scan_lock,
                 ..
-            }
-            | PhysicalPlan::MultiGet {
+            } => merge(
+                merge(scan_lock.map(|l| l.mode), expr_lock_mode(key_value)),
+                remaining_filter.as_ref().and_then(expr_lock_mode),
+            ),
+            PhysicalPlan::MultiGet {
+                keys,
                 remaining_filter,
                 scan_lock,
                 ..
+            } => {
+                let mut acc = scan_lock.map(|l| l.mode);
+                for k in keys.iter().flatten() {
+                    acc = merge(acc, expr_lock_mode(k));
+                }
+                merge(acc, remaining_filter.as_ref().and_then(expr_lock_mode))
             }
-            | PhysicalPlan::RangeScan {
+            PhysicalPlan::RangeScan {
+                start_key,
+                end_key,
                 remaining_filter,
                 scan_lock,
                 ..
+            } => {
+                let mut acc = scan_lock.map(|l| l.mode);
+                if let Some(s) = start_key {
+                    acc = merge(acc, expr_lock_mode(s));
+                }
+                if let Some(e) = end_key {
+                    acc = merge(acc, expr_lock_mode(e));
+                }
+                merge(acc, remaining_filter.as_ref().and_then(expr_lock_mode))
             }
-            | PhysicalPlan::MultiRange {
+            PhysicalPlan::MultiRange {
                 remaining_filter,
                 scan_lock,
                 ..
@@ -1121,12 +1155,17 @@ impl PhysicalPlan {
                 right,
                 condition,
                 ..
+            }
+            | PhysicalPlan::HashJoin {
+                left,
+                right,
+                condition,
+                ..
             } => merge(
                 merge(left.max_scan_lock_mode(), right.max_scan_lock_mode()),
                 condition.as_ref().and_then(expr_lock_mode),
             ),
-            PhysicalPlan::HashJoin { left, right, .. }
-            | PhysicalPlan::Union { left, right, .. } => {
+            PhysicalPlan::Union { left, right, .. } => {
                 merge(left.max_scan_lock_mode(), right.max_scan_lock_mode())
             }
             PhysicalPlan::HashAggregate {
@@ -1142,6 +1181,9 @@ impl PhysicalPlan {
                     for a in &agg.args {
                         acc = merge(acc, expr_lock_mode(a));
                     }
+                    for (ob, _) in &agg.order_by {
+                        acc = merge(acc, expr_lock_mode(ob));
+                    }
                 }
                 acc
             }
@@ -1154,13 +1196,40 @@ impl PhysicalPlan {
                 }
                 acc
             }
+            PhysicalPlan::Window {
+                input,
+                window_funcs,
+                ..
+            } => {
+                let mut acc = input.max_scan_lock_mode();
+                for wf in window_funcs {
+                    for e in wf
+                        .args
+                        .iter()
+                        .chain(&wf.partition_by)
+                        .chain(wf.order_by.iter().map(|(e, _)| e))
+                    {
+                        acc = merge(acc, expr_lock_mode(e));
+                    }
+                }
+                acc
+            }
+            PhysicalPlan::MultiUpdate {
+                source, targets, ..
+            } => {
+                let mut acc = source.max_scan_lock_mode();
+                for t in targets {
+                    for (_, e) in &t.assignments {
+                        acc = merge(acc, expr_lock_mode(e));
+                    }
+                }
+                acc
+            }
             PhysicalPlan::Limit { input, .. }
             | PhysicalPlan::HashDistinct { input }
-            | PhysicalPlan::Window { input, .. }
             | PhysicalPlan::InsertSelect { source: input, .. }
             | PhysicalPlan::CreateTableAs { source: input, .. }
-            | PhysicalPlan::MultiDelete { source: input, .. }
-            | PhysicalPlan::MultiUpdate { source: input, .. } => input.max_scan_lock_mode(),
+            | PhysicalPlan::MultiDelete { source: input, .. } => input.max_scan_lock_mode(),
             PhysicalPlan::Insert { values, .. } => {
                 let mut acc = None;
                 for row in values {
@@ -1218,9 +1287,12 @@ impl PhysicalPlan {
                 | E::BooleanTest { expr, .. }
                 | E::Cast { expr, .. }
                 | E::Collate { expr, .. } => collect_expr(expr, out),
-                E::Function { args, .. } => {
+                E::Function { args, order_by, .. } => {
                     for a in args {
                         collect_expr(a, out);
+                    }
+                    for (ob, _) in order_by {
+                        collect_expr(ob, out);
                     }
                 }
                 E::InList { expr, list, .. } => {
@@ -1490,11 +1562,52 @@ impl PhysicalPlan {
                     collect_plan(left, out);
                     collect_plan(right, out);
                 }
+                PhysicalPlan::Empty {
+                    locked_table: Some(lt),
+                    ..
+                } => {
+                    if lt.1.mode == LockMode::Exclusive {
+                        out.push(lt.0.clone());
+                    }
+                }
                 PhysicalPlan::InsertSelect { source, .. }
                 | PhysicalPlan::CreateTableAs { source, .. }
-                | PhysicalPlan::MultiDelete { source, .. }
-                | PhysicalPlan::MultiUpdate { source, .. } => {
+                | PhysicalPlan::MultiDelete { source, .. } => {
                     collect_plan(source, out);
+                }
+                PhysicalPlan::MultiUpdate {
+                    source, targets, ..
+                } => {
+                    collect_plan(source, out);
+                    for t in targets {
+                        for (_, e) in &t.assignments {
+                            collect_expr(e, out);
+                        }
+                    }
+                }
+                PhysicalPlan::Insert { values, .. } => {
+                    for row in values {
+                        for e in row {
+                            collect_expr(e, out);
+                        }
+                    }
+                }
+                PhysicalPlan::Update {
+                    assignments,
+                    filter,
+                    ..
+                } => {
+                    if let Some(f) = filter {
+                        collect_expr(f, out);
+                    }
+                    for (_, e) in assignments {
+                        collect_expr(e, out);
+                    }
+                }
+                PhysicalPlan::Delete {
+                    filter: Some(f), ..
+                } => {
+                    collect_expr(f, out);
                 }
                 _ => {}
             }
@@ -1523,7 +1636,10 @@ impl PhysicalPlan {
                 | E::BooleanTest { expr, .. }
                 | E::Cast { expr, .. }
                 | E::Collate { expr, .. } => expr_has_unlocked(expr),
-                E::Function { args, .. } => args.iter().any(expr_has_unlocked),
+                E::Function { args, order_by, .. } => {
+                    args.iter().any(expr_has_unlocked)
+                        || order_by.iter().any(|(e, _)| expr_has_unlocked(e))
+                }
                 E::InList { expr, list, .. } => {
                     expr_has_unlocked(expr) || list.iter().any(expr_has_unlocked)
                 }
@@ -2595,6 +2711,7 @@ impl PhysicalPlanner {
             if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
                 return Some(PhysicalPlan::Empty {
                     columns: columns.clone(),
+                    locked_table: None,
                 });
             }
         }
@@ -2683,6 +2800,7 @@ impl PhysicalPlanner {
             if ext.as_static().is_some_and(|rs| rs.is_empty()) {
                 return Some(PhysicalPlan::Empty {
                     columns: columns.clone(),
+                    locked_table: None,
                 });
             }
 
@@ -2765,7 +2883,10 @@ impl PhysicalPlanner {
         match ext.source {
             RangeSource::Static(range_set) => {
                 if range_set.is_empty() {
-                    return PhysicalPlan::Empty { columns };
+                    return PhysicalPlan::Empty {
+                        columns,
+                        locked_table: scan_lock.map(|l| Box::new((table, l))),
+                    };
                 }
                 if schema.unique && plain_parts {
                     if let Some(points) = range_set.all_full_points(&schema) {
@@ -3142,7 +3263,10 @@ impl PhysicalPlanner {
                 if include_storage_key {
                     if let Some(ref f) = filter {
                         if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
-                            return Ok(PhysicalPlan::Empty { columns });
+                            return Ok(PhysicalPlan::Empty {
+                                columns,
+                                locked_table: scan_lock.map(|l| Box::new((table, l))),
+                            });
                         }
                     }
                     return Ok(PhysicalPlan::TableScan {
@@ -3168,7 +3292,10 @@ impl PhysicalPlanner {
                 if let Some(ref f) = filter {
                     // Proven contradiction (even without a PK) -> zero-I/O Empty plan.
                     if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
-                        return Ok(PhysicalPlan::Empty { columns });
+                        return Ok(PhysicalPlan::Empty {
+                            columns,
+                            locked_table: scan_lock.map(|l| Box::new((table, l))),
+                        });
                     }
 
                     if let Some((schema, ext, covering)) = Self::select_best_access(
@@ -3346,7 +3473,10 @@ impl PhysicalPlanner {
                 {
                     if let Some(ref f) = filter {
                         if matches!(f, ResolvedExpr::Literal(Literal::Boolean(false))) {
-                            return Ok(PhysicalPlan::Empty { columns });
+                            return Ok(PhysicalPlan::Empty {
+                                columns,
+                                locked_table: scan_lock.map(|l| Box::new((table, l))),
+                            });
                         }
                     }
                     let scan_required_cols = needed.as_ref().and_then(|set| {

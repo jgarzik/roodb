@@ -51,9 +51,12 @@ impl Union {
 #[async_trait]
 impl Executor for Union {
     async fn open(&mut self) -> ExecutorResult<()> {
+        if self.right_opened {
+            self.right.close().await?;
+            self.right_opened = false;
+        }
         self.left.open().await?;
         self.left_exhausted = false;
-        self.right_opened = false;
         self.in_batch.clear();
         if let Some(ref mut seen) = self.seen {
             seen.clear();

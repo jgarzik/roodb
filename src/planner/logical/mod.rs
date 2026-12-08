@@ -746,23 +746,43 @@ impl ResolvedSelect {
         &self,
         connection_collation: crate::collation::CollationId,
     ) -> Vec<(String, DataType, bool, crate::collation::CollationId)> {
+        self.output_columns_meta_with_null_flag(connection_collation)
+            .into_iter()
+            .map(|(n, dt, null, col, _)| (n, dt, null, col))
+            .collect()
+    }
+
+    fn output_columns_meta_with_null_flag(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> Vec<(String, DataType, bool, crate::collation::CollationId, bool)> {
         self.columns
             .iter()
             .enumerate()
             .flat_map(|(idx, item)| match item {
                 ResolvedSelectItem::Columns(cols) => cols
                     .iter()
-                    .map(|c| (c.name.clone(), c.data_type.clone(), c.nullable, c.collation))
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.data_type.clone(),
+                            c.nullable,
+                            c.collation,
+                            false,
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 ResolvedSelectItem::Expr { expr, alias } => {
                     let name = alias.clone().unwrap_or_else(|| {
                         crate::planner::logical::builder::LogicalPlanBuilder::expr_name(expr, idx)
                     });
+                    let is_lit_null = matches!(expr, ResolvedExpr::Literal(Literal::Null));
                     vec![(
                         name,
                         expr.data_type(),
                         expr.is_nullable(),
                         expr.expr_collation(connection_collation),
+                        is_lit_null,
                     )]
                 }
             })
@@ -777,17 +797,26 @@ pub fn widen_union_data_type(left: &DataType, right: &DataType) -> DataType {
     if left == right {
         return left.clone();
     }
+    let int_decimal_digits = |dt: &DataType| -> Option<u8> {
+        match dt {
+            DataType::Boolean | DataType::TinyInt => Some(4),
+            DataType::SmallInt => Some(6),
+            DataType::Int => Some(11),
+            DataType::BigInt | DataType::BigIntUnsigned => Some(20),
+            _ => None,
+        }
+    };
     match (left, right) {
         (DataType::Varchar(a), DataType::Varchar(b)) => DataType::Varchar((*a).max(*b)),
         (DataType::Text, _) | (_, DataType::Text) => DataType::Text,
-        (DataType::Double, _) | (_, DataType::Double) => {
-            if matches!(left, DataType::Varchar(_) | DataType::Blob)
-                || matches!(right, DataType::Varchar(_) | DataType::Blob)
-            {
-                DataType::Varchar(64)
-            } else {
-                DataType::Double
-            }
+        (DataType::Double | DataType::Float, DataType::Varchar(n))
+        | (DataType::Varchar(n), DataType::Double | DataType::Float) => {
+            DataType::Varchar((*n).max(64))
+        }
+        (DataType::Double | DataType::Float, DataType::Blob)
+        | (DataType::Blob, DataType::Double | DataType::Float) => DataType::Varchar(64),
+        (DataType::Double | DataType::Float, _) | (_, DataType::Double | DataType::Float) => {
+            DataType::Double
         }
         (
             DataType::Decimal {
@@ -809,21 +838,33 @@ pub fn widen_union_data_type(left: &DataType, right: &DataType) -> DataType {
             }
         }
         (
-            DataType::Decimal { .. },
-            DataType::TinyInt
-            | DataType::SmallInt
-            | DataType::Int
-            | DataType::BigInt
-            | DataType::Boolean,
-        ) => left.clone(),
+            DataType::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            other,
+        ) if int_decimal_digits(other).is_some() => {
+            let i1 = p1.saturating_sub(*s1);
+            let i2 = int_decimal_digits(other).unwrap_or(0);
+            DataType::Decimal {
+                precision: (i1.max(i2) + *s1).min(65),
+                scale: *s1,
+            }
+        }
         (
-            DataType::TinyInt
-            | DataType::SmallInt
-            | DataType::Int
-            | DataType::BigInt
-            | DataType::Boolean,
-            DataType::Decimal { .. },
-        ) => right.clone(),
+            other,
+            DataType::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) if int_decimal_digits(other).is_some() => {
+            let i1 = int_decimal_digits(other).unwrap_or(0);
+            let i2 = p2.saturating_sub(*s2);
+            DataType::Decimal {
+                precision: (i1.max(i2) + *s2).min(65),
+                scale: *s2,
+            }
+        }
         (
             DataType::TinyInt
             | DataType::SmallInt
@@ -851,16 +892,24 @@ pub fn widen_union_data_type(left: &DataType, right: &DataType) -> DataType {
         }
         (
             DataType::BigIntUnsigned,
-            DataType::BigInt | DataType::Int | DataType::SmallInt | DataType::TinyInt,
+            DataType::BigInt
+            | DataType::Int
+            | DataType::SmallInt
+            | DataType::TinyInt
+            | DataType::Boolean,
         )
         | (
-            DataType::BigInt | DataType::Int | DataType::SmallInt | DataType::TinyInt,
+            DataType::BigInt
+            | DataType::Int
+            | DataType::SmallInt
+            | DataType::TinyInt
+            | DataType::Boolean,
             DataType::BigIntUnsigned,
         ) => DataType::Decimal {
             precision: 20,
             scale: 0,
         },
-        (DataType::Varchar(_), _) | (_, DataType::Varchar(_)) => DataType::Varchar(255),
+        (DataType::Varchar(n), _) | (_, DataType::Varchar(n)) => DataType::Varchar((*n).max(255)),
         _ => left.clone(),
     }
 }
@@ -898,13 +947,33 @@ impl ResolvedQuery {
         &self,
         connection_collation: crate::collation::CollationId,
     ) -> Vec<(String, DataType, bool, crate::collation::CollationId)> {
+        self.output_columns_meta_with_null_flag(connection_collation)
+            .into_iter()
+            .map(|(n, dt, null, col, _)| (n, dt, null, col))
+            .collect()
+    }
+
+    fn output_columns_meta_with_null_flag(
+        &self,
+        connection_collation: crate::collation::CollationId,
+    ) -> Vec<(String, DataType, bool, crate::collation::CollationId, bool)> {
         match self {
-            ResolvedQuery::Select(s) => s.output_columns_meta(connection_collation),
+            ResolvedQuery::Select(s) => s.output_columns_meta_with_null_flag(connection_collation),
             ResolvedQuery::Union(u) => {
-                let mut left = u.left.output_columns_meta(connection_collation);
-                let right = u.right.output_columns_meta(connection_collation);
+                let mut left = u
+                    .left
+                    .output_columns_meta_with_null_flag(connection_collation);
+                let right = u
+                    .right
+                    .output_columns_meta_with_null_flag(connection_collation);
                 for (l, r) in left.iter_mut().zip(right) {
-                    l.1 = widen_union_data_type(&l.1, &r.1);
+                    if l.4 && !r.4 {
+                        l.1 = r.1;
+                        l.3 = r.3;
+                        l.4 = false;
+                    } else if !l.4 && !r.4 {
+                        l.1 = widen_union_data_type(&l.1, &r.1);
+                    }
                     l.2 = l.2 || r.2;
                 }
                 left

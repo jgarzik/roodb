@@ -42,13 +42,13 @@ enum Accumulator {
     /// (preserving `Datum::Null` if the first row had NULL) for functionally
     /// dependent or non-`ONLY_FULL_GROUP_BY` columns.
     FirstRow(Option<Datum>),
-    /// GROUP_CONCAT: collects string values (with optional sort keys, DISTINCT, and separator)
+    /// GROUP_CONCAT: collects string values (with optional distinct tuple keys,
+    /// sort keys, DISTINCT flag, and separator).
     GroupConcat {
-        entries: Vec<(String, Vec<Datum>)>,
+        entries: Vec<(String, Vec<CanonicalKey>, Vec<Datum>)>,
         order_spec: Vec<(bool, CollationId)>,
         separator: String,
         distinct: bool,
-        collation: CollationId,
     },
     /// JSON_ARRAYAGG: collects values into JSON array
     JsonArrayAgg(Vec<serde_json::Value>),
@@ -76,7 +76,6 @@ impl Accumulator {
         func_name: &str,
         separator: Option<&str>,
         distinct: bool,
-        collation: CollationId,
         order_spec: Vec<(bool, CollationId)>,
     ) -> Self {
         match func_name.to_uppercase().as_str() {
@@ -121,7 +120,6 @@ impl Accumulator {
                 order_spec,
                 separator: separator.unwrap_or(",").to_string(),
                 distinct,
-                collation,
             },
             _ => Accumulator::Count(0), // fallback
         }
@@ -209,7 +207,11 @@ impl Accumulator {
             }
             Accumulator::GroupConcat { entries, .. } => {
                 if !value.is_null() {
-                    entries.push((value.to_display_string(), Vec::new()));
+                    entries.push((
+                        value.to_display_string(),
+                        vec![CanonicalKey::from_datum(value, collation)],
+                        Vec::new(),
+                    ));
                 }
             }
             Accumulator::VarPop {
@@ -284,7 +286,7 @@ impl Accumulator {
                 order_spec,
                 separator,
                 distinct,
-                collation,
+                ..
             } => {
                 if entries.is_empty() {
                     Datum::Null
@@ -292,8 +294,8 @@ impl Accumulator {
                     let mut indices: Vec<usize> = (0..entries.len()).collect();
                     if !order_spec.is_empty() {
                         indices.sort_by(|&a, &b| {
-                            let ka = &entries[a].1;
-                            let kb = &entries[b].1;
+                            let ka = &entries[a].2;
+                            let kb = &entries[b].2;
                             for (i, &(asc, col)) in order_spec.iter().enumerate() {
                                 let va = ka.get(i).unwrap_or(&Datum::Null);
                                 let vb = kb.get(i).unwrap_or(&Datum::Null);
@@ -308,13 +310,11 @@ impl Accumulator {
                     }
                     let mut out_parts: Vec<&str> = Vec::with_capacity(indices.len());
                     if *distinct {
-                        let mut seen = HashSet::with_capacity(indices.len());
+                        let mut seen: HashSet<&[CanonicalKey]> =
+                            HashSet::with_capacity(indices.len());
                         for idx in indices {
-                            let s = entries[idx].0.as_str();
-                            let key =
-                                CanonicalKey::from_datum(&Datum::String(s.to_string()), *collation);
-                            if seen.insert(key) {
-                                out_parts.push(s);
+                            if seen.insert(entries[idx].1.as_slice()) {
+                                out_parts.push(entries[idx].0.as_str());
                             }
                         }
                     } else {
@@ -392,7 +392,7 @@ impl DistinctAccumulator {
     ) -> Self {
         let upper = func_name.to_uppercase();
         DistinctAccumulator {
-            inner: Accumulator::new_with_spec(&upper, separator, distinct, collation, order_spec),
+            inner: Accumulator::new_with_spec(&upper, separator, distinct, order_spec),
             collation,
             // MIN/MAX are naturally idempotent; GROUP_CONCAT handles DISTINCT
             // inside `finalize()` after applying any `ORDER BY`.
@@ -419,9 +419,14 @@ impl DistinctAccumulator {
         self.inner.accumulate(value, self.collation);
     }
 
-    fn accumulate_group_concat(&mut self, rendered: String, sort_keys: Vec<Datum>) {
+    fn accumulate_group_concat(
+        &mut self,
+        rendered: String,
+        distinct_keys: Vec<CanonicalKey>,
+        sort_keys: Vec<Datum>,
+    ) {
         if let Accumulator::GroupConcat { entries, .. } = &mut self.inner {
-            entries.push((rendered, sort_keys));
+            entries.push((rendered, distinct_keys, sort_keys));
         }
     }
 
@@ -654,12 +659,20 @@ impl Executor for HashAggregate {
                         accumulators[i].accumulate_json_object(&k, &v)?;
                     } else if agg.name.eq_ignore_ascii_case("GROUP_CONCAT") {
                         let mut rendered = String::new();
+                        let mut distinct_keys = if agg.distinct {
+                            Vec::with_capacity(agg.args.len())
+                        } else {
+                            Vec::new()
+                        };
                         let mut any_null = false;
                         for arg_expr in &agg.args {
                             let val = eval!(arg_expr, &ctx)?;
                             if val.is_null() {
                                 any_null = true;
                                 break;
+                            }
+                            if agg.distinct {
+                                distinct_keys.push(CanonicalKey::from_datum(&val, agg.collation));
                             }
                             rendered.push_str(&val.to_display_string());
                         }
@@ -668,7 +681,11 @@ impl Executor for HashAggregate {
                             for (ob_expr, _, _) in &agg.order_by {
                                 sort_keys.push(eval!(ob_expr, &ctx)?);
                             }
-                            accumulators[i].accumulate_group_concat(rendered, sort_keys);
+                            accumulators[i].accumulate_group_concat(
+                                rendered,
+                                distinct_keys,
+                                sort_keys,
+                            );
                         }
                     } else {
                         // Evaluate aggregate argument
