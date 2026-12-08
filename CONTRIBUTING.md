@@ -6,6 +6,28 @@ see [admin.md](admin.md); for the supported SQL see [SQL.md](SQL.md).
 
 ## Build and check
 
+For everyday commits and multi-commit phases, use the unified test-gate runner (`scripts/test-gate.py`), which auto-sizes concurrency conservatively (~50% of cores) and prints per-stage timings:
+
+```bash
+# Per-commit light gate: fmt, clippy, --profile fast Rust tests + custom mysqltest
+python3 scripts/test-gate.py light
+python3 scripts/test-gate.py light --changed            # auto-target changed modules
+python3 scripts/test-gate.py light --filter roodb_suite::ddl
+
+# Per-phase heavy gate: full --profile fast cargo test + posix I/O subset + parallel MySQL/MTR
+python3 scripts/test-gate.py heavy
+
+# Pre-push release gate: full LTO --release build + tests + posix I/O + MySQL/MTR
+python3 scripts/test-gate.py release
+
+# Official Ubuntu mysql-testsuite-8.0 parallel sweep (tracks % pass toward 99%)
+python3 scripts/test-gate.py mtr-sweep --suite main
+```
+
+Pass `--jobs N` (or set `ROODB_TEST_JOBS` / `ROODB_MTR_JOBS` / `ROODB_TEST_MAX_SERVERS`) to override concurrency, and `--dry-run` to preview commands.
+
+The underlying cargo commands remain:
+
 ```bash
 cargo build --release
 cargo clippy --all-targets
@@ -13,15 +35,14 @@ cargo fmt --check
 cargo test --release
 ```
 
-A change is ready when all four pass with no warnings.
+A change is ready to push when all checks pass with no warnings.
 
 While iterating, test with the `fast` profile instead of `--release`:
 `cargo test --profile fast ...`. It is release with the same optimisation
 and runtime behaviour (no debug assertions, no overflow checks), but without
 the single-codegen-unit LTO link, so a rebuild after an edit takes seconds
-instead of minutes. Its build lives in `target/fast`. Run the full
-`cargo test --release` before calling a change ready: release is what ships
-and what CI runs.
+instead of minutes. Its build lives in `target/fast`. Run `python3 scripts/test-gate.py release`
+(or `cargo test --release`) before pushing: release is what ships and what CI runs.
 
 CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check` and

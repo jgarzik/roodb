@@ -25,12 +25,16 @@ async fn test_storage(name: &str) -> (Arc<dyn StorageEngine>, LogStore) {
     let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let log = LogStore::open(
         factory.clone(),
-        LogStoreConfig::for_data_dir(&path, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+        },
     )
     .await
     .unwrap();
     let config = LsmConfig {
         dir: path,
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let storage: Arc<dyn StorageEngine> = Arc::new(LsmEngine::open(factory, config).await.unwrap());
@@ -721,7 +725,10 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
             let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
             let log = LogStore::open(
                 io.clone(),
-                LogStoreConfig::for_data_dir(&path, Durability::Os),
+                LogStoreConfig {
+                    segment_bytes: 1024 * 1024,
+                    ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+                },
             )
             .await
             .unwrap();
@@ -730,6 +737,7 @@ async fn forget_table_survives_replication_restart_and_snapshot() {
                     io,
                     LsmConfig {
                         dir: path,
+                        total_cache_bytes: 16 * 1024 * 1024,
                         ..Default::default()
                     },
                 )

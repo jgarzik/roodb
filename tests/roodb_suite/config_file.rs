@@ -35,7 +35,9 @@ async fn both_programs_run_from_a_config_file() {
              cert_path = {}\n\
              key_path = {}\n\
              raft_ca_cert_path = {}\n\
-             connection_threads = 2\n",
+             connection_threads = 2\n\
+             worker_threads = 2\n\
+             cache_mb = 16\n",
             toml_path(&certs.node1_cert_path),
             toml_path(&certs.node1_key_path),
             toml_path(&certs.ca_cert_path),

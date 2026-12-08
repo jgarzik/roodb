@@ -93,6 +93,13 @@ pub struct ServerArgs {
     /// connection is served on one of them. [default: 0]
     #[arg(long, env = "ROODB_CONNECTION_THREADS")]
     pub connection_threads: Option<usize>,
+    /// Async runtime worker threads; 0 means one per core. [default: 0]
+    #[arg(long, env = "ROODB_WORKER_THREADS")]
+    pub worker_threads: Option<usize>,
+    /// Unified LSM memory budget (in MiB) shared between the block cache and
+    /// memtables; minimum 8 MiB. [default: 128]
+    #[arg(long, env = "ROODB_CACHE_MB")]
+    pub cache_mb: Option<usize>,
     /// Log to this file, rotated daily (the date goes between its name and
     /// extension), instead of standard output
     #[arg(long, env = "ROODB_LOG_FILE")]
@@ -141,6 +148,8 @@ pub struct ConfigFile {
     pub log_budget_mb: Option<u64>,
     pub log_segment_mb: Option<u64>,
     pub connection_threads: Option<usize>,
+    pub worker_threads: Option<usize>,
+    pub cache_mb: Option<usize>,
     pub log_file: Option<PathBuf>,
     pub log_keep_days: Option<usize>,
     pub log_level: Option<String>,
@@ -311,6 +320,12 @@ impl ServerArgs {
                 .connection_threads
                 .or(file.connection_threads)
                 .unwrap_or(0),
+            worker_threads: self.worker_threads.or(file.worker_threads).unwrap_or(0),
+            cache_mb: self
+                .cache_mb
+                .or(file.cache_mb)
+                .unwrap_or(crate::storage::lsm::engine::DEFAULT_TOTAL_CACHE_BYTES / (1024 * 1024))
+                .max(8),
             secure_file_priv: self
                 .secure_file_priv
                 .or_else(|| file.secure_file_priv.clone()),
@@ -342,7 +357,26 @@ mod tests {
         assert_eq!(settings.cert_path, PathBuf::from("./certs/server.crt"));
         assert_eq!(settings.io_backend, IoBackend::Auto);
         assert_eq!(settings.durability, Durability::Os);
+        assert_eq!(settings.worker_threads, 0);
+        assert_eq!(settings.cache_mb, 128);
         assert!(settings.join.is_empty());
+    }
+
+    #[test]
+    fn resource_sizing_options_resolve_and_clamp() {
+        let file = ConfigFile::parse("worker_threads = 4\ncache_mb = 2\n").unwrap();
+        let settings = ServerArgs::default().resolve_with(&file).server;
+        assert_eq!(settings.worker_threads, 4);
+        assert_eq!(settings.cache_mb, 8);
+
+        let args = ServerArgs {
+            worker_threads: Some(2),
+            cache_mb: Some(32),
+            ..Default::default()
+        };
+        let settings = args.resolve_with(&file).server;
+        assert_eq!(settings.worker_threads, 2);
+        assert_eq!(settings.cache_mb, 32);
     }
 
     #[test]

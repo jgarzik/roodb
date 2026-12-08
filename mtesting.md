@@ -18,18 +18,38 @@ Key paths:
 
 ## Running Tests
 
+Both runners execute in parallel across a pool of lightweight RooDB workers
+(auto-sized conservatively to ~50% of cores, overridable with `--jobs N` or
+`ROODB_MTR_JOBS`), accept `--profile auto|fast|release` (default `auto` picks
+whichever of `target/fast` or `target/release` is newest), and write `.reject`
+diffs under `target/mtr-rejects/` so the git tree stays clean.
+
 ```bash
 # Custom compatibility tests (23 tests, all pass)
 python3 tests/mysql_compat/run_mysql_tests.py
+python3 tests/mysql_compat/run_mysql_tests.py --profile fast --jobs 8
 
-# Official MySQL tests (curated, tiered)
-python3 tests/mysql_compat/run_mtr_tests.py                    # all tiers
-python3 tests/mysql_compat/run_mtr_tests.py --tier=1           # tier 1 only
-python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2         # tiers 1+2
-python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op   # filter by name
-python3 tests/mysql_compat/run_mtr_tests.py --record           # record baselines
-python3 tests/mysql_compat/run_mtr_tests.py --list             # list available tests
+# Curated official MySQL tests (194 unique tests across 44 tiers)
+python3 tests/mysql_compat/run_mtr_tests.py                       # parallel, checked against mtr_baseline.json
+python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2            # specific tiers
+python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op      # filter by name
+python3 tests/mysql_compat/run_mtr_tests.py --no-baseline         # strict mode (fail on any mismatch)
+python3 tests/mysql_compat/run_mtr_tests.py --update-baseline     # lock in newly passing (XPASS) tests
+python3 tests/mysql_compat/run_mtr_tests.py --record              # record .result baselines
+python3 tests/mysql_compat/run_mtr_tests.py --list                # list curated tests
+
+# Official Ubuntu mysql-testsuite-8.0 suites directly (compared against /usr/lib/mysql-test/r/*.result)
+python3 tests/mysql_compat/run_mtr_tests.py --list-suites
+python3 tests/mysql_compat/run_mtr_tests.py --suite main --profile fast
+python3 tests/mysql_compat/run_mtr_tests.py --suite main,innodb,funcs_1 --json-report target/mtr-report.json
 ```
+
+### Baseline & Regression Gating
+
+Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
+- **Regression** (previously `pass` test now fails): exits non-zero and fails the gate.
+- **XFail** (known gap listed as `xfail`): reported, does not fail the gate.
+- **XPass** (previously `xfail` test now passes): prints a warning suggesting `--update-baseline`, does not fail the gate.
 
 ## Test Tiers
 
@@ -354,13 +374,12 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 
 ## Architecture
 
-1. `run_mtr_tests.py` generates self-signed TLS certs in a temp directory
-2. Initializes a fresh RooDB database with `roodb_init`
-3. Starts `roodb` server on port 13309
-4. For each test: resets the `test` database, runs `mysqltest` via `--test-file`
-5. Prefers trimmed test from `tests/mysql_compat/mtr_t/` over official `/usr/lib/mysql-test/t/`
-6. `mysqltest` compares output against recorded `.result` file (or records with `--record`)
-7. Server is stopped after all tests complete
+1. `tests/mysql_compat/harness.py` generates one shared ECDSA P-256 TLS cert set in a temp directory
+2. Spawns `N` lightweight RooDB workers in parallel (`ROODB_WORKER_THREADS=2`, `ROODB_CONNECTION_THREADS=2`, `ROODB_CACHE_MB=16`, `ROODB_LOG_SEGMENT_MB=1`, `ROODB_LOG_BUDGET_MB=4`) on dynamic non-colliding ports (`15000-19999`)
+3. Schedules tests longest-first across workers; each test resets the `test` database inline via `--disable_query_log/--disable_result_log` preamble (avoiding a second `mysqltest` spawn per test), with automatic worker restart on crash or timeout
+4. Curated mode prefers trimmed tests from `tests/mysql_compat/mtr_t/` over `/usr/lib/mysql-test/t/` and compares against `mtr_r/`; `--suite` mode runs official `/usr/lib/mysql-test/` suites directly against `/usr/lib/mysql-test/r/`
+5. `mysqltest` exit code 62 (unsupported feature/plugin `--skip`) is classified as `skip`; `.reject` diffs are saved under `target/mtr-rejects/`
+6. All workers are stopped in parallel after tests complete
 
 Column names: MySQL uses original SQL text; RooDB reconstructs from resolved expression trees via `expr_to_sql()`. We record RooDB's output as our baseline rather than comparing against MySQL's expected results.
 

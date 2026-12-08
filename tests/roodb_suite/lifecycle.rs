@@ -32,9 +32,11 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         join: Vec::new(),
         raft_port: None,
         advertise_host: None,
-        log_budget_mb: 256,
-        log_segment_mb: 64,
+        log_budget_mb: 8,
+        log_segment_mb: 1,
         connection_threads: 2,
+        worker_threads: 2,
+        cache_mb: 16,
         secure_file_priv: None,
         ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
     }

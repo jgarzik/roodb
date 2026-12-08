@@ -45,10 +45,7 @@ fn foreground(args: ServerArgs) -> ExitCode {
         eprintln!("ERROR: {e}");
         return ExitCode::from(RunErrorKind::Config.exit_code());
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match startup::build_runtime(server.worker_threads) {
         Ok(runtime) => runtime,
         Err(e) => {
             eprintln!("ERROR: cannot start the async runtime: {e}");

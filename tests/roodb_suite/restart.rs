@@ -31,12 +31,16 @@ async fn start(dir: &Path, first_boot: bool) -> (ServerHandle, Arc<dyn StorageEn
     let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let log_store = LogStore::open(
         io.clone(),
-        LogStoreConfig::for_data_dir(dir, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(dir, Durability::Os)
+        },
     )
     .await
     .expect("open log");
     let config = LsmConfig {
         dir: dir.to_path_buf(),
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let storage: Arc<dyn StorageEngine> =

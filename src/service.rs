@@ -501,10 +501,7 @@ fn serve(args: ServerArgs, stop: Arc<tokio::sync::Notify>, reporter: &Arc<Report
         return config_error;
     }
     tracing::info!(service = SERVICE_NAME, "Running as a Windows service");
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match startup::build_runtime(server.worker_threads) {
         Ok(runtime) => runtime,
         Err(e) => {
             tracing::error!(error = %e, "cannot start the async runtime");
