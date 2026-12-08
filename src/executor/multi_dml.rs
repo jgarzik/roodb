@@ -21,6 +21,7 @@ use crate::server::session::UserVariables;
 use crate::sql::resolver::parse_default_value;
 use crate::txn::{LockMode, MvccStorage};
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix, TableId};
@@ -57,6 +58,7 @@ pub struct MultiDeleteTargetExec {
     pub layout: TableLayout,
     pub columns: Vec<ResolvedColumn>,
     pub indexes: TableIndexes,
+    pub constraints: TableConstraints,
     pub key_col_index: usize,
 }
 
@@ -186,6 +188,7 @@ impl Executor for MultiDelete {
                         &target.indexes,
                         Some(self.mvcc.as_ref()),
                         self.trigger_host.as_ref(),
+                        &target.constraints,
                     );
                     let old_row = if mutator.needs_row_for_delete() {
                         match target.layout.decode(&data) {
@@ -200,16 +203,27 @@ impl Executor for MultiDelete {
                     } else {
                         None
                     };
-                    if let Err(e) = mutator
-                        .delete_row(storage_key.clone(), old_row.as_ref(), row_version, ctx)
+                    let outcome = match mutator
+                        .delete_row(
+                            storage_key.clone(),
+                            old_row.as_ref(),
+                            row_version,
+                            self.ignore,
+                            ctx,
+                        )
                         .await
                     {
-                        if new_lock {
-                            ctx.unlock_record(&storage_key);
+                        Ok(o) => o,
+                        Err(e) => {
+                            if new_lock {
+                                ctx.unlock_record(&storage_key);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                    };
+                    if outcome.deleted {
+                        self.rows_deleted += 1;
                     }
-                    self.rows_deleted += 1;
                 }
             }
         }
@@ -235,6 +249,7 @@ pub struct MultiUpdateTargetExec {
     pub columns: Vec<ResolvedColumn>,
     pub pk_column_indices: Vec<usize>,
     pub indexes: TableIndexes,
+    pub constraints: TableConstraints,
     pub col_offset: usize,
     pub key_col_index: usize,
     pub assignments: Vec<(ResolvedColumn, Arc<ExecExpr>)>,
@@ -345,6 +360,7 @@ impl MultiUpdate {
             &target.indexes,
             Some(mvcc),
             trigger_host,
+            &target.constraints,
         );
 
         let outcome = match mutator

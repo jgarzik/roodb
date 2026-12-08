@@ -40,17 +40,22 @@ A change is ready to push when all checks pass with no warnings.
 While iterating, test with the `fast` profile instead of `--release`:
 `cargo test --profile fast ...`. It is release with the same optimisation
 and runtime behaviour (no debug assertions, no overflow checks), but without
-the single-codegen-unit LTO link, so a rebuild after an edit takes seconds
-instead of minutes. Its build lives in `target/fast`. Run `python3 scripts/test-gate.py release`
-(or `cargo test --release`) before pushing: release is what ships and what CI runs.
+the single-codegen-unit fat LTO link across every test binary, so a rebuild
+after an edit takes seconds instead of minutes. Its build lives in `target/fast`.
+Shipping binaries (`cargo build --release`, containers, Windows MSI, and the
+`odbc-sqlcmd` CI job) use `release` with full fat LTO.
 
 CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check` and
-`cargo clippy --all-targets -- -D warnings` (test code included) on Linux, then builds and runs
-`cargo test --release` on Linux, macOS and Windows. Linux uses io_uring by
-default, so CI runs the tests once more there with `ROODB_IO_BACKEND=posix`.
-A further Linux job starts the server with a TDS port and connects to it with
-`sqlcmd` over Microsoft ODBC Driver 18, on both TDS transports.
+`cargo clippy --all-targets -- -D warnings` (test code included) on Linux,
+builds the fat-LTO release binaries (`cargo build --release`) on Linux, macOS
+and Windows, and runs `cargo test --profile fast` on all three platforms
+(avoiding concurrent 3+ GB fat-LTO links across 11 test binaries on 7 GB
+runners). Linux uses io_uring by default, so CI runs the tests once more there
+with `ROODB_IO_BACKEND=posix`.
+A further Linux job starts the fat-LTO release server with a TDS port and
+connects to it with `sqlcmd` over Microsoft ODBC Driver 18, on both TDS
+transports.
 
 `.github/workflows/windows-installer.yml` builds the Windows MSI from
 `packaging/windows/roodb.wxs` with WiX (pinned version, with its Util

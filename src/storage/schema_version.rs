@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use crate::storage::{StorageEngine, StorageResult};
 
-/// Current schema version. 7: rows are stored as they are, with no header
-/// (a deleted row is a storage tombstone; a row's version is its sequence).
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+/// Current schema version. 9: typed ID-bound `ForeignKeyDef` and
+/// `CheckConstraintDef` stored directly on `TableDef` (replacing stringly-typed
+/// `Constraint::ForeignKey` / `Constraint::Check`).
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Key for schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

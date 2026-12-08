@@ -154,20 +154,41 @@ pub fn validate_algorithm_lock(
     Ok(())
 }
 
+/// Result of applying `ALTER TABLE` operations to a cloned [`TableDef`].
+pub struct AlterOpsOutcome {
+    /// Explicit `AUTO_INCREMENT = n` value requested by the statement.
+    pub requested_auto_inc: Option<u64>,
+    /// Enforced `CHECK` constraints newly added or enabled that must be checked
+    /// against existing rows before committing.
+    pub checks_to_validate: Vec<super::constraints::CompiledCheck>,
+    /// Foreign keys newly added that must be verified against existing rows
+    /// when `foreign_key_checks = 1`.
+    pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
+}
+
 /// Apply a sequence of resolved `ALTER TABLE` operations to a cloned `TableDef`.
-/// Returns any explicit `AUTO_INCREMENT = n` value requested by the statement.
 pub fn apply_alter_table_ops(
     def: &mut TableDef,
     ops: &[AlterTableOp],
     algorithm: AlterAlgorithm,
     lock: AlterLock,
-) -> ExecutorResult<Option<u64>> {
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<AlterOpsOutcome> {
     let mut supports_instant = true;
     let supports_inplace = true;
     let mut allows_non_exclusive_lock = true;
     for op in ops {
         match op {
-            AlterTableOp::AddIndex(_) | AlterTableOp::DropIndex { .. } => {
+            AlterTableOp::AddIndex(_)
+            | AlterTableOp::DropIndex { .. }
+            | AlterTableOp::AddForeignKey(_) => {
+                supports_instant = false;
+            }
+            AlterTableOp::AddCheck(spec) if spec.enforced => {
+                supports_instant = false;
+            }
+            AlterTableOp::AlterCheck { enforced: true, .. } => {
                 supports_instant = false;
             }
             AlterTableOp::AddColumn {
@@ -241,6 +262,9 @@ pub fn apply_alter_table_ops(
     )?;
 
     let mut requested_auto_inc: Option<u64> = None;
+    let mut checks_to_validate: Vec<super::constraints::CompiledCheck> = Vec::new();
+    let mut fks_to_validate: Vec<crate::catalog::ForeignKeyDef> = Vec::new();
+    let orig_table_name = def.name.clone();
 
     for op in ops {
         match op {
@@ -289,6 +313,17 @@ pub fn apply_alter_table_ops(
 
             AlterTableOp::DropColumn { name } => {
                 let table_name = def.name.clone();
+                if let Some(col) = def.get_column_ci(name) {
+                    let col_id = col.id;
+                    let col_name = col.name.clone();
+                    super::constraints::check_drop_column_constraints(
+                        def,
+                        col_id,
+                        &col_name,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 def.alter_drop_column(name)
                     .map_err(|e| alter_error(e, &table_name, true))?;
             }
@@ -360,7 +395,7 @@ pub fn apply_alter_table_ops(
                     let spec = IndexSpec {
                         name: None,
                         parts: vec![crate::catalog::IndexPartSpec {
-                            column: col_name,
+                            column: col_name.clone(),
                             descending: false,
                             prefix_len: None,
                         }],
@@ -382,6 +417,12 @@ pub fn apply_alter_table_ops(
                         .map_err(sql_to_exec_error)?;
                     def.apply_index_spec(&spec).map_err(catalog_index_error)?;
                 }
+                super::constraints::check_modify_column_fk_compat(
+                    def,
+                    col_id,
+                    catalog,
+                    foreign_key_checks,
+                )?;
             }
 
             AlterTableOp::ChangeColumn {
@@ -480,10 +521,26 @@ pub fn apply_alter_table_ops(
                         .map_err(sql_to_exec_error)?;
                     def.apply_index_spec(&spec).map_err(catalog_index_error)?;
                 }
+                if !old_name.eq_ignore_ascii_case(new_name) {
+                    super::constraints::check_rename_column_constraints(def, col_id, old_name)?;
+                }
+                super::constraints::check_modify_column_fk_compat(
+                    def,
+                    col_id,
+                    catalog,
+                    foreign_key_checks,
+                )?;
             }
 
             AlterTableOp::RenameColumn { old_name, new_name } => {
                 let table_name = def.name.clone();
+                if !old_name.eq_ignore_ascii_case(new_name) {
+                    if let Some(col) = def.get_column_ci(old_name) {
+                        let cid = col.id;
+                        let cname = col.name.clone();
+                        super::constraints::check_rename_column_constraints(def, cid, &cname)?;
+                    }
+                }
                 def.alter_rename_column(old_name, new_name)
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
@@ -561,6 +618,19 @@ pub fn apply_alter_table_ops(
             }
 
             AlterTableOp::DropIndex { name } => {
+                if let Some(idx) = def
+                    .indexes
+                    .iter()
+                    .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                {
+                    super::constraints::check_drop_index_fk_protection(
+                        def,
+                        &idx,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 def.drop_index(name)
                     .map_err(|_| ExecutorError::CantDropKey(name.clone()))?;
             }
@@ -633,22 +703,128 @@ pub fn apply_alter_table_ops(
                 def.add_constraint(constraint.clone());
             }
 
+            AlterTableOp::AddForeignKey(spec) => {
+                let (fk, _created_idx) = super::constraints::validate_and_bind_fk(
+                    def,
+                    spec,
+                    catalog,
+                    foreign_key_checks,
+                    Some(&orig_table_name),
+                )?;
+                if foreign_key_checks {
+                    fks_to_validate.push(fk.clone());
+                }
+                def.foreign_keys.push(fk);
+            }
+
+            AlterTableOp::AddCheck(spec) => {
+                let (chk, compiled) = super::constraints::validate_and_compile_check(
+                    def,
+                    spec,
+                    catalog,
+                    Some(&orig_table_name),
+                )?;
+                if chk.enforced {
+                    checks_to_validate.push(super::constraints::CompiledCheck {
+                        name: chk.name.clone(),
+                        expr: compiled,
+                    });
+                }
+                def.check_constraints.push(chk);
+            }
+
+            AlterTableOp::DropCheck { name } => {
+                let before = def.check_constraints.len();
+                def.check_constraints
+                    .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                if def.check_constraints.len() == before {
+                    return Err(ExecutorError::mysql(
+                        3821,
+                        "HY000",
+                        format!("Check constraint '{name}' is not found in the table."),
+                    ));
+                }
+            }
+
+            AlterTableOp::AlterCheck { name, enforced } => {
+                let Some(pos) = def
+                    .check_constraints
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(ExecutorError::mysql(
+                        3821,
+                        "HY000",
+                        format!("Check constraint '{name}' is not found in the table."),
+                    ));
+                };
+                let was_enforced = def.check_constraints[pos].enforced;
+                def.check_constraints[pos].enforced = *enforced;
+                if *enforced && !was_enforced {
+                    let chk_name = def.check_constraints[pos].name.clone();
+                    let ast =
+                        super::constraints::parse_check_expr(&def.check_constraints[pos].expr_sql)?;
+                    let resolver = crate::sql::Resolver::new(catalog)
+                        .for_session(None, Some(def.name.database.clone()));
+                    let resolved = resolver.resolve_table_expr(&ast, def).map_err(|e| {
+                        ExecutorError::Internal(format!(
+                            "Failed to compile CHECK constraint '{chk_name}': {e}"
+                        ))
+                    })?;
+                    checks_to_validate.push(super::constraints::CompiledCheck {
+                        name: chk_name,
+                        expr: super::exec_expr::ExecExpr::compile_arc(&resolved),
+                    });
+                }
+            }
+
             AlterTableOp::DropPrimaryKey => {
+                if let Some(pk) = def.primary_index().cloned() {
+                    super::constraints::check_drop_index_fk_protection(
+                        def,
+                        &pk,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 return Err(needs_rebuild("dropping the primary key"));
             }
 
             AlterTableOp::DropForeignKey { name } => {
-                def.constraints.retain(|c| {
-                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(name)
-                    } else {
-                        true
-                    }
-                });
+                let before = def.foreign_keys.len();
+                def.foreign_keys
+                    .retain(|fk| !fk.name.eq_ignore_ascii_case(name));
+                if def.foreign_keys.len() == before {
+                    return Err(ExecutorError::CantDropKey(name.clone()));
+                }
             }
 
             AlterTableOp::DropConstraint { name } => {
-                let _ = def.drop_index(name);
+                let before = def.check_constraints.len();
+                def.check_constraints
+                    .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                if def.check_constraints.len() == before {
+                    if let Some(idx) = def
+                        .indexes
+                        .iter()
+                        .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                        .cloned()
+                    {
+                        super::constraints::check_drop_index_fk_protection(
+                            def,
+                            &idx,
+                            catalog,
+                            foreign_key_checks,
+                        )?;
+                        let _ = def.drop_index(name);
+                    } else {
+                        return Err(ExecutorError::mysql(
+                            3940,
+                            "HY000",
+                            format!("Constraint '{name}' does not exist."),
+                        ));
+                    }
+                }
             }
 
             AlterTableOp::RenameTable { new_name } => {
@@ -686,7 +862,11 @@ pub fn apply_alter_table_ops(
         }
     }
 
-    Ok(requested_auto_inc)
+    Ok(AlterOpsOutcome {
+        requested_auto_inc,
+        checks_to_validate,
+        fks_to_validate,
+    })
 }
 
 /// Returns `true` if applying `ops` with `algorithm` to `def` requires a full
@@ -696,12 +876,21 @@ pub(crate) fn alter_ops_need_rebuild(
     def: &TableDef,
     ops: &[AlterTableOp],
     algorithm: AlterAlgorithm,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
 ) -> bool {
     if algorithm == AlterAlgorithm::Copy {
         return true;
     }
     let mut probe = def.clone();
-    match apply_alter_table_ops(&mut probe, ops, AlterAlgorithm::Default, AlterLock::Default) {
+    match apply_alter_table_ops(
+        &mut probe,
+        ops,
+        AlterAlgorithm::Default,
+        AlterLock::Default,
+        catalog,
+        foreign_key_checks,
+    ) {
         Err(ExecutorError::Mysql { code: 1235, .. }) => true,
         Ok(_) => {
             // Shrinking a composite secondary index via DROP COLUMN also needs
@@ -726,7 +915,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
     ops: &[AlterTableOp],
     algorithm: AlterAlgorithm,
     lock: AlterLock,
-) -> ExecutorResult<Option<u64>> {
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<AlterOpsOutcome> {
     match algorithm {
         AlterAlgorithm::Instant => {
             return Err(ExecutorError::mysql(
@@ -794,6 +985,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
     };
 
     let mut requested_auto_inc: Option<u64> = None;
+    let mut checks_to_validate: Vec<super::constraints::CompiledCheck> = Vec::new();
+    let mut fks_to_validate: Vec<crate::catalog::ForeignKeyDef> = Vec::new();
+    let orig_table_name = def.name.clone();
 
     for op in ops {
         match op {
@@ -855,6 +1049,17 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
 
             AlterTableOp::DropColumn { name } => {
                 let table_name = def.name.clone();
+                if let Some(col) = def.get_column_ci(name) {
+                    let col_id = col.id;
+                    let col_name = col.name.clone();
+                    super::constraints::check_drop_column_constraints(
+                        def,
+                        col_id,
+                        &col_name,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 def.alter_drop_column_rebuild(name)
                     .map_err(|e| alter_error(e, &table_name, true))?;
             }
@@ -928,7 +1133,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     let spec = IndexSpec {
                         name: None,
                         parts: vec![crate::catalog::IndexPartSpec {
-                            column: col_name,
+                            column: col_name.clone(),
                             descending: false,
                             prefix_len: None,
                         }],
@@ -950,6 +1155,12 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         .map_err(sql_to_exec_error)?;
                     def.apply_index_spec(&spec).map_err(catalog_index_error)?;
                 }
+                super::constraints::check_modify_column_fk_compat(
+                    def,
+                    col_id,
+                    catalog,
+                    foreign_key_checks,
+                )?;
             }
 
             AlterTableOp::ChangeColumn {
@@ -1049,10 +1260,26 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         .map_err(sql_to_exec_error)?;
                     def.apply_index_spec(&spec).map_err(catalog_index_error)?;
                 }
+                if !old_name.eq_ignore_ascii_case(new_name) {
+                    super::constraints::check_rename_column_constraints(def, col_id, old_name)?;
+                }
+                super::constraints::check_modify_column_fk_compat(
+                    def,
+                    col_id,
+                    catalog,
+                    foreign_key_checks,
+                )?;
             }
 
             AlterTableOp::RenameColumn { old_name, new_name } => {
                 let table_name = def.name.clone();
+                if !old_name.eq_ignore_ascii_case(new_name) {
+                    if let Some(col) = def.get_column_ci(old_name) {
+                        let cid = col.id;
+                        let cname = col.name.clone();
+                        super::constraints::check_rename_column_constraints(def, cid, &cname)?;
+                    }
+                }
                 def.alter_rename_column(old_name, new_name)
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
@@ -1131,6 +1358,19 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             }
 
             AlterTableOp::DropIndex { name } => {
+                if let Some(idx) = def
+                    .indexes
+                    .iter()
+                    .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                {
+                    super::constraints::check_drop_index_fk_protection(
+                        def,
+                        &idx,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 def.drop_index(name)
                     .map_err(|_| ExecutorError::CantDropKey(name.clone()))?;
             }
@@ -1218,23 +1458,129 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 _ => def.add_constraint(constraint.clone()),
             },
 
+            AlterTableOp::AddForeignKey(spec) => {
+                let (fk, _created_idx) = super::constraints::validate_and_bind_fk(
+                    def,
+                    spec,
+                    catalog,
+                    foreign_key_checks,
+                    Some(&orig_table_name),
+                )?;
+                if foreign_key_checks {
+                    fks_to_validate.push(fk.clone());
+                }
+                def.foreign_keys.push(fk);
+            }
+
+            AlterTableOp::AddCheck(spec) => {
+                let (chk, compiled) = super::constraints::validate_and_compile_check(
+                    def,
+                    spec,
+                    catalog,
+                    Some(&orig_table_name),
+                )?;
+                if chk.enforced {
+                    checks_to_validate.push(super::constraints::CompiledCheck {
+                        name: chk.name.clone(),
+                        expr: compiled,
+                    });
+                }
+                def.check_constraints.push(chk);
+            }
+
+            AlterTableOp::DropCheck { name } => {
+                let before = def.check_constraints.len();
+                def.check_constraints
+                    .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                if def.check_constraints.len() == before {
+                    return Err(ExecutorError::mysql(
+                        3821,
+                        "HY000",
+                        format!("Check constraint '{name}' is not found in the table."),
+                    ));
+                }
+            }
+
+            AlterTableOp::AlterCheck { name, enforced } => {
+                let Some(pos) = def
+                    .check_constraints
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(ExecutorError::mysql(
+                        3821,
+                        "HY000",
+                        format!("Check constraint '{name}' is not found in the table."),
+                    ));
+                };
+                let was_enforced = def.check_constraints[pos].enforced;
+                def.check_constraints[pos].enforced = *enforced;
+                if *enforced && !was_enforced {
+                    let chk_name = def.check_constraints[pos].name.clone();
+                    let ast =
+                        super::constraints::parse_check_expr(&def.check_constraints[pos].expr_sql)?;
+                    let resolver = crate::sql::Resolver::new(catalog)
+                        .for_session(None, Some(def.name.database.clone()));
+                    let resolved = resolver.resolve_table_expr(&ast, def).map_err(|e| {
+                        ExecutorError::Internal(format!(
+                            "Failed to compile CHECK constraint '{chk_name}': {e}"
+                        ))
+                    })?;
+                    checks_to_validate.push(super::constraints::CompiledCheck {
+                        name: chk_name,
+                        expr: super::exec_expr::ExecExpr::compile_arc(&resolved),
+                    });
+                }
+            }
+
             AlterTableOp::DropPrimaryKey => {
+                if let Some(pk) = def.primary_index().cloned() {
+                    super::constraints::check_drop_index_fk_protection(
+                        def,
+                        &pk,
+                        catalog,
+                        foreign_key_checks,
+                    )?;
+                }
                 def.drop_primary_key()
                     .map_err(|_| ExecutorError::CantDropKey("PRIMARY".to_string()))?;
             }
 
             AlterTableOp::DropForeignKey { name } => {
-                def.constraints.retain(|c| {
-                    if let Constraint::ForeignKey { name: Some(n), .. } = c {
-                        !n.eq_ignore_ascii_case(name)
-                    } else {
-                        true
-                    }
-                });
+                let before = def.foreign_keys.len();
+                def.foreign_keys
+                    .retain(|fk| !fk.name.eq_ignore_ascii_case(name));
+                if def.foreign_keys.len() == before {
+                    return Err(ExecutorError::CantDropKey(name.clone()));
+                }
             }
 
             AlterTableOp::DropConstraint { name } => {
-                let _ = def.drop_index(name);
+                let before = def.check_constraints.len();
+                def.check_constraints
+                    .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                if def.check_constraints.len() == before {
+                    if let Some(idx) = def
+                        .indexes
+                        .iter()
+                        .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(name))
+                        .cloned()
+                    {
+                        super::constraints::check_drop_index_fk_protection(
+                            def,
+                            &idx,
+                            catalog,
+                            foreign_key_checks,
+                        )?;
+                        let _ = def.drop_index(name);
+                    } else {
+                        return Err(ExecutorError::mysql(
+                            3940,
+                            "HY000",
+                            format!("Constraint '{name}' does not exist."),
+                        ));
+                    }
+                }
             }
 
             AlterTableOp::RenameTable { new_name } => {
@@ -1291,7 +1637,11 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             .map_err(sql_to_exec_error)?;
     }
 
-    Ok(requested_auto_inc)
+    Ok(AlterOpsOutcome {
+        requested_auto_inc,
+        checks_to_validate,
+        fks_to_validate,
+    })
 }
 
 /// Strictly convert a datum into `col`'s target type during a table rebuild,
@@ -1564,12 +1914,14 @@ pub async fn table_has_live_rows(
     Ok(!chunk.is_empty())
 }
 
-/// Returns `true` if `ops` adds any secondary index to the table.
+/// Returns `true` if `ops` adds any secondary index to the table (including
+/// `ADD FOREIGN KEY`, which may auto-create a child supporting index).
 pub fn alter_ops_add_index(ops: &[AlterTableOp]) -> bool {
     ops.iter().any(|op| {
         matches!(
             op,
             AlterTableOp::AddIndex(_)
+                | AlterTableOp::AddForeignKey(_)
                 | AlterTableOp::AddColumn {
                     inline_unique: true,
                     ..
@@ -1621,9 +1973,22 @@ pub async fn compute_effective_auto_increment(
 
 /// Returns `true` if `ops` changes the collation of any column covered by a
 /// secondary index on `def` (requiring online secondary-index replacement).
-pub fn alter_ops_rebuild_secondary_indexes(def: &TableDef, ops: &[AlterTableOp]) -> bool {
+pub fn alter_ops_rebuild_secondary_indexes(
+    def: &TableDef,
+    ops: &[AlterTableOp],
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> bool {
     let mut probe = def.clone();
-    if apply_alter_table_ops(&mut probe, ops, AlterAlgorithm::Default, AlterLock::Default).is_err()
+    if apply_alter_table_ops(
+        &mut probe,
+        ops,
+        AlterAlgorithm::Default,
+        AlterLock::Default,
+        catalog,
+        foreign_key_checks,
+    )
+    .is_err()
     {
         return false;
     }
@@ -1676,6 +2041,12 @@ pub struct CreateTable {
     constraints: Vec<Constraint>,
     /// Index specifications (PRIMARY KEY and secondary KEY/INDEX/UNIQUE)
     indexes: Vec<IndexSpec>,
+    /// Foreign key specifications
+    foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    /// CHECK constraint specifications
+    check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
+    /// Whether foreign key checks are enabled for this session.
+    foreign_key_checks: bool,
     /// Optional explicit initial AUTO_INCREMENT value
     auto_increment: Option<u64>,
     /// Default table collation
@@ -1704,6 +2075,9 @@ impl CreateTable {
             columns,
             constraints,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
@@ -1727,6 +2101,9 @@ impl CreateTable {
             columns,
             constraints,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
@@ -1747,6 +2124,30 @@ impl CreateTable {
     #[must_use]
     pub fn with_indexes(mut self, indexes: Vec<IndexSpec>) -> Self {
         self.indexes = indexes;
+        self
+    }
+
+    /// Attach foreign key specifications.
+    #[must_use]
+    pub fn with_foreign_keys(mut self, foreign_keys: Vec<crate::catalog::ForeignKeySpec>) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
+    }
+
+    /// Attach CHECK constraint specifications.
+    #[must_use]
+    pub fn with_check_constraints(
+        mut self,
+        check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
+    ) -> Self {
+        self.check_constraints = check_constraints;
+        self
+    }
+
+    /// Set whether `foreign_key_checks` is enabled.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
         self
     }
 
@@ -1829,13 +2230,36 @@ impl CreateTable {
                 .await
                 .map(super::encoding::TableId)
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-            let table_def = table_def.with_id(id);
-            // Checked here, before it is proposed: what is in the log is
-            // applied as it is.
-            self.catalog
-                .read()
-                .validate_table(&table_def)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            let mut table_def = table_def.with_id(id);
+            let rebound_children = {
+                let catalog = self.catalog.read();
+                for spec in &self.check_constraints {
+                    let (chk, _) = super::constraints::validate_and_compile_check(
+                        &table_def, spec, &catalog, None,
+                    )?;
+                    table_def.check_constraints.push(chk);
+                }
+                for spec in &self.foreign_keys {
+                    let (fk, _) = super::constraints::validate_and_bind_fk(
+                        &mut table_def,
+                        spec,
+                        &catalog,
+                        self.foreign_key_checks,
+                        None,
+                    )?;
+                    table_def.foreign_keys.push(fk);
+                }
+                // Checked here, before it is proposed: what is in the log is
+                // applied as it is.
+                catalog
+                    .validate_table(&table_def)
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                super::constraints::rebind_orphan_children(
+                    &table_def,
+                    &catalog,
+                    self.foreign_key_checks,
+                )?
+            };
             // The table is one record: its definition, including any PK/UNIQUE indexes.
             let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new();
@@ -1846,6 +2270,11 @@ impl CreateTable {
                 }
             }
             changeset.push(change);
+            for child in rebound_children {
+                changeset.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
+            }
             raft_node
                 .propose_changes(changeset)
                 .await
@@ -1854,11 +2283,35 @@ impl CreateTable {
             // the proposal returned.
         } else {
             // No Raft - update catalog directly (for tests without Raft)
-            let table_def = table_def.with_id(super::encoding::local_table_id());
+            let mut table_def = table_def.with_id(super::encoding::local_table_id());
             let mut catalog = self.catalog.write();
+            for spec in &self.check_constraints {
+                let (chk, _) = super::constraints::validate_and_compile_check(
+                    &table_def, spec, &catalog, None,
+                )?;
+                table_def.check_constraints.push(chk);
+            }
+            for spec in &self.foreign_keys {
+                let (fk, _) = super::constraints::validate_and_bind_fk(
+                    &mut table_def,
+                    spec,
+                    &catalog,
+                    self.foreign_key_checks,
+                    None,
+                )?;
+                table_def.foreign_keys.push(fk);
+            }
+            let rebound_children = super::constraints::rebind_orphan_children(
+                &table_def,
+                &catalog,
+                self.foreign_key_checks,
+            )?;
             catalog
                 .create_table(table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            for child in rebound_children {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -1910,6 +2363,8 @@ pub struct DropTable {
     raft_node: Option<Arc<RaftNode>>,
     /// MVCC storage for scanning system tables
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    /// Whether foreign key checks are enabled for this session.
+    foreign_key_checks: bool,
     /// Whether execution is complete
     done: bool,
 }
@@ -1927,6 +2382,7 @@ impl DropTable {
             catalog,
             raft_node: None,
             mvcc: None,
+            foreign_key_checks: true,
             done: false,
         }
     }
@@ -1945,8 +2401,16 @@ impl DropTable {
             catalog,
             raft_node: Some(raft_node),
             mvcc: Some(mvcc),
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    /// Set whether `foreign_key_checks` is enabled.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 }
 
@@ -1957,14 +2421,38 @@ impl DropTable {
         }
 
         // The table, if it exists (catalog read)
-        let table_id = {
+        let (table_def, unbound_children) = {
             let catalog = self.catalog.read();
             match catalog.get_table(&self.name) {
                 Some(def) => {
                     if is_system_table_id(def.id) {
                         return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
                     }
-                    def.id
+                    if self.foreign_key_checks {
+                        for child in catalog.referencing_tables(def.id) {
+                            if child.id == def.id {
+                                continue;
+                            }
+                            if let Some(fk) = child.foreign_keys.iter().find(|fk| {
+                                matches!(
+                                    fk.target,
+                                    crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                        if table_id == def.id
+                                )
+                            }) {
+                                return Err(ExecutorError::mysql(
+                                    3730,
+                                    "HY000",
+                                    format!(
+                                        "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                                        def.name.table, fk.name, child.name.table
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let unbound = super::constraints::unbind_children_on_drop(&catalog, def);
+                    (def.clone(), unbound)
                 }
                 None => {
                     if self.if_exists {
@@ -1975,6 +2463,7 @@ impl DropTable {
                 }
             }
         };
+        let table_id = table_def.id;
 
         if let (Some(ref raft_node), Some(ref mvcc)) = (&self.raft_node, &self.mvcc) {
             let mut changeset = ChangeSet::new();
@@ -1982,6 +2471,11 @@ impl DropTable {
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             drop_table_changes(&self.name, table_id, &triggers, &mut changeset);
+            for child in unbound_children {
+                changeset.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
+            }
 
             // Propose to Raft - catalog is updated synchronously in apply()
             raft_node
@@ -1995,6 +2489,9 @@ impl DropTable {
             catalog
                 .drop_table(&self.name)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            for child in unbound_children {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -2016,6 +2513,8 @@ pub struct TruncateTable {
     raft_node: Option<Arc<RaftNode>>,
     /// Optional MVCC storage (for non-Raft test mode)
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    /// Whether foreign key checks are enabled for this session.
+    foreign_key_checks: bool,
     /// Whether execution is complete
     done: bool,
 }
@@ -2032,6 +2531,7 @@ impl TruncateTable {
             catalog,
             raft_node: None,
             mvcc: Some(mvcc),
+            foreign_key_checks: true,
             done: false,
         }
     }
@@ -2047,8 +2547,16 @@ impl TruncateTable {
             catalog,
             raft_node: Some(raft_node),
             mvcc: None,
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    /// Set whether `foreign_key_checks` is enabled.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 
     async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
@@ -2065,6 +2573,29 @@ impl TruncateTable {
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
             }
+            if self.foreign_key_checks {
+                for child in catalog.referencing_tables(def.id) {
+                    if child.id == def.id {
+                        continue;
+                    }
+                    if let Some(fk) = child.foreign_keys.iter().find(|fk| {
+                        matches!(
+                            fk.target,
+                            crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                if table_id == def.id
+                        )
+                    }) {
+                        return Err(ExecutorError::mysql(
+                            1701,
+                            "42000",
+                            format!(
+                                "Cannot truncate a table referenced in a foreign key constraint (`{}`.`{}`, CONSTRAINT `{}`)",
+                                child.name.database, child.name.table, fk.name
+                            ),
+                        ));
+                    }
+                }
+            }
             def
         };
         let old_id = old_def.id;
@@ -2078,6 +2609,13 @@ impl TruncateTable {
             );
             let mut new_def = old_def;
             new_def.id = new_id;
+            for fk in &mut new_def.foreign_keys {
+                if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
+                    if *table_id == old_id {
+                        *table_id = new_id;
+                    }
+                }
+            }
             // Strip any in-flight WriteOnly indexes from concurrent online
             // CREATE INDEX / ALTER TABLE jobs and delete their job rows so the
             // truncated table never inherits orphaned WriteOnly indexes.
@@ -2091,10 +2629,17 @@ impl TruncateTable {
                     false
                 }
             });
+            let repointed_children =
+                super::constraints::repoint_children_table_id(&self.catalog.read(), old_id, new_id);
             let record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new();
             changeset.push(crate::catalog::store::switch_table(old_id, &record));
             changeset.forget_table(old_id);
+            for child in repointed_children {
+                changeset.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
+            }
             for job_id in canceled_jobs {
                 changeset.push(crate::raft::RowChange::delete(
                     crate::server::ddl_jobs::job_storage_key(job_id),
@@ -2108,6 +2653,13 @@ impl TruncateTable {
             let new_id = super::encoding::local_table_id();
             let mut new_def = old_def;
             new_def.id = new_id;
+            for fk in &mut new_def.foreign_keys {
+                if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
+                    if *table_id == old_id {
+                        *table_id = new_id;
+                    }
+                }
+            }
             new_def.indexes.retain(|idx| idx.is_public());
             new_def.version += 1;
             if let Some(ref mvcc) = self.mvcc {
@@ -2121,7 +2673,12 @@ impl TruncateTable {
                     .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             }
             let mut catalog = self.catalog.write();
+            let repointed_children =
+                super::constraints::repoint_children_table_id(&catalog, old_id, new_id);
             catalog.set_table(new_def);
+            for child in repointed_children {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -2140,6 +2697,7 @@ pub struct AlterTable {
     catalog: Arc<RwLock<Catalog>>,
     mvcc: Arc<crate::txn::MvccStorage>,
     raft_node: Option<Arc<RaftNode>>,
+    foreign_key_checks: bool,
     done: bool,
 }
 
@@ -2152,6 +2710,7 @@ pub struct AlterTableParams {
     pub catalog: Arc<RwLock<Catalog>>,
     pub mvcc: Arc<crate::txn::MvccStorage>,
     pub raft_node: Option<Arc<RaftNode>>,
+    pub foreign_key_checks: bool,
 }
 
 impl AlterTable {
@@ -2164,6 +2723,7 @@ impl AlterTable {
             catalog: params.catalog,
             mvcc: params.mvcc,
             raft_node: params.raft_node,
+            foreign_key_checks: params.foreign_key_checks,
             done: false,
         }
     }
@@ -2174,7 +2734,7 @@ impl AlterTable {
         }
 
         let old_name = self.table.clone();
-        let mut new_def = {
+        let (new_def, outcome) = {
             let catalog = self.catalog.read();
             let Some(def) = catalog.get_table(&self.table) else {
                 return Err(ExecutorError::mysql(
@@ -2186,12 +2746,71 @@ impl AlterTable {
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(self.table.to_string()));
             }
-            def.clone()
+            let mut next = def.clone();
+            let outcome = apply_alter_table_ops(
+                &mut next,
+                &self.ops,
+                self.algorithm,
+                self.lock,
+                &catalog,
+                self.foreign_key_checks,
+            )?;
+            (next, outcome)
         };
 
-        let old_def = new_def.clone();
-        let requested_auto_inc =
-            apply_alter_table_ops(&mut new_def, &self.ops, self.algorithm, self.lock)?;
+        let old_def = {
+            let catalog = self.catalog.read();
+            catalog
+                .get_table(&self.table)
+                .cloned()
+                .unwrap_or_else(|| new_def.clone())
+        };
+        let requested_auto_inc = outcome.requested_auto_inc;
+
+        // Validate existing rows against newly added/enabled CHECK constraints (3819)
+        // and newly added foreign keys (1452) before proposing metadata changes.
+        if !outcome.checks_to_validate.is_empty() {
+            super::constraints::validate_table_rows_against_checks(
+                &new_def,
+                &outcome.checks_to_validate,
+                self.mvcc.inner().as_ref(),
+            )
+            .await?;
+        }
+        if self.foreign_key_checks && !outcome.fks_to_validate.is_empty() {
+            let catalog_snapshot_fks = outcome.fks_to_validate;
+            for fk in &catalog_snapshot_fks {
+                // Snapshot catalog refs needed for validation without holding RwLock across await
+                // by cloning the parent TableDef into a tiny local Catalog if non-self.
+                let (parent_exists, local_cat) = {
+                    let cat = self.catalog.read();
+                    let mut c = Catalog::new();
+                    let exists = match &fk.target {
+                        crate::catalog::ForeignKeyTarget::Bound { table_id, .. } => {
+                            if *table_id == new_def.id {
+                                true
+                            } else if let Some(parent) = cat.table_by_id(*table_id) {
+                                c.register_table(parent.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        crate::catalog::ForeignKeyTarget::Unbound { .. } => false,
+                    };
+                    (exists, c)
+                };
+                if parent_exists {
+                    super::constraints::validate_table_rows_against_fk(
+                        &new_def,
+                        fk,
+                        &local_cat,
+                        self.mvcc.inner().as_ref(),
+                    )
+                    .await?;
+                }
+            }
+        }
 
         // Dropping a column that removes part of a multi-column secondary index
         // would leave existing `[a][b][pk]` keys in storage under an `[a][pk]`
@@ -2298,6 +2917,16 @@ impl AlterTable {
             None
         };
 
+        let rebound_orphans = if old_name != new_def.name {
+            super::constraints::rebind_orphan_children(
+                &new_def,
+                &self.catalog.read(),
+                self.foreign_key_checks,
+            )?
+        } else {
+            Vec::new()
+        };
+
         if let Some(ref raft_node) = self.raft_node {
             let mut record = crate::catalog::store::TableRecord { def: new_def };
             let mut changeset = ChangeSet::new();
@@ -2323,6 +2952,11 @@ impl AlterTable {
                         &trigger_def_to_row(trigger),
                     ));
                 }
+                for child in rebound_orphans {
+                    changeset.push(crate::catalog::store::replace_table(
+                        &crate::catalog::store::TableRecord { def: child },
+                    ));
+                }
             }
             for old_idx in &old_def.indexes {
                 if !old_idx.is_primary() && !record.def.indexes.iter().any(|i| i.id == old_idx.id) {
@@ -2342,6 +2976,9 @@ impl AlterTable {
                 }
             }
             catalog.set_table(new_def);
+            for child in rebound_orphans {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -2361,6 +2998,7 @@ pub struct RenameTable {
     pairs: Vec<(TableName, TableName)>,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
+    foreign_key_checks: bool,
     done: bool,
 }
 
@@ -2374,8 +3012,14 @@ impl RenameTable {
             pairs,
             catalog,
             raft_node,
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 
     async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
@@ -2517,6 +3161,29 @@ impl RenameTable {
             )
         };
 
+        // Rebind any Unbound orphan FK children whose referenced table name now
+        // matches a renamed table's new name (ignoring tables being renamed in
+        // this same statement, which are already in `table_creates`).
+        let rebound_orphans = {
+            let catalog = self.catalog.read();
+            let renamed_ids: std::collections::HashSet<super::encoding::TableId> =
+                table_creates.iter().map(|d| d.id).collect();
+            let mut map: std::collections::BTreeMap<TableName, TableDef> =
+                std::collections::BTreeMap::new();
+            for new_parent in &table_creates {
+                for child in super::constraints::rebind_orphan_children(
+                    new_parent,
+                    &catalog,
+                    self.foreign_key_checks,
+                )? {
+                    if !renamed_ids.contains(&child.id) {
+                        map.insert(child.name.clone(), child);
+                    }
+                }
+            }
+            map.into_values().collect::<Vec<_>>()
+        };
+
         if !table_drops.is_empty()
             || !table_creates.is_empty()
             || !view_drops.is_empty()
@@ -2534,6 +3201,10 @@ impl RenameTable {
                     def.version = def.version.saturating_add(1);
                     let record = crate::catalog::store::TableRecord { def };
                     changeset.push(crate::catalog::store::create_table(&record));
+                }
+                for child in rebound_orphans {
+                    let record = crate::catalog::store::TableRecord { def: child };
+                    changeset.push(crate::catalog::store::replace_table(&record));
                 }
                 for orig_view in &view_drops {
                     changeset.push(crate::catalog::store::delete_keyed(
@@ -2565,6 +3236,9 @@ impl RenameTable {
                 for def in table_creates {
                     catalog.set_table(def);
                 }
+                for child in rebound_orphans {
+                    catalog.set_table(child);
+                }
                 for orig_view in &view_drops {
                     let _ = catalog.drop_view(&orig_view.name, true);
                 }
@@ -2586,7 +3260,11 @@ impl_one_shot_ddl!(RenameTable);
 
 /// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
 /// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
-pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>) -> String {
+pub fn reconstruct_create_table(
+    td: &TableDef,
+    next_auto_increment: Option<u64>,
+    catalog: Option<&Catalog>,
+) -> String {
     use crate::catalog::system_tables::data_type_to_string;
 
     let mut parts = Vec::new();
@@ -2668,35 +3346,91 @@ pub fn reconstruct_create_table(td: &TableDef, next_auto_increment: Option<u64>)
                 let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
                 parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
             }
-            Constraint::ForeignKey {
-                name,
-                columns,
-                ref_table,
-                ref_columns,
+        }
+    }
+
+    for fk in &td.foreign_keys {
+        let col_list: Vec<String> = fk
+            .column_ids
+            .iter()
+            .filter_map(|&cid| td.get_column_by_id(cid).map(|c| format!("`{}`", c.name)))
+            .collect();
+        let (ref_tbl_sql, ref_cols): (String, Vec<String>) = match &fk.target {
+            crate::catalog::ForeignKeyTarget::Bound {
+                table_id,
+                column_ids,
             } => {
-                let col_list: Vec<String> = columns.iter().map(|c| format!("`{}`", c)).collect();
-                let ref_list: Vec<String> =
-                    ref_columns.iter().map(|c| format!("`{}`", c)).collect();
-                if let Some(fk_name) = name {
-                    parts.push(format!(
-                        "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        fk_name,
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
+                if let Some(parent) = if *table_id == td.id && td.id.0 != 0 {
+                    Some(td)
                 } else {
-                    parts.push(format!(
-                        "FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                        col_list.join(", "),
-                        ref_table,
-                        ref_list.join(", ")
-                    ));
+                    catalog.and_then(|c| c.table_by_id(*table_id))
+                } {
+                    let tbl = if parent.name.database == td.name.database {
+                        format!("`{}`", parent.name.table)
+                    } else {
+                        format!("`{}`.`{}`", parent.name.database, parent.name.table)
+                    };
+                    let rcols = column_ids
+                        .iter()
+                        .filter_map(|&cid| {
+                            parent
+                                .get_column_by_id(cid)
+                                .map(|c| format!("`{}`", c.name))
+                        })
+                        .collect();
+                    (tbl, rcols)
+                } else {
+                    continue;
                 }
             }
-            Constraint::Check(expr) => {
-                parts.push(format!("CHECK ({})", expr));
+            crate::catalog::ForeignKeyTarget::Unbound {
+                table_name,
+                column_names,
+            } => {
+                let tbl = if table_name.database == td.name.database {
+                    format!("`{}`", table_name.table)
+                } else {
+                    format!("`{}`.`{}`", table_name.database, table_name.table)
+                };
+                let rcols = column_names.iter().map(|c| format!("`{}`", c)).collect();
+                (tbl, rcols)
             }
+        };
+        let mut line = format!(
+            "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES {} ({})",
+            fk.name,
+            col_list.join(", "),
+            ref_tbl_sql,
+            ref_cols.join(", ")
+        );
+        if !matches!(
+            fk.on_delete,
+            crate::catalog::ReferentialAction::NoAction
+                | crate::catalog::ReferentialAction::Restrict
+        ) {
+            line.push_str(&format!(" ON DELETE {}", fk.on_delete.sql_name()));
+        }
+        if !matches!(
+            fk.on_update,
+            crate::catalog::ReferentialAction::NoAction
+                | crate::catalog::ReferentialAction::Restrict
+        ) {
+            line.push_str(&format!(" ON UPDATE {}", fk.on_update.sql_name()));
+        }
+        parts.push(line);
+    }
+
+    for chk in &td.check_constraints {
+        if chk.enforced {
+            parts.push(format!(
+                "CONSTRAINT `{}` CHECK ({})",
+                chk.name, chk.expr_sql
+            ));
+        } else {
+            parts.push(format!(
+                "CONSTRAINT `{}` CHECK ({}) /*!80016 NOT ENFORCED */",
+                chk.name, chk.expr_sql
+            ));
         }
     }
 
@@ -2907,7 +3641,7 @@ impl ShowCreateTable {
             } else {
                 None
             };
-            let ddl = reconstruct_create_table(&td, next_auto_inc);
+            let ddl = reconstruct_create_table(&td, next_auto_inc, Some(&self.catalog.read()));
             Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
         } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
             let ddl = format!(
@@ -3289,6 +4023,8 @@ pub struct DropIndex {
     catalog: Arc<RwLock<Catalog>>,
     /// Optional Raft node for replication
     raft_node: Option<Arc<RaftNode>>,
+    /// Whether foreign key checks are enabled for this session.
+    foreign_key_checks: bool,
     /// Whether execution is complete
     done: bool,
 }
@@ -3309,6 +4045,7 @@ impl DropIndex {
             lock,
             catalog,
             raft_node: None,
+            foreign_key_checks: true,
             done: false,
         }
     }
@@ -3329,8 +4066,16 @@ impl DropIndex {
             lock,
             catalog,
             raft_node: Some(raft_node),
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    /// Set whether `foreign_key_checks` is enabled.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 }
 
@@ -3373,6 +4118,19 @@ impl DropIndex {
             };
             if is_system_table_id(def.id) {
                 return Err(ExecutorError::NoSystemTableAccess(def.name.to_string()));
+            }
+            if let Some(idx) = def
+                .indexes
+                .iter()
+                .find(|i| !i.is_primary() && i.name.eq_ignore_ascii_case(&self.name))
+                .cloned()
+            {
+                super::constraints::check_drop_index_fk_protection(
+                    &def,
+                    &idx,
+                    &catalog,
+                    self.foreign_key_checks,
+                )?;
             }
             let dropped = def
                 .drop_index(&self.name)
@@ -3579,6 +4337,7 @@ pub struct DropDatabase {
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    foreign_key_checks: bool,
     done: bool,
 }
 
@@ -3590,6 +4349,7 @@ impl DropDatabase {
             catalog,
             raft_node: None,
             mvcc: None,
+            foreign_key_checks: true,
             done: false,
         }
     }
@@ -3607,8 +4367,16 @@ impl DropDatabase {
             catalog,
             raft_node: Some(raft_node),
             mvcc: Some(mvcc),
+            foreign_key_checks: true,
             done: false,
         }
+    }
+
+    /// Set whether `foreign_key_checks` is enabled.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
+        self
     }
 }
 
@@ -3628,7 +4396,10 @@ impl DropDatabase {
 
         // The database, and the tables it holds. (A temporary table belongs
         // to its session, not to the database it is named in.)
-        let tables: Vec<(crate::catalog::TableName, super::encoding::TableId)> = {
+        let (tables, unbound_external_children): (
+            Vec<(crate::catalog::TableName, super::encoding::TableId)>,
+            Vec<TableDef>,
+        ) = {
             let catalog = self.catalog.read();
             if !catalog.database_exists(&self.name) {
                 if self.if_exists {
@@ -3637,13 +4408,70 @@ impl DropDatabase {
                 }
                 return Err(ExecutorError::DatabaseNotFound(self.name.clone()));
             }
-            catalog
+            let db_tables: Vec<&TableDef> = catalog
                 .list_tables()
                 .into_iter()
                 .filter(|name| name.is_in(&self.name))
                 .filter_map(|name| catalog.get_table(name))
+                .collect();
+            let mut external_map: std::collections::HashMap<crate::catalog::TableName, TableDef> =
+                std::collections::HashMap::new();
+            for tdef in &db_tables {
+                for child in catalog.referencing_tables(tdef.id) {
+                    if child.name.is_in(&self.name) {
+                        continue;
+                    }
+                    if self.foreign_key_checks {
+                        if let Some(fk) = child.foreign_keys.iter().find(|fk| {
+                            matches!(
+                                fk.target,
+                                crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                    if table_id == tdef.id
+                            )
+                        }) {
+                            return Err(ExecutorError::mysql(
+                                3730,
+                                "HY000",
+                                format!(
+                                    "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                                    tdef.name.table, fk.name, child.name.table
+                                ),
+                            ));
+                        }
+                    } else {
+                        let entry = external_map
+                            .entry(child.name.clone())
+                            .or_insert_with(|| child.clone());
+                        for fk in &mut entry.foreign_keys {
+                            if let crate::catalog::ForeignKeyTarget::Bound {
+                                table_id,
+                                column_ids,
+                            } = &fk.target
+                            {
+                                if *table_id == tdef.id {
+                                    let column_names = column_ids
+                                        .iter()
+                                        .map(|&cid| {
+                                            tdef.get_column_by_id(cid)
+                                                .map(|c| c.name.clone())
+                                                .unwrap_or_default()
+                                        })
+                                        .collect();
+                                    fk.target = crate::catalog::ForeignKeyTarget::Unbound {
+                                        table_name: tdef.name.clone(),
+                                        column_names,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let list = db_tables
+                .into_iter()
                 .map(|def| (def.name.clone(), def.id))
-                .collect()
+                .collect();
+            (list, external_map.into_values().collect())
         };
 
         if let (Some(raft_node), Some(mvcc)) = (&self.raft_node, &self.mvcc) {
@@ -3661,6 +4489,11 @@ impl DropDatabase {
                 .map_err(internal)?;
             for (name, id) in &tables {
                 drop_table_changes(name, *id, &triggers, &mut changeset);
+            }
+            for child in unbound_external_children {
+                changeset.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
             }
             // Its views: their rows begin with the database's name.
             for view in scan_rows(mvcc.inner().as_ref(), SYSTEM_VIEWS)
@@ -3705,6 +4538,9 @@ impl DropDatabase {
             catalog
                 .drop_database(&self.name)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            for child in unbound_external_children {
+                catalog.set_table(child);
+            }
         }
 
         self.done = true;
@@ -3728,10 +4564,15 @@ pub struct CreateTableAs {
     columns: Vec<ColumnDef>,
     constraints: Vec<Constraint>,
     indexes: Vec<IndexSpec>,
+    foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
+    foreign_key_checks: bool,
     auto_increment: Option<u64>,
     default_collation: crate::collation::CollationId,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
+    mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    user_variables: crate::server::session::UserVariables,
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
     txn_context: Option<TransactionContext>,
@@ -3745,10 +4586,15 @@ pub struct CreateTableAsParams {
     pub columns: Vec<ColumnDef>,
     pub constraints: Vec<Constraint>,
     pub indexes: Vec<IndexSpec>,
+    pub foreign_keys: Vec<crate::catalog::ForeignKeySpec>,
+    pub check_constraints: Vec<crate::catalog::CheckConstraintSpec>,
+    pub foreign_key_checks: bool,
     pub auto_increment: Option<u64>,
     pub default_collation: crate::collation::CollationId,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
+    pub mvcc: Option<Arc<crate::txn::MvccStorage>>,
+    pub user_variables: crate::server::session::UserVariables,
     pub raft_node: Option<Arc<RaftNode>>,
     pub source: Box<dyn Executor>,
     pub txn_context: Option<TransactionContext>,
@@ -3761,10 +4607,15 @@ impl CreateTableAs {
             columns: params.columns,
             constraints: params.constraints,
             indexes: params.indexes,
+            foreign_keys: params.foreign_keys,
+            check_constraints: params.check_constraints,
+            foreign_key_checks: params.foreign_key_checks,
             auto_increment: params.auto_increment,
             default_collation: params.default_collation,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
+            mvcc: params.mvcc,
+            user_variables: params.user_variables,
             raft_node: params.raft_node,
             source: params.source,
             txn_context: params.txn_context,
@@ -3830,14 +4681,37 @@ impl CreateTableAs {
                 .await
                 .map(super::encoding::TableId)
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-            let table_def = table_def.with_id(id);
+            let mut table_def = table_def.with_id(id);
+            let rebound_children = {
+                let catalog = self.catalog.read();
+                for spec in &self.check_constraints {
+                    let (chk, _) = super::constraints::validate_and_compile_check(
+                        &table_def, spec, &catalog, None,
+                    )?;
+                    table_def.check_constraints.push(chk);
+                }
+                for spec in &self.foreign_keys {
+                    let (fk, _) = super::constraints::validate_and_bind_fk(
+                        &mut table_def,
+                        spec,
+                        &catalog,
+                        self.foreign_key_checks,
+                        None,
+                    )?;
+                    table_def.foreign_keys.push(fk);
+                }
+                catalog
+                    .validate_table(&table_def)
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                super::constraints::rebind_orphan_children(
+                    &table_def,
+                    &catalog,
+                    self.foreign_key_checks,
+                )?
+            };
             let layout = TableLayout::new(id, table_def.row_shape()?)
                 .with_pk_key_parts(table_def.pk_key_parts());
             let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
-            self.catalog
-                .read()
-                .validate_table(&table_def)
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
             let record = crate::catalog::store::TableRecord { def: table_def };
             let mut changeset = ChangeSet::new();
             let mut change = crate::catalog::store::create_table(&record);
@@ -3847,6 +4721,11 @@ impl CreateTableAs {
                 }
             }
             changeset.push(change);
+            for child in rebound_children {
+                changeset.push(crate::catalog::store::replace_table(
+                    &crate::catalog::store::TableRecord { def: child },
+                ));
+            }
 
             raft_node
                 .propose_changes(changeset)
@@ -3855,14 +4734,38 @@ impl CreateTableAs {
             Ok(Some((layout, pk_indices, indexes)))
         } else {
             // No Raft: update catalog directly
-            let table_def = table_def.with_id(super::encoding::local_table_id());
+            let mut table_def = table_def.with_id(super::encoding::local_table_id());
+            let mut catalog = self.catalog.write();
+            for spec in &self.check_constraints {
+                let (chk, _) = super::constraints::validate_and_compile_check(
+                    &table_def, spec, &catalog, None,
+                )?;
+                table_def.check_constraints.push(chk);
+            }
+            for spec in &self.foreign_keys {
+                let (fk, _) = super::constraints::validate_and_bind_fk(
+                    &mut table_def,
+                    spec,
+                    &catalog,
+                    self.foreign_key_checks,
+                    None,
+                )?;
+                table_def.foreign_keys.push(fk);
+            }
+            let rebound_children = super::constraints::rebind_orphan_children(
+                &table_def,
+                &catalog,
+                self.foreign_key_checks,
+            )?;
             let layout = TableLayout::new(table_def.id, table_def.row_shape()?)
                 .with_pk_key_parts(table_def.pk_key_parts());
             let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
-            let mut catalog = self.catalog.write();
             catalog
                 .create_table(table_def)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+            for child in rebound_children {
+                catalog.set_table(child);
+            }
             Ok(Some((layout, pk_indices, indexes)))
         }
     }
@@ -3895,6 +4798,21 @@ impl Executor for CreateTableAs {
         let batch_size = 1000u64;
         let mut next_local = 0u64;
         let mut batch_remaining = 0u64;
+
+        let ctas_constraints = {
+            let cat = self.catalog.read();
+            if let (Some(td), Some(ref mvcc)) = (cat.get_table(&self.name), &self.mvcc) {
+                let host = Arc::new(super::constraints::FkRuntimeHost::new(
+                    Arc::clone(&self.catalog),
+                    Arc::clone(mvcc),
+                    self.user_variables.clone(),
+                    self.foreign_key_checks,
+                ));
+                super::constraints::TableConstraints::build(td, &cat, host, 0)?
+            } else {
+                super::constraints::TableConstraints::empty()
+            }
+        };
 
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
@@ -3937,8 +4855,9 @@ impl Executor for CreateTableAs {
                         &[],
                         &pk_indices,
                         &indexes,
+                        self.mvcc.as_deref(),
                         None,
-                        None,
+                        &ctas_constraints,
                     );
                     mutator.insert_row_ctas(key, value, &row, ctx).await?;
                 }

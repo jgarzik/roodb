@@ -1,10 +1,10 @@
 {
   "suite": "curated",
   "summary": {
-    "total": 194,
-    "pass": 161,
+    "total": 197,
+    "pass": 164,
     "xfail": 33,
-    "pass_pct": 82.99
+    "pass_pct": 83.25
   },
   "tests": {
     "aggregate_expressions": "pass",
@@ -21,6 +21,7 @@
     "bulk_replace": "xfail",
     "case": "xfail",
     "cast": "pass",
+    "check_constraints": "pass",
     "comments": "pass",
     "commit": "pass",
     "compare": "xfail",
@@ -52,6 +53,7 @@
     "explain": "xfail",
     "expressions": "pass",
     "filesort_merge": "xfail",
+    "foreign_key": "pass",
     "func_addtime_subtime": "pass",
     "func_base64": "pass",
     "func_bitwise": "pass",
@@ -93,6 +95,7 @@
     "implicit_char_to_num_conversion": "xfail",
     "implicit_commit": "pass",
     "innodb_consistent": "pass",
+    "innodb_foreign_key": "pass",
     "insert": "pass",
     "insert_boundary": "xfail",
     "insert_edge_cases": "xfail",

@@ -176,14 +176,44 @@ impl<'a> Resolver<'a> {
         Ok(TableName::new(database, table))
     }
 
-    /// A table constraint as the catalog holds it (CREATE TABLE, ALTER
-    /// TABLE ... ADD CONSTRAINT). A table a foreign key refers to is named
-    /// as any table in a statement is.
+    /// A table constraint (`PRIMARY KEY`, `UNIQUE`) as the catalog holds it.
     pub fn table_constraint(
         &self,
         constraint: &sp::TableConstraint,
     ) -> SqlResult<Option<Constraint>> {
-        convert_table_constraint(constraint, &|name| self.canonical(name))
+        convert_table_constraint(constraint)
+    }
+
+    /// Convert a parsed `FOREIGN KEY` constraint into an unresolved [`ForeignKeySpec`].
+    pub fn convert_foreign_key_spec(
+        &self,
+        fk: &sp::ForeignKeyConstraint,
+        inline_column: Option<String>,
+    ) -> SqlResult<crate::catalog::ForeignKeySpec> {
+        let cols: Vec<String> = if let Some(col) = inline_column {
+            vec![col]
+        } else {
+            fk.columns.iter().map(|c| c.value.clone()).collect()
+        };
+        let ref_cols: Vec<String> = fk
+            .referred_columns
+            .iter()
+            .map(|c| c.value.clone())
+            .collect();
+        let name = fk
+            .name
+            .as_ref()
+            .or(fk.index_name.as_ref())
+            .map(|n| n.value.clone());
+        Ok(crate::catalog::ForeignKeySpec {
+            name,
+            columns: cols,
+            ref_table: self.canonical(&fk.foreign_table)?,
+            ref_columns: ref_cols,
+            on_delete: convert_referential_action(fk.on_delete)?,
+            on_update: convert_referential_action(fk.on_update)?,
+            match_option: convert_match_option(fk.match_kind),
+        })
     }
 
     /// The stored table a FROM-clause reference stands for, if it is one.
@@ -587,11 +617,23 @@ impl<'a> Resolver<'a> {
                     });
                 }
             }
+            let check_constraints: Vec<crate::catalog::CheckConstraintSpec> = src_def
+                .check_constraints
+                .iter()
+                .map(|chk| crate::catalog::CheckConstraintSpec {
+                    name: None,
+                    expr_sql: chk.expr_sql.clone(),
+                    enforced: chk.enforced,
+                    inline_column: None,
+                })
+                .collect();
             return Ok(ResolvedStatement::CreateTable {
                 name,
                 columns,
                 constraints,
                 indexes,
+                foreign_keys: Vec::new(),
+                check_constraints,
                 auto_increment: None,
                 if_not_exists,
                 default_collation: src_def.default_collation,
@@ -602,7 +644,9 @@ impl<'a> Resolver<'a> {
         let table_collation = extract_create_table_collation(&create.table_options, db_collation)?;
 
         let mut columns = Vec::new();
-        let mut constraints = Vec::new();
+        let constraints = Vec::new();
+        let mut foreign_keys = Vec::new();
+        let mut check_constraints = Vec::new();
         let mut raw_indexes: Vec<RawIndexSpec> = Vec::new();
         let mut pk_count = 0usize;
 
@@ -659,6 +703,14 @@ impl<'a> Resolver<'a> {
                             unique: true,
                         });
                     }
+                    sp::ColumnOption::Check(chk) => {
+                        let mut spec =
+                            convert_check_constraint_spec(chk, Some(col_def.name.clone()));
+                        if spec.name.is_none() {
+                            spec.name = opt_def.name.as_ref().map(|n| n.value.clone());
+                        }
+                        check_constraints.push(spec);
+                    }
                     _ => {}
                 }
             }
@@ -705,10 +757,11 @@ impl<'a> Resolver<'a> {
                         "FULLTEXT and SPATIAL indexes".to_string(),
                     ));
                 }
-                other => {
-                    if let Some(c) = self.table_constraint(other)? {
-                        constraints.push(c);
-                    }
+                sp::TableConstraint::ForeignKey(fk) => {
+                    foreign_keys.push(self.convert_foreign_key_spec(fk, None)?);
+                }
+                sp::TableConstraint::Check(chk) => {
+                    check_constraints.push(convert_check_constraint_spec(chk, None));
                 }
             }
         }
@@ -757,6 +810,8 @@ impl<'a> Resolver<'a> {
                 columns: merged,
                 constraints,
                 indexes,
+                foreign_keys,
+                check_constraints,
                 auto_increment,
                 if_not_exists,
                 default_collation: table_collation,
@@ -771,6 +826,8 @@ impl<'a> Resolver<'a> {
             columns,
             constraints,
             indexes,
+            foreign_keys,
+            check_constraints,
             auto_increment,
             if_not_exists,
             default_collation: table_collation,
@@ -781,8 +838,8 @@ impl<'a> Resolver<'a> {
     fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
         use crate::sql::parser::{
-            ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL,
-            ALTER_TBL_CONVERT_SENTINEL,
+            ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
+            ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_CONVERT_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -812,6 +869,7 @@ impl<'a> Resolver<'a> {
                         .options
                         .iter()
                         .any(|o| matches!(o.option, sp::ColumnOption::Unique(_)));
+                    let col_name_for_chk = col.name.clone();
                     col.missing = encode_missing_default(&col)?;
                     ops.push(AlterTableOp::AddColumn {
                         column: col,
@@ -819,6 +877,16 @@ impl<'a> Resolver<'a> {
                         inline_primary_key,
                         inline_unique,
                     });
+                    for opt_def in &column_def.options {
+                        if let sp::ColumnOption::Check(chk) = &opt_def.option {
+                            let mut spec =
+                                convert_check_constraint_spec(chk, Some(col_name_for_chk.clone()));
+                            if spec.name.is_none() {
+                                spec.name = opt_def.name.as_ref().map(|n| n.value.clone());
+                            }
+                            ops.push(AlterTableOp::AddCheck(spec));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::DropColumn { column_names, .. } => {
                     for ident in column_names {
@@ -863,10 +931,15 @@ impl<'a> Resolver<'a> {
                             "FULLTEXT and SPATIAL indexes".to_string(),
                         ));
                     }
-                    other => {
-                        if let Some(c) = self.table_constraint(other)? {
-                            ops.push(AlterTableOp::AddConstraint(c));
-                        }
+                    sp::TableConstraint::ForeignKey(fk) => {
+                        ops.push(AlterTableOp::AddForeignKey(
+                            self.convert_foreign_key_spec(fk, None)?,
+                        ));
+                    }
+                    sp::TableConstraint::Check(chk) => {
+                        ops.push(AlterTableOp::AddCheck(convert_check_constraint_spec(
+                            chk, None,
+                        )));
                     }
                 },
                 sp::AlterTableOperation::ModifyColumn {
@@ -896,6 +969,14 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                     });
+                    for opt in options {
+                        if let sp::ColumnOption::Check(chk) = opt {
+                            ops.push(AlterTableOp::AddCheck(convert_check_constraint_spec(
+                                chk,
+                                Some(col_name.value.clone()),
+                            )));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::ChangeColumn {
                     old_name,
@@ -926,6 +1007,14 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                     });
+                    for opt in options {
+                        if let sp::ColumnOption::Check(chk) = opt {
+                            ops.push(AlterTableOp::AddCheck(convert_check_constraint_spec(
+                                chk,
+                                Some(new_name.value.clone()),
+                            )));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::RenameColumn {
                     old_column_name,
@@ -987,6 +1076,19 @@ impl<'a> Resolver<'a> {
                             name: idx_name.to_string(),
                             visible,
                         });
+                    } else if let Some(chk_name) =
+                        column_name.value.strip_prefix(ALTER_CHECK_ENF_PREFIX)
+                    {
+                        let enforced = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                !value.to_string().to_uppercase().contains("NOT_ENFORCED")
+                            }
+                            _ => true,
+                        };
+                        ops.push(AlterTableOp::AlterCheck {
+                            name: chk_name.to_string(),
+                            enforced,
+                        });
                     } else {
                         match op {
                             sp::AlterColumnOperation::SetDefault { value } => {
@@ -1034,9 +1136,15 @@ impl<'a> Resolver<'a> {
                     });
                 }
                 sp::AlterTableOperation::DropConstraint { name, .. } => {
-                    ops.push(AlterTableOp::DropConstraint {
-                        name: name.value.clone(),
-                    });
+                    if let Some(chk_name) = name.value.strip_prefix(ALTER_DROP_CHECK_PREFIX) {
+                        ops.push(AlterTableOp::DropCheck {
+                            name: chk_name.to_string(),
+                        });
+                    } else {
+                        ops.push(AlterTableOp::DropConstraint {
+                            name: name.value.clone(),
+                        });
+                    }
                 }
                 sp::AlterTableOperation::RenameTable { table_name } => {
                     let target = match table_name {
@@ -1719,6 +1827,17 @@ impl<'a> Resolver<'a> {
         };
         let scope = Scope::single_table(&table.table, table_def);
         self.resolve_expr(&expr, &scope)
+    }
+
+    /// Resolve an already-parsed expression against a single table definition
+    /// (used for validating and compiling `CHECK` constraints).
+    pub fn resolve_table_expr(
+        &self,
+        expr: &sp::Expr,
+        table_def: &crate::catalog::TableDef,
+    ) -> SqlResult<ResolvedExpr> {
+        let scope = Scope::single_table(&table_def.name.table, table_def);
+        self.resolve_expr(expr, &scope)
     }
 
     /// Resolve a DML target name to its underlying base table, unwrapping simple
@@ -7100,12 +7219,8 @@ fn resolve_create_table_indexes(
     Ok(resolved)
 }
 
-/// Convert table constraint. `qualify` gives the catalog name of a table
-/// the constraint refers to.
-fn convert_table_constraint(
-    constraint: &sp::TableConstraint,
-    qualify: &dyn Fn(&sp::ObjectName) -> SqlResult<TableName>,
-) -> SqlResult<Option<Constraint>> {
+/// Convert table constraint (`PRIMARY KEY`, `UNIQUE`).
+fn convert_table_constraint(constraint: &sp::TableConstraint) -> SqlResult<Option<Constraint>> {
     match constraint {
         sp::TableConstraint::PrimaryKey(pk) => {
             let cols: Vec<String> = pk
@@ -7123,22 +7238,47 @@ fn convert_table_constraint(
                 .collect();
             Ok(Some(Constraint::Unique(cols)))
         }
-        sp::TableConstraint::ForeignKey(fk) => {
-            let cols: Vec<String> = fk.columns.iter().map(|c| c.value.clone()).collect();
-            let ref_cols: Vec<String> = fk
-                .referred_columns
-                .iter()
-                .map(|c| c.value.clone())
-                .collect();
-            Ok(Some(Constraint::ForeignKey {
-                name: fk.name.as_ref().map(|n| n.value.clone()),
-                columns: cols,
-                ref_table: qualify(&fk.foreign_table)?,
-                ref_columns: ref_cols,
-            }))
-        }
-        sp::TableConstraint::Check(check) => Ok(Some(Constraint::Check(check.expr.to_string()))),
         _ => Ok(None),
+    }
+}
+
+fn convert_referential_action(
+    action: Option<sp::ReferentialAction>,
+) -> SqlResult<crate::catalog::ReferentialAction> {
+    use crate::catalog::ReferentialAction as R;
+    match action {
+        None | Some(sp::ReferentialAction::NoAction) => Ok(R::NoAction),
+        Some(sp::ReferentialAction::Restrict) => Ok(R::Restrict),
+        Some(sp::ReferentialAction::Cascade) => Ok(R::Cascade),
+        Some(sp::ReferentialAction::SetNull) => Ok(R::SetNull),
+        Some(sp::ReferentialAction::SetDefault) => Err(SqlError::mysql(
+            1215,
+            "HY000",
+            "Cannot add foreign key constraint: ON DELETE/UPDATE SET DEFAULT is not supported",
+        )),
+    }
+}
+
+fn convert_match_option(
+    match_kind: Option<sp::ConstraintReferenceMatchKind>,
+) -> crate::catalog::MatchOption {
+    use crate::catalog::MatchOption as M;
+    match match_kind {
+        None | Some(sp::ConstraintReferenceMatchKind::Simple) => M::Simple,
+        Some(sp::ConstraintReferenceMatchKind::Full) => M::Full,
+        Some(sp::ConstraintReferenceMatchKind::Partial) => M::Partial,
+    }
+}
+
+fn convert_check_constraint_spec(
+    check: &sp::CheckConstraint,
+    inline_column: Option<String>,
+) -> crate::catalog::CheckConstraintSpec {
+    crate::catalog::CheckConstraintSpec {
+        name: check.name.as_ref().map(|n| n.value.clone()),
+        expr_sql: check.expr.to_string(),
+        enforced: check.enforced.unwrap_or(true),
+        inline_column,
     }
 }
 

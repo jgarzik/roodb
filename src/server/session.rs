@@ -193,6 +193,9 @@ pub struct Session {
     pub locked_tables: Option<LockedTables>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
+    /// Whether foreign key checks are enforced for this session
+    /// (`@@SESSION.foreign_key_checks`, default: true).
+    pub foreign_key_checks: bool,
     /// Transaction isolation level for this session
     /// (`@@SESSION.transaction_isolation`)
     pub isolation_level: IsolationLevel,
@@ -270,6 +273,7 @@ impl Session {
             savepoints: Vec::new(),
             locked_tables: None,
             autocommit: true,
+            foreign_key_checks: true,
             isolation_level: IsolationLevel::default(),
             transaction_read_only: false,
             next_transaction: Default::default(),
@@ -351,6 +355,7 @@ impl Session {
         self.transaction_read_only = defaults.traits.read_only;
         self.autocommit = defaults.autocommit;
         self.completion_type = defaults.completion;
+        self.foreign_key_checks = defaults.foreign_key_checks;
     }
 
     /// Return the session to its state at login: variables, SQL modes,
@@ -359,6 +364,7 @@ impl Session {
     /// transaction are left to the caller.
     pub fn reset(&mut self) {
         self.autocommit = true;
+        self.foreign_key_checks = true;
         self.isolation_level = IsolationLevel::default();
         self.transaction_read_only = false;
         self.next_transaction = Default::default();

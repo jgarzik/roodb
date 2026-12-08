@@ -337,6 +337,8 @@ impl SessionStorage {
         old_def: &TableDef,
         mut new_def: TableDef,
         strict: bool,
+        compiled_checks: &[crate::executor::constraints::CompiledCheck],
+        user_variables: &crate::server::session::UserVariables,
     ) -> ExecutorResult<u64> {
         use crate::catalog::IndexState;
         use crate::executor::datum::Datum;
@@ -479,6 +481,9 @@ impl SessionStorage {
             }
 
             let new_row = Row::new(datums);
+            for chk in compiled_checks {
+                crate::executor::constraints::eval_check_constraint(chk, &new_row, user_variables)?;
+            }
             let new_rk = if !pk_col_indices.is_empty() {
                 let mut pk_vals = Vec::with_capacity(pk_col_indices.len());
                 for &idx in &pk_col_indices {

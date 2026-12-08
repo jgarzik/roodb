@@ -1,0 +1,197 @@
+#
+# CHECK constraints, curated from MySQL 8.0's check_constraints.test
+#
+# [RooDB-skip] SHOW CREATE TABLE formatting diffs, charset/collation-only sections,
+#              stored functions/events/views/partitioning/generated-column CHECKs,
+#              ALGORITHM=INSTANT/INPLACE error-code distinctions
+#
+
+--echo #------------------------------------------------------------------------
+--echo # Column and table check constraint syntax and validation errors
+--echo #------------------------------------------------------------------------
+--error ER_PARSE_ERROR
+CREATE TABLE t1(f1 int CHECK);
+
+--error ER_PARSE_ERROR
+CREATE TABLE t1(f1 int CHECK());
+
+--error ER_PARSE_ERROR
+CREATE TABLE t1(f1 int CONSTRAINT t1_ck CHECK(f1 < 10) NOT);
+
+--error ER_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT
+CREATE TABLE t1(f1 int CHECK(f1));
+
+--error ER_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT
+CREATE TABLE t1(f1 int CHECK(f1 + 10));
+
+--error ER_COLUMN_CHECK_CONSTRAINT_REFERENCES_OTHER_COLUMN
+CREATE TABLE t1(f1 int CHECK(f2 < 10));
+
+--error ER_CHECK_CONSTRAINT_REFERS_UNKNOWN_COLUMN
+CREATE TABLE t1(f1 int, CONSTRAINT t1_ck CHECK(f2 < 10));
+
+CREATE TABLE t1 (f1 int CHECK(f1 < 10),
+                 f2 int CONSTRAINT t1_f2_ck CHECK (f2 < 10));
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+DROP TABLE t1;
+
+# Forward reference of columns in table-level CHECK constraint
+--error ER_CHECK_CONSTRAINT_REFERS_UNKNOWN_COLUMN
+CREATE TABLE t1(CHECK((f1 + f3) > 10), f1 int CHECK (f1 < 10), f2 int);
+
+CREATE TABLE t1(CHECK((f1 + f2) > 10), f1 int CHECK (f1 < 10), f2 int);
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+DROP TABLE t1;
+
+--echo #------------------------------------------------------------------------
+--echo # Forbidden constructs in CHECK constraints (3814..3817, 3822, 3823)
+--echo #------------------------------------------------------------------------
+--error ER_CHECK_CONSTRAINT_NAMED_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t1(f1 INT CHECK (f1 > RAND()));
+
+--error ER_CHECK_CONSTRAINT_VARIABLES
+CREATE TABLE t1(f1 INT CHECK (f1 > @x));
+
+--error ER_CHECK_CONSTRAINT_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t1(f1 INT CHECK (f1 IN (SELECT 1)));
+
+--error ER_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN
+CREATE TABLE t1(f1 INT PRIMARY KEY AUTO_INCREMENT, CHECK (f1 > 0));
+
+# Duplicate check constraint name under same database (case-insensitive)
+CREATE TABLE t1(c1 INT CHECK (c1 > 10), CONSTRAINT ck CHECK(c1 > 10));
+--error ER_CHECK_CONSTRAINT_DUP_NAME
+CREATE TABLE t2(c1 INT, CONSTRAINT ck CHECK(c1 > 10));
+--error ER_CHECK_CONSTRAINT_DUP_NAME
+ALTER TABLE t1 ADD CONSTRAINT CK CHECK(c1 > 10);
+DROP TABLE t1;
+
+--echo #------------------------------------------------------------------------
+--echo # CHECK enforcement: INSERT, UPDATE, IGNORE, ODKU, REPLACE, DEFAULT, NULL
+--echo #------------------------------------------------------------------------
+CREATE TABLE t1(c1 INT DEFAULT 100 CHECK(c1 > 10));
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES ();
+INSERT INTO t1 VALUES (NULL);
+SELECT * FROM t1 ORDER BY c1;
+DROP TABLE t1;
+
+CREATE TABLE t1(
+  id INT PRIMARY KEY,
+  c1 INT CHECK (c1 > 0),
+  c2 INT,
+  CONSTRAINT ck_sum CHECK (c1 + c2 <= 100)
+);
+INSERT INTO t1 VALUES (1, 10, 20), (2, NULL, 50);
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (3, 0, 10);
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (4, 60, 50);
+
+# Multi-row INSERT rolls back atomically on CHECK failure
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (5, 10, 10), (6, -1, 10);
+SELECT * FROM t1 ORDER BY id;
+
+# INSERT IGNORE skips bad rows
+INSERT IGNORE INTO t1 VALUES (5, 10, 10), (6, -1, 10), (7, 20, 30);
+SELECT * FROM t1 ORDER BY id;
+
+# UPDATE & UPDATE IGNORE
+--error ER_CHECK_CONSTRAINT_VIOLATED
+UPDATE t1 SET c1 = -5 WHERE id = 1;
+UPDATE IGNORE t1 SET c1 = -5 WHERE id = 1;
+SELECT * FROM t1 ORDER BY id;
+
+# INSERT ... ON DUPLICATE KEY UPDATE evaluates CHECK on final updated row
+INSERT INTO t1 VALUES (1, -5, 10) ON DUPLICATE KEY UPDATE c1 = 15;
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (1, 10, 10) ON DUPLICATE KEY UPDATE c1 = -5;
+SELECT * FROM t1 WHERE id = 1;
+
+# REPLACE INTO enforces CHECK
+--error ER_CHECK_CONSTRAINT_VIOLATED
+REPLACE INTO t1 VALUES (1, -1, 10);
+REPLACE INTO t1 VALUES (1, 25, 25);
+SELECT * FROM t1 WHERE id = 1;
+
+# BEFORE INSERT trigger mutating NEW before CHECK runs
+CREATE TRIGGER bi_t1 BEFORE INSERT ON t1 FOR EACH ROW
+  SET NEW.c1 = IF(NEW.c1 <= 0, 1, NEW.c1);
+INSERT INTO t1 VALUES (8, -99, 10);
+SELECT * FROM t1 WHERE id = 8;
+DROP TRIGGER bi_t1;
+DROP TABLE t1;
+
+--echo #------------------------------------------------------------------------
+--echo # ENFORCED / NOT ENFORCED, ALTER CHECK, DROP CHECK, DROP/RENAME COLUMN
+--echo #------------------------------------------------------------------------
+CREATE TABLE t1(
+  f1 INT,
+  f2 INT CHECK (f2 < 10),
+  f3 INT CHECK (f3 < 10) NOT ENFORCED,
+  CONSTRAINT ck CHECK (f1 > 10),
+  CONSTRAINT ck_off CHECK (f1 < 50) NOT ENFORCED
+);
+SELECT CONSTRAINT_NAME, ENFORCED FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+  WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' AND CONSTRAINT_TYPE = 'CHECK'
+  ORDER BY CONSTRAINT_NAME;
+
+INSERT INTO t1 VALUES (100, 5, 99);
+
+# Enforcing ck_off fails on existing row (100 >= 50)
+--error ER_CHECK_CONSTRAINT_VIOLATED
+ALTER TABLE t1 ALTER CHECK ck_off ENFORCED;
+UPDATE t1 SET f1 = 20 WHERE f1 = 100;
+ALTER TABLE t1 ALTER CHECK ck_off ENFORCED;
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t1 VALUES (60, 5, 99);
+
+ALTER TABLE t1 ALTER CHECK ck NOT ENFORCED;
+SELECT CONSTRAINT_NAME, ENFORCED FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+  WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' AND CONSTRAINT_TYPE = 'CHECK'
+  ORDER BY CONSTRAINT_NAME;
+
+--error ER_CHECK_CONSTRAINT_NOT_FOUND
+ALTER TABLE t1 DROP CHECK no_such_ck;
+--error ER_CHECK_CONSTRAINT_NOT_FOUND
+ALTER TABLE t1 ALTER CHECK no_such_ck ENFORCED;
+
+ALTER TABLE t1 DROP CHECK ck_off;
+DROP TABLE t1;
+
+# Auto-drop of single-column CHECK on DROP COLUMN; 3959 on multi-column CHECK and RENAME COLUMN
+CREATE TABLE t1 (f1 INT CHECK (f1 < 10), f2 INT);
+ALTER TABLE t1 DROP COLUMN f1;
+ALTER TABLE t1 ADD COLUMN f1 INT CHECK (f1 < 10),
+               ADD CONSTRAINT ck_sum CHECK (f1 + f2 < 10),
+               ADD CONSTRAINT ck_f2 CHECK (f2 < 10);
+--error ER_DEPENDENT_BY_CHECK_CONSTRAINT
+ALTER TABLE t1 DROP COLUMN f1;
+--error ER_DEPENDENT_BY_CHECK_CONSTRAINT
+ALTER TABLE t1 RENAME COLUMN f1 TO f3;
+ALTER TABLE t1 DROP CHECK ck_sum, DROP COLUMN f1;
+SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+DROP TABLE t1;
+
+--echo #------------------------------------------------------------------------
+--echo # CREATE TABLE ... LIKE and TEMPORARY TABLE
+--echo #------------------------------------------------------------------------
+CREATE TABLE t1 (a INT CHECK (a > 0));
+CREATE TABLE t2 LIKE t1;
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO t2 VALUES (0);
+INSERT INTO t2 VALUES (5);
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
+CREATE TEMPORARY TABLE tmp_ck (a INT CHECK (a > 0));
+INSERT INTO tmp_ck VALUES (1);
+--error ER_CHECK_CONSTRAINT_VIOLATED
+INSERT INTO tmp_ck VALUES (-1);
+SELECT * FROM tmp_ck;
+DROP TEMPORARY TABLE tmp_ck;

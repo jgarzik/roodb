@@ -1,0 +1,213 @@
+#------------------------------------------------------------------------
+# @@foreign_key_checks = 0 / 1 / DEFAULT and inline REFERENCES
+#------------------------------------------------------------------------
+SET @@foreign_key_checks = 0;
+CREATE TABLE t1(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES non(a));
+ALTER TABLE t1 ADD FOREIGN KEY (b) REFERENCES non(a);
+DROP TABLE t1;
+CREATE TABLE t1(a INT PRIMARY KEY);
+CREATE TABLE t2(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES t1(a));
+DROP TABLE t1;
+DROP TABLE t2;
+SET @@foreign_key_checks = 1;
+CREATE TABLE t1(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES non(a));
+ERROR HY000: Failed to open the referenced table 'non'
+CREATE TABLE t1(a INT PRIMARY KEY, b INT REFERENCES non(a));
+INSERT INTO t1 VALUES (1, 999);
+ALTER TABLE t1 ADD FOREIGN KEY (b) REFERENCES non(a);
+ERROR HY000: Failed to open the referenced table 'non'
+DROP TABLE t1;
+CREATE TABLE t1(a INT PRIMARY KEY);
+CREATE TABLE t2(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES t1(a));
+DROP TABLE t1;
+ERROR HY000: Cannot drop table 't1' referenced by a foreign key constraint 't2_ibfk_1' on table 't2'.
+TRUNCATE TABLE t1;
+ERROR 42000: Cannot truncate a table referenced in a foreign key constraint (`test`.`t2`, CONSTRAINT `t2_ibfk_1`)
+DROP TABLE t2, t1;
+SET @@foreign_key_checks = DEFAULT;
+SELECT @@foreign_key_checks;
+@@foreign_key_checks
+1
+#------------------------------------------------------------------------
+# DDL validation error codes (1215, 1553, 1822, 1826, 1828, 1829, 1830, 3780, 3823)
+#------------------------------------------------------------------------
+CREATE TABLE p1(id INT PRIMARY KEY, u INT, s VARCHAR(10));
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(u));
+ERROR HY000: Failed to add the foreign key constraint. Missing index for constraint 'c_bad_ibfk_1' in the referenced table 'p1'
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES p1(id));
+ERROR HY000: Referencing column 'pid' and referenced column 'id' in foreign key constraint 'c_bad_ibfk_1' are incompatible.
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET DEFAULT);
+ERROR HY000: Cannot add foreign key constraint: ON DELETE/UPDATE SET DEFAULT is not supported
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET NULL);
+ERROR HY000: Column 'pid' cannot be NOT NULL: needed in a foreign key constraint 'c_bad_ibfk_1' SET NULL
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT CHECK (pid > 0), FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET NULL);
+ERROR HY000: Column 'pid' cannot be used in a check constraint 'c_bad_chk_1': needed in a foreign key constraint 'c_bad_ibfk_1' referential action.
+CREATE TEMPORARY TABLE tmp_fk(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(id));
+ERROR HY000: Cannot add foreign key constraint
+CREATE TABLE c1(id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c1_p1 FOREIGN KEY (pid) REFERENCES p1(id));
+CREATE TABLE c2(id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c1_p1 FOREIGN KEY (pid) REFERENCES p1(id));
+ERROR HY000: Duplicate foreign key constraint name 'fk_c1_p1'
+ALTER TABLE c1 DROP INDEX fk_c1_p1;
+ERROR HY000: Cannot drop index 'fk_c1_p1': needed in a foreign key constraint
+ALTER TABLE c1 DROP COLUMN pid;
+ERROR HY000: Cannot drop column 'pid': needed in a foreign key constraint 'fk_c1_p1'
+ALTER TABLE p1 DROP COLUMN id;
+ERROR HY000: Cannot drop column 'id': needed in a foreign key constraint 'fk_c1_p1' of table 'c1'
+SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, UPDATE_RULE, DELETE_RULE
+FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	TABLE_NAME	REFERENCED_TABLE_NAME	UPDATE_RULE	DELETE_RULE
+fk_c1_p1	c1	p1	NO ACTION	NO ACTION
+SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+WHERE TABLE_SCHEMA = 'test' AND REFERENCED_TABLE_NAME IS NOT NULL
+ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	TABLE_NAME	COLUMN_NAME	REFERENCED_TABLE_NAME	REFERENCED_COLUMN_NAME
+fk_c1_p1	c1	pid	p1	id
+DROP TABLE c1, p1;
+#------------------------------------------------------------------------
+# Referential actions: RESTRICT, CASCADE, SET NULL, self-ref, composite, IGNORE
+#------------------------------------------------------------------------
+CREATE TABLE org (id INT PRIMARY KEY, name VARCHAR(20));
+CREATE TABLE dept (
+id INT PRIMARY KEY,
+org_id INT,
+CONSTRAINT fk_dept_org FOREIGN KEY (org_id) REFERENCES org(id)
+ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE emp (
+id INT PRIMARY KEY,
+dept_id INT,
+CONSTRAINT fk_emp_dept FOREIGN KEY (dept_id) REFERENCES dept(id)
+ON DELETE SET NULL ON UPDATE CASCADE
+);
+INSERT INTO org VALUES (1, 'A'), (2, 'B');
+INSERT INTO dept VALUES (10, 1), (11, 1), (20, 2), (21, NULL);
+INSERT INTO dept VALUES (99, 999);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`dept`, CONSTRAINT `fk_dept_org` FOREIGN KEY (`org_id`) REFERENCES `org` (`id`))
+INSERT IGNORE INTO dept VALUES (30, 1), (31, 999);
+SELECT * FROM dept ORDER BY id;
+id	org_id
+10	1
+11	1
+20	2
+21	NULL
+30	1
+INSERT INTO emp VALUES (100, 10), (101, 11), (102, 20);
+UPDATE org SET id = 100 WHERE id = 1;
+SELECT * FROM dept ORDER BY id;
+id	org_id
+10	100
+11	100
+20	2
+21	NULL
+30	100
+DELETE FROM org WHERE id = 100;
+SELECT * FROM dept ORDER BY id;
+id	org_id
+20	2
+21	NULL
+SELECT * FROM emp ORDER BY id;
+id	dept_id
+100	NULL
+101	NULL
+102	20
+DROP TABLE emp, dept, org;
+CREATE TABLE p_r (id INT PRIMARY KEY, v INT);
+CREATE TABLE c_r (id INT PRIMARY KEY, pid INT,
+FOREIGN KEY (pid) REFERENCES p_r(id) ON DELETE RESTRICT ON UPDATE RESTRICT);
+INSERT INTO p_r VALUES (1, 10), (2, 20);
+INSERT INTO c_r VALUES (10, 1);
+DELETE FROM p_r WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c_r`, CONSTRAINT `c_r_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p_r` (`id`))
+UPDATE p_r SET id = 9 WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c_r`, CONSTRAINT `c_r_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p_r` (`id`))
+REPLACE INTO p_r VALUES (1, 99);
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c_r`, CONSTRAINT `c_r_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p_r` (`id`))
+DELETE IGNORE FROM p_r;
+SELECT * FROM p_r ORDER BY id;
+id	v
+1	10
+DROP TABLE c_r, p_r;
+CREATE TABLE tree (
+id INT PRIMARY KEY,
+pid INT,
+FOREIGN KEY (pid) REFERENCES tree(id) ON DELETE CASCADE ON UPDATE CASCADE
+);
+INSERT INTO tree VALUES (1, 1);
+INSERT INTO tree VALUES (2, NULL), (3, 2), (4, 3);
+UPDATE tree SET id = 10 WHERE id = 1;
+SELECT * FROM tree ORDER BY id;
+id	pid
+2	NULL
+3	2
+4	3
+10	10
+DELETE FROM tree WHERE id IN (2, 10);
+SELECT COUNT(*) FROM tree;
+COUNT(NULL)
+0
+DROP TABLE tree;
+CREATE TABLE pc (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b));
+CREATE TABLE cc (id INT PRIMARY KEY, ca INT, cb INT,
+FOREIGN KEY (ca, cb) REFERENCES pc(a, b) ON DELETE RESTRICT);
+INSERT INTO pc VALUES (1, 1, 2), (2, 1, 2);
+INSERT INTO cc VALUES (10, 1, 2), (11, 1, NULL);
+DELETE FROM pc WHERE id = 1;
+DELETE FROM pc WHERE id = 2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`cc`, CONSTRAINT `cc_ibfk_1` FOREIGN KEY (`ca`, `cb`) REFERENCES `pc` (`a`, `b`))
+DROP TABLE cc, pc;
+#------------------------------------------------------------------------
+# RENAME TABLE, RENAME COLUMN, ALGORITHM=COPY rebuild, forward-ref rebind, ADD FK
+#------------------------------------------------------------------------
+CREATE TABLE par (id INT PRIMARY KEY);
+CREATE TABLE ch (id INT PRIMARY KEY, pid INT,
+CONSTRAINT fk_ch FOREIGN KEY (pid) REFERENCES par(id) ON DELETE CASCADE);
+INSERT INTO par VALUES (1);
+INSERT INTO ch VALUES (10, 1);
+RENAME TABLE par TO par2;
+ALTER TABLE par2 RENAME COLUMN id TO pk_id;
+ALTER TABLE par2 ADD COLUMN extra INT DEFAULT 0, ALGORITHM=COPY;
+INSERT INTO ch VALUES (11, 999);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`ch`, CONSTRAINT `fk_ch` FOREIGN KEY (`pid`) REFERENCES `par2` (`pk_id`))
+DELETE FROM par2 WHERE pk_id = 1;
+SELECT COUNT(*) FROM ch;
+COUNT(NULL)
+0
+DROP TABLE ch, par2;
+SET foreign_key_checks = 0;
+CREATE TABLE fwd_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES fwd_p(id));
+INSERT INTO fwd_c VALUES (1, 42);
+CREATE TABLE fwd_p (id INT PRIMARY KEY);
+SET foreign_key_checks = 1;
+INSERT INTO fwd_c VALUES (2, 999);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`fwd_c`, CONSTRAINT `fwd_c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `fwd_p` (`id`))
+INSERT INTO fwd_p VALUES (7);
+INSERT INTO fwd_c VALUES (2, 7);
+DROP TABLE fwd_p;
+ERROR HY000: Cannot drop table 'fwd_p' referenced by a foreign key constraint 'fwd_c_ibfk_1' on table 'fwd_c'.
+DROP TABLE fwd_c, fwd_p;
+CREATE TABLE ap (id INT PRIMARY KEY);
+CREATE TABLE ac (id INT PRIMARY KEY, pid INT);
+INSERT INTO ap VALUES (1);
+INSERT INTO ac VALUES (10, 999);
+ALTER TABLE ac ADD CONSTRAINT fk_ac FOREIGN KEY (pid) REFERENCES ap(id);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`ac`, CONSTRAINT `fk_ac` FOREIGN KEY (`pid`) REFERENCES `ap` (`id`))
+UPDATE ac SET pid = 1 WHERE id = 10;
+ALTER TABLE ac ADD CONSTRAINT fk_ac FOREIGN KEY (pid) REFERENCES ap(id);
+DELETE FROM ap WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`ac`, CONSTRAINT `fk_ac` FOREIGN KEY (`pid`) REFERENCES `ap` (`id`))
+DROP TABLE ac, ap;
+#------------------------------------------------------------------------
+# Multi-connection MDL & LOCK TABLES parent WRITE prelocking child
+#------------------------------------------------------------------------
+CREATE TABLE parent (pk INT PRIMARY KEY);
+CREATE TABLE child (fk INT, FOREIGN KEY (fk) REFERENCES parent(pk) ON DELETE CASCADE);
+LOCK TABLE parent WRITE;
+SET @@lock_wait_timeout = 1;
+SELECT * FROM child;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+UNLOCK TABLES;
+SELECT * FROM child;
+fk
+DROP TABLE child, parent;

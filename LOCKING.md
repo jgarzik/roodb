@@ -339,6 +339,16 @@ so each index's gap range is isolated to its own key space.
   `REPEATABLE READ` (snapshot reads under `READ COMMITTED`), and acquire
   `X`-locks on matched target rows in `MultiUpdate` / `MultiDelete` before
   calling `RowMutator` to fire triggers and mutate rows.
+- *Foreign key row locking and cascades* (`src/executor/constraints.rs`,
+  `FkRuntimeHost`): child `INSERT`/`UPDATE` acquires InnoDB `S`-locks on
+  referenced parent keys (batching multi-row exact-PK inserts via sorted
+  `MultiGet` prefetch in ascending key order to prevent lock-order deadlocks)
+  and releases freshly taken `S`-locks if the parent row is missing (`1452`).
+  Parent `DELETE`/`UPDATE` acquires `S`-locks on matching child rows for
+  `RESTRICT`/`NO ACTION` (`1451`) and `X`-locks on matching child rows before
+  recursing through `RowMutator` for `CASCADE`/`SET NULL` (up to depth 15,
+  suppressing child triggers on cascades and truncating the statement's write
+  set mark on error).
 - Because locking reads acquire `(secondary index → clustered row)` while
   primary-key DML acquires `(clustered row → secondary index)`, opposite-order
   concurrent access can form a cycle in `LockManager`'s wait-for graph and is
@@ -453,7 +463,14 @@ table layout it started with.
 - **Table locks** (`LOCK TABLES`, `server/query/engine/lock_tables.rs`)
   are held by the session's table-lock owner (`owner::table_locks`: bit 60
   with the connection ID): `SharedReadOnly` for `READ`, `SharedNoReadWrite`
-  for `WRITE`, taken in one `lock_all`. The end of a statement keeps them
+  for `WRITE`, taken in one `lock_all` (with `LOCK TABLES ... WRITE`
+  transitively prelocking `ON DELETE/UPDATE CASCADE | SET NULL` child tables
+  in `SNRW` and `RESTRICT`/`NO ACTION` parents/children in `SR`, matching
+  MySQL 8.0). Similarly, DML MDL acquisition (`QueryEngine::lock_used`)
+  acquires `Shared` on referenced FK parents and `SharedWrite` (or `Shared`)
+  on referencing FK children in sorted `BTreeMap` order alongside the
+  statement's own tables, and DDL (`schema_change_names`) acquires `Exclusive`
+  on FK-linked parent/child tables in sorted order. The end of a statement keeps table locks
   (`release_all_but` with the transaction and table-lock owners); `UNLOCK
   TABLES`, `START TRANSACTION`, another `LOCK TABLES`, a reset and the
   session's drop release them. The session's list of what it locked

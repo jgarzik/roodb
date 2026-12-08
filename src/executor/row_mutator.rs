@@ -30,6 +30,7 @@ use crate::server::session::UserVariables;
 use crate::sql::resolver::parse_default_value;
 use crate::txn::MvccStorage;
 
+use super::constraints::{eval_check_constraint, PrefetchedParents, TableConstraints};
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::encode_row_key;
@@ -73,6 +74,8 @@ pub struct InsertRowOpts<'a> {
     pub check_storage_when_unlocked: bool,
     /// When true, collect `(mysql_code, message)` warnings on `IGNORE` skips.
     pub collect_warnings: bool,
+    /// Optional batch-prefetched exact-PK parent keys from `MultiGet`.
+    pub prefetched_parents: Option<&'a PrefetchedParents>,
 }
 
 /// Outcome of inserting (or replacing / ODKU-updating) a single row.
@@ -106,6 +109,15 @@ pub struct UpdateRowOutcome {
     pub warnings: Vec<(u16, String)>,
 }
 
+/// Outcome of deleting a single row through [`RowMutator::delete_row`].
+pub struct DeleteRowOutcome {
+    /// True if the row was deleted; false if skipped under `DELETE IGNORE`
+    /// (e.g. parent FK `RESTRICT` violation 1451).
+    pub deleted: bool,
+    /// Optional `(mysql_code, message)` warning generated under `DELETE IGNORE`.
+    pub warning: Option<(u16, String)>,
+}
+
 /// Unified DML row-mutation choke point for a single target table.
 pub struct RowMutator<'a> {
     table: &'a TableName,
@@ -115,6 +127,7 @@ pub struct RowMutator<'a> {
     indexes: &'a TableIndexes,
     mvcc: Option<&'a MvccStorage>,
     trigger_host: Option<&'a Arc<dyn TriggerHost>>,
+    constraints: &'a TableConstraints,
     has_before_insert: bool,
     has_after_insert: bool,
     has_before_update: bool,
@@ -127,7 +140,10 @@ impl<'a> RowMutator<'a> {
     /// Create a new mutator for `table`.
     ///
     /// Queries `trigger_host` once to precompute the per-event trigger flags so
-    /// tables without triggers pay zero per-row overhead.
+    /// tables without triggers pay zero per-row overhead. When executing inside
+    /// a foreign-key cascade (`constraints.cascade_depth > 0`), triggers are
+    /// suppressed per MySQL 8.0 InnoDB semantics while `CHECK`, `UNIQUE`,
+    /// `NOT NULL`, and downstream `FOREIGN KEY` constraints remain active.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         table: &'a TableName,
@@ -137,6 +153,7 @@ impl<'a> RowMutator<'a> {
         indexes: &'a TableIndexes,
         mvcc: Option<&'a MvccStorage>,
         trigger_host: Option<&'a Arc<dyn TriggerHost>>,
+        constraints: &'a TableConstraints,
     ) -> Self {
         let (
             has_before_insert,
@@ -145,15 +162,19 @@ impl<'a> RowMutator<'a> {
             has_after_update,
             has_before_delete,
             has_after_delete,
-        ) = if let Some(host) = trigger_host {
-            (
-                host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Insert),
-                host.has_triggers(table, TriggerTiming::After, TriggerEvent::Insert),
-                host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Update),
-                host.has_triggers(table, TriggerTiming::After, TriggerEvent::Update),
-                host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Delete),
-                host.has_triggers(table, TriggerTiming::After, TriggerEvent::Delete),
-            )
+        ) = if constraints.cascade_depth == 0 {
+            if let Some(host) = trigger_host {
+                (
+                    host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Insert),
+                    host.has_triggers(table, TriggerTiming::After, TriggerEvent::Insert),
+                    host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Update),
+                    host.has_triggers(table, TriggerTiming::After, TriggerEvent::Update),
+                    host.has_triggers(table, TriggerTiming::Before, TriggerEvent::Delete),
+                    host.has_triggers(table, TriggerTiming::After, TriggerEvent::Delete),
+                )
+            } else {
+                (false, false, false, false, false, false)
+            }
         } else {
             (false, false, false, false, false, false)
         };
@@ -166,6 +187,7 @@ impl<'a> RowMutator<'a> {
             indexes,
             mvcc,
             trigger_host,
+            constraints,
             has_before_insert,
             has_after_insert,
             has_before_update,
@@ -182,18 +204,25 @@ impl<'a> RowMutator<'a> {
         self.has_before_insert
     }
 
-    /// True if any `DELETE` trigger or secondary index requires the full decoded
-    /// row on delete.
+    /// True if any `DELETE` trigger, secondary index, or referencing foreign key
+    /// requires the full decoded row on delete.
     #[inline]
     pub fn needs_row_for_delete(&self) -> bool {
-        !self.indexes.is_empty() || self.has_before_delete || self.has_after_delete
+        !self.indexes.is_empty()
+            || self.has_before_delete
+            || self.has_after_delete
+            || self.constraints.has_parent_fks
     }
 
-    /// True if any `UPDATE` trigger or secondary index requires the original
-    /// row (`OLD`) on update.
+    /// True if any `UPDATE` trigger, secondary index, or foreign key constraint
+    /// requires the original row (`OLD`) on update.
     #[inline]
     pub fn needs_old_row_for_update(&self) -> bool {
-        !self.indexes.is_empty() || self.has_before_update || self.has_after_update
+        !self.indexes.is_empty()
+            || self.has_before_update
+            || self.has_after_update
+            || self.constraints.has_child_fks
+            || self.constraints.has_parent_fks
     }
 
     /// Compute the clustered storage key for `row`, falling back to `row_id`
@@ -246,17 +275,24 @@ impl<'a> RowMutator<'a> {
         Ok(())
     }
 
-    /// Constraint hook for row writes (`CHECK` and child-side `FOREIGN KEY`
-    /// enforcement in Phase FKC will plug in directly here).
-    #[inline]
-    fn check_write_constraints(&self, _row: &Row) -> ExecutorResult<()> {
-        Ok(())
-    }
-
-    /// Constraint hook for row deletes (parent-side `FOREIGN KEY`
-    /// `RESTRICT`/`CASCADE`/`SET NULL` enforcement in Phase FKC plugs in here).
-    #[inline]
-    fn check_delete_constraints(&self, _old_row: Option<&Row>) -> ExecutorResult<()> {
+    /// Enforce enforced `CHECK` constraints and child-side `FOREIGN KEY`
+    /// constraints on `new_row`. Unconstrained tables short-circuit immediately.
+    async fn check_write_constraints(
+        &self,
+        old_row: Option<&Row>,
+        new_row: &Row,
+        prefetched: Option<&PrefetchedParents>,
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<()> {
+        for chk in &self.constraints.checks {
+            eval_check_constraint(chk, new_row, &self.constraints.user_variables)?;
+        }
+        if self.constraints.has_child_fks {
+            if let Some(ref host) = self.constraints.fk_host {
+                host.check_child_fks(self.table, old_row, new_row, prefetched, ctx)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -345,7 +381,7 @@ impl<'a> RowMutator<'a> {
             };
             for conflict in conflicts {
                 if let Err(e) = self
-                    .delete_row(conflict.row_key, Some(&conflict.row), None, ctx)
+                    .delete_row(conflict.row_key, Some(&conflict.row), None, false, ctx)
                     .await
                 {
                     if pk_new_lock {
@@ -465,10 +501,33 @@ impl<'a> RowMutator<'a> {
             }
         }
 
-        // 6. Constraint check hook (FKC plugs in here)
-        if let Err(e) = self.check_write_constraints(&row) {
+        // 6. Enforce CHECK and child-side FOREIGN KEY constraints
+        if let Err(e) = self
+            .check_write_constraints(None, &row, opts.prefetched_parents, ctx)
+            .await
+        {
             if pk_new_lock {
                 ctx.unlock_record(&key);
+            }
+            if opts.ignore {
+                if let ExecutorError::Mysql {
+                    code: code @ (3819 | 1452),
+                    message,
+                    ..
+                } = e
+                {
+                    if opts.collect_warnings {
+                        warnings.push((code, message));
+                    }
+                    return Ok(InsertRowOutcome {
+                        affected_rows: 0,
+                        deleted_conflicts: 0,
+                        inserted: false,
+                        skipped: true,
+                        explicit_last_insert_id: None,
+                        warnings,
+                    });
+                }
             }
             return Err(e);
         }
@@ -871,15 +930,36 @@ impl<'a> RowMutator<'a> {
                 }
             }
 
-            // 4. Constraint check hook (FKC plugs in here)
-            if let Err(e) = self.check_write_constraints(&new_row) {
+            // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            if let Err(e) = self
+                .check_write_constraints(Some(old_row), &new_row, None, ctx)
+                .await
+            {
                 if new_pk_lock {
                     ctx.unlock_record(&new_key);
+                }
+                if ignore {
+                    if let ExecutorError::Mysql {
+                        code: code @ (3819 | 1452),
+                        message,
+                        ..
+                    } = e
+                    {
+                        warnings.push((code, message));
+                        return Ok(UpdateRowOutcome {
+                            updated: false,
+                            skipped: true,
+                            new_key: old_key,
+                            final_row: old_row.clone(),
+                            warnings,
+                        });
+                    }
                 }
                 return Err(e);
             }
 
             // 5. Emit delete(old_key) + insert(new_key) + secondary index updates
+            let write_mark = ctx.write_set_mark();
             let proof = DmlWriteProof::mint();
             let del = match row_version {
                 Some(v) => RowChange::delete_with_version(old_key.clone(), v),
@@ -897,6 +977,45 @@ impl<'a> RowMutator<'a> {
                 ctx,
                 proof,
             );
+
+            // 5b. Enforce parent-side FOREIGN KEY ON UPDATE actions/cascades
+            if self.constraints.has_parent_fks {
+                if let Some(ref host) = self.constraints.fk_host {
+                    if let Err(e) = host
+                        .on_parent_update(
+                            self.table,
+                            old_row,
+                            &new_row,
+                            self.constraints.cascade_depth,
+                            ctx,
+                        )
+                        .await
+                    {
+                        ctx.truncate_write_set(write_mark);
+                        if new_pk_lock {
+                            ctx.unlock_record(&new_key);
+                        }
+                        if ignore {
+                            if let ExecutorError::Mysql {
+                                code: code @ 1451,
+                                message,
+                                ..
+                            } = e
+                            {
+                                warnings.push((code, message));
+                                return Ok(UpdateRowOutcome {
+                                    updated: false,
+                                    skipped: true,
+                                    new_key: old_key,
+                                    final_row: old_row.clone(),
+                                    warnings,
+                                });
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         } else {
             if let UniqueCheckOutcome::Duplicate(msg) = lock_and_check_indexes(
                 self.indexes,
@@ -920,10 +1039,33 @@ impl<'a> RowMutator<'a> {
                 return Err(ExecutorError::DuplicateKey(msg));
             }
 
-            // 4. Constraint check hook (FKC plugs in here)
-            self.check_write_constraints(&new_row)?;
+            // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            if let Err(e) = self
+                .check_write_constraints(Some(old_row), &new_row, None, ctx)
+                .await
+            {
+                if ignore {
+                    if let ExecutorError::Mysql {
+                        code: code @ (3819 | 1452),
+                        message,
+                        ..
+                    } = e
+                    {
+                        warnings.push((code, message));
+                        return Ok(UpdateRowOutcome {
+                            updated: false,
+                            skipped: true,
+                            new_key: old_key,
+                            final_row: old_row.clone(),
+                            warnings,
+                        });
+                    }
+                }
+                return Err(e);
+            }
 
             // 5. Emit in-place update + secondary index updates
+            let write_mark = ctx.write_set_mark();
             let proof = DmlWriteProof::mint();
             let upd = match row_version {
                 Some(v) => RowChange::update_with_version(old_key.clone(), new_value, v),
@@ -937,6 +1079,42 @@ impl<'a> RowMutator<'a> {
                 ctx,
                 proof,
             );
+
+            // 5b. Enforce parent-side FOREIGN KEY ON UPDATE actions/cascades
+            if self.constraints.has_parent_fks {
+                if let Some(ref host) = self.constraints.fk_host {
+                    if let Err(e) = host
+                        .on_parent_update(
+                            self.table,
+                            old_row,
+                            &new_row,
+                            self.constraints.cascade_depth,
+                            ctx,
+                        )
+                        .await
+                    {
+                        ctx.truncate_write_set(write_mark);
+                        if ignore {
+                            if let ExecutorError::Mysql {
+                                code: code @ 1451,
+                                message,
+                                ..
+                            } = e
+                            {
+                                warnings.push((code, message));
+                                return Ok(UpdateRowOutcome {
+                                    updated: false,
+                                    skipped: true,
+                                    new_key: old_key,
+                                    final_row: old_row.clone(),
+                                    warnings,
+                                });
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
 
         // 6. AFTER UPDATE triggers
@@ -970,8 +1148,9 @@ impl<'a> RowMutator<'a> {
         key: Vec<u8>,
         old_row: Option<&Row>,
         row_version: Option<u64>,
+        ignore: bool,
         ctx: &mut TransactionContext,
-    ) -> ExecutorResult<()> {
+    ) -> ExecutorResult<DeleteRowOutcome> {
         // 1. BEFORE DELETE triggers
         if self.has_before_delete {
             if let Some(host) = self.trigger_host {
@@ -988,10 +1167,8 @@ impl<'a> RowMutator<'a> {
             }
         }
 
-        // 2. Constraint check hook (FKC parent-delete RESTRICT/CASCADE/SET NULL)
-        self.check_delete_constraints(old_row)?;
-
-        // 3. Emit tombstone + secondary index deletes under DmlWriteProof
+        // 2. Emit tombstone + secondary index deletes under DmlWriteProof
+        let write_mark = ctx.write_set_mark();
         let proof = DmlWriteProof::mint();
         let del = match row_version {
             Some(v) => RowChange::delete_with_version(key.clone(), v),
@@ -1000,6 +1177,32 @@ impl<'a> RowMutator<'a> {
         ctx.add_dml_change(del, proof);
         if let Some(row) = old_row {
             maintain_indexes(self.indexes, Some((&key, row)), None, ctx, proof);
+        }
+
+        // 3. Parent-side FOREIGN KEY ON DELETE RESTRICT/CASCADE/SET NULL
+        if self.constraints.has_parent_fks {
+            if let (Some(ref host), Some(old)) = (&self.constraints.fk_host, old_row) {
+                if let Err(e) = host
+                    .on_parent_delete(self.table, old, self.constraints.cascade_depth, ctx)
+                    .await
+                {
+                    ctx.truncate_write_set(write_mark);
+                    if ignore {
+                        if let ExecutorError::Mysql {
+                            code: code @ 1451,
+                            message,
+                            ..
+                        } = e
+                        {
+                            return Ok(DeleteRowOutcome {
+                                deleted: false,
+                                warning: Some((code, message)),
+                            });
+                        }
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         // 4. AFTER DELETE triggers
@@ -1018,7 +1221,10 @@ impl<'a> RowMutator<'a> {
             }
         }
 
-        Ok(())
+        Ok(DeleteRowOutcome {
+            deleted: true,
+            warning: None,
+        })
     }
 
     /// Insert a row into a freshly created `CREATE TABLE ... AS SELECT` table
@@ -1042,7 +1248,7 @@ impl<'a> RowMutator<'a> {
         {
             return Err(ExecutorError::DuplicateKey(msg));
         }
-        self.check_write_constraints(row)?;
+        self.check_write_constraints(None, row, None, ctx).await?;
         let proof = DmlWriteProof::mint();
         ctx.add_dml_change(RowChange::insert(key.clone(), value), proof);
         maintain_indexes(self.indexes, None, Some((&key, row)), ctx, proof);

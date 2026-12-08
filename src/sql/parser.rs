@@ -36,6 +36,12 @@ pub const ALTER_RENAME_INDEX_PREFIX: &str = "__roodb_idx__";
 /// Sentinel column-name prefix used to carry `ALTER TABLE ... ALTER INDEX ...
 /// VISIBLE|INVISIBLE` through `sqlparser` 0.61's `AlterColumn` AST node.
 pub const ALTER_INDEX_VIS_PREFIX: &str = "__roodb_idx_vis__";
+/// Sentinel column-name prefix used to carry `ALTER TABLE ... ALTER CHECK|CONSTRAINT
+/// <name> [NOT] ENFORCED` through `sqlparser` 0.61's `AlterColumn` AST node.
+pub const ALTER_CHECK_ENF_PREFIX: &str = "__roodb_chk_enf__";
+/// Sentinel constraint-name prefix used to carry `ALTER TABLE ... DROP CHECK <name>`
+/// through `sqlparser` 0.61's `DropConstraint` AST node.
+pub const ALTER_DROP_CHECK_PREFIX: &str = "__roodb_drop_chk__";
 /// Sentinel prefixes used to carry `ALGORITHM` / `LOCK` options on
 /// `DROP INDEX name ON table` through `sqlparser` 0.61's `Statement::Drop`.
 pub const DROP_INDEX_ALG_PREFIX: &str = "__roodb_alg__";
@@ -1273,6 +1279,20 @@ impl Parser {
             }
             let text = &sql[tok.start..tok.end];
 
+            // Anonymous `CONSTRAINT CHECK|FOREIGN|PRIMARY|UNIQUE` (MySQL allows omitting
+            // the constraint symbol after CONSTRAINT; sqlparser requires an identifier).
+            if ((in_create_body && depth == 1) || (is_alter_table && depth == 0))
+                && text.eq_ignore_ascii_case("CONSTRAINT")
+                && (word_eq(idx + 1, "CHECK")
+                    || word_eq(idx + 1, "FOREIGN")
+                    || word_eq(idx + 1, "PRIMARY")
+                    || word_eq(idx + 1, "UNIQUE"))
+            {
+                edits.push((tok.start, tok.end, String::new()));
+                idx += 1;
+                continue;
+            }
+
             // 0. ALTER TABLE index operations not natively parsed by sqlparser 0.61
             if is_alter_table && depth == 0 && idx >= 2 {
                 // `DROP KEY <name>` -> `DROP INDEX <name>` (not `DROP PRIMARY KEY` or `DROP FOREIGN KEY`)
@@ -1322,6 +1342,51 @@ impl Parser {
                         format!("COLUMN {sentinel} SET DEFAULT {vis_lit}"),
                     ));
                     idx += 4;
+                    continue;
+                }
+                // `ALTER CHECK|CONSTRAINT <name> [NOT] ENFORCED` -> `ALTER COLUMN `__roodb_chk_enf__<name>` SET DEFAULT 'ENFORCED'|'NOT_ENFORCED'`
+                if text.eq_ignore_ascii_case("ALTER")
+                    && (word_eq(idx + 1, "CHECK") || word_eq(idx + 1, "CONSTRAINT"))
+                    && is_ident_tok(idx + 2)
+                {
+                    if word_eq(idx + 3, "ENFORCED") {
+                        let name_unquoted = unquote_ident(&toks[idx + 2]);
+                        let sentinel =
+                            quote_backtick(&format!("{ALTER_CHECK_ENF_PREFIX}{name_unquoted}"));
+                        edits.push((
+                            toks[idx + 1].start,
+                            toks[idx + 3].end,
+                            format!("COLUMN {sentinel} SET DEFAULT 'ENFORCED'"),
+                        ));
+                        idx += 4;
+                        continue;
+                    } else if word_eq(idx + 3, "NOT") && word_eq(idx + 4, "ENFORCED") {
+                        let name_unquoted = unquote_ident(&toks[idx + 2]);
+                        let sentinel =
+                            quote_backtick(&format!("{ALTER_CHECK_ENF_PREFIX}{name_unquoted}"));
+                        edits.push((
+                            toks[idx + 1].start,
+                            toks[idx + 4].end,
+                            format!("COLUMN {sentinel} SET DEFAULT 'NOT_ENFORCED'"),
+                        ));
+                        idx += 5;
+                        continue;
+                    }
+                }
+                // `DROP CHECK <name>` -> `DROP CONSTRAINT `__roodb_drop_chk__<name>``
+                if text.eq_ignore_ascii_case("DROP")
+                    && word_eq(idx + 1, "CHECK")
+                    && is_ident_tok(idx + 2)
+                {
+                    let name_unquoted = unquote_ident(&toks[idx + 2]);
+                    let sentinel =
+                        quote_backtick(&format!("{ALTER_DROP_CHECK_PREFIX}{name_unquoted}"));
+                    edits.push((
+                        toks[idx + 1].start,
+                        toks[idx + 2].end,
+                        format!("CONSTRAINT {sentinel}"),
+                    ));
+                    idx += 3;
                     continue;
                 }
                 // `CONVERT TO CHARACTER SET|CHARSET [=] cs [COLLATE [=] col]`

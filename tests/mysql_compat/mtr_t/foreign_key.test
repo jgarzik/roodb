@@ -1,0 +1,230 @@
+#
+# FOREIGN KEY constraints, curated from MySQL 8.0's foreign_key.test
+#
+# [RooDB-skip] SHOW CREATE TABLE formatting diffs, binlog_format, MyISAM/ARCHIVE,
+#              generated-column FKs, identifier-length 64-byte checks,
+#              multi-DB cross-charset tests, performance_schema
+#
+
+--echo #------------------------------------------------------------------------
+--echo # @@foreign_key_checks = 0 / 1 / DEFAULT and inline REFERENCES
+--echo #------------------------------------------------------------------------
+SET @@foreign_key_checks = 0;
+CREATE TABLE t1(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES non(a));
+ALTER TABLE t1 ADD FOREIGN KEY (b) REFERENCES non(a);
+DROP TABLE t1;
+
+CREATE TABLE t1(a INT PRIMARY KEY);
+CREATE TABLE t2(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES t1(a));
+DROP TABLE t1;
+DROP TABLE t2;
+
+SET @@foreign_key_checks = 1;
+--error ER_FK_CANNOT_OPEN_PARENT
+CREATE TABLE t1(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES non(a));
+
+# Inline column REFERENCES is parsed and ignored (no FK created), matching MySQL 8.0
+CREATE TABLE t1(a INT PRIMARY KEY, b INT REFERENCES non(a));
+INSERT INTO t1 VALUES (1, 999);
+--error ER_FK_CANNOT_OPEN_PARENT
+ALTER TABLE t1 ADD FOREIGN KEY (b) REFERENCES non(a);
+DROP TABLE t1;
+
+CREATE TABLE t1(a INT PRIMARY KEY);
+CREATE TABLE t2(a INT PRIMARY KEY, b INT, FOREIGN KEY (b) REFERENCES t1(a));
+--error ER_FK_CANNOT_DROP_PARENT
+DROP TABLE t1;
+--error ER_TRUNCATE_ILLEGAL_FK
+TRUNCATE TABLE t1;
+DROP TABLE t2, t1;
+
+SET @@foreign_key_checks = DEFAULT;
+SELECT @@foreign_key_checks;
+
+--echo #------------------------------------------------------------------------
+--echo # DDL validation error codes (1215, 1553, 1822, 1826, 1828, 1829, 1830, 3780, 3823)
+--echo #------------------------------------------------------------------------
+CREATE TABLE p1(id INT PRIMARY KEY, u INT, s VARCHAR(10));
+
+--error ER_FK_NO_INDEX_PARENT
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(u));
+
+--error ER_FK_INCOMPATIBLE_COLUMNS
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES p1(id));
+
+--error ER_CANNOT_ADD_FOREIGN
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET DEFAULT);
+
+--error ER_FK_COLUMN_NOT_NULL
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET NULL);
+
+--error ER_CHECK_CONSTRAINT_CLAUSE_USING_FK_REFER_ACTION_COLUMN
+CREATE TABLE c_bad(id INT PRIMARY KEY, pid INT CHECK (pid > 0), FOREIGN KEY (pid) REFERENCES p1(id) ON DELETE SET NULL);
+
+--error ER_CANNOT_ADD_FOREIGN
+CREATE TEMPORARY TABLE tmp_fk(id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p1(id));
+
+CREATE TABLE c1(id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c1_p1 FOREIGN KEY (pid) REFERENCES p1(id));
+--error ER_FK_DUP_NAME
+CREATE TABLE c2(id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c1_p1 FOREIGN KEY (pid) REFERENCES p1(id));
+
+--error ER_DROP_INDEX_FK
+ALTER TABLE c1 DROP INDEX fk_c1_p1;
+--error ER_FK_COLUMN_CANNOT_DROP
+ALTER TABLE c1 DROP COLUMN pid;
+--error ER_FK_COLUMN_CANNOT_DROP_CHILD
+ALTER TABLE p1 DROP COLUMN id;
+
+# INFORMATION_SCHEMA metadata
+SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, UPDATE_RULE, DELETE_RULE
+  FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA = 'test' ORDER BY CONSTRAINT_NAME;
+SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+  FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+  WHERE TABLE_SCHEMA = 'test' AND REFERENCED_TABLE_NAME IS NOT NULL
+  ORDER BY CONSTRAINT_NAME;
+
+DROP TABLE c1, p1;
+
+--echo #------------------------------------------------------------------------
+--echo # Referential actions: RESTRICT, CASCADE, SET NULL, self-ref, composite, IGNORE
+--echo #------------------------------------------------------------------------
+CREATE TABLE org (id INT PRIMARY KEY, name VARCHAR(20));
+CREATE TABLE dept (
+  id INT PRIMARY KEY,
+  org_id INT,
+  CONSTRAINT fk_dept_org FOREIGN KEY (org_id) REFERENCES org(id)
+    ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE emp (
+  id INT PRIMARY KEY,
+  dept_id INT,
+  CONSTRAINT fk_emp_dept FOREIGN KEY (dept_id) REFERENCES dept(id)
+    ON DELETE SET NULL ON UPDATE CASCADE
+);
+
+INSERT INTO org VALUES (1, 'A'), (2, 'B');
+INSERT INTO dept VALUES (10, 1), (11, 1), (20, 2), (21, NULL);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO dept VALUES (99, 999);
+INSERT IGNORE INTO dept VALUES (30, 1), (31, 999);
+SELECT * FROM dept ORDER BY id;
+
+INSERT INTO emp VALUES (100, 10), (101, 11), (102, 20);
+UPDATE org SET id = 100 WHERE id = 1;
+SELECT * FROM dept ORDER BY id;
+
+DELETE FROM org WHERE id = 100;
+SELECT * FROM dept ORDER BY id;
+SELECT * FROM emp ORDER BY id;
+DROP TABLE emp, dept, org;
+
+# RESTRICT + DELETE IGNORE + UPDATE IGNORE + REPLACE
+CREATE TABLE p_r (id INT PRIMARY KEY, v INT);
+CREATE TABLE c_r (id INT PRIMARY KEY, pid INT,
+  FOREIGN KEY (pid) REFERENCES p_r(id) ON DELETE RESTRICT ON UPDATE RESTRICT);
+INSERT INTO p_r VALUES (1, 10), (2, 20);
+INSERT INTO c_r VALUES (10, 1);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p_r WHERE id = 1;
+--error ER_ROW_IS_REFERENCED_2
+UPDATE p_r SET id = 9 WHERE id = 1;
+--error ER_ROW_IS_REFERENCED_2
+REPLACE INTO p_r VALUES (1, 99);
+DELETE IGNORE FROM p_r;
+SELECT * FROM p_r ORDER BY id;
+DROP TABLE c_r, p_r;
+
+# Self-referencing FK: self-match, cascade update, cascade delete
+CREATE TABLE tree (
+  id INT PRIMARY KEY,
+  pid INT,
+  FOREIGN KEY (pid) REFERENCES tree(id) ON DELETE CASCADE ON UPDATE CASCADE
+);
+INSERT INTO tree VALUES (1, 1);
+INSERT INTO tree VALUES (2, NULL), (3, 2), (4, 3);
+UPDATE tree SET id = 10 WHERE id = 1;
+SELECT * FROM tree ORDER BY id;
+DELETE FROM tree WHERE id IN (2, 10);
+SELECT COUNT(*) FROM tree;
+DROP TABLE tree;
+
+# Composite FK + non-unique parent index multi-row guard
+CREATE TABLE pc (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b));
+CREATE TABLE cc (id INT PRIMARY KEY, ca INT, cb INT,
+  FOREIGN KEY (ca, cb) REFERENCES pc(a, b) ON DELETE RESTRICT);
+INSERT INTO pc VALUES (1, 1, 2), (2, 1, 2);
+INSERT INTO cc VALUES (10, 1, 2), (11, 1, NULL);
+DELETE FROM pc WHERE id = 1;
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM pc WHERE id = 2;
+DROP TABLE cc, pc;
+
+--echo #------------------------------------------------------------------------
+--echo # RENAME TABLE, RENAME COLUMN, ALGORITHM=COPY rebuild, forward-ref rebind, ADD FK
+--echo #------------------------------------------------------------------------
+CREATE TABLE par (id INT PRIMARY KEY);
+CREATE TABLE ch (id INT PRIMARY KEY, pid INT,
+  CONSTRAINT fk_ch FOREIGN KEY (pid) REFERENCES par(id) ON DELETE CASCADE);
+INSERT INTO par VALUES (1);
+INSERT INTO ch VALUES (10, 1);
+RENAME TABLE par TO par2;
+ALTER TABLE par2 RENAME COLUMN id TO pk_id;
+ALTER TABLE par2 ADD COLUMN extra INT DEFAULT 0, ALGORITHM=COPY;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO ch VALUES (11, 999);
+DELETE FROM par2 WHERE pk_id = 1;
+SELECT COUNT(*) FROM ch;
+DROP TABLE ch, par2;
+
+# Forward-referenced child created under foreign_key_checks = 0 re-binds on CREATE parent
+SET foreign_key_checks = 0;
+CREATE TABLE fwd_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES fwd_p(id));
+INSERT INTO fwd_c VALUES (1, 42);
+CREATE TABLE fwd_p (id INT PRIMARY KEY);
+SET foreign_key_checks = 1;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO fwd_c VALUES (2, 999);
+INSERT INTO fwd_p VALUES (7);
+INSERT INTO fwd_c VALUES (2, 7);
+--error ER_FK_CANNOT_DROP_PARENT
+DROP TABLE fwd_p;
+DROP TABLE fwd_c, fwd_p;
+
+# ALTER TABLE ADD FOREIGN KEY validates existing rows and backfills auto-created index
+CREATE TABLE ap (id INT PRIMARY KEY);
+CREATE TABLE ac (id INT PRIMARY KEY, pid INT);
+INSERT INTO ap VALUES (1);
+INSERT INTO ac VALUES (10, 999);
+--error ER_NO_REFERENCED_ROW_2
+ALTER TABLE ac ADD CONSTRAINT fk_ac FOREIGN KEY (pid) REFERENCES ap(id);
+UPDATE ac SET pid = 1 WHERE id = 10;
+ALTER TABLE ac ADD CONSTRAINT fk_ac FOREIGN KEY (pid) REFERENCES ap(id);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM ap WHERE id = 1;
+DROP TABLE ac, ap;
+
+--echo #------------------------------------------------------------------------
+--echo # Multi-connection MDL & LOCK TABLES parent WRITE prelocking child
+--echo #------------------------------------------------------------------------
+CREATE TABLE parent (pk INT PRIMARY KEY);
+CREATE TABLE child (fk INT, FOREIGN KEY (fk) REFERENCES parent(pk) ON DELETE CASCADE);
+
+connect (con1,127.0.0.1,root,,test);
+connection default;
+LOCK TABLE parent WRITE;
+
+connection con1;
+SET @@lock_wait_timeout = 1;
+--error ER_LOCK_WAIT_TIMEOUT
+SELECT * FROM child;
+
+connection default;
+UNLOCK TABLES;
+
+connection con1;
+SELECT * FROM child;
+disconnect con1;
+
+connection default;
+DROP TABLE child, parent;

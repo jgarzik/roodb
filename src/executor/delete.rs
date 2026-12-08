@@ -12,6 +12,7 @@ use crate::txn::{LockMode, MvccStorage};
 
 use crate::server::session::UserVariables;
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
@@ -96,6 +97,10 @@ pub struct Delete {
     columns: Vec<ResolvedColumn>,
     /// Optional trigger host for BEFORE/AFTER DELETE triggers
     trigger_host: Option<Arc<dyn TriggerHost>>,
+    /// Compiled CHECK and FOREIGN KEY constraints for this table
+    constraints: TableConstraints,
+    /// `DELETE IGNORE` error suppression flag
+    ignore: bool,
 }
 
 impl Delete {
@@ -150,6 +155,8 @@ impl Delete {
             indexes: TableIndexes::default(),
             columns: Vec::new(),
             trigger_host: None,
+            constraints: TableConstraints::empty(),
+            ignore: false,
         }
     }
 
@@ -174,6 +181,20 @@ impl Delete {
         self
     }
 
+    /// Attach precompiled `CHECK` and `FOREIGN KEY` constraints.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: TableConstraints) -> Self {
+        self.constraints = constraints;
+        self
+    }
+
+    /// Enable `DELETE IGNORE` error suppression.
+    #[must_use]
+    pub fn with_ignore(mut self, ignore: bool) -> Self {
+        self.ignore = ignore;
+        self
+    }
+
     fn mutator(&self) -> RowMutator<'_> {
         RowMutator::new(
             &self.table,
@@ -183,6 +204,7 @@ impl Delete {
             &self.indexes,
             Some(self.mvcc.as_ref()),
             self.trigger_host.as_ref(),
+            &self.constraints,
         )
     }
 }
@@ -275,12 +297,21 @@ impl Delete {
                 &self.indexes,
                 Some(self.mvcc.as_ref()),
                 self.trigger_host.as_ref(),
+                &self.constraints,
             );
             let ctx = self.txn_context.as_mut().unwrap();
-            mutator
-                .delete_row(storage_key, decoded_row.as_ref(), row_version, ctx)
+            let outcome = mutator
+                .delete_row(
+                    storage_key,
+                    decoded_row.as_ref(),
+                    row_version,
+                    self.ignore,
+                    ctx,
+                )
                 .await?;
-            self.rows_deleted += 1;
+            if outcome.deleted {
+                self.rows_deleted += 1;
+            }
         }
 
         Ok(())
@@ -355,13 +386,16 @@ impl Delete {
             &self.indexes,
             Some(self.mvcc.as_ref()),
             self.trigger_host.as_ref(),
+            &self.constraints,
         );
         let ctx = self.txn_context.as_mut().unwrap();
         for (key, row_version, decoded_row) in to_delete {
-            mutator
-                .delete_row(key, decoded_row.as_ref(), row_version, ctx)
+            let outcome = mutator
+                .delete_row(key, decoded_row.as_ref(), row_version, self.ignore, ctx)
                 .await?;
-            self.rows_deleted += 1;
+            if outcome.deleted {
+                self.rows_deleted += 1;
+            }
         }
         Ok(())
     }
@@ -613,7 +647,8 @@ impl Delete {
                     }
                     None => (value, row_version),
                 };
-                let need_row = need_order_row || !self.indexes.is_empty();
+                let mutator_needs_row = self.mutator().needs_row_for_delete();
+                let need_row = need_order_row || mutator_needs_row;
                 let row = if !need_row && self.filter.is_none() {
                     Row::empty()
                 } else if let Some(ref proj) = filter_proj {
@@ -635,7 +670,7 @@ impl Delete {
                             continue;
                         }
                     }
-                    if !self.indexes.is_empty() {
+                    if mutator_needs_row {
                         self.layout.decode(&value)?
                     } else {
                         Row::empty()
@@ -743,15 +778,18 @@ impl Delete {
             &self.indexes,
             Some(self.mvcc.as_ref()),
             self.trigger_host.as_ref(),
+            &self.constraints,
         );
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("DELETE requires transaction context".to_string())
         })?;
         for (key, row_version, row) in matching {
-            mutator
-                .delete_row(key, Some(&row), row_version, ctx)
+            let outcome = mutator
+                .delete_row(key, Some(&row), row_version, self.ignore, ctx)
                 .await?;
-            self.rows_deleted += 1;
+            if outcome.deleted {
+                self.rows_deleted += 1;
+            }
         }
 
         Ok(())

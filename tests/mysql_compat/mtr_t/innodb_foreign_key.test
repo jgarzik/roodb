@@ -1,0 +1,122 @@
+#
+# InnoDB foreign key tests, curated from MySQL 8.0's suite/innodb/t/foreign_key.test
+#
+# [RooDB-skip] SHOW CREATE TABLE formatting diffs, GEOMETRY/SPATIAL/FULLTEXT,
+#              INFORMATION_SCHEMA.INNODB_FOREIGN, include/restart_mysqld.inc,
+#              virtual/generated columns
+#
+
+--echo #
+--echo # Bug #19027905: duplicate foreign key constraint name
+--echo #
+CREATE TABLE t1 (f1 INT PRIMARY KEY) ENGINE=InnoDB;
+--error ER_FK_DUP_NAME
+CREATE TABLE t2 (
+  f1 INT PRIMARY KEY,
+  CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1),
+  CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1)
+) ENGINE=InnoDB;
+
+CREATE TABLE t2 (
+  f1 INT PRIMARY KEY,
+  CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1)
+) ENGINE=InnoDB;
+
+--error ER_FK_DUP_NAME
+ALTER TABLE t2 ADD CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1);
+
+SET foreign_key_checks = 0;
+--error ER_FK_DUP_NAME
+ALTER TABLE t2 ADD CONSTRAINT c1 FOREIGN KEY (f1) REFERENCES t1(f1);
+
+DROP TABLE t2, t1;
+
+--echo #
+--echo # Bug #20031243: parent/child DML with ON DELETE CASCADE ON UPDATE CASCADE
+--echo #
+SET foreign_key_checks = 1;
+SHOW VARIABLES LIKE 'foreign_key_checks';
+
+CREATE TABLE t1 (
+  a INT NOT NULL,
+  b INT NOT NULL,
+  INDEX idx(a)
+) ENGINE=InnoDB;
+
+CREATE TABLE t2 (
+  a INT KEY,
+  b INT,
+  INDEX ind(b),
+  FOREIGN KEY (b) REFERENCES t1(a) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB;
+
+INSERT INTO t1 VALUES (1, 80);
+INSERT INTO t1 VALUES (2, 81);
+INSERT INTO t1 VALUES (3, 82);
+INSERT INTO t1 VALUES (4, 83);
+INSERT INTO t1 VALUES (5, 84);
+
+INSERT INTO t2 VALUES (51, 1);
+INSERT INTO t2 VALUES (52, 2);
+INSERT INTO t2 VALUES (53, 3);
+INSERT INTO t2 VALUES (54, 4);
+INSERT INTO t2 VALUES (55, 5);
+
+SELECT a, b FROM t1 ORDER BY a;
+SELECT a, b FROM t2 ORDER BY a;
+
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO t2 VALUES (56, 6);
+--error ER_NO_REFERENCED_ROW_2
+UPDATE t2 SET b = 99 WHERE a = 51;
+
+DELETE FROM t1 WHERE a = 1;
+UPDATE t1 SET a = 50 WHERE a = 5;
+SELECT a, b FROM t1 ORDER BY a;
+SELECT a, b FROM t2 ORDER BY a;
+
+DROP TABLE t2, t1;
+
+--echo #
+--echo # Bug #25976199: child created under foreign_key_checks=0 then parent created
+--echo #
+SET foreign_key_checks = 0;
+CREATE TABLE child_table (
+  c1 INT PRIMARY KEY,
+  FOREIGN KEY (c1) REFERENCES parent_table(c1)
+);
+CREATE TABLE parent_table (c1 INT PRIMARY KEY);
+SET foreign_key_checks = 1;
+
+--error ER_FK_CANNOT_DROP_PARENT
+DROP TABLE parent_table;
+DROP TABLE child_table;
+DROP TABLE parent_table;
+
+--echo #
+--echo # InnoDB S-lock on referenced parent row during uncommitted child INSERT
+--echo #
+CREATE TABLE lp (id INT PRIMARY KEY);
+CREATE TABLE lc (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES lp(id));
+INSERT INTO lp VALUES (1);
+
+connect (con1,127.0.0.1,root,,test);
+connection default;
+BEGIN;
+INSERT INTO lc VALUES (10, 1);
+
+connection con1;
+SET innodb_lock_wait_timeout = 1;
+--error ER_LOCK_WAIT_TIMEOUT
+DELETE FROM lp WHERE id = 1;
+
+connection default;
+COMMIT;
+
+connection con1;
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM lp WHERE id = 1;
+disconnect con1;
+
+connection default;
+DROP TABLE lc, lp;

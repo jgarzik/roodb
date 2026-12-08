@@ -12,6 +12,7 @@ use crate::txn::{LockMode, MvccStorage};
 
 use crate::server::session::UserVariables;
 
+use super::constraints::TableConstraints;
 use super::context::TransactionContext;
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
@@ -69,6 +70,8 @@ pub struct Update {
     ignore: bool,
     /// Optional trigger host for BEFORE/AFTER UPDATE triggers
     trigger_host: Option<Arc<dyn TriggerHost>>,
+    /// Compiled CHECK and FOREIGN KEY constraints for this table
+    constraints: TableConstraints,
 }
 
 /// Parameters for creating an Update executor.
@@ -170,6 +173,7 @@ impl Update {
             columns: Vec::new(),
             ignore: false,
             trigger_host: None,
+            constraints: TableConstraints::empty(),
         }
     }
 
@@ -200,13 +204,22 @@ impl Update {
         self.trigger_host = host;
         self
     }
+
+    /// Attach precompiled `CHECK` and `FOREIGN KEY` constraints.
+    #[must_use]
+    pub fn with_constraints(mut self, constraints: TableConstraints) -> Self {
+        self.constraints = constraints;
+        self
+    }
 }
 
 impl Update {
-    /// True if secondary indexes or `BEFORE`/`AFTER UPDATE` triggers need the
-    /// original row (`OLD`) before applying assignments.
+    /// True if secondary indexes, `BEFORE`/`AFTER UPDATE` triggers, or foreign
+    /// keys need the original row (`OLD`) before applying assignments.
     fn needs_old_row(&self) -> bool {
         !self.indexes.is_empty()
+            || self.constraints.has_child_fks
+            || self.constraints.has_parent_fks
             || self.trigger_host.as_ref().is_some_and(|h| {
                 h.has_triggers(
                     &self.table,
@@ -249,6 +262,7 @@ impl Update {
             &self.indexes,
             Some(self.mvcc.as_ref()),
             self.trigger_host.as_ref(),
+            &self.constraints,
         );
         let ctx = self.txn_context.as_mut().ok_or_else(|| {
             super::error::ExecutorError::Internal("UPDATE requires transaction context".to_string())

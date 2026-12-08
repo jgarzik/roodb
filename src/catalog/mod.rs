@@ -308,22 +308,141 @@ impl ColumnDef {
     }
 }
 
-/// Table constraint
+/// Unresolved table-level key constraint (used as DDL input before normalization
+/// into [`IndexDef`] entries on [`TableDef::indexes`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Constraint {
     /// Primary key constraint
     PrimaryKey(Vec<String>),
     /// Unique constraint
     Unique(Vec<String>),
-    /// Foreign key constraint
-    ForeignKey {
-        name: Option<String>,
-        columns: Vec<String>,
-        ref_table: TableName,
-        ref_columns: Vec<String>,
+}
+
+/// Foreign key referential action (`ON DELETE` / `ON UPDATE`).
+///
+/// `SET DEFAULT` is rejected by InnoDB at DDL time and is intentionally absent
+/// so persisted definitions cannot represent an unsupported action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReferentialAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+impl ReferentialAction {
+    /// Canonical uppercase SQL name used by `SHOW CREATE TABLE` and
+    /// `INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS`.
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::SetNull => "SET NULL",
+        }
+    }
+
+    /// True if this action mutates or deletes child rows (`CASCADE` or `SET NULL`).
+    #[inline]
+    pub fn modifies_child(self) -> bool {
+        matches!(self, Self::Cascade | Self::SetNull)
+    }
+}
+
+/// Foreign key `MATCH` option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MatchOption {
+    #[default]
+    Simple,
+    Full,
+    Partial,
+}
+
+impl MatchOption {
+    /// Value shown in `INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS.MATCH_OPTION`.
+    pub fn info_schema_name(self) -> &'static str {
+        match self {
+            Self::Simple => "NONE",
+            Self::Full => "FULL",
+            Self::Partial => "PARTIAL",
+        }
+    }
+}
+
+/// Target of a persisted [`ForeignKeyDef`].
+///
+/// Normally `Bound` to stable parent `TableId` and `ColumnDef::id`s so
+/// `RENAME TABLE` and `RENAME COLUMN` track automatically without rewriting
+/// child records. `Unbound` is used only when `foreign_key_checks = 0` allows
+/// referencing a missing or dropped parent table; creating that parent table
+/// re-binds it to `Bound`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForeignKeyTarget {
+    Bound {
+        table_id: crate::executor::encoding::TableId,
+        column_ids: Vec<u32>,
     },
-    /// Check constraint (expression as string)
-    Check(String),
+    Unbound {
+        table_name: TableName,
+        column_names: Vec<String>,
+    },
+}
+
+/// Persisted, ID-bound foreign key definition owned by a [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyDef {
+    /// Constraint name (unique case-insensitively within the owning database).
+    pub name: String,
+    /// Child column IDs (`ColumnDef::id`) in key order.
+    pub column_ids: Vec<u32>,
+    /// Referenced parent table and columns.
+    pub target: ForeignKeyTarget,
+    /// Referential action on parent `DELETE`.
+    pub on_delete: ReferentialAction,
+    /// Referential action on parent `UPDATE`.
+    pub on_update: ReferentialAction,
+    /// SQL `MATCH` option.
+    pub match_option: MatchOption,
+}
+
+/// Persisted `CHECK` constraint definition owned by a [`TableDef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConstraintDef {
+    /// Constraint name (unique case-insensitively within the owning database).
+    pub name: String,
+    /// Canonical SQL expression text evaluated on writes.
+    pub expr_sql: String,
+    /// Column IDs (`ColumnDef::id`) referenced by `expr_sql`, used to enforce
+    /// `DROP COLUMN` and `RENAME COLUMN` dependency rules.
+    pub column_ids: Vec<u32>,
+    /// Whether the constraint is enforced (`ENFORCED` / `NOT ENFORCED`).
+    pub enforced: bool,
+}
+
+/// Unresolved DDL specification of a `FOREIGN KEY` constraint before column/table
+/// IDs and indexes are bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeySpec {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub ref_table: TableName,
+    pub ref_columns: Vec<String>,
+    pub on_delete: ReferentialAction,
+    pub on_update: ReferentialAction,
+    pub match_option: MatchOption,
+}
+
+/// Unresolved DDL specification of a `CHECK` constraint before column IDs and
+/// expression restrictions are validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraintSpec {
+    pub name: Option<String>,
+    pub expr_sql: String,
+    pub enforced: bool,
+    /// If defined inline on a single column (`col INT CHECK (...)`), holds that
+    /// column's name so MySQL error 3813 can reject references to other columns.
+    pub inline_column: Option<String>,
 }
 
 /// A single column entry in an index definition.
@@ -462,8 +581,15 @@ pub struct TableDef {
     pub next_column_id: u32,
     /// Column definitions
     pub columns: Vec<ColumnDef>,
-    /// Table constraints (FOREIGN KEY, CHECK, plus unresolved PK/UNIQUE if any)
+    /// Unresolved key constraints (`PRIMARY KEY`, `UNIQUE`), normally empty
+    /// after normalization into [`Self::indexes`].
     pub constraints: Vec<Constraint>,
+    /// Foreign key constraints owned by this table.
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyDef>,
+    /// `CHECK` constraints owned by this table.
+    #[serde(default)]
+    pub check_constraints: Vec<CheckConstraintDef>,
     /// The ID the next secondary index added to this table is given. Starts
     /// at `1` (`ROWS = 0` is reserved for `PRIMARY`) and only rises: a dropped
     /// index's ID is never reused.
@@ -489,6 +615,8 @@ impl TableDef {
             next_column_id: 1,
             columns: Vec::new(),
             constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
             next_index_id: 1,
             indexes: Vec::new(),
             is_temporary: false,
@@ -660,7 +788,6 @@ impl TableDef {
     pub fn alter_drop_column_rebuild(&mut self, name: &str) -> Result<(), AlterError> {
         let position = self.column_position(name)?;
         let col_id = self.columns[position].id;
-        let name = self.columns[position].name.clone();
         if self.columns.len() == 1 {
             return Err(AlterError::LastColumn);
         }
@@ -669,11 +796,10 @@ impl TableDef {
             index.parts.retain(|part| part.column_id != col_id);
         }
         self.indexes.retain(|index| !index.parts.is_empty());
-        let names = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
-        self.constraints.retain(|constraint| match constraint {
-            Constraint::ForeignKey { columns, .. } => !names(columns),
-            Constraint::PrimaryKey(_) | Constraint::Unique(_) | Constraint::Check(_) => true,
-        });
+        self.foreign_keys
+            .retain(|fk| !fk.column_ids.contains(&col_id));
+        self.check_constraints
+            .retain(|chk| !chk.column_ids.contains(&col_id));
         Ok(())
     }
 
@@ -708,16 +834,15 @@ impl TableDef {
             }
         }
         self.indexes.retain(|index| !index.parts.is_empty());
-        let names = |columns: &[String]| columns.iter().any(|c| c.eq_ignore_ascii_case(&name));
-        self.constraints.retain(|constraint| match constraint {
-            Constraint::ForeignKey { columns, .. } => !names(columns),
-            Constraint::PrimaryKey(_) | Constraint::Unique(_) | Constraint::Check(_) => true,
-        });
+        self.foreign_keys
+            .retain(|fk| !fk.column_ids.contains(&col_id));
+        self.check_constraints
+            .retain(|chk| !chk.column_ids.contains(&col_id));
         Ok(())
     }
 
-    /// Give a column another name. Its values and index parts are stored
-    /// under its number, so only foreign-key constraints that name it change.
+    /// Give a column another name. Its values, index parts, foreign keys, and
+    /// check column dependencies are stored under its stable column ID.
     pub fn alter_rename_column(&mut self, old: &str, new: &str) -> Result<(), AlterError> {
         let position = self.column_position(old)?;
         if !old.eq_ignore_ascii_case(new) && self.column_position(new).is_ok() {
@@ -727,8 +852,6 @@ impl TableDef {
         for constraint in &mut self.constraints {
             let columns = match constraint {
                 Constraint::PrimaryKey(columns) | Constraint::Unique(columns) => columns,
-                Constraint::ForeignKey { columns, .. } => columns,
-                Constraint::Check(_) => continue,
             };
             for column in columns.iter_mut().filter(|c| c.eq_ignore_ascii_case(&old)) {
                 *column = new.to_string();
@@ -859,9 +982,105 @@ impl TableDef {
                 }
                 self.constraints.push(constraint);
             }
-            Constraint::ForeignKey { .. } | Constraint::Check(_) => {
-                self.constraints.push(constraint);
+        }
+    }
+
+    /// Find a `Public` index whose leading key parts match `column_ids` in
+    /// exact order without prefix truncation (the InnoDB index requirement for
+    /// both parent and child sides of a foreign key).
+    pub fn find_supporting_index(&self, column_ids: &[u32]) -> Option<&IndexDef> {
+        if column_ids.is_empty() {
+            return None;
+        }
+        let matches_prefix = |idx: &&IndexDef| Self::index_supports_columns(idx, column_ids);
+        self.indexes
+            .iter()
+            .filter(|i| i.is_primary())
+            .find(matches_prefix)
+            .or_else(|| {
+                self.indexes
+                    .iter()
+                    .filter(|i| !i.is_primary() && i.unique)
+                    .find(matches_prefix)
+            })
+            .or_else(|| {
+                self.indexes
+                    .iter()
+                    .filter(|i| !i.is_primary() && !i.unique)
+                    .find(matches_prefix)
+            })
+    }
+
+    /// Count how many `Public` indexes on this table support `column_ids` as a
+    /// non-prefixed left prefix.
+    pub fn supporting_index_count(&self, column_ids: &[u32]) -> usize {
+        if column_ids.is_empty() {
+            return 0;
+        }
+        self.indexes
+            .iter()
+            .filter(|idx| Self::index_supports_columns(idx, column_ids))
+            .count()
+    }
+
+    /// True if `idx` is a `Public` index supporting `column_ids` as a
+    /// non-prefixed left prefix.
+    pub fn index_supports_columns(idx: &IndexDef, column_ids: &[u32]) -> bool {
+        !column_ids.is_empty()
+            && idx.is_public()
+            && idx.parts.len() >= column_ids.len()
+            && idx
+                .parts
+                .iter()
+                .zip(column_ids.iter())
+                .all(|(p, &cid)| p.column_id == cid && p.prefix_len.is_none())
+    }
+
+    /// True if this table has at least one enforced `CHECK` constraint.
+    #[inline]
+    pub fn has_enforced_checks(&self) -> bool {
+        self.check_constraints.iter().any(|c| c.enforced)
+    }
+
+    /// Look up a foreign key constraint by name (ASCII case-insensitive).
+    pub fn fk_by_name_ci(&self, name: &str) -> Option<&ForeignKeyDef> {
+        self.foreign_keys
+            .iter()
+            .find(|fk| fk.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Look up a CHECK constraint by name (ASCII case-insensitive).
+    pub fn check_by_name_ci(&self, name: &str) -> Option<&CheckConstraintDef> {
+        self.check_constraints
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Generate the next unused MySQL-style `<table>_ibfk_<N>` name, avoiding
+    /// collisions with existing FKs on this table and any predicate-matched
+    /// names in the same database.
+    pub fn next_fk_name(&self, exists_in_db: impl Fn(&str) -> bool) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("{}_ibfk_{n}", self.name.table);
+            if self.fk_by_name_ci(&candidate).is_none() && !exists_in_db(&candidate) {
+                return candidate;
             }
+            n += 1;
+        }
+    }
+
+    /// Generate the next unused MySQL-style `<table>_chk_<N>` name, avoiding
+    /// collisions with existing CHECKs on this table and any predicate-matched
+    /// names in the same database.
+    pub fn next_check_name(&self, exists_in_db: impl Fn(&str) -> bool) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("{}_chk_{n}", self.name.table);
+            if self.check_by_name_ci(&candidate).is_none() && !exists_in_db(&candidate) {
+                return candidate;
+            }
+            n += 1;
         }
     }
 
@@ -1535,6 +1754,13 @@ pub struct Catalog {
         ),
         Vec<u64>,
     >,
+    /// Reverse index: parent `TableId` -> child `TableId`s that hold at least
+    /// one `Bound` foreign key referencing that parent.
+    referencing_fks:
+        HashMap<crate::executor::encoding::TableId, Vec<crate::executor::encoding::TableId>>,
+    /// Reverse index: unresolved parent `TableName` -> child `TableId`s that
+    /// hold at least one `Unbound` foreign key referencing that table name.
+    unbound_fks: HashMap<TableName, Vec<crate::executor::encoding::TableId>>,
 }
 
 impl Catalog {
@@ -1563,6 +1789,8 @@ impl Catalog {
             triggers: HashMap::new(),
             table_stats: HashMap::new(),
             index_stats: HashMap::new(),
+            referencing_fks: HashMap::new(),
+            unbound_fks: HashMap::new(),
         }
     }
 
@@ -1696,6 +1924,8 @@ impl Catalog {
             .retain(|name, _| self.tables.contains_key(name));
         self.names
             .retain(|id, _| system_tables::is_system_table_id(*id));
+        self.referencing_fks.clear();
+        self.unbound_fks.clear();
     }
 
     // ============ Database operations ============
@@ -1833,8 +2063,6 @@ impl Catalog {
         for constraint in &def.constraints {
             let cols = match constraint {
                 Constraint::PrimaryKey(cols) | Constraint::Unique(cols) => cols,
-                Constraint::ForeignKey { columns, .. } => columns,
-                Constraint::Check(_) => continue,
             };
             if cols.is_empty() {
                 return Err(CatalogError::InvalidConstraint(
@@ -1900,33 +2128,75 @@ impl Catalog {
             }
         }
 
-        // Validate FK ref_table and ref_columns exist
-        for constraint in &def.constraints {
-            if let Constraint::ForeignKey {
-                ref_table,
-                ref_columns,
-                ..
-            } = constraint
+        // Validate typed foreign keys: non-empty valid child column IDs, unique
+        // names on this table, and valid target column IDs when Bound.
+        let mut seen_fk_names = HashSet::new();
+        for fk in &def.foreign_keys {
+            if fk.column_ids.is_empty() {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Foreign key '{}' must reference at least one column",
+                    fk.name
+                )));
+            }
+            if !seen_fk_names.insert(fk.name.to_ascii_lowercase()) {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Duplicate foreign key constraint name '{}'",
+                    fk.name
+                )));
+            }
+            for &cid in &fk.column_ids {
+                if def.get_column_by_id(cid).is_none() {
+                    return Err(CatalogError::ColumnNotFound(
+                        def.name.to_string(),
+                        format!("#{cid}"),
+                    ));
+                }
+            }
+            if let ForeignKeyTarget::Bound {
+                table_id,
+                column_ids,
+            } = &fk.target
             {
-                let ref_def = if *ref_table == def.name {
+                if column_ids.len() != fk.column_ids.len() {
+                    return Err(CatalogError::InvalidConstraint(format!(
+                        "Foreign key '{}' column count mismatch",
+                        fk.name
+                    )));
+                }
+                let ref_def = if *table_id == def.id && def.id.0 != 0 {
                     Some(def)
                 } else {
-                    self.tables.get(ref_table)
+                    self.table_by_id(*table_id)
                 };
                 if let Some(ref_def) = ref_def {
-                    for rc in ref_columns {
-                        if ref_def.get_column(rc).is_none() {
+                    for &rcid in column_ids {
+                        if ref_def.get_column_by_id(rcid).is_none() {
                             return Err(CatalogError::InvalidConstraint(format!(
-                                "Foreign key references non-existent column '{}' in table '{}'",
-                                rc, ref_table
+                                "Foreign key '{}' references non-existent column #{} in table '{}'",
+                                fk.name, rcid, ref_def.name
                             )));
                         }
                     }
-                } else {
-                    return Err(CatalogError::InvalidConstraint(format!(
-                        "Foreign key references non-existent table '{}'",
-                        ref_table
-                    )));
+                }
+            }
+        }
+
+        // Validate typed CHECK constraints: valid referenced column IDs and
+        // unique names on this table.
+        let mut seen_chk_names = HashSet::new();
+        for chk in &def.check_constraints {
+            if !seen_chk_names.insert(chk.name.to_ascii_lowercase()) {
+                return Err(CatalogError::InvalidConstraint(format!(
+                    "Duplicate check constraint name '{}'",
+                    chk.name
+                )));
+            }
+            for &cid in &chk.column_ids {
+                if def.get_column_by_id(cid).is_none() {
+                    return Err(CatalogError::ColumnNotFound(
+                        def.name.to_string(),
+                        format!("#{cid}"),
+                    ));
                 }
             }
         }
@@ -2062,10 +2332,12 @@ impl Catalog {
         // (A table that takes over a name another had: the other's ID no
         // longer leads anywhere.)
         if let Some(replaced) = self.tables.insert(def.name.clone(), def.clone()) {
+            self.unindex_table_fks(&replaced);
             if replaced.id != def.id {
                 self.names.remove(&replaced.id);
             }
         }
+        self.index_table_fks(&def);
         self.names.insert(def.id, def.name);
     }
 
@@ -2073,10 +2345,117 @@ impl Catalog {
     fn take_table(&mut self, name: &TableName) -> Option<TableDef> {
         self.layouts.remove(name);
         let def = self.tables.remove(name)?;
+        self.unindex_table_fks(&def);
         if self.names.get(&def.id) == Some(name) {
             self.names.remove(&def.id);
         }
         Some(def)
+    }
+
+    /// Register `def`'s foreign keys in the reverse-lookup maps.
+    fn index_table_fks(&mut self, def: &TableDef) {
+        if def.foreign_keys.is_empty() || def.id.0 == 0 {
+            return;
+        }
+        for fk in &def.foreign_keys {
+            match &fk.target {
+                ForeignKeyTarget::Bound { table_id, .. } => {
+                    let entry = self.referencing_fks.entry(*table_id).or_default();
+                    if !entry.contains(&def.id) {
+                        entry.push(def.id);
+                    }
+                }
+                ForeignKeyTarget::Unbound { table_name, .. } => {
+                    let entry = self.unbound_fks.entry(table_name.clone()).or_default();
+                    if !entry.contains(&def.id) {
+                        entry.push(def.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove `def`'s foreign keys from the reverse-lookup maps.
+    fn unindex_table_fks(&mut self, def: &TableDef) {
+        if def.foreign_keys.is_empty() || def.id.0 == 0 {
+            return;
+        }
+        for fk in &def.foreign_keys {
+            match &fk.target {
+                ForeignKeyTarget::Bound { table_id, .. } => {
+                    if let Some(children) = self.referencing_fks.get_mut(table_id) {
+                        children.retain(|&id| id != def.id);
+                        if children.is_empty() {
+                            self.referencing_fks.remove(table_id);
+                        }
+                    }
+                }
+                ForeignKeyTarget::Unbound { table_name, .. } => {
+                    if let Some(children) = self.unbound_fks.get_mut(table_name) {
+                        children.retain(|&id| id != def.id);
+                        if children.is_empty() {
+                            self.unbound_fks.remove(table_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// All tables that hold at least one `Bound` foreign key referencing `parent_id`
+    /// (including `parent_id` itself for self-referencing foreign keys).
+    pub fn referencing_tables(
+        &self,
+        parent_id: crate::executor::encoding::TableId,
+    ) -> Vec<&TableDef> {
+        let Some(child_ids) = self.referencing_fks.get(&parent_id) else {
+            return Vec::new();
+        };
+        child_ids
+            .iter()
+            .filter_map(|&cid| self.table_by_id(cid))
+            .collect()
+    }
+
+    /// All tables that hold at least one `Unbound` foreign key targeting `parent_name`.
+    pub fn unbound_referencing_tables(&self, parent_name: &TableName) -> Vec<&TableDef> {
+        let Some(child_ids) = self.unbound_fks.get(parent_name) else {
+            return Vec::new();
+        };
+        child_ids
+            .iter()
+            .filter_map(|&cid| self.table_by_id(cid))
+            .collect()
+    }
+
+    /// True if any table in `database` (other than `ignore_table`, if given)
+    /// already defines a foreign key with `fk_name` (ASCII case-insensitive).
+    pub fn fk_name_exists_in_database(
+        &self,
+        database: &str,
+        fk_name: &str,
+        ignore_table: Option<&TableName>,
+    ) -> bool {
+        self.tables.values().any(|td| {
+            td.name.database == database
+                && ignore_table != Some(&td.name)
+                && td.fk_by_name_ci(fk_name).is_some()
+        })
+    }
+
+    /// True if any table in `database` (other than `ignore_table`, if given)
+    /// already defines a CHECK constraint with `check_name` (ASCII case-insensitive).
+    pub fn check_name_exists_in_database(
+        &self,
+        database: &str,
+        check_name: &str,
+        ignore_table: Option<&TableName>,
+    ) -> bool {
+        self.tables.values().any(|td| {
+            td.name.database == database
+                && ignore_table != Some(&td.name)
+                && td.check_by_name_ci(check_name).is_some()
+        })
     }
 
     /// Check if a table exists
@@ -2413,32 +2792,172 @@ mod tests {
 
     #[test]
     fn test_catalog_constraints() {
-        let table = TableDef::new("orders")
+        let mut table = TableDef::new("orders")
+            .with_id(crate::executor::encoding::TableId(10))
             .column(ColumnDef::new("id", DataType::Int))
             .column(ColumnDef::new("user_id", DataType::Int))
             .column(ColumnDef::new("status", DataType::Varchar(50)))
             .constraint(Constraint::PrimaryKey(vec!["id".to_string()]))
-            .constraint(Constraint::ForeignKey {
-                name: Some("fk_user".to_string()),
-                columns: vec!["user_id".to_string()],
-                ref_table: "users".into(),
-                ref_columns: vec!["id".to_string()],
-            })
             .constraint(Constraint::Unique(vec![
                 "user_id".to_string(),
                 "status".to_string(),
-            ]))
-            .constraint(Constraint::Check(
-                "status IN ('pending', 'complete')".to_string(),
-            ));
+            ]));
+        table.foreign_keys.push(ForeignKeyDef {
+            name: "fk_user".to_string(),
+            column_ids: vec![table.get_column("user_id").unwrap().id],
+            target: ForeignKeyTarget::Unbound {
+                table_name: "users".into(),
+                column_names: vec!["id".to_string()],
+            },
+            on_delete: ReferentialAction::Cascade,
+            on_update: ReferentialAction::NoAction,
+            match_option: MatchOption::Simple,
+        });
+        table.check_constraints.push(CheckConstraintDef {
+            name: "orders_chk_1".to_string(),
+            expr_sql: "status IN ('pending', 'complete')".to_string(),
+            column_ids: vec![table.get_column("status").unwrap().id],
+            enforced: true,
+        });
 
-        assert_eq!(table.constraints.len(), 2); // ForeignKey + Check; PK and Unique live in indexes
+        assert!(table.constraints.is_empty()); // PK and Unique live in indexes
+        assert_eq!(table.foreign_keys.len(), 1);
+        assert_eq!(table.check_constraints.len(), 1);
         assert_eq!(table.indexes.len(), 2);
         assert_eq!(table.primary_key(), Some(vec!["id".to_string()]));
         let uni = table.get_index("user_id").unwrap();
         assert!(uni.unique);
         assert_eq!(uni.id, 1);
         assert_eq!(table.index_column_names(uni), vec!["user_id", "status"]);
+        assert!(table
+            .find_supporting_index(&[table.get_column("user_id").unwrap().id])
+            .is_some());
+    }
+
+    #[test]
+    fn test_catalog_fk_reverse_indexes_and_info_schema() {
+        use crate::catalog::info_schema::InfoSchemaTable;
+        use crate::executor::encoding::TableId;
+
+        let mut catalog = Catalog::new();
+        catalog.create_database("app").unwrap();
+
+        let parent = TableDef::new(TableName::new("app", "parent"))
+            .with_id(TableId(100))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+        let parent_id_col = parent.get_column("id").unwrap().id;
+        catalog.create_table(parent).unwrap();
+
+        let mut child = TableDef::new(TableName::new("app", "child"))
+            .with_id(TableId(101))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("pid", DataType::Int))
+            .column(ColumnDef::new("orphan_id", DataType::Int))
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+        let child_pid_col = child.get_column("pid").unwrap().id;
+        let child_orphan_col = child.get_column("orphan_id").unwrap().id;
+        child.foreign_keys.push(ForeignKeyDef {
+            name: "fk_child_parent".to_string(),
+            column_ids: vec![child_pid_col],
+            target: ForeignKeyTarget::Bound {
+                table_id: TableId(100),
+                column_ids: vec![parent_id_col],
+            },
+            on_delete: ReferentialAction::Cascade,
+            on_update: ReferentialAction::SetNull,
+            match_option: MatchOption::Simple,
+        });
+        child.foreign_keys.push(ForeignKeyDef {
+            name: "fk_child_orphan".to_string(),
+            column_ids: vec![child_orphan_col],
+            target: ForeignKeyTarget::Unbound {
+                table_name: TableName::new("app", "future_parent"),
+                column_names: vec!["id".to_string()],
+            },
+            on_delete: ReferentialAction::Restrict,
+            on_update: ReferentialAction::NoAction,
+            match_option: MatchOption::Simple,
+        });
+        child.check_constraints.push(CheckConstraintDef {
+            name: "child_chk_1".to_string(),
+            expr_sql: "id > 0".to_string(),
+            column_ids: vec![child.get_column("id").unwrap().id],
+            enforced: true,
+        });
+        child.check_constraints.push(CheckConstraintDef {
+            name: "child_chk_2".to_string(),
+            expr_sql: "pid >= 0".to_string(),
+            column_ids: vec![child_pid_col],
+            enforced: false,
+        });
+        catalog.create_table(child).unwrap();
+
+        // Reverse lookup maps track both Bound and Unbound FKs
+        let refs = catalog.referencing_tables(TableId(100));
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, TableName::new("app", "child"));
+
+        let unbound = catalog.unbound_referencing_tables(&TableName::new("app", "future_parent"));
+        assert_eq!(unbound.len(), 1);
+        assert_eq!(unbound[0].name, TableName::new("app", "child"));
+
+        assert!(catalog.fk_name_exists_in_database("app", "FK_CHILD_PARENT", None));
+        assert!(catalog.check_name_exists_in_database("app", "CHILD_CHK_1", None));
+
+        // INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+        let chk_rows = InfoSchemaTable::CheckConstraints.materialize(&catalog);
+        assert_eq!(chk_rows.len(), 2);
+        assert_eq!(
+            chk_rows[0].values()[2],
+            crate::executor::Datum::String("child_chk_1".to_string())
+        );
+        assert_eq!(
+            chk_rows[0].values()[3],
+            crate::executor::Datum::String("id > 0".to_string())
+        );
+
+        // INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS reflects real rules & parent rename
+        let mut renamed_parent = catalog.table_by_id(TableId(100)).unwrap().clone();
+        renamed_parent.name = TableName::new("app", "parent_renamed");
+        renamed_parent.alter_rename_column("id", "pk_id").unwrap();
+        catalog.replace_table(&TableName::new("app", "parent"), renamed_parent);
+
+        let ref_rows = InfoSchemaTable::ReferentialConstraints.materialize(&catalog);
+        assert_eq!(ref_rows.len(), 2);
+        assert_eq!(
+            ref_rows[0].values()[7],
+            crate::executor::Datum::String("SET NULL".to_string())
+        );
+        assert_eq!(
+            ref_rows[0].values()[8],
+            crate::executor::Datum::String("CASCADE".to_string())
+        );
+        assert_eq!(
+            ref_rows[0].values()[10],
+            crate::executor::Datum::String("parent_renamed".to_string())
+        );
+
+        let kcu_rows = InfoSchemaTable::KeyColumnUsage.materialize(&catalog);
+        let fk_kcu = kcu_rows
+            .iter()
+            .find(|r| r.values()[2] == crate::executor::Datum::String("fk_child_parent".into()))
+            .unwrap();
+        assert_eq!(
+            fk_kcu.values()[10],
+            crate::executor::Datum::String("parent_renamed".into())
+        );
+        assert_eq!(
+            fk_kcu.values()[11],
+            crate::executor::Datum::String("pk_id".into())
+        );
+
+        // Dropping child cleans both reverse indexes
+        catalog.drop_table(&TableName::new("app", "child")).unwrap();
+        assert!(catalog.referencing_tables(TableId(100)).is_empty());
+        assert!(catalog
+            .unbound_referencing_tables(&TableName::new("app", "future_parent"))
+            .is_empty());
     }
 
     #[test]

@@ -722,7 +722,7 @@ Key enforcement rules:
 - **`LOAD DATA INFILE`** requires global `FILE` plus `INSERT` (and `DELETE` for `REPLACE`).
 - **`KILL`** allows killing connections owned by the caller's `user@host` account; killing others requires `CONNECTION_ADMIN` or `SUPER`.
 - **`SHOW [FULL] PROCESSLIST`** and `information_schema.PROCESSLIST` list the caller's connections unless `PROCESS` or `SUPER` is held.
-- **`SHOW` and `INFORMATION_SCHEMA`** (`SCHEMATA`, `TABLES`, `COLUMNS`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`) filter results to objects the caller holds privileges on.
+- **`SHOW` and `INFORMATION_SCHEMA`** (`SCHEMATA`, `TABLES`, `COLUMNS`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`) filter results to objects the caller holds privileges on.
 - **`DEFINER` / `INVOKER` security:** views, stored procedures, stored functions, and triggers record their `DEFINER` and `SQL SECURITY {DEFINER | INVOKER}` and evaluate rights accordingly (returning 1449 if a definer was dropped or 1356 if a view's definer/invoker lacks underlying table access). Specifying another account as `DEFINER` requires `SUPER` or `SET_USER_ID`.
 
 ### Granting, Revoking, and Inspecting Privileges

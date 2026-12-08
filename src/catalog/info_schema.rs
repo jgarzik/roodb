@@ -6,7 +6,7 @@
 //! work uniformly).
 
 use crate::catalog::{
-    Catalog, ColumnDef, Constraint, DataType, TableDef, TriggerEvent, TriggerTiming,
+    Catalog, ColumnDef, DataType, ForeignKeyTarget, TableDef, TriggerEvent, TriggerTiming,
 };
 use crate::executor::datum::Datum;
 use crate::executor::row::Row;
@@ -30,6 +30,7 @@ pub enum InfoSchemaTable {
     TableConstraints,
     KeyColumnUsage,
     ReferentialConstraints,
+    CheckConstraints,
     Engines,
     Views,
     Routines,
@@ -52,6 +53,7 @@ impl InfoSchemaTable {
             "TABLE_CONSTRAINTS" => Some(Self::TableConstraints),
             "KEY_COLUMN_USAGE" => Some(Self::KeyColumnUsage),
             "REFERENTIAL_CONSTRAINTS" => Some(Self::ReferentialConstraints),
+            "CHECK_CONSTRAINTS" => Some(Self::CheckConstraints),
             "ENGINES" => Some(Self::Engines),
             "VIEWS" => Some(Self::Views),
             "ROUTINES" => Some(Self::Routines),
@@ -74,6 +76,7 @@ impl InfoSchemaTable {
             Self::TableConstraints => "TABLE_CONSTRAINTS",
             Self::KeyColumnUsage => "KEY_COLUMN_USAGE",
             Self::ReferentialConstraints => "REFERENTIAL_CONSTRAINTS",
+            Self::CheckConstraints => "CHECK_CONSTRAINTS",
             Self::Engines => "ENGINES",
             Self::Views => "VIEWS",
             Self::Routines => "ROUTINES",
@@ -95,6 +98,7 @@ impl InfoSchemaTable {
             Self::TableConstraints,
             Self::KeyColumnUsage,
             Self::ReferentialConstraints,
+            Self::CheckConstraints,
             Self::Engines,
             Self::Views,
             Self::Routines,
@@ -225,6 +229,12 @@ impl InfoSchemaTable {
                 s("DELETE_RULE", 64, false),
                 s("TABLE_NAME", 64, false),
                 s("REFERENCED_TABLE_NAME", 64, false),
+            ],
+            Self::CheckConstraints => vec![
+                s("CONSTRAINT_CATALOG", 64, false),
+                s("CONSTRAINT_SCHEMA", 64, false),
+                s("CONSTRAINT_NAME", 64, false),
+                t("CHECK_CLAUSE", false),
             ],
             Self::Engines => vec![
                 s("ENGINE", 64, false),
@@ -377,6 +387,7 @@ impl InfoSchemaTable {
             Self::TableConstraints => materialize_table_constraints(catalog),
             Self::KeyColumnUsage => materialize_key_column_usage(catalog),
             Self::ReferentialConstraints => materialize_referential_constraints(catalog),
+            Self::CheckConstraints => return materialize_check_constraints(catalog, privs),
             Self::Engines => materialize_engines(),
             Self::Views => materialize_views(catalog),
             Self::Routines => materialize_routines(catalog),
@@ -433,6 +444,7 @@ fn filter_info_schema_rows(
             .into_iter()
             .filter(|r| eff.has_any_on_table(str_col(r, 1), str_col(r, 9)))
             .collect(),
+        InfoSchemaTable::CheckConstraints => rows,
         InfoSchemaTable::Routines => {
             let can_see_all = eff.has_privilege(&RequiredPrivilege::global(Privilege::Super))
                 || eff.has_privilege(&RequiredPrivilege::select(
@@ -1041,41 +1053,30 @@ fn materialize_table_constraints(catalog: &Catalog) -> Vec<Row> {
             ]));
         }
 
-        // FOREIGN KEY and CHECK constraints
-        let mut fk_ord = 0usize;
-        let mut chk_ord = 0usize;
-        for c in &def.constraints {
-            match c {
-                Constraint::ForeignKey { name, .. } => {
-                    fk_ord += 1;
-                    let cname = name
-                        .clone()
-                        .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
-                    rows.push(Row::new(vec![
-                        s("def"),
-                        s(&def.name.database),
-                        s(cname),
-                        s(&def.name.database),
-                        s(&def.name.table),
-                        s("FOREIGN KEY"),
-                        s("YES"),
-                    ]));
-                }
-                Constraint::Check(_) => {
-                    chk_ord += 1;
-                    let cname = format!("{}_chk_{}", def.name.table, chk_ord);
-                    rows.push(Row::new(vec![
-                        s("def"),
-                        s(&def.name.database),
-                        s(cname),
-                        s(&def.name.database),
-                        s(&def.name.table),
-                        s("CHECK"),
-                        s("YES"),
-                    ]));
-                }
-                Constraint::PrimaryKey(_) | Constraint::Unique(_) => {}
-            }
+        // FOREIGN KEY constraints
+        for fk in &def.foreign_keys {
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&def.name.database),
+                s(&fk.name),
+                s(&def.name.database),
+                s(&def.name.table),
+                s("FOREIGN KEY"),
+                s("YES"),
+            ]));
+        }
+
+        // CHECK constraints
+        for chk in &def.check_constraints {
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&def.name.database),
+                s(&chk.name),
+                s(&def.name.database),
+                s(&def.name.table),
+                s("CHECK"),
+                s(if chk.enforced { "YES" } else { "NO" }),
+            ]));
         }
     }
     rows
@@ -1117,36 +1118,61 @@ fn materialize_key_column_usage(catalog: &Catalog) -> Vec<Row> {
         }
 
         // FOREIGN KEY columns
-        let mut fk_ord = 0usize;
-        for c in &def.constraints {
-            if let Constraint::ForeignKey {
-                name,
-                columns,
-                ref_table,
-                ref_columns,
-            } = c
-            {
-                fk_ord += 1;
-                let cname = name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
-                for (pos, col_name) in columns.iter().enumerate() {
-                    let ref_col = ref_columns.get(pos).map_or(Datum::Null, s);
-                    rows.push(Row::new(vec![
-                        s("def"),
-                        s(&def.name.database),
-                        s(&cname),
-                        s("def"),
-                        s(&def.name.database),
-                        s(&def.name.table),
-                        s(col_name),
-                        Datum::Int((pos + 1) as i64),
-                        Datum::Int((pos + 1) as i64),
-                        s(&ref_table.database),
-                        s(&ref_table.table),
-                        ref_col,
-                    ]));
-                }
+        for fk in &def.foreign_keys {
+            let (ref_db, ref_table_name, ref_col_names): (String, String, Vec<String>) =
+                match &fk.target {
+                    ForeignKeyTarget::Bound {
+                        table_id,
+                        column_ids,
+                    } => {
+                        if let Some(parent) = catalog.table_by_id(*table_id) {
+                            let rcols = column_ids
+                                .iter()
+                                .map(|&cid| {
+                                    parent
+                                        .get_column_by_id(cid)
+                                        .map(|c| c.name.clone())
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            (
+                                parent.name.database.clone(),
+                                parent.name.table.clone(),
+                                rcols,
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                    ForeignKeyTarget::Unbound {
+                        table_name,
+                        column_names,
+                    } => (
+                        table_name.database.clone(),
+                        table_name.table.clone(),
+                        column_names.clone(),
+                    ),
+                };
+
+            for (pos, &col_id) in fk.column_ids.iter().enumerate() {
+                let Some(col) = def.get_column_by_id(col_id) else {
+                    continue;
+                };
+                let ref_col = ref_col_names.get(pos).map_or(Datum::Null, s);
+                rows.push(Row::new(vec![
+                    s("def"),
+                    s(&def.name.database),
+                    s(&fk.name),
+                    s("def"),
+                    s(&def.name.database),
+                    s(&def.name.table),
+                    s(&col.name),
+                    Datum::Int((pos + 1) as i64),
+                    Datum::Int((pos + 1) as i64),
+                    s(&ref_db),
+                    s(&ref_table_name),
+                    ref_col,
+                ]));
             }
         }
     }
@@ -1156,30 +1182,69 @@ fn materialize_key_column_usage(catalog: &Catalog) -> Vec<Row> {
 fn materialize_referential_constraints(catalog: &Catalog) -> Vec<Row> {
     let mut rows = Vec::new();
     for def in sorted_tables(catalog) {
-        let mut fk_ord = 0usize;
-        for c in &def.constraints {
-            if let Constraint::ForeignKey {
-                name, ref_table, ..
-            } = c
-            {
-                fk_ord += 1;
-                let cname = name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_ibfk_{}", def.name.table, fk_ord));
-                rows.push(Row::new(vec![
-                    s("def"),
-                    s(&def.name.database),
-                    s(cname),
-                    s("def"),
-                    s(&ref_table.database),
-                    s("PRIMARY"),
-                    s("NONE"),
-                    s("NO ACTION"),
-                    s("NO ACTION"),
-                    s(&def.name.table),
-                    s(&ref_table.table),
-                ]));
+        for fk in &def.foreign_keys {
+            let (ref_db, ref_table_name, unique_constraint_name): (String, String, Datum) =
+                match &fk.target {
+                    ForeignKeyTarget::Bound {
+                        table_id,
+                        column_ids,
+                    } => {
+                        if let Some(parent) = catalog.table_by_id(*table_id) {
+                            let idx_name = parent
+                                .find_supporting_index(column_ids)
+                                .map(|idx| s(&idx.name))
+                                .unwrap_or(Datum::Null);
+                            (
+                                parent.name.database.clone(),
+                                parent.name.table.clone(),
+                                idx_name,
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                    ForeignKeyTarget::Unbound { table_name, .. } => (
+                        table_name.database.clone(),
+                        table_name.table.clone(),
+                        Datum::Null,
+                    ),
+                };
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&def.name.database),
+                s(&fk.name),
+                s("def"),
+                s(&ref_db),
+                unique_constraint_name,
+                s(fk.match_option.info_schema_name()),
+                s(fk.on_update.sql_name()),
+                s(fk.on_delete.sql_name()),
+                s(&def.name.table),
+                s(&ref_table_name),
+            ]));
+        }
+    }
+    rows
+}
+
+fn materialize_check_constraints(
+    catalog: &Catalog,
+    privs: Option<&crate::sql::EffectivePrivileges>,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for def in sorted_tables(catalog) {
+        if let Some(eff) = privs {
+            if !eff.has_any_on_table(&def.name.database, &def.name.table) {
+                continue;
             }
+        }
+        for chk in &def.check_constraints {
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&def.name.database),
+                s(&chk.name),
+                s(&chk.expr_sql),
+            ]));
         }
     }
     rows
