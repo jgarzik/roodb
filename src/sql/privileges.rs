@@ -80,7 +80,7 @@ impl fmt::Display for AccountId {
 }
 
 /// Security context mode for views, stored procedures, and stored functions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SqlSecurity {
     /// Execute with the privileges of the object's `DEFINER`.
     #[default]
@@ -1324,6 +1324,7 @@ impl AclSnapshot {
             global_static: StaticPrivs::empty(),
             global_dynamic: DynamicPrivs::empty(),
             global_grant_option: false,
+            global_dynamic_grant_option: DynamicPrivs::empty(),
             db_static: HashMap::new(),
             table_static: HashMap::new(),
             routine_static: HashMap::new(),
@@ -1333,8 +1334,18 @@ impl AclSnapshot {
             return eff;
         }
 
-        // Collect all principal IDs: the account itself + transitive active roles.
-        let mut principals = self.expand_roles(active_roles);
+        // Intersect active_roles with roles currently granted directly to `account`
+        // so revoking a role immediately revokes its privileges on live sessions.
+        let granted_direct: HashSet<&AccountId> =
+            self.direct_roles(account).iter().map(|(r, _)| r).collect();
+        let valid_active: BTreeSet<AccountId> = active_roles
+            .iter()
+            .filter(|r| granted_direct.contains(*r))
+            .cloned()
+            .collect();
+
+        // Collect all principal IDs: the account itself + transitive valid active roles.
+        let mut principals = self.expand_roles(&valid_active);
         principals.insert(account.clone());
 
         for principal in &principals {
@@ -1358,6 +1369,7 @@ pub struct EffectivePrivileges {
     pub global_static: StaticPrivs,
     pub global_dynamic: DynamicPrivs,
     pub global_grant_option: bool,
+    pub global_dynamic_grant_option: DynamicPrivs,
     pub db_static: HashMap<String, StaticPrivs>,
     pub table_static: HashMap<(String, String), StaticPrivs>,
     pub routine_static: HashMap<(RoutineKind, String, String), StaticPrivs>,
@@ -1374,6 +1386,7 @@ impl EffectivePrivileges {
             global_static: StaticPrivs::empty(),
             global_dynamic: DynamicPrivs::empty(),
             global_grant_option: false,
+            global_dynamic_grant_option: DynamicPrivs::empty(),
             db_static: HashMap::new(),
             table_static: HashMap::new(),
             routine_static: HashMap::new(),
@@ -1389,29 +1402,39 @@ impl EffectivePrivileges {
         };
 
         match &entry.object {
-            PrivilegeObject::Global => {
-                if entry.with_grant_option {
-                    self.global_grant_option = true;
-                    self.global_static |= StaticPrivs::GRANT_OPTION;
-                }
-                match entry.privilege {
-                    Privilege::All => {
-                        self.global_static |= StaticPrivs::ALL_GLOBAL | grant_bit;
+            PrivilegeObject::Global => match entry.privilege {
+                Privilege::All => {
+                    self.global_static |= StaticPrivs::ALL_GLOBAL | grant_bit;
+                    self.global_dynamic |= DynamicPrivs::ALL_DYNAMIC;
+                    if entry.with_grant_option {
+                        self.global_grant_option = true;
+                        self.global_dynamic_grant_option |= DynamicPrivs::ALL_DYNAMIC;
                     }
-                    Privilege::Usage => {}
-                    Privilege::GrantOption => {
+                }
+                Privilege::Usage => {
+                    if entry.with_grant_option {
                         self.global_grant_option = true;
                         self.global_static |= StaticPrivs::GRANT_OPTION;
                     }
-                    p => {
-                        if let Some(bit) = p.to_static_bit() {
-                            self.global_static |= bit | grant_bit;
-                        } else if let Some(dbit) = p.to_dynamic_bit() {
-                            self.global_dynamic |= dbit;
+                }
+                Privilege::GrantOption => {
+                    self.global_grant_option = true;
+                    self.global_static |= StaticPrivs::GRANT_OPTION;
+                }
+                p => {
+                    if let Some(bit) = p.to_static_bit() {
+                        self.global_static |= bit | grant_bit;
+                        if entry.with_grant_option {
+                            self.global_grant_option = true;
+                        }
+                    } else if let Some(dbit) = p.to_dynamic_bit() {
+                        self.global_dynamic |= dbit;
+                        if entry.with_grant_option {
+                            self.global_dynamic_grant_option |= dbit;
                         }
                     }
                 }
-            }
+            },
             PrivilegeObject::Database(db) => {
                 let db_lc = db.to_ascii_lowercase();
                 let bits = match entry.privilege {
@@ -1573,7 +1596,7 @@ impl EffectivePrivileges {
         self.has_static(StaticPrivs::GRANT_OPTION, object)
     }
 
-    /// Whether the account has any privilege on `db` (or any table/routine inside it).
+    /// Whether the account has any database-level or lower privilege on `db`.
     /// `information_schema` is always accessible to any valid authenticated account.
     #[inline]
     pub fn has_any_on_database(&self, db: &str) -> bool {
@@ -1583,13 +1606,13 @@ impl EffectivePrivileges {
         if db.eq_ignore_ascii_case(crate::catalog::system_tables::INFORMATION_SCHEMA) {
             return true;
         }
-        if self.global_static.intersects(StaticPrivs::ANY_NON_GRANT) {
+        if self.global_static.intersects(StaticPrivs::ALL_DATABASE) {
             return true;
         }
         self.dbs_with_any_object.contains(&db.to_ascii_lowercase())
     }
 
-    /// Whether the account has any privilege on `db.table`.
+    /// Whether the account has any table-level or covering privilege on `db.table`.
     #[inline]
     pub fn has_any_on_table(&self, db: &str, table: &str) -> bool {
         if !self.account_present {
@@ -1598,20 +1621,29 @@ impl EffectivePrivileges {
         if db.eq_ignore_ascii_case(crate::catalog::system_tables::INFORMATION_SCHEMA) {
             return true;
         }
-        if self.global_static.intersects(StaticPrivs::ANY_NON_GRANT) {
+        if self.global_static.intersects(StaticPrivs::ALL_TABLE) {
             return true;
         }
         let db_lc = db.to_ascii_lowercase();
         if self
             .db_static
             .get(&db_lc)
-            .is_some_and(|m| m.intersects(StaticPrivs::ANY_NON_GRANT))
+            .is_some_and(|m| m.intersects(StaticPrivs::ALL_TABLE))
         {
             return true;
         }
         self.table_static
             .get(&(db_lc, table.to_string()))
             .is_some_and(|m| m.intersects(StaticPrivs::ANY_NON_GRANT))
+    }
+
+    /// Whether the account may grant the dynamic global privilege `bit`.
+    #[inline]
+    pub fn can_grant_dynamic(&self, bit: DynamicPrivs) -> bool {
+        self.account_present
+            && self.global_dynamic.contains(bit)
+            && (self.global_dynamic_grant_option.contains(bit)
+                || self.global_static.contains(StaticPrivs::SUPER))
     }
 
     /// Whether the account has any privilege on routine `db.name`.
@@ -1890,12 +1922,18 @@ impl EffectivePrivileges {
             global_priv_str, target, grant_suffix
         ));
 
-        // 2. Global dynamic privileges line (if any).
-        if !self.global_dynamic.is_empty() {
-            let dyn_names = Privilege::format_dynamic_mask(self.global_dynamic).join(", ");
+        // 2. Global dynamic privileges lines (split by WITH GRANT OPTION).
+        let dyn_plain = self.global_dynamic & !self.global_dynamic_grant_option;
+        let dyn_grant = self.global_dynamic & self.global_dynamic_grant_option;
+        if !dyn_plain.is_empty() {
+            let dyn_names = Privilege::format_dynamic_mask(dyn_plain).join(", ");
+            lines.push(format!("GRANT {} ON *.* TO {}", dyn_names, target));
+        }
+        if !dyn_grant.is_empty() {
+            let dyn_names = Privilege::format_dynamic_mask(dyn_grant).join(", ");
             lines.push(format!(
-                "GRANT {} ON *.* TO {}{}",
-                dyn_names, target, grant_suffix
+                "GRANT {} ON *.* TO {} WITH GRANT OPTION",
+                dyn_names, target
             ));
         }
 

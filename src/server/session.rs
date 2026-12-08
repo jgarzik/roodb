@@ -508,15 +508,27 @@ impl Session {
         let gen = acl_store.generation();
         let stale = !matches!(self.cached_acl, Some((g, _)) if g == gen);
         if stale {
+            let mut pruned_roles = false;
             let eff = match &self.account {
                 Some(account) => {
                     let snap = acl_store.snapshot();
+                    // Prune any active roles that were revoked or dropped since the last generation.
+                    if !self.active_roles.is_empty() {
+                        let direct = snap.direct_roles(account);
+                        let before = self.active_roles.len();
+                        self.active_roles
+                            .retain(|r| direct.iter().any(|(dr, _)| dr == r));
+                        pruned_roles = self.active_roles.len() != before;
+                    }
                     snap.compile_effective(account, &self.active_roles)
                 }
                 None => crate::sql::EffectivePrivileges::empty(crate::sql::AccountId::new(
                     &self.user, "%",
                 )),
             };
+            if pruned_roles {
+                self.sync_identity_vars();
+            }
             self.cached_acl = Some((gen, eff));
         }
         &self.cached_acl.as_ref().expect("cached_acl populated").1

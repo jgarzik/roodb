@@ -336,6 +336,14 @@ impl QueryEngine {
         };
 
         let snap = self.acl_store.snapshot();
+        // If DEFAULT ROLE is specified on CREATE USER, the caller must ALSO be
+        // authorized to grant every listed role (ROLE_ADMIN, SUPER, or WITH ADMIN OPTION)
+        // so a bare CREATE USER holder cannot attach privileged accounts/roles.
+        if let Some(ref roles) = default_roles {
+            if let Err(e) = self.authorize_role_management(&snap, roles) {
+                return self.send_authz_error(&e).await;
+            }
+        }
         let mut changeset = ChangeSet::new();
         let mut seen_in_stmt: HashSet<AccountId> = HashSet::new();
 
@@ -506,10 +514,39 @@ impl QueryEngine {
             } else {
                 existing.password_expired
             });
-            let default_roles = spec
-                .default_roles
-                .clone()
-                .unwrap_or_else(|| existing.default_roles.clone());
+            let default_roles = match &spec.default_roles {
+                Some(DefaultRoles::List(role_list)) => {
+                    let direct: HashSet<&AccountId> =
+                        snap.direct_roles(&acc).iter().map(|(r, _)| r).collect();
+                    for r in role_list {
+                        if !snap.account_or_role_exists(r) {
+                            return self
+                                .send_error(
+                                    ER_UNKNOWN_AUTHID,
+                                    "HY000",
+                                    &format!("Unknown authorization ID {}", r.format_sql()),
+                                )
+                                .await;
+                        }
+                        if !direct.contains(r) {
+                            return self
+                                .send_error(
+                                    ER_ROLE_NOT_GRANTED,
+                                    "HY000",
+                                    &format!(
+                                        "Role {} is not granted to {}",
+                                        r.format_sql(),
+                                        acc.format_sql()
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                    DefaultRoles::List(role_list.clone())
+                }
+                Some(other) => other.clone(),
+                None => existing.default_roles.clone(),
+            };
 
             let updated_row = Row::new(vec![
                 Datum::String(acc.user.clone()),
@@ -588,8 +625,8 @@ impl QueryEngine {
             )));
         }
 
-        // Delete all grants and role memberships belonging to dropped accounts.
-        self.append_cleanup_for_accounts(&drop_set, &mut changeset)
+        // Delete all grants, role memberships, and default_roles references for dropped accounts.
+        self.append_cleanup_for_accounts(&drop_set, true, &mut changeset)
             .await?;
 
         if let Err((code, st, msg)) = self.propose_acl_changes(&auth, changeset).await {
@@ -663,11 +700,24 @@ impl QueryEngine {
                 continue;
             };
             let acc = AccountId::new(u, h);
+            let updated_default_roles =
+                rewrite_default_roles_datum(vals.get(10), &rename_map, None);
             if let Some(new_acc) = rename_map.get(&acc) {
                 changeset.push(RowChange::delete(stored.key));
                 let mut new_vals = vals.to_vec();
                 new_vals[0] = Datum::String(new_acc.user.clone());
                 new_vals[1] = Datum::String(new_acc.host.clone());
+                if let Some(dr_datum) = updated_default_roles {
+                    if new_vals.len() > 10 {
+                        new_vals[10] = dr_datum;
+                    }
+                }
+                new_user_rows.push(Row::new(new_vals));
+            } else if let Some(dr_datum) = updated_default_roles {
+                let mut new_vals = vals.to_vec();
+                if new_vals.len() > 10 {
+                    new_vals[10] = dr_datum;
+                }
                 new_user_rows.push(Row::new(new_vals));
             }
         }
@@ -932,7 +982,7 @@ impl QueryEngine {
                 &key_row,
             )));
         }
-        self.append_cleanup_for_accounts(&drop_set, &mut changeset)
+        self.append_cleanup_for_accounts(&drop_set, true, &mut changeset)
             .await?;
 
         if let Err((code, st, msg)) = self.propose_acl_changes(&auth, changeset).await {
@@ -994,10 +1044,15 @@ impl QueryEngine {
             }
         }
 
-        // Authorization check: caller must hold GRANT OPTION on `object` (or
-        // covering scope) AND hold every privilege being granted!
-        let mut reqs: Vec<PrivilegeRequirement> =
-            vec![RequiredPrivilege::new(Privilege::GrantOption, object.clone()).into()];
+        // Authorization check: caller must hold every privilege being granted,
+        // plus static GRANT OPTION on `object` (when granting static privs /
+        // GRANT OPTION) and per-privilege dynamic GRANT OPTION (when granting
+        // dynamic privs).
+        let mut reqs: Vec<PrivilegeRequirement> = Vec::new();
+        let grants_static = grant_opt || expanded.iter().any(|p| p.to_static_bit().is_some());
+        if grants_static {
+            reqs.push(RequiredPrivilege::new(Privilege::GrantOption, object.clone()).into());
+        }
         for &p in &expanded {
             reqs.push(RequiredPrivilege::new(p, object.clone()).into());
         }
@@ -1005,6 +1060,19 @@ impl QueryEngine {
             Ok(a) => a,
             Err(e) => return self.send_authz_error(&e).await,
         };
+        // Enforce dynamic privilege GRANT OPTION separately from static GRANT OPTION.
+        {
+            let eff = self.session.effective_privileges(&self.acl_store);
+            for &p in &expanded {
+                if let Some(dbit) = p.to_dynamic_bit() {
+                    if !eff.can_grant_dynamic(dbit) {
+                        return self
+                            .send_authz_error(&AuthzError::specific_privilege_denied(p.to_str()))
+                            .await;
+                    }
+                }
+            }
+        }
 
         // MySQL 8.0: GRANT cannot auto-create accounts.
         let snap = self.acl_store.snapshot();
@@ -1080,39 +1148,9 @@ impl QueryEngine {
         with_admin_option: bool,
     ) -> ProtocolResult<()> {
         let snap = self.acl_store.snapshot();
-        let caller = self
-            .session
-            .account
-            .clone()
-            .unwrap_or_else(|| AccountId::with_any_host(&self.session.user));
-        let active_roles = self.session.active_roles.clone();
-        let has_role_admin = self
-            .session
-            .effective_privileges(&self.acl_store)
-            .has_role_admin();
-
-        let auth = if has_role_admin {
-            EffectivePrivileges::authorize_unprivileged()
-        } else {
-            // Caller may grant a role if they hold WITH ADMIN OPTION on every requested role.
-            let mut caller_principals = snap.expand_roles(&active_roles);
-            caller_principals.insert(caller.clone());
-            let all_admin = roles.iter().all(|role| {
-                caller_principals.iter().any(|p| {
-                    snap.direct_roles(p)
-                        .iter()
-                        .any(|(r, admin)| r == role && *admin)
-                })
-            });
-            if all_admin {
-                EffectivePrivileges::authorize_unprivileged()
-            } else {
-                return self
-                    .send_authz_error(&AuthzError::specific_privilege_denied(
-                        "SUPER or ROLE_ADMIN",
-                    ))
-                    .await;
-            }
+        let auth = match self.authorize_role_management(&snap, &roles) {
+            Ok(a) => a,
+            Err(e) => return self.send_authz_error(&e).await,
         };
 
         for r in &roles {
@@ -1316,7 +1354,6 @@ impl QueryEngine {
         let auth = match self.authorize_requirements(&[PrivilegeRequirement::AnyOf(vec![
             RequiredPrivilege::global(Privilege::CreateUser),
             RequiredPrivilege::global(Privilege::Super),
-            RequiredPrivilege::global(Privilege::GrantOption),
         ])]) {
             Ok(a) => a,
             Err(e) => return self.send_authz_error(&e).await,
@@ -1337,7 +1374,9 @@ impl QueryEngine {
 
         let grantee_set: HashSet<&AccountId> = grantees.iter().collect();
         let mut changeset = ChangeSet::new();
-        self.append_cleanup_for_accounts(&grantee_set, &mut changeset)
+        // REVOKE ALL removes grants/roles held BY `grantees`, NOT memberships where a
+        // grantee-role is assigned to other users.
+        self.append_cleanup_for_accounts(&grantee_set, false, &mut changeset)
             .await?;
 
         if let Err((code, st, msg)) = self.propose_acl_changes(&auth, changeset).await {
@@ -1352,39 +1391,33 @@ impl QueryEngine {
         grantees: Vec<AccountId>,
     ) -> ProtocolResult<()> {
         let snap = self.acl_store.snapshot();
-        let caller = self
-            .session
-            .account
-            .clone()
-            .unwrap_or_else(|| AccountId::with_any_host(&self.session.user));
-        let active_roles = self.session.active_roles.clone();
-        let has_role_admin = self
-            .session
-            .effective_privileges(&self.acl_store)
-            .has_role_admin();
+        let auth = match self.authorize_role_management(&snap, &roles) {
+            Ok(a) => a,
+            Err(e) => return self.send_authz_error(&e).await,
+        };
 
-        let auth = if has_role_admin {
-            EffectivePrivileges::authorize_unprivileged()
-        } else {
-            let mut caller_principals = snap.expand_roles(&active_roles);
-            caller_principals.insert(caller.clone());
-            let all_admin = roles.iter().all(|role| {
-                caller_principals.iter().any(|p| {
-                    snap.direct_roles(p)
-                        .iter()
-                        .any(|(r, admin)| r == role && *admin)
-                })
-            });
-            if all_admin {
-                EffectivePrivileges::authorize_unprivileged()
-            } else {
+        for r in &roles {
+            if !snap.account_or_role_exists(r) {
                 return self
-                    .send_authz_error(&AuthzError::specific_privilege_denied(
-                        "SUPER or ROLE_ADMIN",
-                    ))
+                    .send_error(
+                        ER_UNKNOWN_AUTHID,
+                        "HY000",
+                        &format!("Unknown authorization ID {}", r.format_sql()),
+                    )
                     .await;
             }
-        };
+        }
+        for g in &grantees {
+            if !snap.account_or_role_exists(g) {
+                return self
+                    .send_error(
+                        ER_UNKNOWN_AUTHID,
+                        "HY000",
+                        &format!("Unknown authorization ID {}", g.format_sql()),
+                    )
+                    .await;
+            }
+        }
 
         let mut changeset = ChangeSet::new();
         for g in &grantees {
@@ -1765,10 +1798,66 @@ impl QueryEngine {
         .await
     }
 
+    /// Verify that the caller still exists and holds either `SUPER`/`ROLE_ADMIN`
+    /// or `WITH ADMIN OPTION` (directly or via currently-granted active roles)
+    /// for every role in `roles`.
+    fn authorize_role_management(
+        &mut self,
+        snap: &crate::sql::AclSnapshot,
+        roles: &[AccountId],
+    ) -> Result<Authorized, AuthzError> {
+        let caller = self
+            .session
+            .account
+            .clone()
+            .unwrap_or_else(|| AccountId::with_any_host(&self.session.user));
+        if !snap.account_or_role_exists(&caller) {
+            return Err(AuthzError::access_denied(
+                &caller.user,
+                &self.session.client_host,
+            ));
+        }
+        if self
+            .session
+            .effective_privileges(&self.acl_store)
+            .has_role_admin()
+        {
+            return Ok(EffectivePrivileges::authorize_unprivileged());
+        }
+        // Only count active roles that are STILL directly granted to `caller`.
+        let granted_direct: HashSet<&AccountId> =
+            snap.direct_roles(&caller).iter().map(|(r, _)| r).collect();
+        let valid_active: BTreeSet<AccountId> = self
+            .session
+            .active_roles
+            .iter()
+            .filter(|r| granted_direct.contains(*r))
+            .cloned()
+            .collect();
+        let mut caller_principals = snap.expand_roles(&valid_active);
+        caller_principals.insert(caller);
+        let all_admin = roles.iter().all(|role| {
+            caller_principals.iter().any(|p| {
+                snap.direct_roles(p)
+                    .iter()
+                    .any(|(r, admin)| r == role && *admin)
+            })
+        });
+        if all_admin {
+            Ok(EffectivePrivileges::authorize_unprivileged())
+        } else {
+            Err(AuthzError::specific_privilege_denied("SUPER or ROLE_ADMIN"))
+        }
+    }
+
     /// Delete all `mysql.grants` and `mysql.role_grants` rows referencing any account in `accounts`.
+    /// When `remove_as_role` is true (DROP USER / DROP ROLE), also deletes role grants where an
+    /// account in `accounts` is the granted role AND prunes dropped roles from other users'
+    /// `default_roles` columns.
     async fn append_cleanup_for_accounts(
         &self,
         accounts: &HashSet<&AccountId>,
+        remove_as_role: bool,
         changeset: &mut ChangeSet,
     ) -> ProtocolResult<()> {
         let grant_rows = crate::catalog::store::scan_rows(self.storage.as_ref(), SYSTEM_GRANTS)
@@ -1802,8 +1891,40 @@ impl QueryEngine {
             {
                 let grantee = AccountId::new(u, h);
                 let role = AccountId::new(ru, rh);
-                if accounts.contains(&grantee) || accounts.contains(&role) {
+                if accounts.contains(&grantee) || (remove_as_role && accounts.contains(&role)) {
                     changeset.push(RowChange::delete(stored.key));
+                }
+            }
+        }
+
+        if remove_as_role {
+            let empty_map = HashMap::new();
+            let user_rows = crate::catalog::store::scan_rows(self.storage.as_ref(), SYSTEM_USERS)
+                .await
+                .map_err(|e| {
+                    crate::protocol::roodb::error::ProtocolError::Unsupported(e.to_string())
+                })?;
+            for stored in user_rows {
+                let vals = stored.row.values();
+                let (Some(Datum::String(u)), Some(Datum::String(h))) = (vals.first(), vals.get(1))
+                else {
+                    continue;
+                };
+                let acc = AccountId::new(u, h);
+                if accounts.contains(&acc) {
+                    continue;
+                }
+                if let Some(new_dr) =
+                    rewrite_default_roles_datum(vals.get(10), &empty_map, Some(accounts))
+                {
+                    let mut new_vals = vals.to_vec();
+                    if new_vals.len() > 10 {
+                        new_vals[10] = new_dr;
+                    }
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_USERS,
+                        &Row::new(new_vals),
+                    ));
                 }
             }
         }
@@ -1822,6 +1943,47 @@ fn encode_default_roles(dr: &DefaultRoles) -> Datum {
     match dr {
         DefaultRoles::None => Datum::Null,
         other => Datum::String(serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+/// Rewrite or prune a `mysql.users.default_roles` datum when roles/accounts are
+/// renamed (`rename_map`) or dropped (`drop_set`). Returns `Some(new_datum)`
+/// only when the column actually changed.
+fn rewrite_default_roles_datum(
+    datum: Option<&Datum>,
+    rename_map: &HashMap<AccountId, AccountId>,
+    drop_set: Option<&HashSet<&AccountId>>,
+) -> Option<Datum> {
+    let Datum::String(json) = datum? else {
+        return None;
+    };
+    let parsed: DefaultRoles = serde_json::from_str(json).ok()?;
+    let DefaultRoles::List(list) = parsed else {
+        return None;
+    };
+    let mut changed = false;
+    let mut out = Vec::with_capacity(list.len());
+    for acc in list {
+        if drop_set.is_some_and(|ds| ds.contains(&acc)) {
+            changed = true;
+            continue;
+        }
+        if let Some(renamed) = rename_map.get(&acc) {
+            changed = true;
+            if !out.contains(renamed) {
+                out.push(renamed.clone());
+            }
+        } else if !out.contains(&acc) {
+            out.push(acc);
+        }
+    }
+    if !changed {
+        return None;
+    }
+    if out.is_empty() {
+        Some(Datum::Null)
+    } else {
+        Some(encode_default_roles(&DefaultRoles::List(out)))
     }
 }
 

@@ -218,8 +218,11 @@ impl ExecutorEngine {
 
     /// Let `information_schema.PROCESSLIST` list `processes`.
     #[must_use]
-    pub fn with_processes(mut self, processes: crate::server::connections::ProcessList) -> Self {
-        self.processes = Some(processes);
+    pub fn with_processes(
+        mut self,
+        processes: Option<crate::server::connections::ProcessList>,
+    ) -> Self {
+        self.processes = processes;
         self
     }
 

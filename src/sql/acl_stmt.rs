@@ -306,10 +306,39 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+/// Skip leading ASCII whitespace and SQL comments (`-- ...`, `# ...`, `/* ... */`).
+fn skip_leading_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                s = &rest[end + 2..];
+                continue;
+            }
+            return s;
+        }
+        if s.starts_with("--") && (s.len() == 2 || s.as_bytes()[2].is_ascii_whitespace()) {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        if s.starts_with('#') {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        return s;
+    }
+}
+
 /// Fast prefix check: returns `None` if `sql` is definitely not an ACL statement,
 /// or `Some(Ok(stmt))` / `Some(Err(parse_err))` if it is.
 pub fn parse(sql: &str) -> Option<Result<AclStatement, String>> {
-    let trimmed = sql.trim_start();
+    let trimmed = skip_leading_ws_and_comments(sql);
     // Quick ASCII first-word filter so non-ACL hot queries pay ~1 ns.
     let first_end = trimmed
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1227,12 +1256,58 @@ fn replace_clause_single_space(s: &mut String, start: usize, end: usize) {
     s.replace_range(lo..hi, " ");
 }
 
-/// Find a `DEFINER = <account>` clause outside string literals and comments.
+/// Advance past a SQL comment at `bytes[i..]` if present, returning the new index.
+fn skip_comment_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes.get(i) == Some(&b'-')
+        && bytes.get(i + 1) == Some(&b'-')
+        && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace())
+    {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes.get(i) == Some(&b'#') {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    None
+}
+
+/// Find a `DEFINER = <account>` clause in the CREATE header (outside strings/comments,
+/// stopping before the view/routine/trigger body at `AS` or `BEGIN`).
 fn find_definer_clause(sql: &str) -> Result<Option<(usize, usize, AccountRef)>, String> {
     let bytes = sql.as_bytes();
     let mut i = 0;
+    let mut paren_depth: usize = 0;
     while i < bytes.len() {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
             b'\'' | b'"' | b'`' => {
                 let q = bytes[i];
                 i += 1;
@@ -1251,7 +1326,10 @@ fn find_definer_clause(sql: &str) -> Result<Option<(usize, usize, AccountRef)>, 
                     }
                 }
             }
-            _ if is_word_at(sql, i, "DEFINER") => {
+            _ if paren_depth == 0 && (is_word_at(sql, i, "AS") || is_word_at(sql, i, "BEGIN")) => {
+                break;
+            }
+            _ if paren_depth == 0 && is_word_at(sql, i, "DEFINER") => {
                 // Make sure this is `DEFINER = ...`, not `SQL SECURITY DEFINER`.
                 let mut j = i + "DEFINER".len();
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -1274,8 +1352,21 @@ fn find_definer_clause(sql: &str) -> Result<Option<(usize, usize, AccountRef)>, 
 fn find_sql_security_clause(sql: &str) -> Result<Option<(usize, usize, SqlSecurity)>, String> {
     let bytes = sql.as_bytes();
     let mut i = 0;
+    let mut paren_depth: usize = 0;
     while i < bytes.len() {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
             b'\'' | b'"' | b'`' => {
                 let q = bytes[i];
                 i += 1;
@@ -1294,7 +1385,10 @@ fn find_sql_security_clause(sql: &str) -> Result<Option<(usize, usize, SqlSecuri
                     }
                 }
             }
-            _ if is_word_at(sql, i, "SQL") => {
+            _ if paren_depth == 0 && (is_word_at(sql, i, "AS") || is_word_at(sql, i, "BEGIN")) => {
+                break;
+            }
+            _ if paren_depth == 0 && is_word_at(sql, i, "SQL") => {
                 let mut j = i + 3;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
@@ -1385,25 +1479,24 @@ fn parse_ident_span(sql: &str, mut pos: usize) -> Result<(usize, String), String
     }
     let c = bytes[pos];
     if c == b'\'' || c == b'"' || c == b'`' {
-        let q = c;
+        let q = c as char;
         pos += 1;
         let mut s = String::new();
-        while pos < bytes.len() {
-            if bytes[pos] == b'\\' && q != b'`' && pos + 1 < bytes.len() {
-                pos += 1;
-                s.push(bytes[pos] as char);
-                pos += 1;
-            } else if bytes[pos] == q {
-                if bytes.get(pos + 1) == Some(&q) {
-                    s.push(q as char);
-                    pos += 2;
+        let mut iter = sql[pos..].char_indices().peekable();
+        while let Some((rel, ch)) = iter.next() {
+            if ch == '\\' && q != '`' {
+                if let Some((_, esc)) = iter.next() {
+                    s.push(esc);
+                }
+            } else if ch == q {
+                if iter.peek().is_some_and(|(_, nxt)| *nxt == q) {
+                    iter.next();
+                    s.push(q);
                 } else {
-                    pos += 1;
-                    return Ok((pos, s));
+                    return Ok((pos + rel + ch.len_utf8(), s));
                 }
             } else {
-                s.push(bytes[pos] as char);
-                pos += 1;
+                s.push(ch);
             }
         }
         return Err("Unterminated quoted identifier in DEFINER".to_string());

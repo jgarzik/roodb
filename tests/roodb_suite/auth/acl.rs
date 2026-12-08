@@ -1149,3 +1149,251 @@ async fn test_acl_show_and_information_schema_filtering() {
     drop(root);
     server.shutdown().await;
 }
+
+/// Security-hardening regression tests for privilege-escalation and bypass fixes:
+/// - Leading SQL comments cannot bypass acl_stmt into legacy Resolver
+/// - CREATE USER ... DEFAULT ROLE requires ROLE_ADMIN / WITH ADMIN OPTION
+/// - REVOKE role immediately revokes active role privileges on live sessions
+/// - REVOKE ALL PRIVILEGES, GRANT OPTION cannot be invoked with bare global GRANT OPTION
+/// - Global admin privileges (PROCESS) do not leak database/table metadata
+/// - SET GLOBAL sql_mode and SET @@ GLOBAL.x require SUPER / SYSTEM_VARIABLES_ADMIN
+/// - FLUSH TABLES, PRIVILEGES requires RELOAD/SUPER and checks privs before commit
+/// - CREATE VIEW rejects mysql.* system tables (3554) and information_schema (1044)
+/// - Dynamic WITH GRANT OPTION does not widen static global GRANT OPTION
+#[tokio::test]
+async fn test_acl_security_hardening_regressions() {
+    let server = TestServer::start("acl_hardening").await;
+    let mut root = server.connect().await;
+
+    for u in [
+        "'acl_cu'@'%'",
+        "'acl_role_live'@'%'",
+        "'acl_sel_go'@'%'",
+        "'acl_proc_only'@'%'",
+        "'acl_flush_tbl'@'%'",
+        "'acl_dyn_go'@'%'",
+        "'acl_victim'@'%'",
+    ] {
+        let _ = root.query_drop(format!("DROP USER IF EXISTS {u}")).await;
+    }
+    let _ = root.query_drop("DROP ROLE IF EXISTS 'acl_r_live'").await;
+    let _ = root.query_drop("DROP DATABASE IF EXISTS acl_hard_db").await;
+
+    root.query_drop("CREATE DATABASE acl_hard_db")
+        .await
+        .unwrap();
+    root.query_drop("CREATE TABLE acl_hard_db.t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO acl_hard_db.t VALUES (1)")
+        .await
+        .unwrap();
+
+    // 1. Bare CREATE USER holder cannot escalate via leading comment or DEFAULT ROLE 'root'@'%'.
+    root.query_drop("CREATE USER 'acl_cu'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT CREATE USER ON *.* TO 'acl_cu'@'%'")
+        .await
+        .unwrap();
+    let mut cu = server.connect_as_no_db("acl_cu", "pw").await.unwrap();
+    assert_err_code(
+        cu.query_drop("/* bypass */ GRANT ALL PRIVILEGES ON *.* TO 'acl_cu'@'%' WITH GRANT OPTION")
+            .await,
+        1227,
+        "leading-comment GRANT must still require GRANT OPTION",
+    );
+    assert_err_code(
+        cu.query_drop("CREATE USER 'acl_pwn'@'%' IDENTIFIED BY 'pw' DEFAULT ROLE 'root'@'%'")
+            .await,
+        1227,
+        "CREATE USER DEFAULT ROLE must require ROLE_ADMIN or WITH ADMIN OPTION",
+    );
+    // SET GLOBAL sql_mode and spaced SET @@ GLOBAL.x must fail with 1227.
+    assert_err_code(
+        cu.query_drop("SET GLOBAL sql_mode = ''").await,
+        1227,
+        "SET GLOBAL sql_mode requires SUPER/SYSTEM_VARIABLES_ADMIN",
+    );
+    assert_err_code(
+        cu.query_drop("SET @@ GLOBAL.autocommit = 1").await,
+        1227,
+        "SET @@ GLOBAL.var requires SUPER/SYSTEM_VARIABLES_ADMIN",
+    );
+    drop(cu);
+
+    // 2. Revoking a role immediately revokes its privileges on an ALREADY-OPEN session.
+    root.query_drop("CREATE ROLE 'acl_r_live'").await.unwrap();
+    root.query_drop("GRANT SELECT ON acl_hard_db.t TO 'acl_r_live'")
+        .await
+        .unwrap();
+    root.query_drop("CREATE USER 'acl_role_live'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT 'acl_r_live' TO 'acl_role_live'@'%'")
+        .await
+        .unwrap();
+    let mut rlive = server
+        .connect_as_no_db("acl_role_live", "pw")
+        .await
+        .unwrap();
+    rlive.query_drop("SET ROLE 'acl_r_live'").await.unwrap();
+    let id: i64 = rlive
+        .query_first("SELECT id FROM acl_hard_db.t")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, 1);
+
+    root.query_drop("REVOKE 'acl_r_live' FROM 'acl_role_live'@'%'")
+        .await
+        .unwrap();
+    assert_err_code(
+        rlive.query_drop("SELECT id FROM acl_hard_db.t").await,
+        1142,
+        "revoking role must immediately revoke access on live connection",
+    );
+    let cr: String = rlive
+        .query_first("SELECT CURRENT_ROLE()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cr, "NONE");
+    drop(rlive);
+
+    // 3. Global SELECT WITH GRANT OPTION cannot invoke REVOKE ALL PRIVILEGES, GRANT OPTION.
+    root.query_drop("CREATE USER 'acl_sel_go'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT ON *.* TO 'acl_sel_go'@'%' WITH GRANT OPTION")
+        .await
+        .unwrap();
+    let mut sgo = server.connect_as_no_db("acl_sel_go", "pw").await.unwrap();
+    assert_err_code(
+        sgo.query_drop("REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'root'@'%'")
+            .await,
+        1227,
+        "bare global GRANT OPTION must not allow REVOKE ALL",
+    );
+    drop(sgo);
+
+    // 4. Global PROCESS privilege must NOT leak database/table metadata.
+    root.query_drop("CREATE USER 'acl_proc_only'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT PROCESS ON *.* TO 'acl_proc_only'@'%'")
+        .await
+        .unwrap();
+    let mut po = server
+        .connect_as_no_db("acl_proc_only", "pw")
+        .await
+        .unwrap();
+    assert_err_code(
+        po.query_drop("USE acl_hard_db").await,
+        1044,
+        "PROCESS must not allow USE on arbitrary database",
+    );
+    let visible_tbls: Vec<String> = po
+        .query(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'acl_hard_db'",
+        )
+        .await
+        .unwrap();
+    assert!(
+        visible_tbls.is_empty(),
+        "PROCESS must not leak tables in INFORMATION_SCHEMA.TABLES: {visible_tbls:?}"
+    );
+    drop(po);
+
+    // 5. FLUSH TABLES, PRIVILEGES requires RELOAD/SUPER (not just FLUSH_TABLES) and does not
+    // commit an open transaction when unauthorized.
+    root.query_drop("CREATE USER 'acl_flush_tbl'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT FLUSH_TABLES ON *.* TO 'acl_flush_tbl'@'%'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT, INSERT ON acl_hard_db.t TO 'acl_flush_tbl'@'%'")
+        .await
+        .unwrap();
+    let mut ft = server
+        .connect_as_no_db("acl_flush_tbl", "pw")
+        .await
+        .unwrap();
+    ft.query_drop("BEGIN").await.unwrap();
+    ft.query_drop("INSERT INTO acl_hard_db.t VALUES (99)")
+        .await
+        .unwrap();
+    assert_err_code(
+        ft.query_drop("FLUSH TABLES, PRIVILEGES").await,
+        1227,
+        "FLUSH TABLES, PRIVILEGES requires RELOAD/SUPER",
+    );
+    ft.query_drop("ROLLBACK").await.unwrap();
+    let cnt: i64 = root
+        .query_first("SELECT COUNT(*) FROM acl_hard_db.t WHERE id = 99")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cnt, 0,
+        "unauthorized FLUSH must not commit open transaction"
+    );
+    drop(ft);
+
+    // 6. CREATE VIEW rejects mysql.* system tables (3554) and information_schema (1044).
+    assert_err_code(
+        root.query_drop("CREATE VIEW mysql.users AS SELECT 1").await,
+        3554,
+        "CREATE VIEW over mysql.users must fail with 3554",
+    );
+    assert_err_code(
+        root.query_drop("CREATE VIEW information_schema.v_bad AS SELECT 1")
+            .await,
+        1044,
+        "CREATE VIEW in information_schema must fail with 1044",
+    );
+
+    // 7. Dynamic WITH GRANT OPTION does not grant static global GRANT OPTION.
+    root.query_drop("CREATE USER 'acl_dyn_go'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("CREATE USER 'acl_victim'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT ON *.* TO 'acl_dyn_go'@'%'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT FLUSH_STATUS ON *.* TO 'acl_dyn_go'@'%' WITH GRANT OPTION")
+        .await
+        .unwrap();
+    let mut dgo = server.connect_as_no_db("acl_dyn_go", "pw").await.unwrap();
+    assert_err_code(
+        dgo.query_drop("GRANT SELECT ON *.* TO 'acl_victim'@'%'")
+            .await,
+        1227,
+        "dynamic WITH GRANT OPTION must not grant static global GRANT OPTION",
+    );
+    // Granting the dynamic privilege itself succeeds.
+    dgo.query_drop("GRANT FLUSH_STATUS ON *.* TO 'acl_victim'@'%'")
+        .await
+        .unwrap();
+    drop(dgo);
+
+    // Cleanup.
+    for u in [
+        "'acl_cu'@'%'",
+        "'acl_role_live'@'%'",
+        "'acl_sel_go'@'%'",
+        "'acl_proc_only'@'%'",
+        "'acl_flush_tbl'@'%'",
+        "'acl_dyn_go'@'%'",
+        "'acl_victim'@'%'",
+    ] {
+        root.query_drop(format!("DROP USER {u}")).await.unwrap();
+    }
+    root.query_drop("DROP ROLE 'acl_r_live'").await.unwrap();
+    root.query_drop("DROP DATABASE acl_hard_db").await.unwrap();
+    drop(root);
+    server.shutdown().await;
+}

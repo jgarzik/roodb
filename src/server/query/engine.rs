@@ -1521,8 +1521,19 @@ impl QueryEngine {
             return self.handle_set_user_variable(sql).await;
         }
 
-        // Handle SET sql_mode (track in session)
-        if let Some(mode_val) = Self::extract_sql_mode_value(sql) {
+        // Handle SET sql_mode (track in session; GLOBAL requires SUPER / SYSTEM_VARIABLES_ADMIN)
+        if let Some((is_global, mode_val)) = Self::extract_sql_mode_value(sql) {
+            if is_global {
+                if let Err(e) =
+                    self.authorize_requirements(&[crate::sql::PrivilegeRequirement::AnyOf(vec![
+                        RequiredPrivilege::global(Privilege::Super),
+                        RequiredPrivilege::global(Privilege::SystemVariablesAdmin),
+                    ])])
+                {
+                    return self.send_authz_error(&e).await;
+                }
+                return self.send_ok().await;
+            }
             self.session.set_sql_mode(&mode_val);
             // Update evaluator flag immediately for the current session
             crate::executor::eval::set_no_unsigned_subtraction(
@@ -1540,8 +1551,9 @@ impl QueryEngine {
             return self.send_ok().await;
         }
 
-        // Handle statements as no-ops for MySQL compatibility
-        if starts_with_ci("SET GLOBAL ") || starts_with_ci("SET @@GLOBAL.") {
+        // Handle statements as no-ops for MySQL compatibility.
+        // Any `SET GLOBAL ...` or `SET @@[ ]GLOBAL....` requires SUPER or SYSTEM_VARIABLES_ADMIN.
+        if Self::is_global_set_statement(trimmed) {
             if let Err(e) =
                 self.authorize_requirements(&[crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Super),
@@ -1564,45 +1576,66 @@ impl QueryEngine {
         {
             return self.send_ok().await;
         }
-        // FLUSH commits implicitly, requires RELOAD (or granular FLUSH_*) privilege,
-        // and reloads AclStore on FLUSH PRIVILEGES.
+        // FLUSH requires RELOAD (or every matching granular FLUSH_* privilege),
+        // is refused under LOCK TABLES (1100), commits implicitly AFTER
+        // authorization succeeds, and reloads AclStore on FLUSH PRIVILEGES.
         if starts_with_ci("FLUSH ") {
-            if !self.commit_implicitly().await? {
-                return Ok(());
+            if self.session.locked_tables.is_some() {
+                return self
+                    .send_error(
+                        1100,
+                        "HY000",
+                        "Can't execute the given command because you have active locked tables or an active transaction",
+                    )
+                    .await;
             }
             let flush_upper = trimmed.to_ascii_uppercase();
-            let req = if flush_upper.contains("TABLES") {
-                crate::sql::PrivilegeRequirement::AnyOf(vec![
+            let mut reqs: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
+            if flush_upper.contains("PRIVILEGES") {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Reload),
+                    RequiredPrivilege::global(Privilege::Super),
+                ]));
+            }
+            if flush_upper.contains("TABLES") {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::FlushTables),
                     RequiredPrivilege::global(Privilege::Super),
-                ])
-            } else if flush_upper.contains("STATUS") {
-                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                ]));
+            }
+            if flush_upper.contains("STATUS") {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::FlushStatus),
                     RequiredPrivilege::global(Privilege::Super),
-                ])
-            } else if flush_upper.contains("OPTIMIZER_COSTS") {
-                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                ]));
+            }
+            if flush_upper.contains("OPTIMIZER_COSTS") {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::FlushOptimizerCosts),
                     RequiredPrivilege::global(Privilege::Super),
-                ])
-            } else if flush_upper.contains("USER_RESOURCES") {
-                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                ]));
+            }
+            if flush_upper.contains("USER_RESOURCES") {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::FlushUserResources),
                     RequiredPrivilege::global(Privilege::Super),
-                ])
-            } else {
-                crate::sql::PrivilegeRequirement::AnyOf(vec![
+                ]));
+            }
+            if reqs.is_empty() {
+                reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::Super),
-                ])
-            };
-            if let Err(e) = self.authorize_requirements(&[req]) {
+                ]));
+            }
+            if let Err(e) = self.authorize_requirements(&reqs) {
                 return self.send_authz_error(&e).await;
+            }
+            if !self.commit_implicitly().await? {
+                return Ok(());
             }
             if flush_upper.contains("PRIVILEGES") {
                 if let Err(e) = self.reload_privileges().await {
@@ -2211,18 +2244,17 @@ impl QueryEngine {
                     .into()],
                 }
             }
+            // Legacy auth AST variants are unreachable through normal paths (all ACL
+            // statements run via acl_stmt); require SUPER as defense-in-depth.
             ResolvedStatement::CreateUser { .. }
             | ResolvedStatement::AlterUser { .. }
             | ResolvedStatement::DropUser { .. }
             | ResolvedStatement::SetPassword { .. }
             | ResolvedStatement::Grant { .. }
-            | ResolvedStatement::Revoke { .. } => {
-                vec![PR::AnyOf(vec![
-                    RequiredPrivilege::global(Privilege::CreateUser),
-                    RequiredPrivilege::global(Privilege::Super),
-                ])]
+            | ResolvedStatement::Revoke { .. }
+            | ResolvedStatement::ShowGrants { .. } => {
+                vec![RequiredPrivilege::global(Privilege::Super).into()]
             }
-            ResolvedStatement::ShowGrants { .. } => vec![],
             ResolvedStatement::ShowIndex { table } => {
                 if self.temp.is_temp_table(table) {
                     vec![]
@@ -2529,7 +2561,7 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list())
+            .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
@@ -2562,7 +2594,7 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list())
+            .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
@@ -6142,7 +6174,7 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list())
+        .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await?;
@@ -6252,7 +6284,7 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list())
+            .with_processes(self.process_list_for(&part_plan_use))
             .with_privileges(self.info_schema_privileges(&part_plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_async(plan).await?;
@@ -6651,7 +6683,7 @@ impl QueryEngine {
                 self.session.user_variables(),
             )
             .with_temp_storage(self.temp.clone())
-            .with_processes(self.process_list())
+            .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
             .with_collation(self.session.collation_connection);
 
@@ -6945,18 +6977,25 @@ impl QueryEngine {
         }
     }
 
-    /// The connections this session may see, for
-    /// `information_schema.PROCESSLIST`.
-    fn process_list(&mut self) -> crate::server::connections::ProcessList {
+    /// The connections this session may see, for `information_schema.PROCESSLIST`,
+    /// or `None` when `plan_use` does not touch `information_schema` (zero overhead
+    /// on normal queries).
+    fn process_list_for(
+        &mut self,
+        plan_use: &PlanUse,
+    ) -> Option<crate::server::connections::ProcessList> {
+        if !plan_use.uses_info_schema {
+            return None;
+        }
         let can_see_all = self
             .session
             .effective_privileges(&self.acl_store)
             .can_see_all_processes();
-        crate::server::connections::ProcessList::new(
+        Some(crate::server::connections::ProcessList::new(
             self.connections.clone(),
             self.session.account.clone(),
             can_see_all,
-        )
+        ))
     }
 
     /// Send a result set of `rows` under columns of the given names and types.
@@ -7580,7 +7619,7 @@ impl QueryEngine {
         {
             // As in MySQL: without FULL, Info shows the first 100
             // characters of the statement. A user sees their own
-            // connections; `root` (in place of the PROCESS privilege) all.
+            // connections; PROCESS or SUPER sees all.
             let full = sql_upper.starts_with("SHOW FULL");
             use crate::catalog::DataType;
             let rows = self.processlist_rows(|info| {
@@ -7725,12 +7764,15 @@ impl QueryEngine {
                     .cloned()
             };
             let proc_name = proc_name.as_str();
-            // Visibility check for SHOW CREATE PROCEDURE/FUNCTION: definer,
-            // SELECT on mysql.procedures, SUPER, or routine privilege.
-            if let Some(ref def) = proc_def {
+            // Visibility check for SHOW CREATE PROCEDURE/FUNCTION BEFORE revealing
+            // whether the routine exists (prevents routine name enumeration):
+            // definer (if present), SELECT on mysql.procedures, SUPER, or routine privilege.
+            {
                 let allowed = {
                     let eff = self.session.effective_privileges(&self.acl_store);
-                    def.definer == eff.account
+                    proc_def
+                        .as_ref()
+                        .is_some_and(|def| def.definer == eff.account)
                         || eff.has_privilege(&RequiredPrivilege::global(Privilege::Super))
                         || eff.has_privilege(&RequiredPrivilege::select(
                             crate::catalog::system_tables::SYSTEM_DATABASE,
@@ -7957,31 +7999,49 @@ impl QueryEngine {
         parts
     }
 
-    /// Extract the value from SET sql_mode / SET @@sql_mode / SET SESSION sql_mode.
-    /// Returns None if the SQL is not a sql_mode SET statement.
-    fn extract_sql_mode_value(sql: &str) -> Option<String> {
+    /// Whether a `SET` statement targets a `GLOBAL` variable (including
+    /// `SET GLOBAL ...`, `SET @@GLOBAL....`, and `SET @@ GLOBAL....`).
+    fn is_global_set_statement(trimmed: &str) -> bool {
+        if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"SET ") {
+            return false;
+        }
+        let rest = trimmed[4..].trim_start();
+        if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"GLOBAL ") {
+            return true;
+        }
+        if let Some(after_at) = rest.strip_prefix("@@") {
+            let after_at = after_at.trim_start();
+            if after_at.len() >= 7 && after_at.as_bytes()[..7].eq_ignore_ascii_case(b"GLOBAL.") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extract `(is_global, value)` from `SET [SESSION | GLOBAL] sql_mode` /
+    /// `SET @@[SESSION. | GLOBAL.]sql_mode`. Returns `None` if not a `sql_mode` SET.
+    fn extract_sql_mode_value(sql: &str) -> Option<(bool, String)> {
         let trimmed = sql.trim();
         if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"SET ") {
             return None;
         }
         let upper = trimmed.to_uppercase();
-        // Match: SET SQL_MODE, SET @@SQL_MODE, SET @@SESSION.SQL_MODE, SET SESSION SQL_MODE
-        let rest = {
-            let r = upper.strip_prefix("SET ")?;
-            r.trim()
-        };
-        let rest = if let Some(r) = rest.strip_prefix("@@SESSION.") {
-            r.trim()
-        } else if let Some(r) = rest.strip_prefix("@@GLOBAL.") {
-            r.trim()
-        } else if let Some(r) = rest.strip_prefix("@@") {
-            r.trim()
+        let rest = upper.strip_prefix("SET ")?.trim();
+        let (is_global, rest) = if let Some(r) = rest.strip_prefix("@@") {
+            let r = r.trim();
+            if let Some(s) = r.strip_prefix("SESSION.") {
+                (false, s.trim())
+            } else if let Some(s) = r.strip_prefix("GLOBAL.") {
+                (true, s.trim())
+            } else {
+                (false, r)
+            }
         } else if let Some(r) = rest.strip_prefix("SESSION ") {
-            r.trim()
+            (false, r.trim())
         } else if let Some(r) = rest.strip_prefix("GLOBAL ") {
-            r.trim()
+            (true, r.trim())
         } else {
-            rest
+            (false, rest)
         };
         // Must be exactly "SQL_MODE" followed by '=' or whitespace, not "SQL_MODE_FOO"
         if !rest.starts_with("SQL_MODE") {
@@ -7994,7 +8054,7 @@ impl QueryEngine {
         // Find the '=' and extract value from original sql (preserve case)
         let eq_pos = sql.find('=')?;
         let val = sql[eq_pos + 1..].trim().trim_end_matches(';');
-        Some(val.to_string())
+        Some((is_global, val.to_string()))
     }
 
     async fn try_handle_system_variable(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
@@ -8287,6 +8347,27 @@ impl QueryEngine {
         use crate::catalog::ViewDef;
 
         let view_name = self.table_name(view_name)?;
+        if crate::catalog::info_schema::is_info_schema_db(&view_name.database) {
+            return self
+                .send_error(
+                    1044,
+                    "42000",
+                    "Access denied for user to database 'information_schema'",
+                )
+                .await;
+        }
+        if crate::catalog::system_tables::is_system_table(&view_name) {
+            return self
+                .send_error(
+                    3554,
+                    "HY000",
+                    &format!(
+                        "Access to data dictionary table '{}' is rejected.",
+                        view_name
+                    ),
+                )
+                .await;
+        }
         let definer = match self.resolve_and_check_definer(opt_definer) {
             Ok(d) => d,
             Err(e) => return self.send_authz_error(&e).await,
@@ -8327,8 +8408,7 @@ impl QueryEngine {
                         reqs.extend(self.extract_required_privileges(&resolved, &catalog, false));
                         Ok(())
                     }
-                    Err(e @ crate::sql::SqlError::TableNotFound(_)) => Err(Ok(e)),
-                    Err(_) => Ok(()),
+                    Err(e) => Err(Ok(e)),
                 }
             }
         };
@@ -9562,8 +9642,20 @@ impl QueryEngine {
         proc_name: &str,
         call_args: &[sqlparser::ast::Expr],
     ) -> ProtocolResult<()> {
-        // Look up procedure in catalog
+        // Check EXECUTE privilege BEFORE revealing whether the routine exists
+        // (prevents unprivileged routine name enumeration).
         let (database, proc_name) = self.routine_name(proc_name)?;
+        if let Err(err) = self.authorize_requirements(&[RequiredPrivilege::execute_routine(
+            crate::sql::RoutineKind::Procedure,
+            &database,
+            &proc_name,
+        )
+        .into()])
+        {
+            return self.send_authz_error(&err).await;
+        }
+
+        // Look up procedure in catalog
         let proc_def = {
             let catalog = self.catalog.read();
             catalog.get_procedure(&database, &proc_name).cloned()
@@ -9577,17 +9669,6 @@ impl QueryEngine {
                 )
                 .await;
         };
-
-        // Check EXECUTE privilege on the procedure before entering its body.
-        if let Err(err) = self.authorize_requirements(&[RequiredPrivilege::execute_routine(
-            crate::sql::RoutineKind::Procedure,
-            &database,
-            &proc_name,
-        )
-        .into()])
-        {
-            return self.send_authz_error(&err).await;
-        }
 
         // Switch security context for SQL SECURITY DEFINER procedures (MySQL 1449 if missing).
         let pushed_definer = if proc_def.sql_security == crate::sql::SqlSecurity::Definer {
@@ -10556,7 +10637,10 @@ impl QueryEngine {
         }
         let columns = plan.output_columns_with_collation(self.session.collation_connection);
         let privs = self.info_schema_privileges(&plan_use);
-        let result = self.run_select_buffered(plan, txn_context, privs).await;
+        let procs = self.process_list_for(&plan_use);
+        let result = self
+            .run_select_buffered(plan, txn_context, privs, procs)
+            .await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
                 .end_implicit_txn(txn_id, false)
@@ -10575,6 +10659,7 @@ impl QueryEngine {
         plan: PhysicalPlan,
         txn_context: TransactionContext,
         privs: Option<Arc<crate::sql::EffectivePrivileges>>,
+        procs: Option<crate::server::connections::ProcessList>,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
         let mvcc = self.mvcc.clone();
         let txn_context = Some(txn_context);
@@ -10587,7 +10672,7 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list())
+        .with_processes(procs)
         .with_privileges(privs)
         .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
@@ -10618,6 +10703,13 @@ impl QueryEngine {
     }
 
     async fn execute_sql_silent_inner(&mut self, sql: &str) -> Result<u64, String> {
+        // ACL statements must never fall through to the legacy sqlparser/Resolver path.
+        if crate::sql::acl_stmt::parse(sql).is_some() {
+            if self.trigger_depth > 0 {
+                return Err(COMMIT_IN_TRIGGER.to_string());
+            }
+            return Err("ACL statements are not supported inside stored routines".to_string());
+        }
         // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
         if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
             let stmt = parsed.map_err(|e| e.message())?;
@@ -10814,7 +10906,7 @@ impl QueryEngine {
             self.session.user_variables(),
         )
         .with_temp_storage(self.temp.clone())
-        .with_processes(self.process_list())
+        .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection);
         // A schema change made holding table locks moves them after.
@@ -10877,6 +10969,18 @@ impl QueryEngine {
         self.mdl.release_user_locks();
         self.release_table_locks();
         self.session.reset();
+        // Restore default login roles (never leak elevated SET ROLE state across pooled borrowers).
+        if let Some(ref acct) = self.session.account.clone() {
+            let snap = self.acl_store.snapshot();
+            let activate_all = self
+                .activate_all_roles_on_login
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let default_roles = snap
+                .get_user(acct)
+                .map(|u| snap.login_roles(u, activate_all))
+                .unwrap_or_default();
+            self.session.set_active_roles(default_roles);
+        }
         // The reset cleared the session's copy of the stored functions.
         self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();

@@ -1911,6 +1911,8 @@ impl Catalog {
             Some(view) => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 view.query_sql.hash(&mut hasher);
+                view.definer.hash(&mut hasher);
+                view.sql_security.hash(&mut hasher);
                 ObjectStamp::View(hasher.finish())
             }
             None => ObjectStamp::Missing,

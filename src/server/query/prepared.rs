@@ -73,6 +73,7 @@ pub struct PreparedStatementManager {
 pub(crate) fn refuse_unpreparable(sql: &str) -> ProtocolResult<()> {
     use crate::sql::txn_stmt::{parse, TxnStmt};
     let refused = is_diagnostic(sql)
+        || crate::sql::acl_stmt::parse(sql).is_some()
         || matches!(
             parse(sql),
             Some(Ok(TxnStmt::LockTables(_)
