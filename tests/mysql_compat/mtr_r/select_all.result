@@ -53,14 +53,14 @@ COUNT(NULL)
 2
 select * from t2 order by fld3;
 auto	fld1	companynr	fld3	fld4
+2	11401	37	breaking	dreaded
 1	1	0	Omaha	teethe
 3	11402	37	Romans	scholastics
-2	11401	37	breaking	dreaded
 select fld3 from t2 order by fld3 desc;
 fld3
-breaking
 Romans
 Omaha
+breaking
 select * from t2 limit 2;
 auto	fld1	companynr	fld3	fld4
 1	1	0	Omaha	teethe

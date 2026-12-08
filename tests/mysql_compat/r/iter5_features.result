@@ -93,8 +93,13 @@ SELECT 6;
 # SHOW COLLATION
 SHOW COLLATION LIKE 'utf8mb4%';
 Collation	Charset	Id	Default	Compiled	Sortlen	Pad_attribute
-utf8mb4_general_ci	utf8mb4	45	Yes	Yes	1	PAD SPACE
+utf8mb4_0900_ai_ci	utf8mb4	255	Yes	Yes	0	NO PAD
+utf8mb4_0900_as_ci	utf8mb4	305		Yes	0	NO PAD
+utf8mb4_0900_as_cs	utf8mb4	278		Yes	0	NO PAD
+utf8mb4_bin	utf8mb4	46		Yes	1	PAD SPACE
+utf8mb4_general_ci	utf8mb4	45		Yes	1	PAD SPACE
+utf8mb4_unicode_ci	utf8mb4	224		Yes	8	PAD SPACE
 # SHOW CHARACTER SET
 SHOW CHARACTER SET LIKE 'utf8mb4%';
 Charset	Description	Default collation	Maxlen
-utf8mb4	UTF-8 Unicode	utf8mb4_general_ci	4
+utf8mb4	UTF-8 Unicode	utf8mb4_0900_ai_ci	4

@@ -62,9 +62,9 @@ INSERT INTO t1 VALUES ('alice'), ('BOB'), ('Charlie');
 CREATE TABLE t2 AS SELECT name, UPPER(name) AS upper_name, LENGTH(name) AS name_len FROM t1;
 SELECT * FROM t2 ORDER BY name;
 name	upper_name	name_len
+alice	ALICE	5
 BOB	BOB	3
 Charlie	CHARLIE	7
-alice	ALICE	5
 DROP TABLE t1, t2;
 CREATE TABLE t1 AS SELECT 1 AS a, 'hello' AS b, 3.14 AS c;
 SELECT * FROM t1;

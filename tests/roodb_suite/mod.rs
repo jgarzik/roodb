@@ -12,6 +12,7 @@ mod harness;
 pub mod auth;
 pub mod cluster;
 pub mod cluster_binary;
+pub mod collation;
 pub mod config_file;
 pub mod crash;
 pub mod ddl;

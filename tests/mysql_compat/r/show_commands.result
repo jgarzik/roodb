@@ -28,7 +28,7 @@ show_t1	CREATE TABLE `show_t1` (
   `id` INT NOT NULL,
   `name` VARCHAR(50),
   PRIMARY KEY (`id`)
-) ENGINE=RooDB DEFAULT CHARSET=utf8mb4
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 SHOW WARNINGS;
 Level	Code	Message
 DROP TABLE show_t1;

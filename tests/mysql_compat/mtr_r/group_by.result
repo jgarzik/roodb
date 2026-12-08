@@ -118,15 +118,11 @@ a
 A
 B
 NULL
-a
-b
 SELECT a,count(*) FROM t1 GROUP BY a;
 a	COUNT(NULL)
-A	4
-B	4
+A	5
+B	5
 NULL	3
-a	1
-b	1
 drop table t1;
 CREATE TABLE t1 (
 a char(193) default NULL,

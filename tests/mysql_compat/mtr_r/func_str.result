@@ -177,4 +177,4 @@ LOCATE('lo','hello',2)
 4
 SELECT INSTR('hello', 'HE');
 INSTR('hello','HE')
-0
+1
