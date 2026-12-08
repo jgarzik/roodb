@@ -219,14 +219,11 @@ async fn show_processlist_columns_and_info() {
 async fn a_user_sees_only_their_own_connections() {
     let server = TestServer::start("processlist_users").await;
     let mut root = server.connect().await;
-    root.query_drop(
-        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
-         VALUES ('pl_user', '%', '', 'mysql_native_password', FALSE, FALSE)",
-    )
-    .await
-    .unwrap();
-    let mut user = server.connect_as("pl_user", "").await.unwrap();
-    let mut user2 = server.connect_as("pl_user", "").await.unwrap();
+    root.query_drop("CREATE USER 'pl_user'@'%' IDENTIFIED BY ''")
+        .await
+        .unwrap();
+    let mut user = server.connect_as_no_db("pl_user", "").await.unwrap();
+    let mut user2 = server.connect_as_no_db("pl_user", "").await.unwrap();
     let user2_id = connection_id(&mut user2).await;
     let root_id = connection_id(&mut root).await;
 
@@ -251,9 +248,7 @@ async fn a_user_sees_only_their_own_connections() {
     assert!(all.contains(&user2_id) && all.contains(&root_id));
     drop(user);
     drop(user2);
-    root.query_drop("DELETE FROM mysql.users WHERE username = 'pl_user'")
-        .await
-        .unwrap();
+    root.query_drop("DROP USER 'pl_user'@'%'").await.unwrap();
 }
 
 /// `SHOW GLOBAL STATUS LIKE 'Threads_connected'`: the open connections, as

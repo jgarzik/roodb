@@ -559,18 +559,12 @@ async fn test_alter_table_requires_privileges() {
     root.query_drop("CREATE TABLE alt_priv (id INT PRIMARY KEY, a INT)")
         .await
         .unwrap();
-    root.query_drop(
-        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
-         VALUES ('alt_reader', '%', '', 'mysql_native_password', FALSE, FALSE)",
-    )
-    .await
-    .unwrap();
-    root.query_drop(
-        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
-         VALUES ('alt_reader', '%', 'USER', 'SELECT', 'TABLE', 'test', 'alt_priv', FALSE)",
-    )
-    .await
-    .unwrap();
+    root.query_drop("CREATE USER 'alt_reader'@'%' IDENTIFIED BY ''")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT ON test.alt_priv TO 'alt_reader'@'%'")
+        .await
+        .unwrap();
 
     // User with only SELECT must be denied ALTER TABLE.
     let mut reader = server.connect_as("alt_reader", "").await.unwrap();
@@ -578,15 +572,12 @@ async fn test_alter_table_requires_privileges() {
         .query_drop("ALTER TABLE alt_priv ADD COLUMN b INT")
         .await
         .expect_err("unprivileged user must not be allowed to ALTER TABLE");
-    assert_eq!(code(&err), 1045, "expected access denied, got {err}");
+    assert_eq!(code(&err), 1142, "expected table command denied, got {err}");
 
     // Granting ALTER allows ADD COLUMN, but NOT RENAME TO (needs DROP + CREATE + INSERT).
-    root.query_drop(
-        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
-         VALUES ('alt_reader', '%', 'USER', 'ALTER', 'TABLE', 'test', 'alt_priv', FALSE)",
-    )
-    .await
-    .unwrap();
+    root.query_drop("GRANT ALTER ON test.alt_priv TO 'alt_reader'@'%'")
+        .await
+        .unwrap();
     reader
         .query_drop("ALTER TABLE alt_priv ADD COLUMN b INT")
         .await
@@ -596,17 +587,15 @@ async fn test_alter_table_requires_privileges() {
         .query_drop("ALTER TABLE alt_priv RENAME TO alt_priv2")
         .await
         .expect_err("ALTER alone must not permit RENAME TO");
-    assert_eq!(code(&err), 1045, "expected access denied, got {err}");
+    assert_eq!(code(&err), 1142, "expected table command denied, got {err}");
 
     // Granting DROP on old table + CREATE, INSERT on new table permits RENAME TO.
-    root.query_drop(
-        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
-         VALUES ('alt_reader', '%', 'USER', 'DROP', 'TABLE', 'test', 'alt_priv', FALSE), \
-                ('alt_reader', '%', 'USER', 'CREATE', 'TABLE', 'test', 'alt_priv2', FALSE), \
-                ('alt_reader', '%', 'USER', 'INSERT', 'TABLE', 'test', 'alt_priv2', FALSE)",
-    )
-    .await
-    .unwrap();
+    root.query_drop("GRANT DROP ON test.alt_priv TO 'alt_reader'@'%'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT CREATE, INSERT ON test.alt_priv2 TO 'alt_reader'@'%'")
+        .await
+        .unwrap();
     reader
         .query_drop("ALTER TABLE alt_priv RENAME TO alt_priv2")
         .await
@@ -614,12 +603,7 @@ async fn test_alter_table_requires_privileges() {
 
     drop(reader);
     root.query_drop("DROP TABLE alt_priv2").await.unwrap();
-    root.query_drop("DELETE FROM mysql.grants WHERE grantee = 'alt_reader'")
-        .await
-        .unwrap();
-    root.query_drop("DELETE FROM mysql.users WHERE username = 'alt_reader'")
-        .await
-        .unwrap();
+    root.query_drop("DROP USER 'alt_reader'@'%'").await.unwrap();
     server.shutdown().await;
 }
 

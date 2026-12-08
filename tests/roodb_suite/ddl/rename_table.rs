@@ -284,20 +284,15 @@ async fn test_rename_table_requires_privileges() {
     root.query_drop("CREATE TABLE rnp_old (id INT PRIMARY KEY)")
         .await
         .unwrap();
-    root.query_drop(
-        "INSERT INTO mysql.users (username, host, password_hash, auth_plugin, account_locked, password_expired) \
-         VALUES ('rn_user', '%', '', 'mysql_native_password', FALSE, FALSE)",
-    )
-    .await
-    .unwrap();
-    root.query_drop(
-        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
-         VALUES ('rn_user', '%', 'USER', 'ALTER', 'TABLE', 'test', 'rnp_old', FALSE), \
-                ('rn_user', '%', 'USER', 'DROP', 'TABLE', 'test', 'rnp_old', FALSE), \
-                ('rn_user', '%', 'USER', 'CREATE', 'TABLE', 'test', 'rnp_new', FALSE)",
-    )
-    .await
-    .unwrap();
+    root.query_drop("CREATE USER 'rn_user'@'%' IDENTIFIED BY ''")
+        .await
+        .unwrap();
+    root.query_drop("GRANT ALTER, DROP ON test.rnp_old TO 'rn_user'@'%'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT CREATE ON test.rnp_new TO 'rn_user'@'%'")
+        .await
+        .unwrap();
 
     // Missing INSERT on target -> denied.
     let mut user = server.connect_as("rn_user", "").await.unwrap();
@@ -305,26 +300,18 @@ async fn test_rename_table_requires_privileges() {
         .query_drop("RENAME TABLE rnp_old TO rnp_new")
         .await
         .expect_err("RENAME TABLE must require INSERT on target");
-    assert_eq!(code(&err), 1045, "{err}");
+    assert_eq!(code(&err), 1142, "{err}");
 
     // Granting INSERT on target allows RENAME TABLE.
-    root.query_drop(
-        "INSERT INTO mysql.grants (grantee, grantee_host, grantee_type, privilege, object_type, database_name, table_name, with_grant_option) \
-         VALUES ('rn_user', '%', 'USER', 'INSERT', 'TABLE', 'test', 'rnp_new', FALSE)",
-    )
-    .await
-    .unwrap();
+    root.query_drop("GRANT INSERT ON test.rnp_new TO 'rn_user'@'%'")
+        .await
+        .unwrap();
     user.query_drop("RENAME TABLE rnp_old TO rnp_new")
         .await
         .expect("full privileges should permit RENAME TABLE");
 
     drop(user);
     root.query_drop("DROP TABLE rnp_new").await.unwrap();
-    root.query_drop("DELETE FROM mysql.grants WHERE grantee = 'rn_user'")
-        .await
-        .unwrap();
-    root.query_drop("DELETE FROM mysql.users WHERE username = 'rn_user'")
-        .await
-        .unwrap();
+    root.query_drop("DROP USER 'rn_user'@'%'").await.unwrap();
     server.shutdown().await;
 }

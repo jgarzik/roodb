@@ -5907,6 +5907,13 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
             "Access denied for user to database 'information_schema'",
         ));
     }
+    if crate::catalog::system_tables::is_system_table(name) {
+        return Err(SqlError::mysql(
+            3554,
+            "HY000",
+            format!("Access to system table '{}' is rejected.", name),
+        ));
+    }
     Ok(())
 }
 

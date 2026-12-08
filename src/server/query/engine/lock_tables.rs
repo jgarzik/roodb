@@ -309,18 +309,20 @@ impl QueryEngine {
         }
 
         let locks = self.table_locks_of(&specs)?;
-        let required: Vec<RequiredPrivilege> = locks
+        let mut required: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
+        for lock in locks
             .iter()
             .filter(|lock| !lock.implicit && !lock.temporary)
-            .map(|lock| RequiredPrivilege::select(&lock.table.database, &lock.table.table))
-            .collect();
-        if let Err(message) = self.check_authorization(&required).await {
-            return Err(QueryError::new(
-                codes::ER_ACCESS_DENIED,
-                states::GENERAL_ERROR,
-                message,
-            ));
+        {
+            required
+                .push(RequiredPrivilege::select(&lock.table.database, &lock.table.table).into());
+            required.push(
+                RequiredPrivilege::lock_tables(&lock.table.database, &lock.table.table).into(),
+            );
         }
+        let _auth = self
+            .authorize_requirements(&required)
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
         let names: Vec<(TableName, crate::txn::MdlMode)> = locks
             .iter()
             .filter(|lock| !lock.temporary)

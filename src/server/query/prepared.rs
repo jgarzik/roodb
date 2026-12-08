@@ -12,7 +12,7 @@ use std::sync::Arc;
 use sqlparser::ast::{self as sp, Expr, Statement, Value};
 
 use crate::executor::exec_expr::CompiledPlan;
-use crate::sql::privileges::RequiredPrivilege;
+use crate::sql::privileges::PrivilegeRequirement;
 
 use super::error::{ProtocolError, ProtocolResult};
 
@@ -24,7 +24,7 @@ pub struct CachedPlan {
     /// Compiled physical plan and expressions (shared read-only across executions)
     pub compiled: Arc<CompiledPlan>,
     /// Required privileges for authorization
-    pub required_privileges: Arc<[RequiredPrivilege]>,
+    pub required_privileges: Arc<[PrivilegeRequirement]>,
     /// Schema version when this plan was cached (invalidate on DDL)
     pub schema_version: u64,
     /// Session temporary-table schema version when this plan was cached

@@ -85,6 +85,20 @@ impl ServerManager {
         Conn::new(opts).await
     }
 
+    /// Connect as `user` without selecting an initial database.
+    pub async fn connect_as_no_db(&self, user: &str, password: &str) -> mysql_async::Result<Conn> {
+        let base = {
+            let state = self.inner.lock().unwrap();
+            state.opts.clone().expect("Server not initialized")
+        };
+        let opts: Opts = OptsBuilder::from_opts(base)
+            .user(Some(user))
+            .pass(Some(password))
+            .db_name(Option::<String>::None)
+            .into();
+        Conn::new(opts).await
+    }
+
     /// Get the server port.
     pub fn port(&self) -> u16 {
         let state = self.inner.lock().unwrap();
