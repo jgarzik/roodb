@@ -1458,6 +1458,7 @@ impl ExecutorEngine {
                 order_by,
                 limit,
                 pk_column_indices,
+                ignore,
             } => {
                 let mut compiled_assigns = Vec::with_capacity(assignments.len());
                 for (col, _) in assignments {
@@ -1512,6 +1513,7 @@ impl ExecutorEngine {
                     })
                     .with_indexes(self.table_indexes(table)?)
                     .with_columns(self.table_resolved_columns(table)?)
+                    .with_ignore(*ignore)
                     .with_trigger_host(self.trigger_host.clone()),
                 ))
             }
@@ -1526,6 +1528,7 @@ impl ExecutorEngine {
                 index_scan,
                 order_by,
                 limit,
+                ignore: _,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let compiled_kv = key_value.as_ref().map(|_| Self::take_expr(exprs, cursor));

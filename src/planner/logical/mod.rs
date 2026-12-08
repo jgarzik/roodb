@@ -598,6 +598,19 @@ pub struct ResolvedJoin {
     pub condition: Option<ResolvedExpr>,
 }
 
+/// Unified read-vs-write table access descriptor derived from a resolved DML statement.
+///
+/// ACL authorization, MDL lock acquisition, `LOCK TABLES` checks, and trigger
+/// active-table tracking (1442) all consume this descriptor so they never
+/// disagree on which tables a statement writes vs reads.
+#[derive(Debug, Clone, Default)]
+pub struct DmlTableAccess {
+    /// Distinct base tables mutated by this statement.
+    pub write_targets: Vec<TableName>,
+    /// Distinct base tables read by this statement (may overlap `write_targets`).
+    pub read_tables: Vec<TableName>,
+}
+
 /// Resolved assignment for UPDATE
 #[derive(Debug, Clone)]
 pub struct ResolvedAssignment {
@@ -843,6 +856,9 @@ pub enum ResolvedStatement {
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
+        /// Optional view security boundary when updating through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -852,6 +868,9 @@ pub enum ResolvedStatement {
         order_by: Vec<(ResolvedExpr, bool)>, // (expr, ascending)
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
+        /// Optional view security boundary when deleting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// SELECT with resolved references
     Select(ResolvedSelect),
@@ -1056,6 +1075,7 @@ pub enum LogicalPlan {
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
     },
 
     /// DELETE rows from a table
@@ -1065,6 +1085,7 @@ pub enum LogicalPlan {
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
+        ignore: bool,
     },
 
     // ============ DDL Operations (passthrough) ============

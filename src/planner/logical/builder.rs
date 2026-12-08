@@ -79,6 +79,7 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
                 ..
             } => {
                 let assigns = assignments
@@ -92,6 +93,7 @@ impl LogicalPlanBuilder {
                     order_by,
                     limit,
                     index_hints,
+                    ignore,
                 })
             }
             ResolvedStatement::Delete {
@@ -100,6 +102,7 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
                 ..
             } => Ok(LogicalPlan::Delete {
                 table,
@@ -107,6 +110,7 @@ impl LogicalPlanBuilder {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             }),
             ResolvedStatement::CreateTable {
                 name,

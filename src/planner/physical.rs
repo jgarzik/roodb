@@ -311,6 +311,7 @@ pub enum PhysicalPlan {
         limit: Option<usize>,
         /// Primary key column indices (positions in the full table row)
         pk_column_indices: Vec<usize>,
+        ignore: bool,
     },
 
     /// DELETE rows from a table
@@ -329,6 +330,7 @@ pub enum PhysicalPlan {
         index_scan: Option<DmlIndexScan>,
         order_by: Vec<(ResolvedExpr, bool)>,
         limit: Option<usize>,
+        ignore: bool,
     },
 
     // ============ DDL Operations ============
@@ -894,6 +896,17 @@ impl PhysicalPlan {
                 | PhysicalPlan::Update { .. }
                 | PhysicalPlan::Delete { .. }
         )
+    }
+
+    /// Distinct target base tables written by this DML plan (empty for non-DML).
+    pub fn write_targets(&self) -> Vec<TableName> {
+        match self {
+            PhysicalPlan::Insert { table, .. }
+            | PhysicalPlan::InsertSelect { table, .. }
+            | PhysicalPlan::Update { table, .. }
+            | PhysicalPlan::Delete { table, .. } => vec![table.clone()],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -2658,6 +2671,7 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -2702,6 +2716,7 @@ impl PhysicalPlanner {
                     order_by: final_order_by,
                     limit,
                     pk_column_indices,
+                    ignore,
                 })
             }
 
@@ -2711,6 +2726,7 @@ impl PhysicalPlanner {
                 order_by,
                 limit,
                 index_hints,
+                ignore,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -2735,6 +2751,7 @@ impl PhysicalPlanner {
                     index_scan: access.index_scan,
                     order_by: final_order_by,
                     limit,
+                    ignore,
                 })
             }
 

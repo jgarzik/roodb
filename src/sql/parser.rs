@@ -50,6 +50,9 @@ pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
 /// `sqlparser` 0.61's `Statement::Update { returning, .. }`.
 pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
 pub const UPDATE_ORDER_DESC_SENTINEL: &str = "__roodb_upd_ord_desc__";
+/// Sentinel alias used to carry `UPDATE IGNORE` / `DELETE IGNORE` through
+/// `sqlparser` 0.61's `returning` clause.
+pub const DML_IGNORE_SENTINEL: &str = "__roodb_dml_ignore__";
 /// Sentinel database name prefix used to carry `ALTER DATABASE [db] ...`
 /// through `sqlparser` 0.61's `Statement::CreateDatabase`.
 pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
@@ -502,7 +505,8 @@ impl Parser {
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
             || (contains_ascii_ci(&cur, "CHECK") && contains_ascii_ci(&cur, "TABLE"))
-            || (contains_ascii_ci(&cur, "UPDATE") && contains_ascii_ci(&cur, "ORDER"))
+            || contains_ascii_ci(&cur, "UPDATE")
+            || contains_ascii_ci(&cur, "DELETE")
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
                 cur = Cow::Owned(s);
@@ -703,10 +707,10 @@ impl Parser {
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
 
-        // Top-level `[EXPLAIN [FORMAT [=] ...]] UPDATE ... SET ... ORDER BY ... [LIMIT ...]`
-        // `sqlparser` 0.61 omits `ORDER BY` on `Statement::Update` (supporting it
-        // only on `DELETE`), while accepting `RETURNING <items>` in the exact
-        // same syntactic position between `WHERE` and `LIMIT`.
+        // Top-level `[EXPLAIN [FORMAT [=] ...]] UPDATE ...` and `DELETE ...`
+        // Normalizes MySQL syntax that `sqlparser` 0.61 omits:
+        // - `UPDATE [LOW_PRIORITY] [IGNORE] t1, t2 SET ... [ORDER BY ...] [LIMIT ...]`
+        // - `DELETE [LOW_PRIORITY] [QUICK] [IGNORE] [t1.*, ...] FROM ... [USING ...]`
         {
             let mut k = 0;
             if word_eq(k, "EXPLAIN") || word_eq(k, "DESC") || word_eq(k, "DESCRIBE") {
@@ -725,90 +729,270 @@ impl Parser {
                 }
             }
             if word_eq(k, "UPDATE") {
+                let mut mod_end = k + 1;
+                let mut saw_ignore = false;
+                while mod_end < toks.len() {
+                    if word_eq(mod_end, "LOW_PRIORITY") {
+                        mod_end += 1;
+                    } else if word_eq(mod_end, "IGNORE") {
+                        saw_ignore = true;
+                        mod_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let has_mods = mod_end > k + 1;
+
                 let mut d = 0i32;
-                let mut saw_set = false;
+                let mut set_idx: Option<usize> = None;
+                let mut table_commas: Vec<usize> = Vec::new();
                 let mut ord_idx: Option<usize> = None;
-                for (p, tok) in toks.iter().enumerate().skip(k + 1) {
+                let mut limit_or_semi: Option<usize> = None;
+                for (p, tok) in toks.iter().enumerate().skip(mod_end) {
                     match tok.kind {
                         TokKind::LParen => d += 1,
                         TokKind::RParen => d -= 1,
+                        TokKind::Comma if d == 0 && set_idx.is_none() => {
+                            table_commas.push(p);
+                        }
                         _ if d == 0 => {
-                            if !saw_set && word_eq(p, "SET") {
-                                saw_set = true;
-                            } else if saw_set && word_eq(p, "ORDER") && word_eq(p + 1, "BY") {
+                            if set_idx.is_none() && word_eq(p, "SET") {
+                                set_idx = Some(p);
+                            } else if set_idx.is_some()
+                                && ord_idx.is_none()
+                                && word_eq(p, "ORDER")
+                                && word_eq(p + 1, "BY")
+                            {
                                 ord_idx = Some(p);
+                            } else if set_idx.is_some()
+                                && limit_or_semi.is_none()
+                                && (word_eq(p, "LIMIT")
+                                    || (tok.kind == TokKind::Other
+                                        && &sql[tok.start..tok.end] == ";"))
+                            {
+                                limit_or_semi = Some(p);
                                 break;
                             }
                         }
                         _ => {}
                     }
                 }
-                if let Some(op) = ord_idx {
-                    let mut end_tok = toks.len();
-                    let mut d2 = 0i32;
-                    for (q, tok) in toks.iter().enumerate().skip(op + 2) {
-                        match tok.kind {
-                            TokKind::LParen => d2 += 1,
-                            TokKind::RParen => d2 -= 1,
-                            _ if d2 == 0
-                                && (word_eq(q, "LIMIT")
-                                    || (tok.kind == TokKind::Other
-                                        && &sql[tok.start..tok.end] == ";")) =>
-                            {
-                                end_tok = q;
+
+                if has_mods || !table_commas.is_empty() || ord_idx.is_some() {
+                    let mut ret_items: Vec<String> = Vec::new();
+                    let mut replace_span: Option<(usize, usize)> = None;
+
+                    if let Some(op) = ord_idx {
+                        let end_tok = limit_or_semi.unwrap_or(toks.len());
+                        let mut item_ranges: Vec<(usize, usize)> = Vec::new();
+                        let mut cur_start = op + 2;
+                        let mut d3 = 0i32;
+                        for (q, tok) in toks.iter().enumerate().take(end_tok).skip(op + 2) {
+                            match tok.kind {
+                                TokKind::LParen => d3 += 1,
+                                TokKind::RParen => d3 -= 1,
+                                TokKind::Comma if d3 == 0 => {
+                                    item_ranges.push((cur_start, q));
+                                    cur_start = q + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        item_ranges.push((cur_start, end_tok));
+
+                        let mut valid = !item_ranges.is_empty();
+                        for (s_idx, e_idx) in item_ranges {
+                            if s_idx >= e_idx {
+                                valid = false;
                                 break;
                             }
-                            _ => {}
-                        }
-                    }
-                    // Split items between `op + 2` and `end_tok` by top-level commas.
-                    let mut item_ranges: Vec<(usize, usize)> = Vec::new();
-                    let mut cur_start = op + 2;
-                    let mut d3 = 0i32;
-                    for (q, tok) in toks.iter().enumerate().take(end_tok).skip(op + 2) {
-                        match tok.kind {
-                            TokKind::LParen => d3 += 1,
-                            TokKind::RParen => d3 -= 1,
-                            TokKind::Comma if d3 == 0 => {
-                                item_ranges.push((cur_start, q));
-                                cur_start = q + 1;
+                            let (expr_end, sentinel) = if word_eq(e_idx - 1, "ASC") {
+                                (e_idx - 1, UPDATE_ORDER_ASC_SENTINEL)
+                            } else if word_eq(e_idx - 1, "DESC") {
+                                (e_idx - 1, UPDATE_ORDER_DESC_SENTINEL)
+                            } else {
+                                (e_idx, UPDATE_ORDER_ASC_SENTINEL)
+                            };
+                            if s_idx >= expr_end {
+                                valid = false;
+                                break;
                             }
-                            _ => {}
+                            let expr_sql = &sql[toks[s_idx].start..toks[expr_end - 1].end];
+                            ret_items.push(format!("{expr_sql} AS {sentinel}"));
                         }
-                    }
-                    item_ranges.push((cur_start, end_tok));
-
-                    let mut ret_items = Vec::with_capacity(item_ranges.len());
-                    let mut valid = !item_ranges.is_empty();
-                    for (s_idx, e_idx) in item_ranges {
-                        if s_idx >= e_idx {
-                            valid = false;
-                            break;
-                        }
-                        let (expr_end, sentinel) = if word_eq(e_idx - 1, "ASC") {
-                            (e_idx - 1, UPDATE_ORDER_ASC_SENTINEL)
-                        } else if word_eq(e_idx - 1, "DESC") {
-                            (e_idx - 1, UPDATE_ORDER_DESC_SENTINEL)
+                        if valid {
+                            replace_span = Some((toks[op].start, toks[end_tok - 1].end));
                         } else {
-                            (e_idx, UPDATE_ORDER_ASC_SENTINEL)
-                        };
-                        if s_idx >= expr_end {
-                            valid = false;
-                            break;
+                            ret_items.clear();
                         }
-                        let expr_sql = &sql[toks[s_idx].start..toks[expr_end - 1].end];
-                        ret_items.push(format!("{expr_sql} AS {sentinel}"));
                     }
-                    if valid {
-                        let start_byte = toks[op].start;
-                        let end_byte = toks[end_tok - 1].end;
-                        let mut out = String::with_capacity(sql.len() + 32);
-                        out.push_str(&sql[..start_byte]);
-                        out.push_str("RETURNING ");
-                        out.push_str(&ret_items.join(", "));
-                        out.push_str(&sql[end_byte..]);
-                        return Cow::Owned(out);
+
+                    if saw_ignore {
+                        ret_items.push(format!("1 AS {DML_IGNORE_SENTINEL}"));
+                        if replace_span.is_none() {
+                            let pos = limit_or_semi
+                                .map(|idx| toks[idx].start)
+                                .unwrap_or(sql.len());
+                            replace_span = Some((pos, pos));
+                        }
                     }
+
+                    let mut out = String::with_capacity(sql.len() + 48);
+                    let mut cursor = 0usize;
+                    if has_mods {
+                        out.push_str(&sql[..toks[k].end]);
+                        if mod_end < toks.len() {
+                            out.push(' ');
+                            cursor = toks[mod_end].start;
+                        } else {
+                            cursor = sql.len();
+                        }
+                    }
+                    for comma_idx in table_commas {
+                        let ctok = &toks[comma_idx];
+                        if ctok.start >= cursor {
+                            out.push_str(&sql[cursor..ctok.start]);
+                            out.push_str(" CROSS JOIN ");
+                            cursor = ctok.end;
+                        }
+                    }
+                    if let Some((r_start, r_end)) = replace_span {
+                        if r_start >= cursor {
+                            out.push_str(&sql[cursor..r_start]);
+                            if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
+                                out.push(' ');
+                            }
+                            out.push_str("RETURNING ");
+                            out.push_str(&ret_items.join(", "));
+                            if r_end < sql.len()
+                                && !sql[r_end..]
+                                    .starts_with(|c: char| c.is_ascii_whitespace() || c == ';')
+                            {
+                                out.push(' ');
+                            }
+                            cursor = r_end;
+                        }
+                    }
+                    out.push_str(&sql[cursor..]);
+                    return Cow::Owned(out);
+                }
+            } else if word_eq(k, "DELETE") {
+                let mut mod_end = k + 1;
+                let mut saw_ignore = false;
+                while mod_end < toks.len() {
+                    if word_eq(mod_end, "LOW_PRIORITY") || word_eq(mod_end, "QUICK") {
+                        mod_end += 1;
+                    } else if word_eq(mod_end, "IGNORE") {
+                        saw_ignore = true;
+                        mod_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let has_mods = mod_end > k + 1;
+
+                // Find `.*` suffixes in target table lists:
+                // - `DELETE t1.*, t2.* FROM ...` (between mod_end and top-level FROM)
+                // - `DELETE FROM t1.*, t2.* USING ...` (between FROM and top-level USING)
+                let mut drop_spans: Vec<(usize, usize)> = Vec::new();
+                let mut ret_insert_pos: Option<usize> = None;
+                let mut d = 0i32;
+                let mut from_idx: Option<usize> = None;
+                let mut using_idx: Option<usize> = None;
+                for (p, tok) in toks.iter().enumerate().skip(mod_end) {
+                    match tok.kind {
+                        TokKind::LParen => d += 1,
+                        TokKind::RParen => d -= 1,
+                        _ if d == 0 => {
+                            if from_idx.is_none() && word_eq(p, "FROM") {
+                                from_idx = Some(p);
+                            } else if from_idx.is_some()
+                                && using_idx.is_none()
+                                && word_eq(p, "USING")
+                                && !word_eq(p.saturating_sub(1), "JOIN")
+                            {
+                                // Only top-level USING clause (not `JOIN ... USING (...)`,
+                                // where the next token is `(`).
+                                if toks.get(p + 1).is_none_or(|t| t.kind != TokKind::LParen) {
+                                    using_idx = Some(p);
+                                }
+                            } else if ret_insert_pos.is_none()
+                                && ((word_eq(p, "ORDER") && word_eq(p + 1, "BY"))
+                                    || word_eq(p, "LIMIT")
+                                    || (tok.kind == TokKind::Other
+                                        && &sql[tok.start..tok.end] == ";"))
+                            {
+                                ret_insert_pos = Some(tok.start);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Target list range: either `[mod_end..from_idx)` (form 1) or
+                // `[from_idx+1..using_idx)` (form 2: DELETE FROM targets USING ...).
+                let target_range = if let Some(fi) = from_idx {
+                    if fi > mod_end {
+                        Some((mod_end, fi))
+                    } else {
+                        using_idx.map(|ui| (fi + 1, ui))
+                    }
+                } else {
+                    None
+                };
+                if let Some((t_start, t_end)) = target_range {
+                    let mut p = t_start;
+                    while p + 1 < t_end {
+                        if toks[p].kind == TokKind::Other
+                            && &sql[toks[p].start..toks[p].end] == "."
+                            && toks[p + 1].kind == TokKind::Other
+                            && &sql[toks[p + 1].start..toks[p + 1].end] == "*"
+                        {
+                            drop_spans.push((toks[p].start, toks[p + 1].end));
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                    }
+                }
+
+                if has_mods || !drop_spans.is_empty() {
+                    let mut out = String::with_capacity(sql.len() + 40);
+                    let mut cursor = 0usize;
+                    if has_mods {
+                        out.push_str(&sql[..toks[k].end]);
+                        if mod_end < toks.len() {
+                            out.push(' ');
+                            cursor = toks[mod_end].start;
+                        } else {
+                            cursor = sql.len();
+                        }
+                    }
+                    for (ds, de) in drop_spans {
+                        if ds >= cursor {
+                            out.push_str(&sql[cursor..ds]);
+                            cursor = de;
+                        }
+                    }
+                    if saw_ignore {
+                        let ins = ret_insert_pos.unwrap_or(sql.len());
+                        if ins >= cursor {
+                            out.push_str(&sql[cursor..ins]);
+                            if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
+                                out.push(' ');
+                            }
+                            out.push_str(&format!("RETURNING 1 AS {DML_IGNORE_SENTINEL}"));
+                            if ins < sql.len()
+                                && !sql[ins..]
+                                    .starts_with(|c: char| c.is_ascii_whitespace() || c == ';')
+                            {
+                                out.push(' ');
+                            }
+                            cursor = ins;
+                        }
+                    }
+                    out.push_str(&sql[cursor..]);
+                    return Cow::Owned(out);
                 }
             }
         }

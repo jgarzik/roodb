@@ -486,6 +486,7 @@ async fn test_delete_with_filter() {
         index_scan: None,
         order_by: vec![],
         limit: None,
+        ignore: false,
     };
 
     let mut exec = engine.build(plan).unwrap();

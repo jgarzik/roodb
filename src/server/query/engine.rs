@@ -2220,15 +2220,9 @@ impl QueryEngine {
                 Some(context) if context.txn_id != 0 => context.txn_id,
                 _ => self.lock_owner(),
             };
-            let write_target = match plan {
-                PhysicalPlan::Insert { table, .. }
-                | PhysicalPlan::InsertSelect { table, .. }
-                | PhysicalPlan::Update { table, .. }
-                | PhysicalPlan::Delete { table, .. } => Some(table),
-                _ => None,
-            };
+            let write_targets = plan.write_targets();
             let how = TableUse::of(plan, self.read_lock.as_ref());
-            self.lock_used(owner, plan_use, write_target, how).await?;
+            self.lock_used(owner, plan_use, &write_targets, how).await?;
             if self.is_stale(plan_use) {
                 // The statement's implicit transaction has done nothing
                 // yet. Its metadata locks are kept until the statement
@@ -5025,7 +5019,7 @@ impl QueryEngine {
         &mut self,
         owner: u64,
         plan_use: &PlanUse,
-        write_target: Option<&TableName>,
+        write_targets: &[TableName],
         how: TableUse,
     ) -> ProtocolResult<()> {
         if self.session.current_txn.is_none() && (!plan_use.used.is_empty() || plan_use.uses_temp) {
@@ -5041,7 +5035,7 @@ impl QueryEngine {
                     .lock_metadata(owner, name, wait)
                     .await
                     .map_err(metadata_lock_error)?;
-            } else if how == TableUse::LockingRead || write_target == Some(name) {
+            } else if how == TableUse::LockingRead || write_targets.contains(name) {
                 self.mdl
                     .lock_shared_write(owner, name, wait)
                     .await
@@ -5065,14 +5059,14 @@ impl QueryEngine {
         &mut self,
         _auth: &crate::sql::Authorized,
         plan_use: &PlanUse,
-        write_target: Option<&TableName>,
+        write_targets: &[TableName],
         how: TableUse,
     ) -> ProtocolResult<()> {
         let owner = self
             .session
             .current_txn
             .unwrap_or_else(|| self.lock_owner());
-        self.lock_used(owner, plan_use, write_target, how).await?;
+        self.lock_used(owner, plan_use, write_targets, how).await?;
         if self.is_stale(plan_use) {
             return Err(ProtocolError::Sql(
                 crate::sql::SqlError::TableDefinitionChanged,
@@ -5844,7 +5838,7 @@ impl QueryEngine {
         self.lock_used_now(
             &first_auth,
             &plan_use,
-            None,
+            &[],
             TableUse::reading(read_lock.as_ref()),
         )
         .await?;
@@ -5951,7 +5945,7 @@ impl QueryEngine {
                     self.lock_used_now(
                         &part_auth,
                         &plan_use,
-                        None,
+                        &[],
                         if plan.reads_definition_only() {
                             TableUse::Definition
                         } else {
@@ -6346,7 +6340,7 @@ impl QueryEngine {
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
         let source_rows = if let Some(source_stmt) = source_opt {
-            self.lock_used_now(&temp_auth, &plan_use, None, TableUse::Read)
+            self.lock_used_now(&temp_auth, &plan_use, &[], TableUse::Read)
                 .await?;
             let logical = match LogicalPlanBuilder::build(source_stmt) {
                 Ok(lp) => lp,
@@ -10185,14 +10179,9 @@ impl QueryEngine {
             (plan, plan_use, reqs)
         };
         let auth = self.authorize_requirements(&reqs).map_err(|e| e.message)?;
-        self.lock_used_now(
-            &auth,
-            &plan_use,
-            None,
-            TableUse::reading(read_lock.as_ref()),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        self.lock_used_now(&auth, &plan_use, &[], TableUse::reading(read_lock.as_ref()))
+            .await
+            .map_err(|e| e.to_string())?;
 
         let start = self.statement_start();
         let (mut txn_context, implicit_txn_id) = self
@@ -10408,18 +10397,12 @@ impl QueryEngine {
                 if self.writes_in_read_only(&plan, &plan_use, read_lock.as_ref()) {
                     return Err(read_only_transaction_error().message);
                 }
-                let write_target = match &plan {
-                    PhysicalPlan::Insert { table, .. }
-                    | PhysicalPlan::InsertSelect { table, .. }
-                    | PhysicalPlan::Update { table, .. }
-                    | PhysicalPlan::Delete { table, .. } => Some(table),
-                    _ => None,
-                };
+                let write_targets = plan.write_targets();
                 match self
                     .lock_used_now(
                         &auth,
                         &plan_use,
-                        write_target,
+                        &write_targets,
                         TableUse::of(&plan, read_lock.as_ref()),
                     )
                     .await
@@ -11091,10 +11074,29 @@ pub(super) fn required_privileges_for_stmt(
             assignments,
             filter,
             order_by,
+            view_security,
             ..
         } => {
             let mut privs: Vec<PR> = Vec::new();
-            if !temp.is_temp_table(table) {
+            if let Some(vs) = view_security {
+                privs.push(RequiredPrivilege::update(&vs.view.database, &vs.view.table).into());
+                let base_req =
+                    vec![RequiredPrivilege::update(&table.database, &table.table).into()];
+                let wrapped = match vs.sql_security {
+                    crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        definer: vs.definer.clone(),
+                        requirements: base_req,
+                    },
+                    crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        requirements: base_req,
+                    },
+                };
+                privs.push(wrapped);
+            } else if !temp.is_temp_table(table) {
                 privs.push(RequiredPrivilege::update(&table.database, &table.table).into());
             }
             for expr in assignments
@@ -11111,10 +11113,29 @@ pub(super) fn required_privileges_for_stmt(
             table,
             filter,
             order_by,
+            view_security,
             ..
         } => {
             let mut privs: Vec<PR> = Vec::new();
-            if !temp.is_temp_table(table) {
+            if let Some(vs) = view_security {
+                privs.push(RequiredPrivilege::delete(&vs.view.database, &vs.view.table).into());
+                let base_req =
+                    vec![RequiredPrivilege::delete(&table.database, &table.table).into()];
+                let wrapped = match vs.sql_security {
+                    crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        definer: vs.definer.clone(),
+                        requirements: base_req,
+                    },
+                    crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        requirements: base_req,
+                    },
+                };
+                privs.push(wrapped);
+            } else if !temp.is_temp_table(table) {
                 privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
             }
             for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
