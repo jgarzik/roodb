@@ -349,6 +349,7 @@ mod tests {
             name: "n".to_string(),
             data_type: DataType::Int,
             nullable: true,
+            collation: crate::collation::CollationId::Binary,
         }]
     }
 

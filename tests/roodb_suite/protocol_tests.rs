@@ -285,6 +285,7 @@ fn test_column_definition_encoding() {
         name: "test_col".to_string(),
         data_type: DataType::Int,
         nullable: false,
+        collation: roodb::collation::CollationId::DEFAULT,
     };
 
     let def = ColumnDefinition41::from_output_column(&col, "test_table", "test_db");

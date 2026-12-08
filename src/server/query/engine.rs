@@ -3308,108 +3308,126 @@ impl QueryEngine {
                 name: "Name".to_string(),
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: false,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 1,
                 name: "Engine".to_string(),
                 data_type: crate::catalog::DataType::Varchar(64),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 2,
                 name: "Version".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 3,
                 name: "Row_format".to_string(),
                 data_type: crate::catalog::DataType::Varchar(10),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 4,
                 name: "Rows".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 5,
                 name: "Avg_row_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 6,
                 name: "Data_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 7,
                 name: "Max_data_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 8,
                 name: "Index_length".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 9,
                 name: "Data_free".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 10,
                 name: "Auto_increment".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 11,
                 name: "Create_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 12,
                 name: "Update_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 13,
                 name: "Check_time".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 14,
                 name: "Collation".to_string(),
                 data_type: crate::catalog::DataType::Varchar(32),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 15,
                 name: "Checksum".to_string(),
                 data_type: crate::catalog::DataType::BigInt,
                 nullable: true,
+                collation: crate::collation::CollationId::Binary,
             },
             crate::planner::logical::OutputColumn {
                 id: 16,
                 name: "Create_options".to_string(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
             crate::planner::logical::OutputColumn {
                 id: 17,
                 name: "Comment".to_string(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::Utf8mb3GeneralCi,
             },
         ];
         self.send_collected_result_set(&columns, rows).await
@@ -5808,13 +5826,15 @@ impl QueryEngine {
             .as_bytes()
             .windows(9)
             .any(|w| w.eq_ignore_ascii_case(b"UNION ALL"));
+        let union_collations: Vec<crate::collation::CollationId> =
+            columns.iter().map(|c| c.collation).collect();
         if !is_all {
             // UNION DISTINCT: remove duplicate rows using canonical keys
             let mut seen = std::collections::HashSet::new();
             all_rows.retain(|row| {
-                let key = crate::executor::key::CanonicalKey::from_row(
+                let key = crate::executor::key::CanonicalKey::from_row_collated(
                     row.values(),
-                    crate::collation::CollationId::Binary,
+                    &union_collations,
                 );
                 seen.insert(key)
             });
@@ -5843,8 +5863,11 @@ impl QueryEngine {
                             if let Some(idx) = col_idx {
                                 let va = a.get_opt(idx).unwrap_or(&Datum::Null);
                                 let vb = b.get_opt(idx).unwrap_or(&Datum::Null);
-                                let ord =
-                                    va.cmp_collated(vb, crate::collation::CollationId::Binary);
+                                let col = union_collations
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(crate::collation::CollationId::DEFAULT);
+                                let ord = va.cmp_collated(vb, col);
                                 let ord = if ob_expr.options.asc == Some(false) {
                                     ord.reverse()
                                 } else {
@@ -6442,6 +6465,7 @@ impl QueryEngine {
                     name: (*name).to_string(),
                     data_type: data_type.clone(),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             )
             .collect();
@@ -6470,6 +6494,7 @@ impl QueryEngine {
                 name: (*name).to_string(),
                 data_type: DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::DEFAULT,
             })
             .collect();
 
@@ -7345,6 +7370,7 @@ impl QueryEngine {
                 name: name.clone(),
                 data_type: crate::catalog::DataType::Varchar(255),
                 nullable: true,
+                collation: crate::collation::CollationId::DEFAULT,
             })
             .collect();
         self.send_collected_result_set(&columns, vec![crate::executor::row::Row::new(datums)])
@@ -10148,7 +10174,8 @@ fn expr_privileges(
         E::UnaryOp { expr, .. }
         | E::IsNull { expr, .. }
         | E::BooleanTest { expr, .. }
-        | E::Cast { expr, .. } => expr_privileges(expr, required),
+        | E::Cast { expr, .. }
+        | E::Collate { expr, .. } => expr_privileges(expr, required),
         E::Function { args, .. } => {
             for arg in args {
                 expr_privileges(arg, required);
@@ -10508,6 +10535,7 @@ mod tests {
             name: "c".to_string(),
             data_type: DataType::Int,
             nullable: false,
+            collation: crate::collation::CollationId::Binary,
         }];
 
         let cases: Vec<(ExecutorError, u16, &str)> = vec![

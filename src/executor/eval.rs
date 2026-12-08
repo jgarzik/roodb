@@ -229,7 +229,13 @@ fn eval_binary_op_ex(
     } else {
         StrictFlags::default()
     };
-    eval_binary_op_with_flags(op, left, right, flags)
+    eval_binary_op_with_flags(
+        op,
+        left,
+        right,
+        flags,
+        crate::collation::CollationId::DEFAULT,
+    )
 }
 
 pub(crate) fn eval_binary_op_with_flags(
@@ -237,6 +243,7 @@ pub(crate) fn eval_binary_op_with_flags(
     left: &Datum,
     right: &Datum,
     flags: StrictFlags,
+    collation: crate::collation::CollationId,
 ) -> ExecutorResult<Datum> {
     // Handle NULL propagation for most operations
     // Geometry in arithmetic/DIV is always an error (MySQL: "Incorrect arguments to ...")
@@ -371,28 +378,12 @@ pub(crate) fn eval_binary_op_with_flags(
         BinaryOp::Mod => eval_mod(left, right),
 
         // Comparison
-        BinaryOp::Eq => Ok(Datum::Bool(
-            left.sql_eq(right, crate::collation::CollationId::Binary),
-        )),
-        BinaryOp::NotEq => Ok(Datum::Bool(
-            !left.sql_eq(right, crate::collation::CollationId::Binary),
-        )),
-        BinaryOp::Lt => Ok(Datum::Bool(
-            left.sql_cmp(right, crate::collation::CollationId::Binary)
-                .is_lt(),
-        )),
-        BinaryOp::LtEq => Ok(Datum::Bool(
-            left.sql_cmp(right, crate::collation::CollationId::Binary)
-                .is_le(),
-        )),
-        BinaryOp::Gt => Ok(Datum::Bool(
-            left.sql_cmp(right, crate::collation::CollationId::Binary)
-                .is_gt(),
-        )),
-        BinaryOp::GtEq => Ok(Datum::Bool(
-            left.sql_cmp(right, crate::collation::CollationId::Binary)
-                .is_ge(),
-        )),
+        BinaryOp::Eq => Ok(Datum::Bool(left.sql_eq(right, collation))),
+        BinaryOp::NotEq => Ok(Datum::Bool(!left.sql_eq(right, collation))),
+        BinaryOp::Lt => Ok(Datum::Bool(left.sql_cmp(right, collation).is_lt())),
+        BinaryOp::LtEq => Ok(Datum::Bool(left.sql_cmp(right, collation).is_le())),
+        BinaryOp::Gt => Ok(Datum::Bool(left.sql_cmp(right, collation).is_gt())),
+        BinaryOp::GtEq => Ok(Datum::Bool(left.sql_cmp(right, collation).is_ge())),
 
         // Logical - special NULL handling for AND/OR
         BinaryOp::And => eval_and(left, right),
@@ -400,14 +391,12 @@ pub(crate) fn eval_binary_op_with_flags(
 
         // String
         BinaryOp::Like => left
-            .like(right, crate::collation::CollationId::Binary)
+            .like(right, collation)
             .ok_or_else(|| ExecutorError::InvalidOperation("LIKE requires strings".to_string())),
         BinaryOp::NotLike => {
-            let result = left
-                .like(right, crate::collation::CollationId::Binary)
-                .ok_or_else(|| {
-                    ExecutorError::InvalidOperation("NOT LIKE requires strings".to_string())
-                })?;
+            let result = left.like(right, collation).ok_or_else(|| {
+                ExecutorError::InvalidOperation("NOT LIKE requires strings".to_string())
+            })?;
             match result {
                 Datum::Bool(b) => Ok(Datum::Bool(!b)),
                 Datum::Null => Ok(Datum::Null),
@@ -431,7 +420,7 @@ pub(crate) fn eval_binary_op_with_flags(
         BinaryOp::Xor => eval_xor(left, right),
 
         // NULL-safe equality (<=>)
-        BinaryOp::Spaceship => Ok(Datum::Bool(eval_spaceship(left, right))),
+        BinaryOp::Spaceship => Ok(Datum::Bool(eval_spaceship(left, right, collation))),
 
         // Assignment (:=) — handled at the top level in evaluate()
         BinaryOp::Assign => Err(ExecutorError::InvalidOperation(
@@ -1326,12 +1315,45 @@ fn eval_xor(left: &Datum, right: &Datum) -> ExecutorResult<Datum> {
 }
 
 /// NULL-safe equality: NULL <=> NULL is true, NULL <=> non-NULL is false
-fn eval_spaceship(left: &Datum, right: &Datum) -> bool {
+fn eval_spaceship(left: &Datum, right: &Datum, collation: crate::collation::CollationId) -> bool {
     match (left.is_null(), right.is_null()) {
         (true, true) => true,
         (true, false) | (false, true) => false,
-        (false, false) => left == right,
+        (false, false) => left.sql_eq(right, collation),
     }
+}
+
+/// Find the 1-based character position of `needle` inside `haystack`, starting at
+/// 0-based character index `start_char`, comparing characters under `collation`.
+fn find_substring_collated(
+    haystack: &str,
+    needle: &str,
+    start_char: usize,
+    collation: crate::collation::CollationId,
+) -> usize {
+    if needle.is_empty() {
+        let hlen = haystack.chars().count();
+        return if start_char <= hlen {
+            start_char + 1
+        } else {
+            0
+        };
+    }
+    let h: Vec<char> = haystack.chars().collect();
+    let n: Vec<char> = needle.chars().collect();
+    if start_char + n.len() > h.len() {
+        return 0;
+    }
+    for i in start_char..=(h.len() - n.len()) {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| collation.char_eq(a, b))
+        {
+            return i + 1;
+        }
+    }
+    0
 }
 
 /// Get the connection ID from user variables (stored as __sys_connection_id).
@@ -1811,7 +1833,13 @@ pub fn eval_function(
     vars: Option<&UserVariables>,
 ) -> ExecutorResult<Datum> {
     let name_upper = name.to_uppercase();
-    eval_function_upper(name, &name_upper, args, vars)
+    eval_function_upper(
+        name,
+        &name_upper,
+        args,
+        vars,
+        crate::collation::CollationId::DEFAULT,
+    )
 }
 
 /// Evaluate a scalar function whose name is already uppercased.
@@ -1821,6 +1849,7 @@ pub(crate) fn eval_function_upper(
     name_upper: &str,
     args: &[Datum],
     vars: Option<&UserVariables>,
+    collation: crate::collation::CollationId,
 ) -> ExecutorResult<Datum> {
     match name_upper {
         // String functions
@@ -2083,7 +2112,7 @@ pub(crate) fn eval_function_upper(
                     "NULLIF requires 2 arguments".to_string(),
                 ));
             }
-            if args[0] == args[1] {
+            if !args[0].is_null() && !args[1].is_null() && args[0].sql_eq(&args[1], collation) {
                 Ok(Datum::Null)
             } else {
                 Ok(args[0].clone())
@@ -2148,9 +2177,6 @@ pub(crate) fn eval_function_upper(
         }
 
         "WEIGHT_STRING" => {
-            // WEIGHT_STRING(str) — returns binary collation sort key
-            // Implements utf8mb4_general_ci weights: case-fold to uppercase
-            // codepoint, pack as big-endian u16 per character.
             if args.is_empty() {
                 return Err(ExecutorError::InvalidOperation(
                     "WEIGHT_STRING requires at least 1 argument".to_string(),
@@ -2159,21 +2185,54 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            let s = args[0].to_display_string();
-            let mut weights = Vec::with_capacity(s.len() * 2);
-            for ch in s.chars() {
-                // utf8mb4_general_ci: uppercase the character, use codepoint as weight
-                let upper = ch.to_uppercase().next().unwrap_or(ch);
-                let cp = upper as u32;
-                // Pack as big-endian u16 (clamp BMP; supplementary chars use u32)
-                if cp <= 0xFFFF {
-                    weights.extend_from_slice(&(cp as u16).to_be_bytes());
-                } else {
-                    // Supplementary character: 4-byte weight
-                    weights.extend_from_slice(&cp.to_be_bytes());
+            match &args[0] {
+                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
+                Datum::String(s) => Ok(Datum::Bytes(collation.weight_string(s))),
+                other => {
+                    let s = other.to_display_string();
+                    Ok(Datum::Bytes(collation.weight_string(&s)))
                 }
             }
-            Ok(Datum::Bytes(weights))
+        }
+
+        "CHARSET" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "CHARSET requires 1 argument".to_string(),
+                ));
+            }
+            let name = match &args[0] {
+                Datum::String(_) => collation.charset().sql_name(),
+                _ => "binary",
+            };
+            Ok(Datum::String(name.to_string()))
+        }
+
+        "COLLATION" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "COLLATION requires 1 argument".to_string(),
+                ));
+            }
+            let name = match &args[0] {
+                Datum::String(_) => collation.sql_name(),
+                _ => "binary",
+            };
+            Ok(Datum::String(name.to_string()))
+        }
+
+        "COERCIBILITY" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "COERCIBILITY requires 1 argument".to_string(),
+                ));
+            }
+            let val = match &args[0] {
+                Datum::Null => 6,
+                Datum::String(_) => 4,
+                _ => 5,
+            };
+            Ok(Datum::Int(val))
         }
 
         "HEX" => {
@@ -2395,7 +2454,7 @@ pub(crate) fn eval_function_upper(
             }
             let a = args[0].to_display_string();
             let b = args[1].to_display_string();
-            Ok(Datum::Int(match a.cmp(&b) {
+            Ok(Datum::Int(match collation.cmp_str(&a, &b) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -2425,10 +2484,7 @@ pub(crate) fn eval_function_upper(
                 if arg.is_null() {
                     return Ok(Datum::Null);
                 }
-                if arg
-                    .sql_cmp(best, crate::collation::CollationId::Binary)
-                    .is_gt()
-                {
+                if arg.sql_cmp(best, collation).is_gt() {
                     best = arg;
                 }
             }
@@ -2446,10 +2502,7 @@ pub(crate) fn eval_function_upper(
                 if arg.is_null() {
                     return Ok(Datum::Null);
                 }
-                if arg
-                    .sql_cmp(best, crate::collation::CollationId::Binary)
-                    .is_lt()
-                {
+                if arg.sql_cmp(best, collation).is_lt() {
                     best = arg;
                 }
             }
@@ -2991,18 +3044,16 @@ pub(crate) fn eval_function_upper(
             let substr = args[0].to_display_string();
             let s = args[1].to_display_string();
             let start = if args.len() >= 3 {
+                if args[2].is_null() {
+                    return Ok(Datum::Null);
+                }
                 (args[2].as_int().unwrap_or(1) - 1).max(0) as usize
             } else {
                 0
             };
-            if start >= s.len() {
-                Ok(Datum::Int(0))
-            } else {
-                match s[start..].find(&substr) {
-                    Some(pos) => Ok(Datum::Int((pos + start + 1) as i64)),
-                    None => Ok(Datum::Int(0)),
-                }
-            }
+            Ok(Datum::Int(
+                find_substring_collated(&s, &substr, start, collation) as i64,
+            ))
         }
 
         "INSTR" => {
@@ -3016,10 +3067,9 @@ pub(crate) fn eval_function_upper(
             }
             let s = args[0].to_display_string();
             let substr = args[1].to_display_string();
-            match s.find(&substr) {
-                Some(pos) => Ok(Datum::Int((pos + 1) as i64)),
-                None => Ok(Datum::Int(0)),
-            }
+            Ok(Datum::Int(
+                find_substring_collated(&s, &substr, 0, collation) as i64,
+            ))
         }
 
         "ASCII" | "ORD" => {
@@ -3251,7 +3301,7 @@ pub(crate) fn eval_function_upper(
             }
             let search = &args[0];
             for (i, arg) in args[1..].iter().enumerate() {
-                if !arg.is_null() && search == arg {
+                if !arg.is_null() && search.sql_eq(arg, collation) {
                     return Ok(Datum::Int((i + 1) as i64));
                 }
             }
@@ -3285,8 +3335,11 @@ pub(crate) fn eval_function_upper(
             }
             let needle = args[0].to_display_string();
             let haystack = args[1].to_display_string();
+            if haystack.is_empty() {
+                return Ok(Datum::Int(0));
+            }
             for (i, item) in haystack.split(',').enumerate() {
-                if item == needle {
+                if collation.eq_str(item, &needle) {
                     return Ok(Datum::Int((i + 1) as i64));
                 }
             }
@@ -7003,6 +7056,7 @@ mod tests {
             nullable: true,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         })
     }
 

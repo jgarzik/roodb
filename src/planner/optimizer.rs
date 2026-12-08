@@ -564,9 +564,9 @@ struct ConstKey {
 }
 
 impl ConstKey {
-    fn from_datum(d: &Datum) -> Self {
+    fn from_datum(d: &Datum, collation: CollationId) -> Self {
         Self {
-            canonical: CanonicalKey::from_datum(d, CollationId::Binary),
+            canonical: CanonicalKey::from_datum(d, collation),
             is_float: matches!(d, Datum::Float(_)),
         }
     }
@@ -686,7 +686,8 @@ fn is_pure_deterministic(root: &ResolvedExpr) -> bool {
             ResolvedExpr::UnaryOp { expr: inner, .. }
             | ResolvedExpr::IsNull { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
-            | ResolvedExpr::Cast { expr: inner, .. } => {
+            | ResolvedExpr::Cast { expr: inner, .. }
+            | ResolvedExpr::Collate { expr: inner, .. } => {
                 stack.push(inner);
             }
             ResolvedExpr::Between {
@@ -768,7 +769,8 @@ fn is_error_free_filter_expr(root: &ResolvedExpr) -> bool {
                 }
             }
             ResolvedExpr::IsNull { expr: inner, .. }
-            | ResolvedExpr::BooleanTest { expr: inner, .. } => {
+            | ResolvedExpr::BooleanTest { expr: inner, .. }
+            | ResolvedExpr::Collate { expr: inner, .. } => {
                 stack.push(inner);
             }
             ResolvedExpr::BinaryOp {
@@ -818,6 +820,7 @@ fn is_error_free_filter_expr(root: &ResolvedExpr) -> bool {
 /// Returns `None` for `Literal::Placeholder(_)` and non-constant expressions.
 fn try_const_datum(expr: &ResolvedExpr) -> Option<Datum> {
     match expr {
+        ResolvedExpr::Collate { expr: inner, .. } => try_const_datum(inner),
         ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
         ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
         ResolvedExpr::UnaryOp {
@@ -969,6 +972,14 @@ fn structural_key(root: &ResolvedExpr) -> Option<String> {
                 out.push_str(&format!("CS({:?});", target_type));
                 stack.push(e);
             }
+            ResolvedExpr::Collate {
+                expr: e,
+                collation,
+                coercibility,
+            } => {
+                out.push_str(&format!("CL({:?},{:?});", collation, coercibility));
+                stack.push(e);
+            }
             _ => return None,
         }
     }
@@ -1068,6 +1079,20 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                 };
             }
 
+            let mut attrs = Vec::with_capacity(list.len() + 1);
+            attrs.push(lhs.collation_attr(CollationId::DEFAULT));
+            for item in &list {
+                attrs.push(item.collation_attr(CollationId::DEFAULT));
+            }
+            let Ok(in_attr) = crate::collation::derive_collation_many(&attrs, "IN", true) else {
+                return ResolvedExpr::InList {
+                    expr: lhs,
+                    list,
+                    negated,
+                };
+            };
+            let in_collation = in_attr.collation;
+
             let lhs_safe = is_error_free_filter_expr(&lhs);
             let mut has_null = false;
             let mut seen = HashSet::new();
@@ -1077,7 +1102,7 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                     has_null = true;
                     continue;
                 }
-                if seen.insert(ConstKey::from_datum(&d)) {
+                if seen.insert(ConstKey::from_datum(&d, in_collation)) {
                     deduped.push(item_expr);
                 }
             }
@@ -1135,16 +1160,27 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                     if datum_matches_column_type(&lhs_ty, &ld)
                         && datum_matches_column_type(&lhs_ty, &hd)
                     {
-                        if ld.sql_cmp(&hd, CollationId::Binary).is_gt() {
-                            return ResolvedExpr::Literal(Literal::Boolean(false));
-                        }
-                        if ld.sql_eq(&hd, CollationId::Binary) {
-                            return ResolvedExpr::BinaryOp {
-                                left: lhs,
-                                op: BinaryOp::Eq,
-                                right: low,
-                                result_type: DataType::Boolean,
-                            };
+                        if let Ok(btw_attr) = crate::collation::derive_collation_many(
+                            &[
+                                lhs.collation_attr(CollationId::DEFAULT),
+                                low.collation_attr(CollationId::DEFAULT),
+                                high.collation_attr(CollationId::DEFAULT),
+                            ],
+                            "BETWEEN",
+                            true,
+                        ) {
+                            let col = btw_attr.collation;
+                            if ld.sql_cmp(&hd, col).is_gt() {
+                                return ResolvedExpr::Literal(Literal::Boolean(false));
+                            }
+                            if ld.sql_eq(&hd, col) {
+                                return ResolvedExpr::BinaryOp {
+                                    left: lhs,
+                                    op: BinaryOp::Eq,
+                                    right: low,
+                                    result_type: DataType::Boolean,
+                                };
+                            }
                         }
                     }
                 }
@@ -1178,17 +1214,24 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                         return ResolvedExpr::Literal(Literal::Boolean(false));
                     }
                     if value_family(&ld) == value_family(&rd) {
-                        let cmp = ld.sql_cmp(&rd, CollationId::Binary);
-                        let res = match op {
-                            BinaryOp::Eq => cmp.is_eq(),
-                            BinaryOp::NotEq => cmp.is_ne(),
-                            BinaryOp::Lt => cmp.is_lt(),
-                            BinaryOp::LtEq => cmp.is_le(),
-                            BinaryOp::Gt => cmp.is_gt(),
-                            BinaryOp::GtEq => cmp.is_ge(),
-                            _ => unreachable!(),
-                        };
-                        return ResolvedExpr::Literal(Literal::Boolean(res));
+                        if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
+                            &left,
+                            &right,
+                            "=",
+                            CollationId::DEFAULT,
+                        ) {
+                            let cmp = ld.sql_cmp(&rd, cmp_col);
+                            let res = match op {
+                                BinaryOp::Eq => cmp.is_eq(),
+                                BinaryOp::NotEq => cmp.is_ne(),
+                                BinaryOp::Lt => cmp.is_lt(),
+                                BinaryOp::LtEq => cmp.is_le(),
+                                BinaryOp::Gt => cmp.is_gt(),
+                                BinaryOp::GtEq => cmp.is_ge(),
+                                _ => unreachable!(),
+                            };
+                            return ResolvedExpr::Literal(Literal::Boolean(res));
+                        }
                     }
                 }
                 (Some(ld), None) if ld.is_null() && is_error_free_filter_expr(&right) => {
@@ -1235,6 +1278,12 @@ fn extract_col_eq_const_or_param(
     };
     if let ResolvedExpr::Column(col) = left.as_ref() {
         if !col.is_outer_ref {
+            if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                && ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT).ok()
+                    != Some(col.collation)
+            {
+                return None;
+            }
             if let Some(d_opt) = check_rhs(right) {
                 return Some((col.clone(), right.as_ref().clone(), d_opt));
             }
@@ -1242,6 +1291,12 @@ fn extract_col_eq_const_or_param(
     }
     if let ResolvedExpr::Column(col) = right.as_ref() {
         if !col.is_outer_ref {
+            if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                && ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT).ok()
+                    != Some(col.collation)
+            {
+                return None;
+            }
             if let Some(d_opt) = check_rhs(left) {
                 return Some((col.clone(), left.as_ref().clone(), d_opt));
             }
@@ -1272,7 +1327,14 @@ fn extract_col_in_consts_or_params(
         return None;
     }
     let mut out = Vec::with_capacity(list.len());
+    let is_str = matches!(col.data_type, DataType::Varchar(_) | DataType::Text);
     for item in list {
+        if is_str
+            && ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT).ok()
+                != Some(col.collation)
+        {
+            return None;
+        }
         if matches!(item, ResolvedExpr::Literal(Literal::Placeholder(_))) {
             out.push((item.clone(), None));
         } else {
@@ -1356,7 +1418,7 @@ fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr
             if g.items.len() < MAX_IN_ITEMS {
                 match const_opt {
                     Some(datum) => {
-                        if g.seen.insert(ConstKey::from_datum(&datum)) {
+                        if g.seen.insert(ConstKey::from_datum(&datum, g.col.collation)) {
                             g.items.push(val_expr);
                         }
                     }
@@ -1390,7 +1452,7 @@ fn simplify_or(disjuncts: Vec<ResolvedExpr>, budget: &mut usize) -> ResolvedExpr
                             if datum.is_null() {
                                 continue;
                             }
-                            if g.seen.insert(ConstKey::from_datum(&datum)) {
+                            if g.seen.insert(ConstKey::from_datum(&datum, g.col.collation)) {
                                 g.items.push(val_expr);
                             }
                         }
@@ -1483,7 +1545,7 @@ impl ColAndDomain {
         }
         if let Some((ref cur, _)) = self.eq {
             if value_family(cur) == value_family(&val) {
-                return cur.sql_eq(&val, CollationId::Binary);
+                return cur.sql_eq(&val, self.col.collation);
             }
             self.extra.push(ResolvedExpr::BinaryOp {
                 left: Box::new(ResolvedExpr::Column(self.col.clone())),
@@ -1512,19 +1574,18 @@ impl ColAndDomain {
             Some(existing) => {
                 // Intersect existing with non_null using Datum::sql_eq (via
                 // exact/float key lookup for O(n + m) performance on large sets).
+                let col = self.col.collation;
                 let rhs_keys: HashSet<ConstKey> = non_null
                     .iter()
-                    .map(|(d, _)| ConstKey::from_datum(d))
+                    .map(|(d, _)| ConstKey::from_datum(d, col))
                     .collect();
                 let rhs_has_float = non_null.iter().any(|(d, _)| matches!(d, Datum::Float(_)));
                 let mut intersected = Vec::new();
                 for (d, e) in existing {
                     let matched = if !rhs_has_float && !matches!(d, Datum::Float(_)) {
-                        rhs_keys.contains(&ConstKey::from_datum(&d))
+                        rhs_keys.contains(&ConstKey::from_datum(&d, col))
                     } else {
-                        non_null
-                            .iter()
-                            .any(|(rd, _)| d.sql_eq(rd, CollationId::Binary))
+                        non_null.iter().any(|(rd, _)| d.sql_eq(rd, col))
                     };
                     if matched {
                         intersected.push((d, e));
@@ -1563,7 +1624,7 @@ impl ColAndDomain {
                     });
                     return true;
                 }
-                let cmp = val.sql_cmp(cur_val, CollationId::Binary);
+                let cmp = val.sql_cmp(cur_val, self.col.collation);
                 if cmp.is_gt() || (cmp.is_eq() && !inclusive && *cur_inc) {
                     *cur_val = val;
                     *cur_inc = inclusive;
@@ -1598,7 +1659,7 @@ impl ColAndDomain {
                     });
                     return true;
                 }
-                let cmp = val.sql_cmp(cur_val, CollationId::Binary);
+                let cmp = val.sql_cmp(cur_val, self.col.collation);
                 if cmp.is_lt() || (cmp.is_eq() && !inclusive && *cur_inc) {
                     *cur_val = val;
                     *cur_inc = inclusive;
@@ -1614,10 +1675,11 @@ impl ColAndDomain {
     fn finish(mut self) -> Option<Vec<ResolvedExpr>> {
         let mut out = Vec::new();
 
+        let col = self.col.collation;
         // 1. Check low vs high bounds
         if let (Some((lv, li, le)), Some((hv, hi, _))) = (&self.low, &self.high) {
             if value_family(lv) == value_family(hv) {
-                let cmp = lv.sql_cmp(hv, CollationId::Binary);
+                let cmp = lv.sql_cmp(hv, col);
                 if cmp.is_gt() || (cmp.is_eq() && (!*li || !*hi)) {
                     return None;
                 }
@@ -1637,10 +1699,7 @@ impl ColAndDomain {
         // 2. If `eq` is set, validate against `in_set`, `low`, and `high`
         if let Some((eq_val, eq_expr)) = self.eq.take() {
             if let Some(in_vals) = self.in_set.take() {
-                if !in_vals
-                    .iter()
-                    .any(|(d, _)| eq_val.sql_eq(d, CollationId::Binary))
-                {
+                if !in_vals.iter().any(|(d, _)| eq_val.sql_eq(d, col)) {
                     // Only declare contradiction if all in_vals share family with eq_val
                     if in_vals
                         .iter()
@@ -1658,7 +1717,7 @@ impl ColAndDomain {
             }
             if let Some((lv, li, le)) = self.low.take() {
                 if value_family(&eq_val) == value_family(&lv) {
-                    let cmp = eq_val.sql_cmp(&lv, CollationId::Binary);
+                    let cmp = eq_val.sql_cmp(&lv, col);
                     let ok = if li { cmp.is_ge() } else { cmp.is_gt() };
                     if !ok {
                         return None;
@@ -1674,7 +1733,7 @@ impl ColAndDomain {
             }
             if let Some((hv, hi, he)) = self.high.take() {
                 if value_family(&eq_val) == value_family(&hv) {
-                    let cmp = eq_val.sql_cmp(&hv, CollationId::Binary);
+                    let cmp = eq_val.sql_cmp(&hv, col);
                     let ok = if hi { cmp.is_le() } else { cmp.is_lt() };
                     if !ok {
                         return None;
@@ -1706,7 +1765,7 @@ impl ColAndDomain {
                     .all(|(d, _)| value_family(d) == value_family(&lv))
                 {
                     in_vals.retain(|(d, _)| {
-                        let cmp = d.sql_cmp(&lv, CollationId::Binary);
+                        let cmp = d.sql_cmp(&lv, col);
                         if li {
                             cmp.is_ge()
                         } else {
@@ -1728,7 +1787,7 @@ impl ColAndDomain {
                     .all(|(d, _)| value_family(d) == value_family(&hv))
                 {
                     in_vals.retain(|(d, _)| {
-                        let cmp = d.sql_cmp(&hv, CollationId::Binary);
+                        let cmp = d.sql_cmp(&hv, col);
                         if hi {
                             cmp.is_le()
                         } else {
@@ -1808,6 +1867,18 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
         } => {
             if let ResolvedExpr::Column(col) = left.as_ref() {
                 if !col.is_outer_ref {
+                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                        && ResolvedExpr::comparison_collation(
+                            left,
+                            right,
+                            "=",
+                            CollationId::DEFAULT,
+                        )
+                        .ok()
+                            != Some(col.collation)
+                    {
+                        return None;
+                    }
                     if let Some(d) = try_const_datum(right) {
                         if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
                             return None;
@@ -1851,6 +1922,18 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             }
             if let ResolvedExpr::Column(col) = right.as_ref() {
                 if !col.is_outer_ref {
+                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                        && ResolvedExpr::comparison_collation(
+                            left,
+                            right,
+                            "=",
+                            CollationId::DEFAULT,
+                        )
+                        .ok()
+                            != Some(col.collation)
+                    {
+                        return None;
+                    }
                     if let Some(d) = try_const_datum(left) {
                         if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
                             return None;
@@ -1906,7 +1989,15 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
                 return None;
             }
             let mut vals = Vec::with_capacity(list.len());
+            let is_str = matches!(col.data_type, DataType::Varchar(_) | DataType::Text);
             for item in list {
+                if is_str
+                    && ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT)
+                        .ok()
+                        != Some(col.collation)
+                {
+                    return None;
+                }
                 let d = try_const_datum(item)?;
                 if !d.is_null() && !datum_matches_column_type(&col.data_type, &d) {
                     return None;
@@ -1929,6 +2020,21 @@ fn classify_const_col_pred(expr: &ResolvedExpr) -> Option<ConstColPred> {
             }
             let ld = try_const_datum(low)?;
             let hd = try_const_datum(high)?;
+            if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                && (ResolvedExpr::comparison_collation(lhs, low, "BETWEEN", CollationId::DEFAULT)
+                    .ok()
+                    != Some(col.collation)
+                    || ResolvedExpr::comparison_collation(
+                        lhs,
+                        high,
+                        "BETWEEN",
+                        CollationId::DEFAULT,
+                    )
+                    .ok()
+                        != Some(col.collation))
+            {
+                return None;
+            }
             if (!ld.is_null() && !datum_matches_column_type(&col.data_type, &ld))
                 || (!hd.is_null() && !datum_matches_column_type(&col.data_type, &hd))
             {
@@ -2115,6 +2221,7 @@ mod tests {
                 name: "id".to_string(),
                 data_type: DataType::Int,
                 nullable: false,
+                collation: crate::collation::CollationId::DEFAULT,
             }],
             filter: None,
             index_hints: Vec::new(),
@@ -2130,6 +2237,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         })
     }
 
@@ -2493,6 +2601,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let int_col = ResolvedExpr::Column(ResolvedColumn {
             table: "t".to_string(),
@@ -2502,6 +2611,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
 
         // ts BETWEEN '20200201' AND '2020-12-01' must NOT fold to FALSE
@@ -2611,6 +2721,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let div_zero = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

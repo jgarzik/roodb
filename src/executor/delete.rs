@@ -51,7 +51,7 @@ pub struct CompiledDeleteParams {
     pub multi_keys: Vec<Vec<Arc<ExecExpr>>>,
     pub multi_key_types: Vec<crate::catalog::DataType>,
     pub index_scan: Option<CompiledDmlIndexScan>,
-    pub order_by: Vec<(Arc<ExecExpr>, bool)>,
+    pub order_by: Vec<(Arc<ExecExpr>, bool, crate::collation::CollationId)>,
     pub limit: Option<usize>,
     pub params: Arc<[Datum]>,
     pub mvcc: Arc<MvccStorage>,
@@ -73,7 +73,7 @@ pub struct Delete {
     /// Index range/multi-range scan path (PRIMARY ranges or any secondary index)
     index_scan: Option<CompiledDmlIndexScan>,
     /// ORDER BY expressions for DELETE ... ORDER BY ... LIMIT
-    order_by: Vec<(Arc<ExecExpr>, bool)>,
+    order_by: Vec<(Arc<ExecExpr>, bool, crate::collation::CollationId)>,
     /// Optional LIMIT
     limit: Option<usize>,
     /// Bound prepared-statement parameters
@@ -107,7 +107,13 @@ impl Delete {
             order_by: p
                 .order_by
                 .iter()
-                .map(|(e, asc)| (ExecExpr::compile_arc(e), *asc))
+                .map(|(e, asc)| {
+                    (
+                        ExecExpr::compile_arc(e),
+                        *asc,
+                        e.expr_collation(crate::collation::CollationId::DEFAULT),
+                    )
+                })
                 .collect(),
             limit: p.limit,
             params: empty_params(),
@@ -661,16 +667,15 @@ impl Delete {
             for (_key, _ver, row) in &matching {
                 let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
-                for (expr, _asc) in order_by {
+                for (expr, _asc, _col) in order_by {
                     keys.push(eval!(expr, &eval_ctx)?);
                 }
                 sort_keys.push(keys);
             }
             let mut indices: Vec<usize> = (0..matching.len()).collect();
             indices.sort_by(|&ai, &bi| {
-                for (i, (_expr, asc)) in order_by.iter().enumerate() {
-                    let ord = sort_keys[ai][i]
-                        .cmp_collated(&sort_keys[bi][i], crate::collation::CollationId::Binary);
+                for (i, (_expr, asc, col)) in order_by.iter().enumerate() {
+                    let ord = sort_keys[ai][i].cmp_collated(&sort_keys[bi][i], *col);
                     let ord = if *asc { ord } else { ord.reverse() };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
@@ -825,6 +830,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -949,6 +955,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());
@@ -999,6 +1006,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
 
         let txn_context = TransactionContext::new(1, ReadView::default());

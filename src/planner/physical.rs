@@ -204,6 +204,8 @@ pub enum PhysicalPlan {
         left_keys: Vec<usize>,
         /// Equi-join key column indices in the right input
         right_keys: Vec<usize>,
+        /// Derived comparison collation for each equi-join key pair
+        key_collations: Vec<crate::collation::CollationId>,
         /// Remaining non-equi condition (evaluated on combined row)
         condition: Option<ResolvedExpr>,
     },
@@ -514,6 +516,7 @@ impl PhysicalPlan {
                     name: alias.clone(),
                     data_type: expr.data_type(),
                     nullable: expr.is_nullable(),
+                    collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 })
                 .collect(),
 
@@ -541,15 +544,29 @@ impl PhysicalPlan {
                         name: format!("group_{}", i),
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
+                        collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                     })
                     .collect();
                 let offset = cols.len();
                 for (i, (agg, alias)) in aggregates.iter().enumerate() {
+                    let collation =
+                        if matches!(agg.result_type, DataType::Blob | DataType::Geometry) {
+                            crate::collation::CollationId::Binary
+                        } else if let Some(first_arg) = agg.args.first() {
+                            if matches!(agg.result_type, DataType::Varchar(_) | DataType::Text) {
+                                first_arg.expr_collation(crate::collation::CollationId::DEFAULT)
+                            } else {
+                                crate::collation::CollationId::DEFAULT
+                            }
+                        } else {
+                            crate::collation::CollationId::DEFAULT
+                        };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true,
+                        collation,
                     });
                 }
                 cols
@@ -558,7 +575,24 @@ impl PhysicalPlan {
             PhysicalPlan::Sort { input, .. } => input.output_columns(),
             PhysicalPlan::Limit { input, .. } => input.output_columns(),
             PhysicalPlan::HashDistinct { input } => input.output_columns(),
-            PhysicalPlan::Union { left, .. } => left.output_columns(),
+            PhysicalPlan::Union { left, right, .. } => {
+                let mut cols = left.output_columns();
+                let rcols = right.output_columns();
+                for (lc, rc) in cols.iter_mut().zip(rcols.iter()) {
+                    if matches!(lc.data_type, DataType::Varchar(_) | DataType::Text)
+                        && matches!(rc.data_type, DataType::Varchar(_) | DataType::Text)
+                    {
+                        if let Ok(attr) = crate::collation::derive_collation(
+                            crate::collation::CollationAttr::implicit(lc.collation),
+                            crate::collation::CollationAttr::implicit(rc.collation),
+                            "UNION",
+                        ) {
+                            lc.collation = attr.collation;
+                        }
+                    }
+                }
+                cols
+            }
             PhysicalPlan::Materialize { input } => input.output_columns(),
             PhysicalPlan::Window { input, .. } => input.output_columns(),
             PhysicalPlan::SingleRow => vec![],
@@ -599,90 +633,105 @@ impl PhysicalPlan {
                     name: "Table".to_string(),
                     data_type: DataType::Varchar(64),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 1,
                     name: "Non_unique".to_string(),
                     data_type: DataType::BigInt,
                     nullable: false,
+                    collation: crate::collation::CollationId::Binary,
                 },
                 OutputColumn {
                     id: 2,
                     name: "Key_name".to_string(),
                     data_type: DataType::Varchar(64),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 3,
                     name: "Seq_in_index".to_string(),
                     data_type: DataType::BigInt,
                     nullable: false,
+                    collation: crate::collation::CollationId::Binary,
                 },
                 OutputColumn {
                     id: 4,
                     name: "Column_name".to_string(),
                     data_type: DataType::Varchar(64),
                     nullable: true,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 5,
                     name: "Collation".to_string(),
                     data_type: DataType::Varchar(1),
                     nullable: true,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 6,
                     name: "Cardinality".to_string(),
                     data_type: DataType::BigInt,
                     nullable: true,
+                    collation: crate::collation::CollationId::Binary,
                 },
                 OutputColumn {
                     id: 7,
                     name: "Sub_part".to_string(),
                     data_type: DataType::BigInt,
                     nullable: true,
+                    collation: crate::collation::CollationId::Binary,
                 },
                 OutputColumn {
                     id: 8,
                     name: "Packed".to_string(),
                     data_type: DataType::Varchar(10),
                     nullable: true,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 9,
                     name: "Null".to_string(),
                     data_type: DataType::Varchar(3),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 10,
                     name: "Index_type".to_string(),
                     data_type: DataType::Varchar(16),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 11,
                     name: "Comment".to_string(),
                     data_type: DataType::Varchar(16),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 12,
                     name: "Index_comment".to_string(),
                     data_type: DataType::Varchar(1024),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 13,
                     name: "Visible".to_string(),
                     data_type: DataType::Varchar(3),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 14,
                     name: "Expression".to_string(),
                     data_type: DataType::Text,
                     nullable: true,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
             ],
 
@@ -699,12 +748,14 @@ impl PhysicalPlan {
                         name: c0.to_string(),
                         data_type: DataType::Varchar(64),
                         nullable: false,
+                        collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                     },
                     OutputColumn {
                         id: 1,
                         name: c1.to_string(),
                         data_type: DataType::Text,
                         nullable: false,
+                        collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                     },
                 ]
             }
@@ -717,6 +768,7 @@ impl PhysicalPlan {
                     name: "EXPLAIN".to_string(),
                     data_type: DataType::Text,
                     nullable: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 }],
                 crate::planner::logical::ExplainFormat::Traditional => {
                     let col_names = [
@@ -741,6 +793,7 @@ impl PhysicalPlan {
                             name: name.to_string(),
                             data_type: DataType::Varchar(255),
                             nullable: true,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                         })
                         .collect()
                 }
@@ -753,24 +806,28 @@ impl PhysicalPlan {
                     name: "Table".to_string(),
                     data_type: DataType::Varchar(255),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 1,
                     name: "Op".to_string(),
                     data_type: DataType::Varchar(255),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 2,
                     name: "Msg_type".to_string(),
                     data_type: DataType::Varchar(255),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
                 OutputColumn {
                     id: 3,
                     name: "Msg_text".to_string(),
                     data_type: DataType::Varchar(255),
                     nullable: false,
+                    collation: crate::collation::CollationId::Utf8mb3GeneralCi,
                 },
             ],
         }
@@ -840,7 +897,10 @@ impl PhysicalPlan {
 fn extract_equi_keys(
     condition: &ResolvedExpr,
     left_width: usize,
-) -> (Vec<(usize, usize)>, Option<ResolvedExpr>) {
+) -> (
+    Vec<(usize, usize, crate::collation::CollationId)>,
+    Option<ResolvedExpr>,
+) {
     let mut equi_keys = Vec::new();
     let mut remaining_parts = Vec::new();
     collect_equi_keys(condition, left_width, &mut equi_keys, &mut remaining_parts);
@@ -868,7 +928,7 @@ fn extract_equi_keys(
 fn collect_equi_keys(
     expr: &ResolvedExpr,
     left_width: usize,
-    equi_keys: &mut Vec<(usize, usize)>,
+    equi_keys: &mut Vec<(usize, usize, crate::collation::CollationId)>,
     remaining: &mut Vec<ResolvedExpr>,
 ) {
     match expr {
@@ -889,15 +949,22 @@ fn collect_equi_keys(
         } => {
             // Check if this is Column(left_side) = Column(right_side)
             if let (ResolvedExpr::Column(lc), ResolvedExpr::Column(rc)) =
-                (left.as_ref(), right.as_ref())
+                (left.unwrap_collate(), right.unwrap_collate())
             {
-                if lc.index < left_width && rc.index >= left_width {
-                    equi_keys.push((lc.index, rc.index - left_width));
-                    return;
-                }
-                if rc.index < left_width && lc.index >= left_width {
-                    equi_keys.push((rc.index, lc.index - left_width));
-                    return;
+                if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
+                    left,
+                    right,
+                    "=",
+                    crate::collation::CollationId::DEFAULT,
+                ) {
+                    if lc.index < left_width && rc.index >= left_width {
+                        equi_keys.push((lc.index, rc.index - left_width, cmp_col));
+                        return;
+                    }
+                    if rc.index < left_width && lc.index >= left_width {
+                        equi_keys.push((rc.index, lc.index - left_width, cmp_col));
+                        return;
+                    }
                 }
             }
             // Not an equi-join on left/right columns
@@ -1314,11 +1381,30 @@ impl PhysicalPlanner {
 
         // Only pure non-outer column references (and literals) can be satisfied
         // directly by index key order.
-        let mut order_items: Vec<(usize, bool)> = Vec::with_capacity(order_by.len());
+        let mut order_items: Vec<(usize, bool, Option<crate::collation::CollationId>)> =
+            Vec::with_capacity(order_by.len());
         for (expr, asc) in order_by {
             match expr {
                 ResolvedExpr::Column(rc) if !rc.is_outer_ref => {
-                    order_items.push((rc.index, *asc));
+                    let req_col = matches!(rc.data_type, DataType::Varchar(_) | DataType::Text)
+                        .then_some(rc.collation);
+                    order_items.push((rc.index, *asc, req_col));
+                }
+                ResolvedExpr::Collate {
+                    expr: inner,
+                    collation,
+                    ..
+                } => {
+                    if let ResolvedExpr::Column(rc) = inner.unwrap_collate() {
+                        if !rc.is_outer_ref {
+                            let req_col =
+                                matches!(rc.data_type, DataType::Varchar(_) | DataType::Text)
+                                    .then_some(*collation);
+                            order_items.push((rc.index, *asc, req_col));
+                            continue;
+                        }
+                    }
+                    return None;
                 }
                 ResolvedExpr::Literal(_) => {}
                 _ => return None,
@@ -1329,23 +1415,28 @@ impl PhysicalPlanner {
         }
 
         // Effective key parts: index parts followed by PK suffix for secondary indexes.
-        // Each entry is `(col_index, descending, usable_for_order)`.
-        let mut effective_parts: Vec<(usize, bool, bool)> = Vec::with_capacity(schema.len() + 2);
+        // Each entry is `(col_index, descending, usable_for_order, collation)`.
+        let mut effective_parts: Vec<(usize, bool, bool, crate::collation::CollationId)> =
+            Vec::with_capacity(schema.len() + 2);
         for part in &schema.parts {
             let usable = !part.is_prefix_truncated()
                 && !matches!(part.data_type, DataType::Json | DataType::Geometry);
-            effective_parts.push((part.col_index, part.descending, usable));
+            effective_parts.push((part.col_index, part.descending, usable, part.collation));
         }
         if !schema.is_primary() {
             if let Some(pk_cols) = table_def.primary_key() {
                 for pk_name in &pk_cols {
                     if let Some(col_idx) = table_def.get_column_index(pk_name) {
-                        if !effective_parts.iter().any(|(c, _, _)| *c == col_idx) {
-                            let usable = !matches!(
-                                table_def.columns[col_idx].data_type,
-                                DataType::Json | DataType::Geometry
-                            );
-                            effective_parts.push((col_idx, false, usable));
+                        if !effective_parts.iter().any(|(c, _, _, _)| *c == col_idx) {
+                            let col = &table_def.columns[col_idx];
+                            let usable =
+                                !matches!(col.data_type, DataType::Json | DataType::Geometry);
+                            effective_parts.push((
+                                col_idx,
+                                false,
+                                usable,
+                                col.effective_collation(),
+                            ));
                         }
                     }
                 }
@@ -1357,7 +1448,7 @@ impl PhysicalPlanner {
             let mut part_idx = 0usize;
             let mut seen_cols = std::collections::HashSet::new();
             while order_idx < order_items.len() {
-                let (ord_col, ord_asc) = order_items[order_idx];
+                let (ord_col, ord_asc, req_col) = order_items[order_idx];
                 if fixed_eq_cols.contains(&ord_col) || seen_cols.contains(&ord_col) {
                     order_idx += 1;
                     continue;
@@ -1370,9 +1461,10 @@ impl PhysicalPlanner {
                 if part_idx >= effective_parts.len() {
                     return false;
                 }
-                let (part_col, part_desc, usable) = effective_parts[part_idx];
+                let (part_col, part_desc, usable, part_collation) = effective_parts[part_idx];
                 let effective_asc = part_desc == reverse;
-                if part_col == ord_col && usable && effective_asc == ord_asc {
+                let collation_ok = req_col.is_none_or(|c| c == part_collation);
+                if part_col == ord_col && usable && collation_ok && effective_asc == ord_asc {
                     seen_cols.insert(ord_col);
                     order_idx += 1;
                     part_idx += 1;
@@ -1862,26 +1954,38 @@ impl PhysicalPlanner {
                 // Single contiguous non-NULL range on an ascending 1-col non-prefixed key -> RangeScan.
                 if range_set.spans.len() == 1 && schema.len() == 1 && plain_parts {
                     if let Some(ref tail) = range_set.spans[0].tail {
-                        let has_null_bound = matches!(
+                        let has_null_or_sortkey_bound = matches!(
                             (&tail.low, &tail.high),
                             (
-                                BoundVal::Included(Datum::Null) | BoundVal::Excluded(Datum::Null),
+                                BoundVal::Included(Datum::Null)
+                                    | BoundVal::Excluded(Datum::Null)
+                                    | BoundVal::SortKeyIncluded(_)
+                                    | BoundVal::SortKeyExcluded(_),
                                 _
                             ) | (
                                 _,
-                                BoundVal::Included(Datum::Null) | BoundVal::Excluded(Datum::Null)
+                                BoundVal::Included(Datum::Null)
+                                    | BoundVal::Excluded(Datum::Null)
+                                    | BoundVal::SortKeyIncluded(_)
+                                    | BoundVal::SortKeyExcluded(_)
                             )
                         );
-                        if !has_null_bound {
+                        if !has_null_or_sortkey_bound {
                             let (start_key, inclusive_start) = match &tail.low {
                                 BoundVal::Unbounded => (None, false),
                                 BoundVal::Included(d) => (datum_to_key_expr(d), true),
                                 BoundVal::Excluded(d) => (datum_to_key_expr(d), false),
+                                BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                                    unreachable!()
+                                }
                             };
                             let (end_key, inclusive_end) = match &tail.high {
                                 BoundVal::Unbounded => (None, false),
                                 BoundVal::Included(d) => (datum_to_key_expr(d), true),
                                 BoundVal::Excluded(d) => (datum_to_key_expr(d), false),
+                                BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                                    unreachable!()
+                                }
                             };
                             if start_key.is_some() || end_key.is_some() {
                                 return PhysicalPlan::RangeScan {
@@ -2271,14 +2375,21 @@ impl PhysicalPlanner {
                     if let Some(ref cond) = condition {
                         let (equi_keys, remaining) = extract_equi_keys(cond, left_width);
                         if !equi_keys.is_empty() {
-                            let (left_keys, right_keys): (Vec<_>, Vec<_>) =
-                                equi_keys.into_iter().unzip();
+                            let mut left_keys = Vec::with_capacity(equi_keys.len());
+                            let mut right_keys = Vec::with_capacity(equi_keys.len());
+                            let mut key_collations = Vec::with_capacity(equi_keys.len());
+                            for (lk, rk, col) in equi_keys {
+                                left_keys.push(lk);
+                                right_keys.push(rk);
+                                key_collations.push(col);
+                            }
                             return Ok(PhysicalPlan::HashJoin {
                                 left: left_plan,
                                 right: right_plan,
                                 join_type,
                                 left_keys,
                                 right_keys,
+                                key_collations,
                                 condition: remaining,
                             });
                         }
@@ -3120,6 +3231,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: true,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let eq_filter = ResolvedExpr::BinaryOp {
             left: Box::new(outer_col.clone()),
@@ -3151,6 +3263,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let filter = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

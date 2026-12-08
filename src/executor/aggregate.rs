@@ -110,7 +110,7 @@ impl Accumulator {
         }
     }
 
-    fn accumulate(&mut self, value: &Datum) {
+    fn accumulate(&mut self, value: &Datum, collation: CollationId) {
         match self {
             Accumulator::Count(n) => {
                 if !value.is_null() {
@@ -137,7 +137,7 @@ impl Accumulator {
                 if !value.is_null() {
                     match min {
                         None => *min = Some(value.clone()),
-                        Some(m) if value.cmp_collated(m, CollationId::Binary).is_lt() => {
+                        Some(m) if value.cmp_collated(m, collation).is_lt() => {
                             *min = Some(value.clone())
                         }
                         _ => {}
@@ -148,7 +148,7 @@ impl Accumulator {
                 if !value.is_null() {
                     match max {
                         None => *max = Some(value.clone()),
-                        Some(m) if value.cmp_collated(m, CollationId::Binary).is_gt() => {
+                        Some(m) if value.cmp_collated(m, collation).is_gt() => {
                             *max = Some(value.clone())
                         }
                         _ => {}
@@ -307,14 +307,22 @@ impl Accumulator {
 #[derive(Debug, Clone)]
 struct DistinctAccumulator {
     inner: Accumulator,
+    /// Collation for MIN/MAX comparisons and DISTINCT deduplication
+    collation: CollationId,
     /// Set of seen values (only used when distinct=true)
     seen: Option<HashSet<CanonicalKey>>,
 }
 
 impl DistinctAccumulator {
-    fn new(func_name: &str, distinct: bool, separator: Option<&str>) -> Self {
+    fn new(
+        func_name: &str,
+        distinct: bool,
+        separator: Option<&str>,
+        collation: CollationId,
+    ) -> Self {
         DistinctAccumulator {
             inner: Accumulator::new_with_separator(func_name, separator),
+            collation,
             // MIN/MAX don't need distinct tracking - they're naturally idempotent
             seen: if distinct && !matches!(func_name.to_uppercase().as_str(), "MIN" | "MAX") {
                 Some(HashSet::new())
@@ -331,12 +339,12 @@ impl DistinctAccumulator {
             if value.is_null() {
                 return;
             }
-            if !seen.insert(CanonicalKey::from_datum(value, CollationId::Binary)) {
+            if !seen.insert(CanonicalKey::from_datum(value, self.collation)) {
                 // Already seen this value, skip
                 return;
             }
         }
-        self.inner.accumulate(value);
+        self.inner.accumulate(value, self.collation);
     }
 
     fn finalize(&self) -> Datum {
@@ -352,6 +360,7 @@ pub struct CompiledAggregate {
     pub distinct: bool,
     pub separator: Option<String>,
     pub is_count_star: bool,
+    pub collation: CollationId,
 }
 
 impl CompiledAggregate {
@@ -360,6 +369,7 @@ impl CompiledAggregate {
         args: Vec<Arc<ExecExpr>>,
         distinct: bool,
         separator: Option<String>,
+        collation: CollationId,
     ) -> Self {
         let is_count_star = name.eq_ignore_ascii_case("COUNT")
             && (args.is_empty()
@@ -370,6 +380,7 @@ impl CompiledAggregate {
             distinct,
             separator,
             is_count_star,
+            collation,
         }
     }
 }
@@ -379,6 +390,8 @@ pub struct HashAggregate {
     input: Box<dyn Executor>,
     /// Compiled group by expressions
     group_by: Vec<Arc<ExecExpr>>,
+    /// Per-group-by-column collations
+    group_collations: Vec<CollationId>,
     /// Compiled aggregate specifications
     aggregates: Vec<CompiledAggregate>,
     /// Bound prepared-statement parameters
@@ -401,17 +414,25 @@ impl HashAggregate {
         aggregates: Vec<(AggregateFunc, String)>,
         user_variables: UserVariables,
     ) -> Self {
+        let group_collations = group_by
+            .iter()
+            .map(|e| e.expr_collation(CollationId::DEFAULT))
+            .collect();
         let compiled_group = group_by.iter().map(ExecExpr::compile_arc).collect();
         let compiled_aggs = aggregates
             .into_iter()
             .map(|(agg, _)| {
+                let col = agg.args.first().map_or(CollationId::DEFAULT, |a| {
+                    a.expr_collation(CollationId::DEFAULT)
+                });
                 let args = agg.args.iter().map(ExecExpr::compile_arc).collect();
-                CompiledAggregate::from_parts(agg.name, args, agg.distinct, agg.separator)
+                CompiledAggregate::from_parts(agg.name, args, agg.distinct, agg.separator, col)
             })
             .collect();
         Self::from_compiled(
             input,
             compiled_group,
+            group_collations,
             compiled_aggs,
             empty_params(),
             user_variables,
@@ -422,6 +443,7 @@ impl HashAggregate {
     pub fn from_compiled(
         input: Box<dyn Executor>,
         group_by: Vec<Arc<ExecExpr>>,
+        group_collations: Vec<CollationId>,
         aggregates: Vec<CompiledAggregate>,
         params: Arc<[Datum]>,
         user_variables: UserVariables,
@@ -429,6 +451,7 @@ impl HashAggregate {
         HashAggregate {
             input,
             group_by,
+            group_collations,
             aggregates,
             params,
             groups: HashMap::new(),
@@ -439,8 +462,8 @@ impl HashAggregate {
     }
 
     /// Create a canonical collation-aware key from group values
-    fn make_group_key(values: &[Datum]) -> Vec<CanonicalKey> {
-        CanonicalKey::from_row(values, CollationId::Binary)
+    fn make_group_key(&self, values: &[Datum]) -> Vec<CanonicalKey> {
+        CanonicalKey::from_row_collated(values, &self.group_collations)
     }
 }
 
@@ -475,7 +498,7 @@ impl Executor for HashAggregate {
                     group_values.push(eval!(expr, &ctx)?);
                 }
 
-                let group_key = Self::make_group_key(&group_values);
+                let group_key = self.make_group_key(&group_values);
 
                 // Get or create group entry
                 let (_, accumulators) = self.groups.entry(group_key).or_insert_with(|| {
@@ -487,6 +510,7 @@ impl Executor for HashAggregate {
                                 &agg.name,
                                 agg.distinct,
                                 agg.separator.as_deref(),
+                                agg.collation,
                             )
                         })
                         .collect();
@@ -521,8 +545,12 @@ impl Executor for HashAggregate {
         if self.output.is_empty() && self.group_by.is_empty() && !self.aggregates.is_empty() {
             let mut row_values = Vec::new();
             for agg in &self.aggregates {
-                let acc =
-                    DistinctAccumulator::new(&agg.name, agg.distinct, agg.separator.as_deref());
+                let acc = DistinctAccumulator::new(
+                    &agg.name,
+                    agg.distinct,
+                    agg.separator.as_deref(),
+                    agg.collation,
+                );
                 row_values.push(acc.finalize());
             }
             self.output.push(Row::new(row_values));
@@ -638,6 +666,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -676,6 +705,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         })];
 
         let aggregates = vec![(
@@ -689,6 +719,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -737,6 +768,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })],
                 distinct: true, // COUNT(DISTINCT c)
                 result_type: DataType::BigInt,
@@ -780,6 +812,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })],
                 distinct: true, // SUM(DISTINCT c)
                 result_type: DataType::Double,
@@ -818,6 +851,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
 
         let aggregates = vec![
@@ -887,6 +921,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let aggregates = vec![(
             AggregateFunc {

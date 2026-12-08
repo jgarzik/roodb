@@ -28,7 +28,8 @@ use crate::executor::error::ExecutorResult;
 use crate::executor::eval::eval_unary_op;
 use crate::executor::exec_expr::{evaluate, EvalCtx, ExecExpr};
 use crate::executor::key::{
-    encode_part, for_bound, for_lookup, Bound, CanonicalKey, KeyPart, Lookup, Toward,
+    encode_part, encode_sort_key_part, for_bound, for_lookup, Bound, CanonicalKey, KeyPart, Lookup,
+    Toward,
 };
 use crate::planner::logical::{BinaryOp, Literal, ResolvedExpr, UnaryOp};
 use crate::storage::{merge_key_ranges, KeyRange};
@@ -196,6 +197,10 @@ pub enum BoundVal {
     Unbounded,
     Included(Datum),
     Excluded(Datum),
+    /// Raw sort-key prefix inclusive bound (used by collated `LIKE 'prefix%'`).
+    SortKeyIncluded(Vec<u8>),
+    /// Raw sort-key prefix exclusive bound (used by collated `LIKE 'prefix%'`).
+    SortKeyExcluded(Vec<u8>),
 }
 
 impl BoundVal {
@@ -417,20 +422,33 @@ impl PartInterval {
             return None;
         }
         let rest = &chars[i..];
-        if rest.is_empty() {
+        let is_prefix_trunc = spec.is_prefix_truncated();
+        if rest.is_empty() && !is_prefix_trunc {
             // No wildcards at all: exact equality on literal string.
-            return Some((
-                Some(Self::point(Datum::String(prefix))),
-                !spec.is_prefix_truncated(),
-            ));
+            // Only exact without residual under Binary collation (PAD SPACE
+            // matches trailing spaces and UCA expansions match multi-char).
+            let exact = spec.collation == CollationId::Binary;
+            return Some((Some(Self::point(Datum::String(prefix))), exact));
+        }
+        // If the index key is prefix-truncated to N chars, truncate the LIKE
+        // prefix to at most N chars so we never skip rows whose truncated key
+        // sorts before the full prefix.
+        let effective_prefix: String = match spec.prefix {
+            Some(limit) if prefix.chars().count() > limit => prefix.chars().take(limit).collect(),
+            _ => prefix,
+        };
+        if effective_prefix.is_empty() {
+            return None;
         }
         let only_pct = rest.iter().all(|&c| c == '%');
-        let exact = only_pct && !spec.is_prefix_truncated();
-        let high = match next_utf8_prefix(&prefix) {
-            Some(upper) => BoundVal::Excluded(Datum::String(upper)),
+        let (lo, hi, bounds_exact) = spec.collation.like_prefix_bounds(&effective_prefix)?;
+        let exact = bounds_exact && only_pct && !is_prefix_trunc;
+        let low = BoundVal::SortKeyIncluded(lo);
+        let high = match hi {
+            Some(upper) => BoundVal::SortKeyExcluded(upper),
             None => BoundVal::Unbounded,
         };
-        let iv = Self::new(BoundVal::Included(Datum::String(prefix)), high, spec);
+        let iv = Self::new(low, high, spec);
         Some((iv, exact))
     }
 
@@ -447,15 +465,59 @@ impl PartInterval {
         }
     }
 
+    /// Compare two non-Unbounded bound values by their underlying value in
+    /// `collation` order (ignoring inclusivity).
+    fn cmp_bound_value(a: &BoundVal, b: &BoundVal, collation: CollationId) -> Ordering {
+        match (a, b) {
+            (
+                BoundVal::Included(x) | BoundVal::Excluded(x),
+                BoundVal::Included(y) | BoundVal::Excluded(y),
+            ) => x.cmp_collated(y, collation),
+            (
+                BoundVal::SortKeyIncluded(x) | BoundVal::SortKeyExcluded(x),
+                BoundVal::SortKeyIncluded(y) | BoundVal::SortKeyExcluded(y),
+            ) => x.as_slice().cmp(y.as_slice()),
+            (
+                BoundVal::Included(d) | BoundVal::Excluded(d),
+                BoundVal::SortKeyIncluded(sk) | BoundVal::SortKeyExcluded(sk),
+            ) => match d {
+                Datum::Null => Ordering::Less,
+                Datum::String(s) => {
+                    let mut buf = Vec::new();
+                    collation.sort_key(s, &mut buf);
+                    buf.as_slice().cmp(sk.as_slice())
+                }
+                _ => Ordering::Less,
+            },
+            (
+                BoundVal::SortKeyIncluded(sk) | BoundVal::SortKeyExcluded(sk),
+                BoundVal::Included(d) | BoundVal::Excluded(d),
+            ) => match d {
+                Datum::Null => Ordering::Greater,
+                Datum::String(s) => {
+                    let mut buf = Vec::new();
+                    collation.sort_key(s, &mut buf);
+                    sk.as_slice().cmp(buf.as_slice())
+                }
+                _ => Ordering::Greater,
+            },
+            _ => unreachable!("cmp_bound_value called on Unbounded"),
+        }
+    }
+
+    fn is_inclusive(b: &BoundVal) -> bool {
+        matches!(b, BoundVal::Included(_) | BoundVal::SortKeyIncluded(_))
+    }
+
     fn is_empty(&self, collation: CollationId) -> bool {
-        match (&self.low, &self.high) {
-            (BoundVal::Unbounded, _) | (_, BoundVal::Unbounded) => false,
-            (BoundVal::Included(l), BoundVal::Included(h)) => l.cmp_collated(h, collation).is_gt(),
-            (BoundVal::Included(l), BoundVal::Excluded(h))
-            | (BoundVal::Excluded(l), BoundVal::Included(h))
-            | (BoundVal::Excluded(l), BoundVal::Excluded(h)) => {
-                l.cmp_collated(h, collation).is_ge()
-            }
+        if matches!(self.low, BoundVal::Unbounded) || matches!(self.high, BoundVal::Unbounded) {
+            return false;
+        }
+        let ord = Self::cmp_bound_value(&self.low, &self.high, collation);
+        if Self::is_inclusive(&self.low) && Self::is_inclusive(&self.high) {
+            ord.is_gt()
+        } else {
+            ord.is_ge()
         }
     }
 
@@ -465,14 +527,13 @@ impl PartInterval {
             (BoundVal::Unbounded, BoundVal::Unbounded) => Ordering::Equal,
             (BoundVal::Unbounded, _) => Ordering::Less,
             (_, BoundVal::Unbounded) => Ordering::Greater,
-            (BoundVal::Included(x), BoundVal::Included(y))
-            | (BoundVal::Excluded(x), BoundVal::Excluded(y)) => x.cmp_collated(y, collation),
-            (BoundVal::Included(x), BoundVal::Excluded(y)) => {
-                x.cmp_collated(y, collation).then(Ordering::Less)
-            }
-            (BoundVal::Excluded(x), BoundVal::Included(y)) => {
-                x.cmp_collated(y, collation).then(Ordering::Greater)
-            }
+            _ => Self::cmp_bound_value(a, b, collation).then_with(|| {
+                match (Self::is_inclusive(a), Self::is_inclusive(b)) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }),
         }
     }
 
@@ -482,14 +543,13 @@ impl PartInterval {
             (BoundVal::Unbounded, BoundVal::Unbounded) => Ordering::Equal,
             (BoundVal::Unbounded, _) => Ordering::Greater,
             (_, BoundVal::Unbounded) => Ordering::Less,
-            (BoundVal::Included(x), BoundVal::Included(y))
-            | (BoundVal::Excluded(x), BoundVal::Excluded(y)) => x.cmp_collated(y, collation),
-            (BoundVal::Excluded(x), BoundVal::Included(y)) => {
-                x.cmp_collated(y, collation).then(Ordering::Less)
-            }
-            (BoundVal::Included(x), BoundVal::Excluded(y)) => {
-                x.cmp_collated(y, collation).then(Ordering::Greater)
-            }
+            _ => Self::cmp_bound_value(a, b, collation).then_with(|| {
+                match (Self::is_inclusive(a), Self::is_inclusive(b)) {
+                    (false, true) => Ordering::Less,
+                    (true, false) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }),
         }
     }
 
@@ -510,26 +570,30 @@ impl PartInterval {
     /// True if `self` (assumed `cmp_low(self, other) <= Equal`) overlaps or is
     /// immediately adjacent to `other` (including integer adjacency `5` and `6`).
     pub fn can_merge_ordered(&self, other: &Self, spec: &KeyColumnSpec) -> bool {
-        match (&self.high, &other.low) {
-            (BoundVal::Unbounded, _) | (_, BoundVal::Unbounded) => true,
-            (BoundVal::Included(h), BoundVal::Included(l)) => {
-                if h.cmp_collated(l, spec.collation).is_ge() {
+        if matches!(self.high, BoundVal::Unbounded) || matches!(other.low, BoundVal::Unbounded) {
+            return true;
+        }
+        let ord = Self::cmp_bound_value(&self.high, &other.low, spec.collation);
+        match (
+            Self::is_inclusive(&self.high),
+            Self::is_inclusive(&other.low),
+        ) {
+            (true, true) => {
+                if ord.is_ge() {
                     return true;
                 }
                 if spec.is_integer_type() {
-                    if let Some(next_h) = BoundVal::step_integer(h, &spec.data_type, true) {
-                        return next_h == *l;
+                    if let (BoundVal::Included(h), BoundVal::Included(l)) = (&self.high, &other.low)
+                    {
+                        if let Some(next_h) = BoundVal::step_integer(h, &spec.data_type, true) {
+                            return next_h == *l;
+                        }
                     }
                 }
                 false
             }
-            (BoundVal::Included(h), BoundVal::Excluded(l))
-            | (BoundVal::Excluded(h), BoundVal::Included(l)) => {
-                h.cmp_collated(l, spec.collation).is_ge()
-            }
-            (BoundVal::Excluded(h), BoundVal::Excluded(l)) => {
-                h.cmp_collated(l, spec.collation).is_gt()
-            }
+            (true, false) | (false, true) => ord.is_ge(),
+            (false, false) => ord.is_gt(),
         }
     }
 
@@ -695,6 +759,20 @@ impl KeySpan {
                     next_prefix_bytes(&k, table_end)
                 }
             }
+            BoundVal::SortKeyIncluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                k
+            }
+            BoundVal::SortKeyExcluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                if is_prefix_trunc {
+                    k
+                } else {
+                    next_prefix_bytes(&k, table_end)
+                }
+            }
         };
 
         let end = match s_high {
@@ -708,6 +786,20 @@ impl KeySpan {
                 let mut k = base.clone();
                 encode_part(&mut k, v, &kp);
                 if is_prefix_trunc && !v.is_null() {
+                    next_prefix_bytes(&k, table_end)
+                } else {
+                    k
+                }
+            }
+            BoundVal::SortKeyIncluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                next_prefix_bytes(&k, table_end)
+            }
+            BoundVal::SortKeyExcluded(sk) => {
+                let mut k = base.clone();
+                encode_sort_key_part(&mut k, sk, kp.descending);
+                if is_prefix_trunc {
                     next_prefix_bytes(&k, table_end)
                 } else {
                     k
@@ -984,24 +1076,6 @@ impl RangeSet {
     }
 }
 
-/// Compute the smallest valid UTF-8 string strictly greater than every UTF-8
-/// string starting with `prefix`. Because UTF-8 byte order equals Unicode scalar
-/// (`char`) order, incrementing the last scalar value `< char::MAX` produces an
-/// exact exclusive upper bound. Returns `None` if every char is `char::MAX`.
-fn next_utf8_prefix(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(c) = chars.pop() {
-        let code = c as u32;
-        if code < char::MAX as u32 {
-            let next_code = if code == 0xD7FF { 0xE000 } else { code + 1 };
-            let next_char = char::from_u32(next_code)?;
-            chars.push(next_char);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
-}
-
 /// Convert a static [`Datum`] back into a literal [`ResolvedExpr`] when
 /// representable (for lowering single-point / multi-point / range spans to
 /// `PointGet`, `MultiGet`, and `RangeScan`).
@@ -1038,7 +1112,8 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
             ResolvedExpr::UnaryOp { expr, .. }
             | ResolvedExpr::Cast { expr, .. }
             | ResolvedExpr::IsNull { expr, .. }
-            | ResolvedExpr::BooleanTest { expr, .. } => stack.push(expr),
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. } => stack.push(expr),
             ResolvedExpr::BinaryOp {
                 left, op, right, ..
             } => {
@@ -1261,9 +1336,9 @@ fn expr_contains_placeholder(expr: &ResolvedExpr) -> bool {
         ResolvedExpr::BinaryOp { left, right, .. } => {
             expr_contains_placeholder(left) || expr_contains_placeholder(right)
         }
-        ResolvedExpr::UnaryOp { expr, .. } | ResolvedExpr::Cast { expr, .. } => {
-            expr_contains_placeholder(expr)
-        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => expr_contains_placeholder(expr),
         ResolvedExpr::Function { args, .. } => args.iter().any(expr_contains_placeholder),
         _ => false,
     }
@@ -1659,6 +1734,9 @@ impl DynamicRangeExpr {
                             }
                             start = Some((datum_to_key_expr(d)?, false));
                         }
+                        BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                            return None;
+                        }
                     }
                     match &iv.high {
                         BoundVal::Unbounded => {}
@@ -1673,6 +1751,9 @@ impl DynamicRangeExpr {
                                 return None;
                             }
                             end = Some((datum_to_key_expr(d)?, false));
+                        }
+                        BoundVal::SortKeyIncluded(_) | BoundVal::SortKeyExcluded(_) => {
+                            return None;
                         }
                     }
                 }
@@ -1901,6 +1982,7 @@ impl AccessExtraction {
 
 fn try_const_datum(expr: &ResolvedExpr) -> Option<Datum> {
     match expr {
+        ResolvedExpr::Collate { expr: inner, .. } => try_const_datum(inner),
         ResolvedExpr::Literal(Literal::Placeholder(_)) => None,
         ResolvedExpr::Literal(lit) => Some(Datum::from_literal(lit)),
         ResolvedExpr::UnaryOp {
@@ -2029,7 +2111,7 @@ fn extract_atomic_part_constraint(
             right,
             ..
         } => {
-            let ResolvedExpr::Column(c) = left.as_ref() else {
+            let ResolvedExpr::Column(c) = left.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref {
@@ -2037,6 +2119,14 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_col =
+                    ResolvedExpr::comparison_collation(left, right, "LIKE", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_col != spec.collation {
+                    return None;
+                }
+            }
             let Datum::String(pattern) = try_const_datum(right)? else {
                 return None;
             };
@@ -2050,31 +2140,39 @@ fn extract_atomic_part_constraint(
         ResolvedExpr::BinaryOp {
             left, op, right, ..
         } => {
-            let (col_idx, effective_op, bound_expr) = if let ResolvedExpr::Column(c) = left.as_ref()
-            {
-                if c.is_outer_ref {
+            let (col_idx, effective_op, bound_expr) =
+                if let ResolvedExpr::Column(c) = left.unwrap_collate() {
+                    if c.is_outer_ref {
+                        return None;
+                    }
+                    (c.index, *op, right.as_ref())
+                } else if let ResolvedExpr::Column(c) = right.unwrap_collate() {
+                    if c.is_outer_ref {
+                        return None;
+                    }
+                    let flipped = match op {
+                        BinaryOp::Eq => BinaryOp::Eq,
+                        BinaryOp::Spaceship => BinaryOp::Spaceship,
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::LtEq => BinaryOp::GtEq,
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::GtEq => BinaryOp::LtEq,
+                        _ => return None,
+                    };
+                    (c.index, flipped, left.as_ref())
+                } else {
                     return None;
-                }
-                (c.index, *op, right.as_ref())
-            } else if let ResolvedExpr::Column(c) = right.as_ref() {
-                if c.is_outer_ref {
-                    return None;
-                }
-                let flipped = match op {
-                    BinaryOp::Eq => BinaryOp::Eq,
-                    BinaryOp::Spaceship => BinaryOp::Spaceship,
-                    BinaryOp::Lt => BinaryOp::Gt,
-                    BinaryOp::LtEq => BinaryOp::GtEq,
-                    BinaryOp::Gt => BinaryOp::Lt,
-                    BinaryOp::GtEq => BinaryOp::LtEq,
-                    _ => return None,
                 };
-                (c.index, flipped, left.as_ref())
-            } else {
-                return None;
-            };
             let part_idx = schema.part_position(col_idx)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_col =
+                    ResolvedExpr::comparison_collation(left, right, "=", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_col != spec.collation {
+                    return None;
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let Some(const_val) = try_const_datum(bound_expr) {
                 // MySQL compares string columns against numbers numerically, so
@@ -2170,7 +2268,7 @@ fn extract_atomic_part_constraint(
             high,
             negated: false,
         } => {
-            let ResolvedExpr::Column(c) = lhs.as_ref() else {
+            let ResolvedExpr::Column(c) = lhs.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref {
@@ -2178,6 +2276,17 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                let cmp_lo =
+                    ResolvedExpr::comparison_collation(lhs, low, "BETWEEN", CollationId::DEFAULT)
+                        .ok()?;
+                let cmp_hi =
+                    ResolvedExpr::comparison_collation(lhs, high, "BETWEEN", CollationId::DEFAULT)
+                        .ok()?;
+                if cmp_lo != spec.collation || cmp_hi != spec.collation {
+                    return None;
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if let (Some(ld), Some(hd)) = (try_const_datum(low), try_const_datum(high)) {
                 if is_str_col && (is_numeric_or_bool_datum(&ld) || is_numeric_or_bool_datum(&hd)) {
@@ -2223,7 +2332,7 @@ fn extract_atomic_part_constraint(
             list,
             negated: false,
         } => {
-            let ResolvedExpr::Column(c) = lhs.as_ref() else {
+            let ResolvedExpr::Column(c) = lhs.unwrap_collate() else {
                 return None;
             };
             if c.is_outer_ref || list.len() > MAX_COMPOSITE_SPANS {
@@ -2231,6 +2340,16 @@ fn extract_atomic_part_constraint(
             }
             let part_idx = schema.part_position(c.index)?;
             let spec = &schema.parts[part_idx];
+            if matches!(spec.data_type, DataType::Varchar(_) | DataType::Text) {
+                for item in list {
+                    let cmp_col =
+                        ResolvedExpr::comparison_collation(lhs, item, "IN", CollationId::DEFAULT)
+                            .ok()?;
+                    if cmp_col != spec.collation {
+                        return None;
+                    }
+                }
+            }
             let is_str_col = is_string_or_blob_type(&spec.data_type);
             if list.iter().all(|item| try_const_datum(item).is_some()) {
                 let mut intervals = Vec::with_capacity(list.len());
@@ -2745,6 +2864,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::Binary,
         })
     }
 
@@ -3128,8 +3248,8 @@ mod tests {
         assert_eq!(
             ext.as_static().unwrap().spans[0].tail,
             Some(PartInterval {
-                low: BoundVal::Included(Datum::String("abc".to_string())),
-                high: BoundVal::Excluded(Datum::String("abd".to_string())),
+                low: BoundVal::SortKeyIncluded(b"abc".to_vec()),
+                high: BoundVal::SortKeyExcluded(b"abd".to_vec()),
             })
         );
 

@@ -492,6 +492,7 @@ where
                     name: "?".to_string(),
                     data_type: crate::catalog::DataType::Varchar(255),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 };
                 let def = ColumnDefinition41::from_output_column(&col, "", &schema);
                 self.out().packet(&def.encode());
@@ -513,6 +514,7 @@ where
                     name: name.clone(),
                     data_type: crate::catalog::DataType::Varchar(255),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 };
                 let def = ColumnDefinition41::from_output_column(&col, "", &schema);
                 self.out().packet(&def.encode());

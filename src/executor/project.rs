@@ -156,6 +156,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 }),
                 "a".to_string(),
             ),
@@ -169,6 +170,7 @@ mod tests {
                         nullable: false,
                         default_value: None,
                         is_outer_ref: false,
+                        collation: crate::collation::CollationId::DEFAULT,
                     })),
                     op: BinaryOp::Add,
                     right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -179,6 +181,7 @@ mod tests {
                         nullable: false,
                         default_value: None,
                         is_outer_ref: false,
+                        collation: crate::collation::CollationId::DEFAULT,
                     })),
                     result_type: DataType::BigInt,
                 },

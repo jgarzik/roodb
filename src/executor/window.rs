@@ -24,8 +24,10 @@ use super::Executor;
 pub struct CompiledWindowFunc {
     pub name: String,
     pub args: Vec<Arc<ExecExpr>>,
+    pub arg_collation: CollationId,
     pub partition_by: Vec<Arc<ExecExpr>>,
-    pub order_by: Vec<(Arc<ExecExpr>, bool)>,
+    pub partition_collations: Vec<CollationId>,
+    pub order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>,
 }
 
 /// A window function executor
@@ -50,11 +52,24 @@ impl Window {
             .map(
                 |(_, name, args, partition_by, order_by, _)| CompiledWindowFunc {
                     name,
+                    arg_collation: args.first().map_or(CollationId::DEFAULT, |a| {
+                        a.expr_collation(CollationId::DEFAULT)
+                    }),
                     args: args.iter().map(ExecExpr::compile_arc).collect(),
+                    partition_collations: partition_by
+                        .iter()
+                        .map(|p| p.expr_collation(CollationId::DEFAULT))
+                        .collect(),
                     partition_by: partition_by.iter().map(ExecExpr::compile_arc).collect(),
                     order_by: order_by
                         .iter()
-                        .map(|(e, asc)| (ExecExpr::compile_arc(e), *asc))
+                        .map(|(e, asc)| {
+                            (
+                                ExecExpr::compile_arc(e),
+                                *asc,
+                                e.expr_collation(CollationId::DEFAULT),
+                            )
+                        })
                         .collect(),
                 },
             )
@@ -134,7 +149,7 @@ impl Executor for Window {
                 .args
                 .iter()
                 .chain(&wf.partition_by)
-                .chain(wf.order_by.iter().map(|(e, _)| e));
+                .chain(wf.order_by.iter().map(|(e, _, _)| e));
             for expr in exprs {
                 let key = Arc::as_ptr(expr) as usize;
                 if values.contains_key(&key) {
@@ -172,7 +187,7 @@ impl Executor for Window {
             let mut partition_map: std::collections::HashMap<Vec<CanonicalKey>, usize> =
                 std::collections::HashMap::new();
             for (i, key) in partition_keys.iter().enumerate() {
-                let canonical = CanonicalKey::from_row(key, CollationId::Binary);
+                let canonical = CanonicalKey::from_row_collated(key, &wf.partition_collations);
                 let partition_idx = partition_map.len();
                 let idx = *partition_map.entry(canonical).or_insert(partition_idx);
                 if idx == partitions.len() {
@@ -185,10 +200,10 @@ impl Executor for Window {
             if !order_by.is_empty() {
                 for partition in &mut partitions {
                     partition.sort_by(|&a, &b| {
-                        for (expr, ascending) in order_by {
+                        for (expr, ascending, col) in order_by {
                             let va = eval_row(expr, a).unwrap_or(Datum::Null);
                             let vb = eval_row(expr, b).unwrap_or(Datum::Null);
-                            let cmp = va.cmp_collated(&vb, CollationId::Binary);
+                            let cmp = va.cmp_collated(&vb, *col);
                             let cmp = if *ascending { cmp } else { cmp.reverse() };
                             if cmp != std::cmp::Ordering::Equal {
                                 return cmp;
@@ -216,10 +231,14 @@ impl Executor for Window {
                         for (pos, &row_idx) in partition.iter().enumerate() {
                             let key: Vec<Datum> = order_by
                                 .iter()
-                                .map(|(e, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
+                                .map(|(e, _, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
                                 .collect();
                             if let Some(ref prev) = prev_key {
-                                if key != *prev {
+                                let same =
+                                    key.iter().zip(prev.iter()).zip(order_by.iter()).all(
+                                        |((a, b), (_, _, col))| a.cmp_collated(b, *col).is_eq(),
+                                    );
+                                if !same {
                                     rank = (pos + 1) as i64;
                                 }
                             }
@@ -233,10 +252,14 @@ impl Executor for Window {
                         for &row_idx in partition {
                             let key: Vec<Datum> = order_by
                                 .iter()
-                                .map(|(e, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
+                                .map(|(e, _, _)| eval_row(e, row_idx).unwrap_or(Datum::Null))
                                 .collect();
                             if let Some(ref prev) = prev_key {
-                                if key != *prev {
+                                let same =
+                                    key.iter().zip(prev.iter()).zip(order_by.iter()).all(
+                                        |((a, b), (_, _, col))| a.cmp_collated(b, *col).is_eq(),
+                                    );
+                                if !same {
                                     rank += 1;
                                 }
                             }
@@ -288,12 +311,12 @@ impl Executor for Window {
                                         sum += i as f64;
                                     }
                                     if min_val.as_ref().is_none_or(|m| {
-                                        val.cmp_collated(m, CollationId::Binary).is_lt()
+                                        val.cmp_collated(m, wf.arg_collation).is_lt()
                                     }) {
                                         min_val = Some(val.clone());
                                     }
                                     if max_val.as_ref().is_none_or(|m| {
-                                        val.cmp_collated(m, CollationId::Binary).is_gt()
+                                        val.cmp_collated(m, wf.arg_collation).is_gt()
                                     }) {
                                         max_val = Some(val.clone());
                                     }
@@ -454,6 +477,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let col1 = ResolvedExpr::Column(ResolvedColumn {
             table: "t".into(),
@@ -463,6 +487,7 @@ mod tests {
             nullable: false,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         });
         let wf = (
             0usize,

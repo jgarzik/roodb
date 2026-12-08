@@ -28,12 +28,19 @@ use super::Executor;
 /// vector sort (also guards against `LIMIT 18446744073709551615 OFFSET N`).
 const MAX_TOP_K_HEAP: usize = 65_536;
 
-/// Compare two sort-key tuples according to `dirs` (`true` = ASC, `false` = DESC).
+/// Compare two sort-key tuples according to `dirs` (`true` = ASC, `false` = DESC)
+/// and per-key `collations`.
 #[inline]
-fn cmp_sort_keys(keys_a: &[Datum], keys_b: &[Datum], dirs: &[bool]) -> Ordering {
+fn cmp_sort_keys(
+    keys_a: &[Datum],
+    keys_b: &[Datum],
+    dirs: &[bool],
+    collations: &[CollationId],
+) -> Ordering {
     for (i, (key_a, key_b)) in keys_a.iter().zip(keys_b.iter()).enumerate() {
         let ascending = dirs.get(i).copied().unwrap_or(true);
-        let cmp = key_a.cmp_collated(key_b, CollationId::Binary);
+        let col = collations.get(i).copied().unwrap_or(CollationId::DEFAULT);
+        let cmp = key_a.cmp_collated(key_b, col);
         let cmp = if ascending { cmp } else { cmp.reverse() };
         if cmp != Ordering::Equal {
             return cmp;
@@ -52,6 +59,7 @@ struct HeapEntry {
     seq: usize,
     row: Row,
     dirs: Arc<[bool]>,
+    collations: Arc<[CollationId]>,
 }
 
 impl PartialEq for HeapEntry {
@@ -70,7 +78,8 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_sort_keys(&self.keys, &other.keys, &self.dirs).then_with(|| self.seq.cmp(&other.seq))
+        cmp_sort_keys(&self.keys, &other.keys, &self.dirs, &self.collations)
+            .then_with(|| self.seq.cmp(&other.seq))
     }
 }
 
@@ -78,8 +87,8 @@ impl Ord for HeapEntry {
 pub struct Sort {
     /// Input executor
     input: Box<dyn Executor>,
-    /// Compiled order by expressions with ascending flag
-    order_by: Vec<(Arc<ExecExpr>, bool)>,
+    /// Compiled order by expressions with ascending flag and collation
+    order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>,
     /// Optional bounded top-K limit (`limit + offset`) pushed from `Limit`
     top_k: Option<usize>,
     /// Bound prepared-statement parameters
@@ -101,7 +110,13 @@ impl Sort {
     ) -> Self {
         let compiled = order_by
             .iter()
-            .map(|(expr, asc)| (ExecExpr::compile_arc(expr), *asc))
+            .map(|(expr, asc)| {
+                (
+                    ExecExpr::compile_arc(expr),
+                    *asc,
+                    expr.expr_collation(CollationId::DEFAULT),
+                )
+            })
             .collect();
         Self::from_compiled(input, compiled, empty_params(), user_variables)
     }
@@ -109,7 +124,7 @@ impl Sort {
     /// Create a sort executor from precompiled expressions and parameters.
     pub fn from_compiled(
         input: Box<dyn Executor>,
-        order_by: Vec<(Arc<ExecExpr>, bool)>,
+        order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>,
         params: Arc<[Datum]>,
         user_variables: UserVariables,
     ) -> Self {
@@ -134,7 +149,8 @@ impl Sort {
 
     /// Stream input batches through a bounded max-heap retaining at most `k` rows.
     async fn open_top_k(&mut self, k: usize, strict: StrictFlags) -> ExecutorResult<()> {
-        let dirs: Arc<[bool]> = self.order_by.iter().map(|(_, asc)| *asc).collect();
+        let dirs: Arc<[bool]> = self.order_by.iter().map(|(_, asc, _)| *asc).collect();
+        let collations: Arc<[CollationId]> = self.order_by.iter().map(|(_, _, col)| *col).collect();
         let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k.min(4096));
         let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
@@ -152,7 +168,7 @@ impl Sort {
             for row in buf.drain(..) {
                 let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
                 let mut keys = Vec::with_capacity(self.order_by.len());
-                for (expr, _) in &self.order_by {
+                for (expr, _, _) in &self.order_by {
                     keys.push(eval!(expr, &ctx)?);
                 }
                 let row_seq = seq;
@@ -164,14 +180,16 @@ impl Sort {
                         seq: row_seq,
                         row,
                         dirs: Arc::clone(&dirs),
+                        collations: Arc::clone(&collations),
                     });
                 } else if let Some(mut worst) = heap.peek_mut() {
-                    if cmp_sort_keys(&keys, &worst.keys, &dirs) == Ordering::Less {
+                    if cmp_sort_keys(&keys, &worst.keys, &dirs, &collations) == Ordering::Less {
                         *worst = HeapEntry {
                             keys,
                             seq: row_seq,
                             row,
                             dirs: Arc::clone(&dirs),
+                            collations: Arc::clone(&collations),
                         };
                     }
                 }
@@ -224,7 +242,8 @@ impl Executor for Sort {
         // Note: We need to handle errors during sort, but Rust's sort_by
         // doesn't support fallible comparisons. We evaluate sort keys upfront.
         let order_by = &self.order_by;
-        let dirs: Vec<bool> = order_by.iter().map(|(_, asc)| *asc).collect();
+        let dirs: Vec<bool> = order_by.iter().map(|(_, asc, _)| *asc).collect();
+        let collations: Vec<CollationId> = order_by.iter().map(|(_, _, col)| *col).collect();
 
         // Precompute sort keys for each row, yielding periodically on large inputs
         let mut keyed_rows: Vec<(Vec<super::datum::Datum>, Row)> =
@@ -235,7 +254,7 @@ impl Executor for Sort {
             }
             let ctx = EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
             let mut keys = Vec::with_capacity(order_by.len());
-            for (expr, _) in order_by {
+            for (expr, _, _) in order_by {
                 keys.push(eval!(expr, &ctx)?);
             }
             keyed_rows.push((keys, row));
@@ -246,7 +265,8 @@ impl Executor for Sort {
         }
 
         // Sort by keys
-        keyed_rows.sort_by(|(keys_a, _), (keys_b, _)| cmp_sort_keys(keys_a, keys_b, &dirs));
+        keyed_rows
+            .sort_by(|(keys_a, _), (keys_b, _)| cmp_sort_keys(keys_a, keys_b, &dirs, &collations));
 
         // Extract sorted rows
         self.rows = keyed_rows.into_iter().map(|(_, row)| row).collect();
@@ -330,6 +350,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: CollationId::DEFAULT,
             }),
             true, // ascending
         )];
@@ -366,6 +387,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: CollationId::DEFAULT,
             }),
             false, // descending
         )];
@@ -400,6 +422,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: CollationId::DEFAULT,
             }),
             true,
         )];
@@ -432,6 +455,7 @@ mod tests {
             nullable: true,
             default_value: None,
             is_outer_ref: false,
+            collation: CollationId::DEFAULT,
         });
 
         for asc in [true, false] {

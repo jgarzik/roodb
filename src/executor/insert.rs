@@ -823,6 +823,7 @@ mod tests {
                 nullable: false,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             },
             ResolvedColumn {
                 table: "users".to_string(),
@@ -832,6 +833,7 @@ mod tests {
                 nullable: true,
                 default_value: None,
                 is_outer_ref: false,
+                collation: crate::collation::CollationId::DEFAULT,
             },
         ];
 
@@ -886,6 +888,7 @@ mod tests {
             nullable: true,
             default_value: None,
             is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
         }];
         let values = vec![vec![ResolvedExpr::Literal(Literal::String(
             "hello".to_string(),

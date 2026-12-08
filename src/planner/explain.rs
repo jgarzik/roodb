@@ -189,6 +189,7 @@ impl ExplainOutput {
                 left_keys,
                 right_keys,
                 condition,
+                ..
             } => {
                 let keys: Vec<_> = left_keys
                     .iter()

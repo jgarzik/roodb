@@ -251,6 +251,7 @@ mod tests {
             name: "id".to_string(),
             data_type: DataType::Int,
             nullable: false,
+            collation: crate::collation::CollationId::DEFAULT,
         };
 
         let def = ColumnDefinition41::from_output_column(&col, "users", "test");

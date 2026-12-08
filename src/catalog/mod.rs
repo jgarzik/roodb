@@ -19,10 +19,9 @@ use crate::collation::CollationId;
 use crate::executor::rowcodec::TableLayout;
 pub mod system_tables;
 
-/// Default collation for newly created user databases, tables, and columns.
-/// Switched to `CollationId::DEFAULT` (`utf8mb4_0900_ai_ci`) once resolver and
-/// executor collation propagation lands.
-pub const DEFAULT_SCHEMA_COLLATION: CollationId = CollationId::Binary;
+/// Default collation for newly created user databases, tables, and columns
+/// (MySQL 8.0 default: `utf8mb4_0900_ai_ci`).
+pub const DEFAULT_SCHEMA_COLLATION: CollationId = CollationId::DEFAULT;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

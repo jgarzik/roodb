@@ -330,6 +330,7 @@ impl ExecutorEngine {
                     query,
                     negated,
                     lhs_is_float,
+                    collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
                     if select_has_outer_refs(query) {
@@ -337,6 +338,7 @@ impl ExecutorEngine {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
                                 negated: *negated,
+                                collation: *collation,
                             },
                             query: query.clone(),
                             env: Arc::clone(env),
@@ -345,7 +347,11 @@ impl ExecutorEngine {
                     let values = env.engine.execute_in_subquery(query, &env.params).await?;
                     Ok(ExecExpr::InPrepared {
                         expr: Box::new(mat_inner),
-                        set: Arc::new(PreparedInSet::from_datums(&values, *lhs_is_float)),
+                        set: Arc::new(PreparedInSet::from_datums(
+                            &values,
+                            *lhs_is_float,
+                            *collation,
+                        )),
                         negated: *negated,
                     })
                 }
@@ -385,10 +391,16 @@ impl ExecutorEngine {
                     name: name.clone(),
                     expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                 }),
-                ExecExpr::BinaryOp { left, op, right } => Ok(ExecExpr::BinaryOp {
+                ExecExpr::BinaryOp {
+                    left,
+                    op,
+                    right,
+                    collation,
+                } => Ok(ExecExpr::BinaryOp {
                     left: Box::new(Self::materialize_exec_expr_box(left, env).await?),
                     op: *op,
                     right: Box::new(Self::materialize_exec_expr_box(right, env).await?),
+                    collation: *collation,
                 }),
                 ExecExpr::UnaryOp { op, expr: inner } => Ok(ExecExpr::UnaryOp {
                     op: *op,
@@ -410,11 +422,13 @@ impl ExecutorEngine {
                     low,
                     high,
                     negated,
+                    collation,
                 } => Ok(ExecExpr::Between {
                     expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                     low: Box::new(Self::materialize_exec_expr_box(low, env).await?),
                     high: Box::new(Self::materialize_exec_expr_box(high, env).await?),
                     negated: *negated,
+                    collation: *collation,
                 }),
                 ExecExpr::InPrepared {
                     expr: inner,
@@ -430,6 +444,7 @@ impl ExecutorEngine {
                     items,
                     negated,
                     lhs_is_float,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(items.len());
                     for i in items {
@@ -440,12 +455,14 @@ impl ExecutorEngine {
                         items: out,
                         negated: *negated,
                         lhs_is_float: *lhs_is_float,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::InDynamic {
                     expr: inner,
                     list,
                     negated,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(list.len());
                     for i in list {
@@ -455,6 +472,7 @@ impl ExecutorEngine {
                         expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
                         list: out,
                         negated: *negated,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Regex {
@@ -485,6 +503,7 @@ impl ExecutorEngine {
                     conditions,
                     results,
                     else_result,
+                    collation,
                 } => {
                     let op = match operand {
                         Some(e) => Some(Box::new(Self::materialize_exec_expr_box(e, env).await?)),
@@ -507,12 +526,14 @@ impl ExecutorEngine {
                         conditions: conds,
                         results: res,
                         else_result: el,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Function {
                     name,
                     name_upper,
                     args,
+                    collation,
                 } => {
                     let mut out = Vec::with_capacity(args.len());
                     for a in args {
@@ -522,6 +543,7 @@ impl ExecutorEngine {
                         name: name.clone(),
                         name_upper: name_upper.clone(),
                         args: out,
+                        collation: *collation,
                     })
                 }
                 ExecExpr::Coalesce(args) => {
@@ -1076,6 +1098,7 @@ impl ExecutorEngine {
                 join_type,
                 left_keys,
                 right_keys,
+                key_collations,
                 condition,
             } => {
                 let left_cols = left.output_columns();
@@ -1118,7 +1141,8 @@ impl ExecutorEngine {
                         right_width,
                         self.user_variables.clone(),
                     )
-                    .with_float_keys(float_keys),
+                    .with_float_keys(float_keys)
+                    .with_key_collations(key_collations.clone()),
                 ))
             }
 
@@ -1129,8 +1153,10 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_group = Vec::with_capacity(group_by.len());
-                for _ in group_by {
+                let mut group_collations = Vec::with_capacity(group_by.len());
+                for g in group_by {
                     compiled_group.push(Self::take_expr(exprs, cursor));
+                    group_collations.push(g.expr_collation(crate::collation::CollationId::DEFAULT));
                 }
                 let mut compiled_aggs = Vec::with_capacity(aggregates.len());
                 for (agg, _) in aggregates {
@@ -1138,16 +1164,24 @@ impl ExecutorEngine {
                     for _ in &agg.args {
                         args.push(Self::take_expr(exprs, cursor));
                     }
+                    let agg_col = agg
+                        .args
+                        .first()
+                        .map_or(crate::collation::CollationId::DEFAULT, |a| {
+                            a.expr_collation(crate::collation::CollationId::DEFAULT)
+                        });
                     compiled_aggs.push(CompiledAggregate::from_parts(
                         agg.name.clone(),
                         args,
                         agg.distinct,
                         agg.separator.clone(),
+                        agg_col,
                     ));
                 }
                 Ok(Box::new(HashAggregate::from_compiled(
                     input_exec,
                     compiled_group,
+                    group_collations,
                     compiled_aggs,
                     Arc::clone(params),
                     self.user_variables.clone(),
@@ -1161,8 +1195,12 @@ impl ExecutorEngine {
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled.push((Self::take_expr(exprs, cursor), *asc));
+                for (expr, asc) in order_by {
+                    compiled.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        expr.expr_collation(crate::collation::CollationId::DEFAULT),
+                    ));
                 }
                 Ok(Box::new(
                     Sort::from_compiled(
@@ -1185,14 +1223,26 @@ impl ExecutorEngine {
             }
 
             PhysicalPlan::HashDistinct { input } => {
+                let cols: Vec<crate::collation::CollationId> = input
+                    .output_columns()
+                    .into_iter()
+                    .map(|c| c.collation)
+                    .collect();
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
-                Ok(Box::new(HashDistinct::new(input_exec)))
+                Ok(Box::new(HashDistinct::with_collations(input_exec, cols)))
             }
 
             PhysicalPlan::Union { left, right, all } => {
+                let union_cols: Vec<crate::collation::CollationId> = plan
+                    .output_columns()
+                    .into_iter()
+                    .map(|c| c.collation)
+                    .collect();
                 let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
-                Ok(Box::new(Union::new(left_exec, right_exec, *all)))
+                Ok(Box::new(Union::with_collations(
+                    left_exec, right_exec, *all, union_cols,
+                )))
             }
 
             PhysicalPlan::Window {
@@ -1202,22 +1252,36 @@ impl ExecutorEngine {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_wfs = Vec::with_capacity(window_funcs.len());
                 for (_, name, args, partition_by, order_by, _) in window_funcs {
+                    let arg_collation = args
+                        .first()
+                        .map_or(crate::collation::CollationId::DEFAULT, |a| {
+                            a.expr_collation(crate::collation::CollationId::DEFAULT)
+                        });
                     let mut c_args = Vec::with_capacity(args.len());
                     for _ in args {
                         c_args.push(Self::take_expr(exprs, cursor));
                     }
                     let mut c_part = Vec::with_capacity(partition_by.len());
-                    for _ in partition_by {
+                    let mut part_collations = Vec::with_capacity(partition_by.len());
+                    for p in partition_by {
                         c_part.push(Self::take_expr(exprs, cursor));
+                        part_collations
+                            .push(p.expr_collation(crate::collation::CollationId::DEFAULT));
                     }
                     let mut c_order = Vec::with_capacity(order_by.len());
-                    for (_, asc) in order_by {
-                        c_order.push((Self::take_expr(exprs, cursor), *asc));
+                    for (o, asc) in order_by {
+                        c_order.push((
+                            Self::take_expr(exprs, cursor),
+                            *asc,
+                            o.expr_collation(crate::collation::CollationId::DEFAULT),
+                        ));
                     }
                     compiled_wfs.push(CompiledWindowFunc {
                         name: name.clone(),
                         args: c_args,
+                        arg_collation,
                         partition_by: c_part,
+                        partition_collations: part_collations,
                         order_by: c_order,
                     });
                 }
@@ -1348,8 +1412,12 @@ impl ExecutorEngine {
                             reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                for (o, asc) in order_by {
+                    compiled_order.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        o.expr_collation(crate::collation::CollationId::DEFAULT),
+                    ));
                 }
                 Ok(Box::new(
                     Update::from_compiled(CompiledUpdateParams {
@@ -1406,8 +1474,12 @@ impl ExecutorEngine {
                             reverse: scan.reverse,
                         });
                 let mut compiled_order = Vec::with_capacity(order_by.len());
-                for (_, asc) in order_by {
-                    compiled_order.push((Self::take_expr(exprs, cursor), *asc));
+                for (o, asc) in order_by {
+                    compiled_order.push((
+                        Self::take_expr(exprs, cursor),
+                        *asc,
+                        o.expr_collation(crate::collation::CollationId::DEFAULT),
+                    ));
                 }
                 Ok(Box::new(
                     Delete::from_compiled(CompiledDeleteParams {
@@ -1965,12 +2037,14 @@ mod tests {
                     name: "id".to_string(),
                     data_type: DataType::Int,
                     nullable: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
                 OutputColumn {
                     id: 1,
                     name: "name".to_string(),
                     data_type: DataType::Varchar(100),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             ],
             filter: None,
@@ -2002,12 +2076,14 @@ mod tests {
                     name: "id".to_string(),
                     data_type: DataType::Int,
                     nullable: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
                 OutputColumn {
                     id: 1,
                     name: "name".to_string(),
                     data_type: DataType::Varchar(100),
                     nullable: true,
+                    collation: crate::collation::CollationId::DEFAULT,
                 },
             ],
             filter: Some(ResolvedExpr::BinaryOp {
@@ -2019,6 +2095,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 })),
                 op: BinaryOp::Gt,
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -2038,6 +2115,7 @@ mod tests {
                     nullable: false,
                     default_value: None,
                     is_outer_ref: false,
+                    collation: crate::collation::CollationId::DEFAULT,
                 }),
                 "id".to_string(),
             )],
@@ -2069,6 +2147,7 @@ mod tests {
                 name: "id".to_string(),
                 data_type: DataType::Int,
                 nullable: false,
+                collation: crate::collation::CollationId::DEFAULT,
             }],
             filter: None,
             required_cols: None,
