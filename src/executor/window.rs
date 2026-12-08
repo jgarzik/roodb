@@ -11,8 +11,9 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::key::{Binary, CanonicalKey};
+use super::key::CanonicalKey;
 use super::row::Row;
+use crate::collation::CollationId;
 use crate::executor::datum::Datum;
 use crate::planner::logical::WindowFuncDesc;
 use crate::server::session::UserVariables;
@@ -171,7 +172,7 @@ impl Executor for Window {
             let mut partition_map: std::collections::HashMap<Vec<CanonicalKey>, usize> =
                 std::collections::HashMap::new();
             for (i, key) in partition_keys.iter().enumerate() {
-                let canonical = CanonicalKey::from_row(key, &Binary);
+                let canonical = CanonicalKey::from_row(key, CollationId::Binary);
                 let partition_idx = partition_map.len();
                 let idx = *partition_map.entry(canonical).or_insert(partition_idx);
                 if idx == partitions.len() {
@@ -187,7 +188,7 @@ impl Executor for Window {
                         for (expr, ascending) in order_by {
                             let va = eval_row(expr, a).unwrap_or(Datum::Null);
                             let vb = eval_row(expr, b).unwrap_or(Datum::Null);
-                            let cmp = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+                            let cmp = va.cmp_collated(&vb, CollationId::Binary);
                             let cmp = if *ascending { cmp } else { cmp.reverse() };
                             if cmp != std::cmp::Ordering::Equal {
                                 return cmp;
@@ -286,10 +287,14 @@ impl Executor for Window {
                                     } else if let Some(i) = val.as_int() {
                                         sum += i as f64;
                                     }
-                                    if min_val.is_none() || val < *min_val.as_ref().unwrap() {
+                                    if min_val.as_ref().is_none_or(|m| {
+                                        val.cmp_collated(m, CollationId::Binary).is_lt()
+                                    }) {
                                         min_val = Some(val.clone());
                                     }
-                                    if max_val.is_none() || val > *max_val.as_ref().unwrap() {
+                                    if max_val.as_ref().is_none_or(|m| {
+                                        val.cmp_collated(m, CollationId::Binary).is_gt()
+                                    }) {
                                         max_val = Some(val.clone());
                                     }
                                 }

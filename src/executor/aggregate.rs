@@ -17,9 +17,10 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::key::{Binary, CanonicalKey};
+use super::key::CanonicalKey;
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Accumulator for a single aggregate function
 #[derive(Debug, Clone)]
@@ -136,7 +137,9 @@ impl Accumulator {
                 if !value.is_null() {
                     match min {
                         None => *min = Some(value.clone()),
-                        Some(m) if value < m => *min = Some(value.clone()),
+                        Some(m) if value.cmp_collated(m, CollationId::Binary).is_lt() => {
+                            *min = Some(value.clone())
+                        }
                         _ => {}
                     }
                 }
@@ -145,7 +148,9 @@ impl Accumulator {
                 if !value.is_null() {
                     match max {
                         None => *max = Some(value.clone()),
-                        Some(m) if value > m => *max = Some(value.clone()),
+                        Some(m) if value.cmp_collated(m, CollationId::Binary).is_gt() => {
+                            *max = Some(value.clone())
+                        }
                         _ => {}
                     }
                 }
@@ -326,7 +331,7 @@ impl DistinctAccumulator {
             if value.is_null() {
                 return;
             }
-            if !seen.insert(CanonicalKey::from_datum(value, &Binary)) {
+            if !seen.insert(CanonicalKey::from_datum(value, CollationId::Binary)) {
                 // Already seen this value, skip
                 return;
             }
@@ -435,7 +440,7 @@ impl HashAggregate {
 
     /// Create a canonical collation-aware key from group values
     fn make_group_key(values: &[Datum]) -> Vec<CanonicalKey> {
-        CanonicalKey::from_row(values, &Binary)
+        CanonicalKey::from_row(values, CollationId::Binary)
     }
 }
 

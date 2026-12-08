@@ -17,9 +17,10 @@ use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
 use super::exec_expr::{empty_params, EvalCtx, ExecExpr};
-use super::key::{Binary, CanonicalKey, KeyDomain};
+use super::key::{CanonicalKey, KeyDomain};
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Hash join executor
 ///
@@ -177,7 +178,8 @@ impl HashJoin {
         {
             if self.float_keys.get(pos).copied().unwrap_or(false) {
                 match (left_row.get(lk), right_row.get(rk)) {
-                    (Ok(l), Ok(r)) if !l.is_null() && !r.is_null() && l.sql_eq(r) => {}
+                    (Ok(l), Ok(r))
+                        if !l.is_null() && !r.is_null() && l.sql_eq(r, CollationId::Binary) => {}
                     _ => return false,
                 }
             }
@@ -194,9 +196,9 @@ impl HashJoin {
                 let d = row.get(idx).unwrap_or(&Datum::Null);
                 if float_keys.get(pos).copied().unwrap_or(false) {
                     CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
-                        .unwrap_or_else(|| CanonicalKey::from_datum(d, &Binary))
+                        .unwrap_or_else(|| CanonicalKey::from_datum(d, CollationId::Binary))
                 } else {
-                    CanonicalKey::from_datum(d, &Binary)
+                    CanonicalKey::from_datum(d, CollationId::Binary)
                 }
             })
             .collect()

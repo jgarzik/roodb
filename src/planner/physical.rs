@@ -1071,8 +1071,7 @@ impl PhysicalPlanner {
         let mut covered = std::collections::BTreeSet::new();
         for part in &schema.parts {
             if !part.is_prefix_truncated()
-                && part.collation.name() == "utf8mb4_bin"
-                && crate::executor::key::is_decodable(&part.data_type)
+                && crate::executor::key::is_decodable(&part.data_type, part.collation)
             {
                 covered.insert(part.col_index);
             }
@@ -1080,7 +1079,10 @@ impl PhysicalPlanner {
         if let Some(pk_cols) = table_def.primary_key() {
             for pk_name in &pk_cols {
                 if let Some(idx) = table_def.get_column_index(pk_name) {
-                    if crate::executor::key::is_decodable(&table_def.columns[idx].data_type) {
+                    if crate::executor::key::is_decodable(
+                        &table_def.columns[idx].data_type,
+                        crate::collation::CollationId::Binary,
+                    ) {
                         covered.insert(idx);
                     }
                 }

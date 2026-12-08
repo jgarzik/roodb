@@ -24,8 +24,9 @@ use super::eval::{
     eval_binary_op_with_flags, eval_cast, eval_function_upper, eval_unary_op, sleep_duration,
     StrictFlags,
 };
-use super::key::{Binary, CanonicalKey, KeyDomain};
+use super::key::{CanonicalKey, KeyDomain};
 use super::row::Row;
+use crate::collation::CollationId;
 
 /// Maximum distinct entries kept in a sorted array (binary search) before
 /// promoting to a hash set.
@@ -263,13 +264,13 @@ impl PreparedInSet {
                 | Datum::Decimal { .. }
                 | Datum::Bool(_) => {
                     has_numerics = true;
-                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
+                    exact_keys.push(CanonicalKey::from_datum(d, CollationId::Binary));
                 }
                 Datum::String(s) => {
                     string_items.push(s.clone());
-                    exact_keys.push(CanonicalKey::from_datum(d, &Binary));
+                    exact_keys.push(CanonicalKey::from_datum(d, CollationId::Binary));
                 }
-                _ => exact_keys.push(CanonicalKey::from_datum(d, &Binary)),
+                _ => exact_keys.push(CanonicalKey::from_datum(d, CollationId::Binary)),
             }
         }
         let exact = InLookup::from_keys_with_limits(exact_keys, max_hash_entries, max_hash_bytes);
@@ -357,7 +358,7 @@ impl PreparedInSet {
             }
             return false;
         }
-        let key = CanonicalKey::from_datum(val, &Binary);
+        let key = CanonicalKey::from_datum(val, CollationId::Binary);
         if self.exact.contains(&key) {
             return true;
         }
@@ -382,13 +383,18 @@ impl PreparedInSet {
                         .string_items
                         .iter()
                         .map(|s| {
-                            CanonicalKey::from_datum(&super::key::string_as_sql_datum(s), &Binary)
+                            CanonicalKey::from_datum(
+                                &super::key::string_as_sql_datum(s),
+                                CollationId::Binary,
+                            )
                         })
                         .collect();
                     InLookup::from_keys(keys)
                 });
                 let probe = match val {
-                    Datum::Bool(b) => CanonicalKey::from_datum(&Datum::Int(i64::from(*b)), &Binary),
+                    Datum::Bool(b) => {
+                        CanonicalKey::from_datum(&Datum::Int(i64::from(*b)), CollationId::Binary)
+                    }
                     _ => key,
                 };
                 if view.contains(&probe) {
@@ -397,7 +403,7 @@ impl PreparedInSet {
             }
             Datum::String(s) if self.has_numerics => {
                 let num = super::key::string_as_sql_datum(s);
-                let num_key = CanonicalKey::from_datum(&num, &Binary);
+                let num_key = CanonicalKey::from_datum(&num, CollationId::Binary);
                 if self.exact.contains(&num_key) {
                     return true;
                 }
@@ -421,7 +427,7 @@ fn float_domain_key(d: &Datum) -> Option<CanonicalKey> {
     if let Datum::Float(f) = d {
         if f.is_nan() {
             // Match Datum::sql_cmp where NaN.total_cmp(NaN) == Equal
-            return CanonicalKey::from_datum(d, &Binary).to_float_key();
+            return CanonicalKey::from_datum(d, CollationId::Binary).to_float_key();
         }
     }
     CanonicalKey::from_datum_in_domain(d, KeyDomain::Float)
@@ -1604,7 +1610,8 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             if val.is_null() || low_val.is_null() || high_val.is_null() {
                 return Ok(Datum::Null);
             }
-            let in_range = val.sql_cmp(&low_val).is_ge() && val.sql_cmp(&high_val).is_le();
+            let in_range = val.sql_cmp(&low_val, CollationId::Binary).is_ge()
+                && val.sql_cmp(&high_val, CollationId::Binary).is_le();
             Ok(Datum::Bool(if *negated { !in_range } else { in_range }))
         }
 
@@ -1639,7 +1646,7 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
                     has_null = true;
                     continue;
                 }
-                if val.sql_eq(&item_val) {
+                if val.sql_eq(&item_val, CollationId::Binary) {
                     found = true;
                     break;
                 }
@@ -1942,7 +1949,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     let item_val = eval_part(item, ctx).await?;
                     if item_val.is_null() {
                         has_null = true;
-                    } else if val.sql_eq(&item_val) {
+                    } else if val.sql_eq(&item_val, CollationId::Binary) {
                         return Ok(Datum::Bool(!*negated));
                     }
                 }
@@ -2040,7 +2047,7 @@ fn in_values(left: &Datum, values: &[Datum], negated: bool) -> Datum {
     for v in values {
         if v.is_null() {
             has_null = true;
-        } else if left.sql_eq(v) {
+        } else if left.sql_eq(v, CollationId::Binary) {
             return Datum::Bool(!negated);
         }
     }

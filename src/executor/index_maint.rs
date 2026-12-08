@@ -19,6 +19,7 @@ use super::error::ExecutorResult;
 use super::key::{self, KeyPart};
 use super::row::Row;
 use super::rowcodec::TableLayout;
+use crate::collation::CollationId;
 
 /// Byte length of the `[b't'][table_id: 8B][index_id: 4B]` header prefix.
 pub const INDEX_KEY_PREFIX_LEN: usize = 13;
@@ -162,7 +163,7 @@ pub fn encode_index_prefix(
         let kp = KeyPart {
             descending: part.descending,
             prefix: part.prefix_len,
-            collation: &key::Binary,
+            collation: CollationId::Binary,
         };
         key::encode_part(&mut buf, datum, &kp);
     }

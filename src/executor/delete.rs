@@ -670,8 +670,7 @@ impl Delete {
             indices.sort_by(|&ai, &bi| {
                 for (i, (_expr, asc)) in order_by.iter().enumerate() {
                     let ord = sort_keys[ai][i]
-                        .partial_cmp(&sort_keys[bi][i])
-                        .unwrap_or(std::cmp::Ordering::Equal);
+                        .cmp_collated(&sort_keys[bi][i], crate::collation::CollationId::Binary);
                     let ord = if *asc { ord } else { ord.reverse() };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;

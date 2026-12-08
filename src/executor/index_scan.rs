@@ -137,10 +137,7 @@ impl SecondaryIndexScanner {
         let mut values = vec![Datum::Null; self.layout.shape.len()];
         let mut pos = INDEX_KEY_PREFIX_LEN;
         for part in &self.key_schema.parts {
-            if !part.is_prefix_truncated()
-                && part.collation.name() == "utf8mb4_bin"
-                && key::is_decodable(&part.data_type)
-            {
+            if !part.is_prefix_truncated() && key::is_decodable(&part.data_type, part.collation) {
                 let (datum, consumed) =
                     key::decode_part(&idx_key[pos..], &part.data_type, part.descending)?;
                 if part.col_index < values.len() {

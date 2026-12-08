@@ -5731,7 +5731,7 @@ impl QueryEngine {
             all_rows.retain(|row| {
                 let key = crate::executor::key::CanonicalKey::from_row(
                     row.values(),
-                    &crate::executor::key::Binary,
+                    crate::collation::CollationId::Binary,
                 );
                 seen.insert(key)
             });
@@ -5760,7 +5760,8 @@ impl QueryEngine {
                             if let Some(idx) = col_idx {
                                 let va = a.get_opt(idx).unwrap_or(&Datum::Null);
                                 let vb = b.get_opt(idx).unwrap_or(&Datum::Null);
-                                let ord = va.partial_cmp(vb).unwrap_or(std::cmp::Ordering::Equal);
+                                let ord =
+                                    va.cmp_collated(vb, crate::collation::CollationId::Binary);
                                 let ord = if ob_expr.options.asc == Some(false) {
                                     ord.reverse()
                                 } else {

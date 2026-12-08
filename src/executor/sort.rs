@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::collation::CollationId;
 use crate::planner::logical::ResolvedExpr;
 
 use crate::server::session::UserVariables;
@@ -32,7 +33,7 @@ const MAX_TOP_K_HEAP: usize = 65_536;
 fn cmp_sort_keys(keys_a: &[Datum], keys_b: &[Datum], dirs: &[bool]) -> Ordering {
     for (i, (key_a, key_b)) in keys_a.iter().zip(keys_b.iter()).enumerate() {
         let ascending = dirs.get(i).copied().unwrap_or(true);
-        let cmp = key_a.cmp(key_b);
+        let cmp = key_a.cmp_collated(key_b, CollationId::Binary);
         let cmp = if ascending { cmp } else { cmp.reverse() };
         if cmp != Ordering::Equal {
             return cmp;

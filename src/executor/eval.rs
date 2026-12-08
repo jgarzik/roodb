@@ -371,12 +371,28 @@ pub(crate) fn eval_binary_op_with_flags(
         BinaryOp::Mod => eval_mod(left, right),
 
         // Comparison
-        BinaryOp::Eq => Ok(Datum::Bool(left.sql_eq(right))),
-        BinaryOp::NotEq => Ok(Datum::Bool(!left.sql_eq(right))),
-        BinaryOp::Lt => Ok(Datum::Bool(left.sql_cmp(right).is_lt())),
-        BinaryOp::LtEq => Ok(Datum::Bool(left.sql_cmp(right).is_le())),
-        BinaryOp::Gt => Ok(Datum::Bool(left.sql_cmp(right).is_gt())),
-        BinaryOp::GtEq => Ok(Datum::Bool(left.sql_cmp(right).is_ge())),
+        BinaryOp::Eq => Ok(Datum::Bool(
+            left.sql_eq(right, crate::collation::CollationId::Binary),
+        )),
+        BinaryOp::NotEq => Ok(Datum::Bool(
+            !left.sql_eq(right, crate::collation::CollationId::Binary),
+        )),
+        BinaryOp::Lt => Ok(Datum::Bool(
+            left.sql_cmp(right, crate::collation::CollationId::Binary)
+                .is_lt(),
+        )),
+        BinaryOp::LtEq => Ok(Datum::Bool(
+            left.sql_cmp(right, crate::collation::CollationId::Binary)
+                .is_le(),
+        )),
+        BinaryOp::Gt => Ok(Datum::Bool(
+            left.sql_cmp(right, crate::collation::CollationId::Binary)
+                .is_gt(),
+        )),
+        BinaryOp::GtEq => Ok(Datum::Bool(
+            left.sql_cmp(right, crate::collation::CollationId::Binary)
+                .is_ge(),
+        )),
 
         // Logical - special NULL handling for AND/OR
         BinaryOp::And => eval_and(left, right),
@@ -384,12 +400,14 @@ pub(crate) fn eval_binary_op_with_flags(
 
         // String
         BinaryOp::Like => left
-            .like(right)
+            .like(right, crate::collation::CollationId::Binary)
             .ok_or_else(|| ExecutorError::InvalidOperation("LIKE requires strings".to_string())),
         BinaryOp::NotLike => {
-            let result = left.like(right).ok_or_else(|| {
-                ExecutorError::InvalidOperation("NOT LIKE requires strings".to_string())
-            })?;
+            let result = left
+                .like(right, crate::collation::CollationId::Binary)
+                .ok_or_else(|| {
+                    ExecutorError::InvalidOperation("NOT LIKE requires strings".to_string())
+                })?;
             match result {
                 Datum::Bool(b) => Ok(Datum::Bool(!b)),
                 Datum::Null => Ok(Datum::Null),
@@ -2407,7 +2425,10 @@ pub(crate) fn eval_function_upper(
                 if arg.is_null() {
                     return Ok(Datum::Null);
                 }
-                if arg > best {
+                if arg
+                    .sql_cmp(best, crate::collation::CollationId::Binary)
+                    .is_gt()
+                {
                     best = arg;
                 }
             }
@@ -2425,7 +2446,10 @@ pub(crate) fn eval_function_upper(
                 if arg.is_null() {
                     return Ok(Datum::Null);
                 }
-                if arg < best {
+                if arg
+                    .sql_cmp(best, crate::collation::CollationId::Binary)
+                    .is_lt()
+                {
                     best = arg;
                 }
             }

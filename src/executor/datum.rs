@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::catalog::DataType;
+use crate::collation::CollationId;
 use crate::planner::logical::Literal;
 
 /// A single value in a row
@@ -315,20 +316,18 @@ impl Datum {
         }
     }
 
-    /// Check if string matches pattern (SQL LIKE)
-    /// MySQL coerces non-string operands to strings for LIKE comparison
-    pub fn like(&self, pattern: &Datum) -> Option<Datum> {
+    /// Check if string matches pattern (SQL LIKE) under `collation`.
+    /// MySQL coerces non-string operands to strings for LIKE comparison.
+    pub fn like(&self, pattern: &Datum, collation: CollationId) -> Option<Datum> {
         match (self, pattern) {
             (Datum::Null, _) | (_, Datum::Null) => Some(Datum::Null),
             (Datum::String(s), Datum::String(p)) => {
-                let matched = like_match(s, p);
-                Some(Datum::Bool(matched))
+                Some(Datum::Bool(collation.like_match(s, p, '\\')))
             }
             _ => {
-                // Coerce to string for non-string LIKE comparisons
                 let s = self.to_display_string();
                 let p = pattern.to_display_string();
-                Some(Datum::Bool(like_match(&s, &p)))
+                Some(Datum::Bool(collation.like_match(&s, &p, '\\')))
             }
         }
     }
@@ -374,44 +373,11 @@ pub fn format_decimal(value: i128, scale: u8) -> String {
     }
 }
 
-/// Simple SQL LIKE pattern matching without regex
-/// % matches any sequence of characters
-/// _ matches any single character
+/// Simple SQL LIKE pattern matching (binary/raw-byte) used by internal metadata
+/// filters (`SHOW TABLES LIKE`, etc.). SQL expression `LIKE` calls
+/// [`CollationId::like_match`] directly.
 pub(crate) fn like_match(s: &str, pattern: &str) -> bool {
-    let s_chars: Vec<char> = s.chars().collect();
-    let p_chars: Vec<char> = pattern.chars().collect();
-    like_match_impl(&s_chars, &p_chars)
-}
-
-fn like_match_impl(s: &[char], p: &[char]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-
-    match p[0] {
-        '%' => {
-            // % matches zero or more characters
-            // Try matching zero characters, then one, then two, etc.
-            for i in 0..=s.len() {
-                if like_match_impl(&s[i..], &p[1..]) {
-                    return true;
-                }
-            }
-            false
-        }
-        '_' => {
-            // _ matches exactly one character
-            !s.is_empty() && like_match_impl(&s[1..], &p[1..])
-        }
-        '\\' if p.len() > 1 => {
-            // Escape sequence
-            !s.is_empty() && s[0] == p[1] && like_match_impl(&s[1..], &p[2..])
-        }
-        c => {
-            // Literal character match (case-sensitive)
-            !s.is_empty() && s[0] == c && like_match_impl(&s[1..], &p[1..])
-        }
-    }
+    CollationId::Binary.like_match(s, pattern, '\\')
 }
 
 /// Exact canonical numeric value shared by `Datum` and `CanonicalKey` so that
@@ -860,10 +826,10 @@ pub(crate) fn hash_json<H: Hasher>(v: &serde_json::Value, state: &mut H) {
 
 impl Datum {
     /// SQL-semantic ordering used by comparison operators (`=`, `<`, `<=`, `>`,
-    /// `>=`, `BETWEEN`). Matches MySQL's `DOUBLE` comparison rule when either
-    /// numeric operand is a `Float` (e.g., `DECIMAL 0.1 = DOUBLE 0.1` is true),
-    /// while using exact comparison otherwise.
-    pub fn sql_cmp(&self, other: &Self) -> Ordering {
+    /// `>=`, `BETWEEN`, `ORDER BY`). Matches MySQL's `DOUBLE` comparison rule
+    /// when either numeric operand is a `Float` (e.g., `DECIMAL 0.1 = DOUBLE 0.1`
+    /// is true), uses `collation` for strings, and uses exact comparison otherwise.
+    pub fn sql_cmp(&self, other: &Self, collation: CollationId) -> Ordering {
         if matches!(self, Datum::Float(_)) || matches!(other, Datum::Float(_)) {
             if let (Some(a), Some(b)) = (self.numeric_as_f64(), other.numeric_as_f64()) {
                 let a = if a == 0.0 { 0.0 } else { a };
@@ -894,12 +860,34 @@ impl Datum {
             ) => return super::key::compare_numeric_and_string(other, text).reverse(),
             _ => {}
         }
-        self.cmp(other)
+        self.cmp_collated(other, collation)
     }
 
-    /// SQL-semantic equality matching `sql_cmp(other) == Ordering::Equal`.
-    pub fn sql_eq(&self, other: &Self) -> bool {
-        self.sql_cmp(other) == Ordering::Equal
+    /// SQL-semantic equality matching `sql_cmp(other, collation) == Ordering::Equal`.
+    pub fn sql_eq(&self, other: &Self, collation: CollationId) -> bool {
+        self.sql_cmp(other, collation) == Ordering::Equal
+    }
+
+    /// Total ordering on [`Datum`] using an explicit [`CollationId`] for strings.
+    ///
+    /// `Datum` intentionally does NOT implement `Ord` or `PartialOrd` so that
+    /// callers cannot silently fall back to raw-byte string ordering.
+    pub fn cmp_collated(&self, other: &Self, collation: CollationId) -> Ordering {
+        if let (Some(a), Some(b)) = (ExactNum::from_datum(self), ExactNum::from_datum(other)) {
+            return a.cmp(&b);
+        }
+        match (self, other) {
+            (Datum::Null, Datum::Null) => Ordering::Equal,
+            (Datum::Null, _) => Ordering::Less,
+            (_, Datum::Null) => Ordering::Greater,
+            (Datum::Bool(a), Datum::Bool(b)) => a.cmp(b),
+            (Datum::String(a), Datum::String(b)) => collation.cmp_str(a, b),
+            (Datum::Bytes(a), Datum::Bytes(b)) => a.cmp(b),
+            (Datum::Geometry(a), Datum::Geometry(b)) => a.cmp(b),
+            (Datum::Timestamp(a), Datum::Timestamp(b)) => a.cmp(b),
+            (Datum::Json(a), Datum::Json(b)) => cmp_json(a, b),
+            _ => self.type_tag().cmp(&other.type_tag()),
+        }
     }
 
     /// Convert strictly numeric datums (Int, UnsignedInt, Bit, Float, Decimal) to `f64`.
@@ -933,32 +921,6 @@ impl PartialEq for Datum {
 }
 
 impl Eq for Datum {}
-
-impl PartialOrd for Datum {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Datum {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if let (Some(a), Some(b)) = (ExactNum::from_datum(self), ExactNum::from_datum(other)) {
-            return a.cmp(&b);
-        }
-        match (self, other) {
-            (Datum::Null, Datum::Null) => Ordering::Equal,
-            (Datum::Null, _) => Ordering::Less,
-            (_, Datum::Null) => Ordering::Greater,
-            (Datum::Bool(a), Datum::Bool(b)) => a.cmp(b),
-            (Datum::String(a), Datum::String(b)) => a.cmp(b),
-            (Datum::Bytes(a), Datum::Bytes(b)) => a.cmp(b),
-            (Datum::Geometry(a), Datum::Geometry(b)) => a.cmp(b),
-            (Datum::Timestamp(a), Datum::Timestamp(b)) => a.cmp(b),
-            (Datum::Json(a), Datum::Json(b)) => cmp_json(a, b),
-            _ => self.type_tag().cmp(&other.type_tag()),
-        }
-    }
-}
 
 impl Hash for Datum {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -1025,8 +987,12 @@ mod tests {
 
     #[test]
     fn test_datum_comparison() {
-        assert!(Datum::Int(1) < Datum::Int(2));
-        assert!(Datum::Null < Datum::Int(0));
+        assert!(Datum::Int(1)
+            .cmp_collated(&Datum::Int(2), CollationId::Binary)
+            .is_lt());
+        assert!(Datum::Null
+            .cmp_collated(&Datum::Int(0), CollationId::Binary)
+            .is_lt());
         assert_eq!(Datum::Float(1.0), Datum::Float(1.0));
     }
 
@@ -1037,9 +1003,9 @@ mod tests {
         let p2 = Datum::String("%world".to_string());
         let p3 = Datum::String("h_llo%".to_string());
 
-        assert_eq!(s.like(&p1), Some(Datum::Bool(true)));
-        assert_eq!(s.like(&p2), Some(Datum::Bool(true)));
-        assert_eq!(s.like(&p3), Some(Datum::Bool(true)));
+        assert_eq!(s.like(&p1, CollationId::Binary), Some(Datum::Bool(true)));
+        assert_eq!(s.like(&p2, CollationId::Binary), Some(Datum::Bool(true)));
+        assert_eq!(s.like(&p3, CollationId::Binary), Some(Datum::Bool(true)));
     }
 
     #[test]
@@ -1119,8 +1085,10 @@ mod tests {
         // i64::MAX rounds to 2^63 in f64: exact PartialEq keeps them distinct
         // (preserving transitivity), while SQL Float-coerced sql_eq treats them equal.
         assert_ne!(Datum::Int(i64::MAX), Datum::Float(i64::MAX as f64));
-        assert!(Datum::Int(i64::MAX).sql_eq(&Datum::Float(i64::MAX as f64)));
-        assert!(Datum::Decimal { value: 1, scale: 1 }.sql_eq(&Datum::Float(0.1)));
+        assert!(Datum::Int(i64::MAX).sql_eq(&Datum::Float(i64::MAX as f64), CollationId::Binary));
+        assert!(
+            Datum::Decimal { value: 1, scale: 1 }.sql_eq(&Datum::Float(0.1), CollationId::Binary)
+        );
 
         // Different values must not be equal
         assert_ne!(Datum::Int(1), Datum::Float(2.0));
@@ -1208,28 +1176,32 @@ mod tests {
     #[test]
     fn test_datum_bit_ordering() {
         // Bit-Bit ordering: unsigned
-        assert!(Datum::Bit { value: 1, width: 8 } < Datum::Bit { value: 2, width: 8 });
-        assert!(
-            Datum::Bit {
-                value: 255,
-                width: 8
-            } > Datum::Bit { value: 0, width: 8 }
-        );
+        assert!(Datum::Bit { value: 1, width: 8 }
+            .cmp_collated(&Datum::Bit { value: 2, width: 8 }, CollationId::Binary)
+            .is_lt());
+        assert!(Datum::Bit {
+            value: 255,
+            width: 8
+        }
+        .cmp_collated(&Datum::Bit { value: 0, width: 8 }, CollationId::Binary)
+        .is_gt());
 
         // Cross-type Bit/Int ordering
-        assert!(
-            Datum::Bit {
-                value: 10,
-                width: 8
-            } > Datum::Int(5)
-        );
-        assert!(
-            Datum::Int(5)
-                < Datum::Bit {
+        assert!(Datum::Bit {
+            value: 10,
+            width: 8
+        }
+        .cmp_collated(&Datum::Int(5), CollationId::Binary)
+        .is_gt());
+        assert!(Datum::Int(5)
+            .cmp_collated(
+                &Datum::Bit {
                     value: 10,
                     width: 8
-                }
-        );
+                },
+                CollationId::Binary
+            )
+            .is_lt());
     }
 
     #[test]
@@ -1478,7 +1450,7 @@ mod tests {
         for a in &samples {
             assert_eq!(a, a, "reflexivity failed for {a:?}");
             assert_eq!(
-                a.cmp(a),
+                a.cmp_collated(a, CollationId::Binary),
                 Ordering::Equal,
                 "Ord reflexivity failed for {a:?}"
             );
@@ -1486,14 +1458,14 @@ mod tests {
                 assert_eq!(a == b, b == a, "symmetry failed for {a:?} vs {b:?}");
                 assert_eq!(
                     a == b,
-                    a.cmp(b) == Ordering::Equal,
+                    a.cmp_collated(b, CollationId::Binary) == Ordering::Equal,
                     "Eq/Ord mismatch for {a:?} vs {b:?} (eq={}, cmp={:?})",
                     a == b,
-                    a.cmp(b)
+                    a.cmp_collated(b, CollationId::Binary)
                 );
                 assert_eq!(
-                    a.cmp(b),
-                    b.cmp(a).reverse(),
+                    a.cmp_collated(b, CollationId::Binary),
+                    b.cmp_collated(a, CollationId::Binary).reverse(),
                     "Ord antisymmetry failed for {a:?} vs {b:?}"
                 );
                 if a == b {
@@ -1530,7 +1502,9 @@ mod tests {
             Datum::Int(-1),
             "unsigned Bit(u64::MAX) must not equal negative Int(-1)"
         );
-        assert!(Datum::Int(-1) < Datum::Bit { value: 0, width: 8 });
+        assert!(Datum::Int(-1)
+            .cmp_collated(&Datum::Bit { value: 0, width: 8 }, CollationId::Binary)
+            .is_lt());
         assert_eq!(Datum::UnsignedInt(1), Datum::Float(1.0));
         assert_eq!(Datum::Bit { value: 1, width: 8 }, Datum::Float(1.0));
         assert_eq!(

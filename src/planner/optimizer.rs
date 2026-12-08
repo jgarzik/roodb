@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::catalog::DataType;
+use crate::collation::CollationId;
 use crate::executor::datum::Datum;
 use crate::executor::eval::eval_unary_op;
-use crate::executor::key::{Binary, CanonicalKey};
+use crate::executor::key::CanonicalKey;
 use crate::planner::logical::{
     BinaryOp, JoinType, Literal, LogicalPlan, ResolvedColumn, ResolvedExpr, UnaryOp,
 };
@@ -559,7 +560,7 @@ struct ConstKey {
 impl ConstKey {
     fn from_datum(d: &Datum) -> Self {
         Self {
-            canonical: CanonicalKey::from_datum(d, &Binary),
+            canonical: CanonicalKey::from_datum(d, CollationId::Binary),
             is_float: matches!(d, Datum::Float(_)),
         }
     }
@@ -1128,10 +1129,10 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                     if datum_matches_column_type(&lhs_ty, &ld)
                         && datum_matches_column_type(&lhs_ty, &hd)
                     {
-                        if ld.sql_cmp(&hd).is_gt() {
+                        if ld.sql_cmp(&hd, CollationId::Binary).is_gt() {
                             return ResolvedExpr::Literal(Literal::Boolean(false));
                         }
-                        if ld.sql_eq(&hd) {
+                        if ld.sql_eq(&hd, CollationId::Binary) {
                             return ResolvedExpr::BinaryOp {
                                 left: lhs,
                                 op: BinaryOp::Eq,
@@ -1171,7 +1172,7 @@ fn simplify_leaf_filter(expr: ResolvedExpr) -> ResolvedExpr {
                         return ResolvedExpr::Literal(Literal::Boolean(false));
                     }
                     if value_family(&ld) == value_family(&rd) {
-                        let cmp = ld.sql_cmp(&rd);
+                        let cmp = ld.sql_cmp(&rd, CollationId::Binary);
                         let res = match op {
                             BinaryOp::Eq => cmp.is_eq(),
                             BinaryOp::NotEq => cmp.is_ne(),
@@ -1476,7 +1477,7 @@ impl ColAndDomain {
         }
         if let Some((ref cur, _)) = self.eq {
             if value_family(cur) == value_family(&val) {
-                return cur.sql_eq(&val);
+                return cur.sql_eq(&val, CollationId::Binary);
             }
             self.extra.push(ResolvedExpr::BinaryOp {
                 left: Box::new(ResolvedExpr::Column(self.col.clone())),
@@ -1515,7 +1516,9 @@ impl ColAndDomain {
                     let matched = if !rhs_has_float && !matches!(d, Datum::Float(_)) {
                         rhs_keys.contains(&ConstKey::from_datum(&d))
                     } else {
-                        non_null.iter().any(|(rd, _)| d.sql_eq(rd))
+                        non_null
+                            .iter()
+                            .any(|(rd, _)| d.sql_eq(rd, CollationId::Binary))
                     };
                     if matched {
                         intersected.push((d, e));
@@ -1554,7 +1557,7 @@ impl ColAndDomain {
                     });
                     return true;
                 }
-                let cmp = val.sql_cmp(cur_val);
+                let cmp = val.sql_cmp(cur_val, CollationId::Binary);
                 if cmp.is_gt() || (cmp.is_eq() && !inclusive && *cur_inc) {
                     *cur_val = val;
                     *cur_inc = inclusive;
@@ -1589,7 +1592,7 @@ impl ColAndDomain {
                     });
                     return true;
                 }
-                let cmp = val.sql_cmp(cur_val);
+                let cmp = val.sql_cmp(cur_val, CollationId::Binary);
                 if cmp.is_lt() || (cmp.is_eq() && !inclusive && *cur_inc) {
                     *cur_val = val;
                     *cur_inc = inclusive;
@@ -1608,7 +1611,7 @@ impl ColAndDomain {
         // 1. Check low vs high bounds
         if let (Some((lv, li, le)), Some((hv, hi, _))) = (&self.low, &self.high) {
             if value_family(lv) == value_family(hv) {
-                let cmp = lv.sql_cmp(hv);
+                let cmp = lv.sql_cmp(hv, CollationId::Binary);
                 if cmp.is_gt() || (cmp.is_eq() && (!*li || !*hi)) {
                     return None;
                 }
@@ -1628,7 +1631,10 @@ impl ColAndDomain {
         // 2. If `eq` is set, validate against `in_set`, `low`, and `high`
         if let Some((eq_val, eq_expr)) = self.eq.take() {
             if let Some(in_vals) = self.in_set.take() {
-                if !in_vals.iter().any(|(d, _)| eq_val.sql_eq(d)) {
+                if !in_vals
+                    .iter()
+                    .any(|(d, _)| eq_val.sql_eq(d, CollationId::Binary))
+                {
                     // Only declare contradiction if all in_vals share family with eq_val
                     if in_vals
                         .iter()
@@ -1646,7 +1652,7 @@ impl ColAndDomain {
             }
             if let Some((lv, li, le)) = self.low.take() {
                 if value_family(&eq_val) == value_family(&lv) {
-                    let cmp = eq_val.sql_cmp(&lv);
+                    let cmp = eq_val.sql_cmp(&lv, CollationId::Binary);
                     let ok = if li { cmp.is_ge() } else { cmp.is_gt() };
                     if !ok {
                         return None;
@@ -1662,7 +1668,7 @@ impl ColAndDomain {
             }
             if let Some((hv, hi, he)) = self.high.take() {
                 if value_family(&eq_val) == value_family(&hv) {
-                    let cmp = eq_val.sql_cmp(&hv);
+                    let cmp = eq_val.sql_cmp(&hv, CollationId::Binary);
                     let ok = if hi { cmp.is_le() } else { cmp.is_lt() };
                     if !ok {
                         return None;
@@ -1694,7 +1700,7 @@ impl ColAndDomain {
                     .all(|(d, _)| value_family(d) == value_family(&lv))
                 {
                     in_vals.retain(|(d, _)| {
-                        let cmp = d.sql_cmp(&lv);
+                        let cmp = d.sql_cmp(&lv, CollationId::Binary);
                         if li {
                             cmp.is_ge()
                         } else {
@@ -1716,7 +1722,7 @@ impl ColAndDomain {
                     .all(|(d, _)| value_family(d) == value_family(&hv))
                 {
                     in_vals.retain(|(d, _)| {
-                        let cmp = d.sql_cmp(&hv);
+                        let cmp = d.sql_cmp(&hv, CollationId::Binary);
                         if hi {
                             cmp.is_le()
                         } else {

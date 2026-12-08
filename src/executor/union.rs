@@ -8,9 +8,10 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::error::ExecutorResult;
-use super::key::{Binary, CanonicalKey};
+use super::key::CanonicalKey;
 use super::row::Row;
 use super::Executor;
+use crate::collation::CollationId;
 
 /// Union executor: runs left side, then right side, concatenating results.
 /// For UNION (not ALL), deduplicates rows via hash set.
@@ -70,7 +71,7 @@ impl Executor for Union {
 
             if let Some(ref mut seen) = self.seen {
                 for row in self.in_batch.drain(..) {
-                    let key = CanonicalKey::from_row(row.values(), &Binary);
+                    let key = CanonicalKey::from_row(row.values(), CollationId::Binary);
                     if seen.insert(key) {
                         out.push(row);
                     }
