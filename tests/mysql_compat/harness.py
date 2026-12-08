@@ -309,16 +309,22 @@ class RooDbWorker:
         return self.process is not None and self.process.poll() is None
 
     def ensure_healthy(self) -> None:
-        """Restart the worker if it died; reset `test` DB if the prior test failed."""
+        """Restart the worker if it died or if an external reset fails."""
         if not self.is_alive():
-            self.stop()
-            # Clean old data dir to keep temp disk usage small across restarts
-            if self.data_dir and os.path.isdir(self.data_dir):
-                shutil.rmtree(self.data_dir, ignore_errors=True)
-            self.start()
+            self._restart()
         elif self._needs_external_reset:
-            self.ensure_test_db()
-            self._needs_external_reset = False
+            try:
+                self.ensure_test_db()
+                self._needs_external_reset = False
+            except (RuntimeError, subprocess.TimeoutExpired):
+                self._restart()
+
+    def _restart(self) -> None:
+        self.stop()
+        # Clean old data dir to keep temp disk usage small across restarts
+        if self.data_dir and os.path.isdir(self.data_dir):
+            shutil.rmtree(self.data_dir, ignore_errors=True)
+        self.start()
 
     def mark_dirty(self) -> None:
         self._needs_external_reset = True

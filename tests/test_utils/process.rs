@@ -320,11 +320,14 @@ impl ServerProcess {
                     self.log_tail()
                 );
             }
-            assert!(
-                start.elapsed() < STARTUP_TIMEOUT,
-                "server did not start within {STARTUP_TIMEOUT:?}:\n{}",
-                self.log_tail()
-            );
+            if start.elapsed() >= STARTUP_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "server did not start within {STARTUP_TIMEOUT:?}:\n{}",
+                    self.log_tail()
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         // Something answered on the port. If our server has exited, it was

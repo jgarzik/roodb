@@ -69,10 +69,8 @@ def default_rust_jobs() -> int:
     return max(4, min(cpus // 2, 12))
 
 
-def default_mtr_jobs(rust_jobs: Optional[int] = None) -> int:
+def default_mtr_jobs() -> int:
     """Conservative default worker count for parallel MySQL/MTR servers."""
-    if rust_jobs is not None:
-        return max(1, min(rust_jobs, 10))
     env_val = os.environ.get("ROODB_MTR_JOBS")
     if env_val:
         try:
@@ -83,6 +81,15 @@ def default_mtr_jobs(rust_jobs: Optional[int] = None) -> int:
             pass
     cpus = os.cpu_count() or 4
     return max(2, min(cpus // 2, 10))
+
+
+def resolve_jobs(explicit_jobs: Optional[int]) -> Tuple[int, int]:
+    """Return (rust_jobs, mtr_jobs), honoring explicit --jobs over env defaults."""
+    if explicit_jobs is not None:
+        if explicit_jobs < 1:
+            raise ValueError("--jobs must be >= 1")
+        return explicit_jobs, explicit_jobs
+    return default_rust_jobs(), default_mtr_jobs()
 
 
 def cargo_profile_args(profile: str) -> List[str]:
@@ -309,8 +316,7 @@ def print_summary(gate: str, results: Sequence[StageResult], total_elapsed: floa
 
 
 def build_light_stages(args) -> List[Stage]:
-    rust_jobs = args.jobs
-    mtr_jobs = default_mtr_jobs(args.jobs)
+    rust_jobs, mtr_jobs = resolve_jobs(args.jobs)
     test_env = {"ROODB_TEST_MAX_SERVERS": str(rust_jobs)}
     prof = cargo_profile_args("fast")
     libtest_args = ["--", f"--test-threads={rust_jobs}", "--quiet"]
@@ -320,6 +326,7 @@ def build_light_stages(args) -> List[Stage]:
         Stage("cargo clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
     ]
 
+    needs_test_bins = False
     if args.filter:
         stages.append(
             Stage(
@@ -328,6 +335,7 @@ def build_light_stages(args) -> List[Stage]:
                 env_overrides=test_env,
             )
         )
+        needs_test_bins = True
     elif args.changed:
         bins, suite_filters = detect_changed_targets()
         stages.append(
@@ -366,14 +374,7 @@ def build_light_stages(args) -> List[Stage]:
                     )
                 )
             else:
-                # Ensure roodb/roodb_init binaries are fresh without splitting
-                # Cargo's dev-dependency feature cache.
-                stages.append(
-                    Stage(
-                        "cargo build (fast, test bins)",
-                        ["cargo", "test", *prof, "--test", "suite", "--no-run"],
-                    )
-                )
+                needs_test_bins = True
     else:
         stages.append(
             Stage(
@@ -384,7 +385,9 @@ def build_light_stages(args) -> List[Stage]:
         )
 
     if not args.skip_compat:
-        if args.filter:
+        if needs_test_bins:
+            # Ensure roodb/roodb_init binaries are fresh without splitting
+            # Cargo's dev-dependency feature cache.
             stages.append(
                 Stage(
                     "cargo build (fast, test bins)",
@@ -397,8 +400,7 @@ def build_light_stages(args) -> List[Stage]:
 
 
 def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
-    rust_jobs = args.jobs
-    mtr_jobs = default_mtr_jobs(args.jobs)
+    rust_jobs, mtr_jobs = resolve_jobs(args.jobs)
     test_env = {"ROODB_TEST_MAX_SERVERS": str(rust_jobs)}
     posix_env = {**test_env, "ROODB_IO_BACKEND": "posix"}
     prof = cargo_profile_args(profile)
@@ -452,7 +454,7 @@ def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
 
 
 def build_mtr_sweep_stages(args) -> List[Stage]:
-    mtr_jobs = default_mtr_jobs(args.jobs)
+    _, mtr_jobs = resolve_jobs(args.jobs)
     prof = cargo_profile_args(args.profile)
     stages: List[Stage] = []
 
@@ -503,8 +505,11 @@ def build_mtr_sweep_stages(args) -> List[Stage]:
 
 def add_common_flags(subparser: argparse.ArgumentParser, default_fail_fast: bool) -> None:
     subparser.add_argument(
-        "--jobs", "-j", type=int, default=default_rust_jobs(),
-        help=f"Bounded concurrency for Rust tests and MTR workers (default: {default_rust_jobs()})",
+        "--jobs", "-j", type=int, default=None,
+        help=(
+            f"Override concurrency for Rust tests and MTR workers "
+            f"(defaults: Rust={default_rust_jobs()}, MTR={default_mtr_jobs()})"
+        ),
     )
     subparser.add_argument(
         "--fail-fast", dest="fail_fast", action="store_true", default=default_fail_fast,
