@@ -603,6 +603,9 @@ pub struct ResolvedTableRef {
     /// multi-table executor can identify, lock, deduplicate, and mutate exact
     /// physical rows (including keyless tables and outer-join NULL rows).
     pub include_storage_key: bool,
+    /// Local column-index sets of PRIMARY KEY and UNIQUE NOT NULL indexes on
+    /// this table, used for `ONLY_FULL_GROUP_BY` functional-dependency checks.
+    pub unique_not_null_keys: Vec<Vec<usize>>,
 }
 
 /// Resolved ORDER BY item
@@ -1434,13 +1437,22 @@ impl LogicalPlan {
                         } else {
                             crate::collation::CollationId::DEFAULT
                         };
+                    let type_meta = if agg.name == crate::planner::logical::builder::FIRST_ROW_AGG {
+                        if let Some(ResolvedExpr::Column(c)) = agg.args.first() {
+                            c.type_meta
+                        } else {
+                            Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true, // Aggregates can be NULL for empty groups
                         collation,
-                        type_meta: Default::default(),
+                        type_meta,
                     });
                 }
                 cols

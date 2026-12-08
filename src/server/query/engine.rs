@@ -856,7 +856,8 @@ impl QueryEngine {
             Some(cp)
                 if cp.schema_version == self.catalog.read().schema_version()
                     && cp.temp_version == self.temp.schema_version()
-                    && cp.collation_connection == self.session.collation_connection =>
+                    && cp.collation_connection == self.session.collation_connection
+                    && cp.sql_mode == self.session.sql_mode() =>
             {
                 Some((
                     Arc::clone(&cp.compiled),
@@ -1004,7 +1005,8 @@ impl QueryEngine {
                 .extract_required_privileges(&resolved, &catalog_guard, self.read_lock.is_some())
                 .into();
 
-            TypeChecker::check(&resolved).map_err(PlanError::Sql)?;
+            TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(PlanError::Sql)?;
 
             let logical = LogicalPlanBuilder::build(resolved).map_err(PlanError::Planner)?;
 
@@ -1048,6 +1050,7 @@ impl QueryEngine {
                 uses_temp: plan_use.uses_temp,
                 uses_info_schema: plan_use.uses_info_schema,
                 collation_connection: self.session.collation_connection,
+                sql_mode: self.session.sql_mode(),
             });
         }
 
@@ -1730,7 +1733,8 @@ impl QueryEngine {
             );
 
             // Type check
-            TypeChecker::check(&resolved).map_err(PlanError::Sql)?;
+            TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(PlanError::Sql)?;
 
             // Build logical plan
             let logical = LogicalPlanBuilder::build(resolved).map_err(PlanError::Planner)?;
@@ -5879,7 +5883,8 @@ impl QueryEngine {
             let resolved = resolver.resolve(stmt).map_err(ProtocolError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             let privs = self.extract_required_privileges(&resolved, &catalog_guard, locking_read);
-            crate::sql::TypeChecker::check(&resolved).map_err(ProtocolError::Sql)?;
+            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(ProtocolError::Sql)?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(ProtocolError::Planner)?;
             let optimized =
                 Optimizer::with_collation(self.session.collation_connection).optimize(logical);
@@ -5970,21 +5975,28 @@ impl QueryEngine {
                             &catalog_guard,
                             locking_read,
                         );
-                        let _ = crate::sql::TypeChecker::check(&resolved);
-                        let logical = match LogicalPlanBuilder::build(resolved) {
-                            Ok(l) => l,
-                            Err(_) => continue,
-                        };
-                        let optimized =
-                            Optimizer::with_collation(self.session.collation_connection)
-                                .optimize(logical);
-                        match PhysicalPlanner::plan_with_temp(
-                            optimized,
-                            &catalog_guard,
-                            temp_map.as_ref(),
+                        match crate::sql::TypeChecker::check_with_mode(
+                            &resolved,
+                            self.session.sql_mode(),
                         ) {
-                            Ok(p) => Ok((p, plan_use, privs)),
-                            Err(_) => continue,
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let logical = match LogicalPlanBuilder::build(resolved) {
+                                    Ok(l) => l,
+                                    Err(_) => continue,
+                                };
+                                let optimized =
+                                    Optimizer::with_collation(self.session.collation_connection)
+                                        .optimize(logical);
+                                match PhysicalPlanner::plan_with_temp(
+                                    optimized,
+                                    &catalog_guard,
+                                    temp_map.as_ref(),
+                                ) {
+                                    Ok(p) => Ok((p, plan_use, privs)),
+                                    Err(_) => continue,
+                                }
+                            }
                         }
                     }
                     Err(e) => Err(e),
@@ -6262,7 +6274,7 @@ impl QueryEngine {
                         .extend(self.extract_required_privileges(&resolved, &catalog, false));
                 }
             }
-            crate::sql::TypeChecker::check(&resolved)?;
+            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())?;
             Ok::<_, crate::sql::SqlError>((resolved, plan_use, required_privileges))
         })();
         let (resolved, plan_use, required_privileges) = match resolved_res {
@@ -6544,6 +6556,30 @@ impl QueryEngine {
             self.txn_manager
                 .auto_increment()
                 .set(table_id, next_auto_inc);
+        }
+
+        for col in &table_def.columns {
+            if col
+                .type_meta
+                .has_deprecated_int_display_width(&col.data_type)
+            {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "Integer display width is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if col.type_meta.zerofill {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "The ZEROFILL attribute is deprecated and will be removed in a future release. \
+                     Use the LPAD function to zero-pad numbers, or store the formatted numbers in \
+                     a CHAR column."
+                        .to_string(),
+                );
+            }
         }
 
         Ok(Some(Ok(affected)))
@@ -9969,7 +10005,8 @@ impl QueryEngine {
             let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             let reqs = self.extract_required_privileges(&resolved, &catalog_guard, locking_read);
-            crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
+            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(|e| e.to_string())?;
             let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
             let optimized =
                 Optimizer::with_collation(self.session.collation_connection).optimize(logical);
@@ -10145,7 +10182,8 @@ impl QueryEngine {
                     &catalog_guard,
                     read_lock.is_some(),
                 );
-                crate::sql::TypeChecker::check(&resolved).map_err(|e| e.to_string())?;
+                crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                    .map_err(|e| e.to_string())?;
                 let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
                 let optimized =
                     Optimizer::with_collation(self.session.collation_connection).optimize(logical);

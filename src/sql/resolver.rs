@@ -2576,6 +2576,7 @@ impl<'a> Resolver<'a> {
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
+                    unique_not_null_keys: Vec::new(),
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -3158,6 +3159,7 @@ impl<'a> Resolver<'a> {
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
+                    unique_not_null_keys: Vec::new(),
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -3962,6 +3964,7 @@ impl<'a> Resolver<'a> {
                         index_hints: Vec::new(),
                         view_security: None,
                         include_storage_key: false,
+                        unique_not_null_keys: Vec::new(),
                     });
                 }
 
@@ -4012,6 +4015,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                 }
@@ -4040,6 +4044,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -4048,6 +4053,44 @@ impl<'a> Resolver<'a> {
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {
                     let resolved_hints = self.resolve_index_hints(table_def, index_hints)?;
+                    let mut unique_not_null_keys: Vec<Vec<usize>> = Vec::new();
+                    for idx in &table_def.indexes {
+                        if !idx.unique
+                            || idx.state != crate::catalog::IndexState::Public
+                            || idx.parts.is_empty()
+                        {
+                            continue;
+                        }
+                        let mut key_cols = Vec::with_capacity(idx.parts.len());
+                        let mut valid = true;
+                        for part in &idx.parts {
+                            if part.prefix_len.is_some() {
+                                valid = false;
+                                break;
+                            }
+                            if let Some((pos, col)) = table_def
+                                .columns
+                                .iter()
+                                .enumerate()
+                                .find(|(_, c)| c.id == part.column_id)
+                            {
+                                if !idx.is_primary() && col.nullable {
+                                    valid = false;
+                                    break;
+                                }
+                                key_cols.push(pos);
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid
+                            && !key_cols.is_empty()
+                            && !unique_not_null_keys.contains(&key_cols)
+                        {
+                            unique_not_null_keys.push(key_cols);
+                        }
+                    }
                     return Ok(ResolvedTableRef {
                         name: table_name.table.clone(),
                         table: Some(table_name),
@@ -4068,6 +4111,7 @@ impl<'a> Resolver<'a> {
                         index_hints: resolved_hints,
                         view_security: None,
                         include_storage_key: false,
+                        unique_not_null_keys,
                     });
                 }
 
@@ -4179,6 +4223,7 @@ impl<'a> Resolver<'a> {
                             index_hints: Vec::new(),
                             view_security: Some(view_security),
                             include_storage_key: false,
+                            unique_not_null_keys: Vec::new(),
                         });
                     }
                 }
@@ -4235,6 +4280,7 @@ impl<'a> Resolver<'a> {
                     index_hints: Vec::new(),
                     view_security: None,
                     include_storage_key: false,
+                    unique_not_null_keys: Vec::new(),
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),

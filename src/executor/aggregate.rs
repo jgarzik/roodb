@@ -38,6 +38,10 @@ enum Accumulator {
     BitXor(u64),
     /// ANY_VALUE: keeps the first non-null value seen
     AnyValue(Option<Datum>),
+    /// Internal `__FIRST_ROW`: captures the first row's datum in the group
+    /// (preserving `Datum::Null` if the first row had NULL) for functionally
+    /// dependent or non-`ONLY_FULL_GROUP_BY` columns.
+    FirstRow(Option<Datum>),
     /// GROUP_CONCAT: collects string values with separator
     GroupConcat {
         values: Vec<String>,
@@ -100,6 +104,7 @@ impl Accumulator {
                 is_stddev: true,
             },
             "ANY_VALUE" => Accumulator::AnyValue(None),
+            crate::planner::logical::builder::FIRST_ROW_AGG => Accumulator::FirstRow(None),
             "JSON_ARRAYAGG" => Accumulator::JsonArrayAgg(Vec::new()),
             "JSON_OBJECTAGG" => Accumulator::JsonObjectAgg(serde_json::Map::new()),
             "GROUP_CONCAT" => Accumulator::GroupConcat {
@@ -175,6 +180,11 @@ impl Accumulator {
                     *val = Some(value.clone());
                 }
             }
+            Accumulator::FirstRow(val) => {
+                if val.is_none() {
+                    *val = Some(value.clone());
+                }
+            }
             Accumulator::JsonArrayAgg(arr) => {
                 let json_val = crate::executor::json::datum_to_json(value);
                 arr.push(json_val);
@@ -246,7 +256,9 @@ impl Accumulator {
             }
             Accumulator::Min(min) => min.clone().unwrap_or(Datum::Null),
             Accumulator::Max(max) => max.clone().unwrap_or(Datum::Null),
-            Accumulator::AnyValue(val) => val.clone().unwrap_or(Datum::Null),
+            Accumulator::AnyValue(val) | Accumulator::FirstRow(val) => {
+                val.clone().unwrap_or(Datum::Null)
+            }
             Accumulator::JsonArrayAgg(arr) => Datum::Json(serde_json::Value::Array(arr.clone())),
             Accumulator::JsonObjectAgg(map) => Datum::Json(serde_json::Value::Object(map.clone())),
             Accumulator::GroupConcat { values, separator } => {
@@ -951,5 +963,60 @@ mod tests {
             2,
             "2^53 and 2^53+1 must form two distinct groups"
         );
+    }
+
+    #[tokio::test]
+    async fn test_first_row_preserves_initial_datum_and_null() {
+        let rows = vec![
+            Row::new(vec![Datum::Int(1), Datum::Null]),
+            Row::new(vec![Datum::Int(1), Datum::Int(99)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(42)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(77)]),
+        ];
+        let input = Box::new(MockExecutor { rows, position: 0 });
+        let col_a = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "a".to_string(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: false,
+            default_value: None,
+            is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+        });
+        let col_b = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "b".to_string(),
+            index: 1,
+            data_type: DataType::Int,
+            nullable: true,
+            default_value: None,
+            is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+        });
+        let aggregates = vec![(
+            AggregateFunc {
+                name: crate::planner::logical::builder::FIRST_ROW_AGG.to_string(),
+                args: vec![col_b],
+                distinct: false,
+                result_type: DataType::Int,
+                separator: None,
+            },
+            "__first_1".to_string(),
+        )];
+        let mut agg = HashAggregate::new(input, vec![col_a], aggregates, empty_vars());
+        agg.open().await.unwrap();
+        let mut results = crate::executor::collect_rows(&mut agg).await.unwrap();
+        agg.close().await.unwrap();
+        results.sort_by_key(|r| r.get(0).ok().and_then(|d| d.as_int()).unwrap_or(0));
+        assert_eq!(results.len(), 2);
+        // Group 1 saw NULL first -> must preserve NULL (not overwrite with 99)
+        assert_eq!(results[0].get(0).unwrap(), &Datum::Int(1));
+        assert_eq!(results[0].get(1).unwrap(), &Datum::Null);
+        // Group 2 saw 42 first -> must preserve 42
+        assert_eq!(results[1].get(0).unwrap(), &Datum::Int(2));
+        assert_eq!(results[1].get(1).unwrap(), &Datum::Int(42));
     }
 }

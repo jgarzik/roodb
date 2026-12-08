@@ -171,7 +171,8 @@ impl EngineTriggerHost {
                 .with_connection_collation(self.connection_collation);
             let resolved = resolver.resolve(query).map_err(|e| sql_err_to_exec(&e))?;
             let used_tables = resolver.used_tables();
-            TypeChecker::check(&resolved).map_err(|e| sql_err_to_exec(&e))?;
+            let sql_mode = crate::executor::coerce::sql_mode_from_vars(&self.user_variables);
+            TypeChecker::check_with_mode(&resolved, sql_mode).map_err(|e| sql_err_to_exec(&e))?;
             let reqs = super::required_privileges_for_stmt(
                 &resolved,
                 &self.temp,
@@ -369,7 +370,8 @@ impl EngineTriggerHost {
                 }
             }
 
-            TypeChecker::check(&resolved).map_err(|e| sql_err_to_exec(&e))?;
+            let sql_mode = crate::executor::coerce::sql_mode_from_vars(&self.user_variables);
+            TypeChecker::check_with_mode(&resolved, sql_mode).map_err(|e| sql_err_to_exec(&e))?;
 
             let reqs = super::required_privileges_for_stmt(
                 &resolved,
