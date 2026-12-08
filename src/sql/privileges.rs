@@ -1022,6 +1022,22 @@ pub enum PrivilegeRequirement {
     AnyOnDatabase(String),
     /// Any privilege on the table (or its database / global).
     AnyOnTable { database: String, table: String },
+    /// Underlying table checks for a `SQL SECURITY DEFINER` view (or nested view).
+    /// Checked against `definer`'s effective privileges; missing definer yields
+    /// 1449 (`ER_NO_SUCH_USER`), missing privilege yields 1356 (`ER_VIEW_INVALID`).
+    AsViewDefiner {
+        database: String,
+        view: String,
+        definer: AccountId,
+        requirements: Vec<PrivilegeRequirement>,
+    },
+    /// Underlying table checks for a `SQL SECURITY INVOKER` view.
+    /// Checked against the active caller's privileges; failure yields 1356.
+    AsViewInvoker {
+        database: String,
+        view: String,
+        requirements: Vec<PrivilegeRequirement>,
+    },
 }
 
 impl From<RequiredPrivilege> for PrivilegeRequirement {
@@ -1674,6 +1690,8 @@ impl EffectivePrivileges {
             PrivilegeRequirement::AnyOnTable { database, table } => {
                 self.has_any_on_table(database, table)
             }
+            PrivilegeRequirement::AsViewDefiner { .. }
+            | PrivilegeRequirement::AsViewInvoker { .. } => false,
         }
     }
 
@@ -1693,6 +1711,86 @@ impl EffectivePrivileges {
             }
         }
         Ok(Authorized::grant_internal())
+    }
+
+    /// Authorize all `reqs` including view `DEFINER` / `INVOKER` sub-checks.
+    ///
+    /// Fast path: when no view security boundary is present in `reqs`, does
+    /// NOT touch `acl_store` at all (zero locks, zero snapshot clones).
+    pub fn authorize_with_acl(
+        &self,
+        acl_store: &AclStore,
+        reqs: &[PrivilegeRequirement],
+        client_host: &str,
+    ) -> Result<Authorized, AuthzError> {
+        let has_view_boundary = reqs.iter().any(|r| {
+            matches!(
+                r,
+                PrivilegeRequirement::AsViewDefiner { .. }
+                    | PrivilegeRequirement::AsViewInvoker { .. }
+            )
+        });
+        if !has_view_boundary {
+            return self.authorize(reqs, client_host);
+        }
+        if !self.account_present {
+            return Err(AuthzError::access_denied(&self.account.user, client_host));
+        }
+        let snap = acl_store.snapshot();
+        self.authorize_in_snapshot(&snap, reqs, client_host, None)?;
+        Ok(Authorized::grant_internal())
+    }
+
+    fn authorize_in_snapshot(
+        &self,
+        snap: &AclSnapshot,
+        reqs: &[PrivilegeRequirement],
+        client_host: &str,
+        enclosing_view: Option<(&str, &str)>,
+    ) -> Result<(), AuthzError> {
+        for req in reqs {
+            match req {
+                PrivilegeRequirement::AsViewDefiner {
+                    database,
+                    view,
+                    definer,
+                    requirements,
+                } => {
+                    if !snap.account_or_role_exists(definer) {
+                        return Err(AuthzError::no_such_definer(definer));
+                    }
+                    let definer_roles = snap
+                        .get_user(definer)
+                        .map(|u| snap.login_roles(u, false))
+                        .unwrap_or_default();
+                    let definer_eff = snap.compile_effective(definer, &definer_roles);
+                    let view_ctx = enclosing_view.unwrap_or((database.as_str(), view.as_str()));
+                    definer_eff.authorize_in_snapshot(
+                        snap,
+                        requirements,
+                        &definer.host,
+                        Some(view_ctx),
+                    )?;
+                }
+                PrivilegeRequirement::AsViewInvoker {
+                    database,
+                    view,
+                    requirements,
+                } => {
+                    let view_ctx = enclosing_view.unwrap_or((database.as_str(), view.as_str()));
+                    self.authorize_in_snapshot(snap, requirements, client_host, Some(view_ctx))?;
+                }
+                other => {
+                    if !self.has_requirement(other) {
+                        if let Some((vdb, vname)) = enclosing_view {
+                            return Err(AuthzError::view_invalid(vdb, vname));
+                        }
+                        return Err(self.error_for_requirement(other, client_host));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Obtain an [`Authorized`] proof for an operation that genuinely requires
@@ -1756,6 +1854,10 @@ impl EffectivePrivileges {
             }
             PrivilegeRequirement::AnyOnTable { table, .. } => {
                 AuthzError::table_access_denied("SELECT", user, client_host, table)
+            }
+            PrivilegeRequirement::AsViewDefiner { database, view, .. }
+            | PrivilegeRequirement::AsViewInvoker { database, view, .. } => {
+                AuthzError::view_invalid(database, view)
             }
         }
     }

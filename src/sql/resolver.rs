@@ -1779,6 +1779,7 @@ impl<'a> Resolver<'a> {
                                 columns: joined_cols.clone(),
                                 inner_query: None,
                                 index_hints: Vec::new(),
+                                view_security: None,
                             }],
                             joins: vec![],
                             filter: None,
@@ -2020,6 +2021,7 @@ impl<'a> Resolver<'a> {
                                 columns: joined_cols.clone(),
                                 inner_query: None,
                                 index_hints: Vec::new(),
+                                view_security: None,
                             }],
                             joins: vec![],
                             filter: None,
@@ -2809,6 +2811,7 @@ impl<'a> Resolver<'a> {
                         columns: vec![],
                         inner_query: None,
                         index_hints: Vec::new(),
+                        view_security: None,
                     });
                 }
 
@@ -2857,6 +2860,7 @@ impl<'a> Resolver<'a> {
                             columns,
                             inner_query: Some(Box::new(cte_select.clone())),
                             index_hints: Vec::new(),
+                            view_security: None,
                         });
                     }
                 }
@@ -2882,6 +2886,7 @@ impl<'a> Resolver<'a> {
                                 .collect(),
                             inner_query: None,
                             index_hints: Vec::new(),
+                            view_security: None,
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -2908,6 +2913,7 @@ impl<'a> Resolver<'a> {
                             .collect(),
                         inner_query: None,
                         index_hints: resolved_hints,
+                        view_security: None,
                     });
                 }
 
@@ -2999,6 +3005,11 @@ impl<'a> Resolver<'a> {
                             .collect();
                         let effective_alias =
                             alias_name.unwrap_or_else(|| table_name.table.clone());
+                        let view_security = crate::planner::logical::ViewSecurity {
+                            view: view_def.name.clone(),
+                            definer: view_def.definer.clone(),
+                            sql_security: view_def.sql_security,
+                        };
                         return Ok(ResolvedTableRef {
                             name: table_name.table.clone(),
                             // The view, in its database: what a
@@ -3008,6 +3019,7 @@ impl<'a> Resolver<'a> {
                             columns,
                             inner_query: Some(Box::new(inner_select)),
                             index_hints: Vec::new(),
+                            view_security: Some(view_security),
                         });
                     }
                 }
@@ -3062,6 +3074,7 @@ impl<'a> Resolver<'a> {
                     columns,
                     inner_query: Some(Box::new(inner_select)),
                     index_hints: Vec::new(),
+                    view_security: None,
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),

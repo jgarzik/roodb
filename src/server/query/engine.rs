@@ -1991,7 +1991,7 @@ impl QueryEngine {
         let db = self.session.database.as_deref().unwrap_or("");
         let select_from = |select: &crate::planner::logical::ResolvedSelect, locking: bool| {
             let mut required = Vec::new();
-            select_privileges(select, &self.temp, locking, &mut required);
+            select_privileges(select, &self.temp, catalog, db, locking, &mut required);
             required
         };
 
@@ -2019,7 +2019,7 @@ impl QueryEngine {
                     .flatten()
                     .chain(on_duplicate.iter().map(|(_, e)| e))
                 {
-                    expr_privileges(expr, &self.temp, &mut privs);
+                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
                 }
                 privs
             }
@@ -2041,7 +2041,7 @@ impl QueryEngine {
                     }
                 }
                 for (_, expr) in on_duplicate {
-                    expr_privileges(expr, &self.temp, &mut privs);
+                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
                 }
                 privs.extend(self.extract_required_privileges(source, catalog, false));
                 privs
@@ -2063,7 +2063,7 @@ impl QueryEngine {
                     .chain(filter)
                     .chain(order_by.iter().map(|(e, _)| e))
                 {
-                    expr_privileges(expr, &self.temp, &mut privs);
+                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
                 }
                 privs
             }
@@ -2078,7 +2078,7 @@ impl QueryEngine {
                     privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
                 }
                 for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
-                    expr_privileges(expr, &self.temp, &mut privs);
+                    expr_privileges(expr, &self.temp, catalog, db, &mut privs);
                 }
                 privs
             }
@@ -2524,6 +2524,7 @@ impl QueryEngine {
             )
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list())
+            .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
@@ -2556,6 +2557,7 @@ impl QueryEngine {
             )
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list())
+            .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
@@ -3302,16 +3304,20 @@ impl QueryEngine {
 
         let db = match db_override {
             Some(d) => {
-                if !crate::catalog::info_schema::is_info_schema_db(&d)
-                    && !self.catalog.read().database_exists(&d)
-                {
-                    self.send_error(
-                        codes::ER_BAD_DB_ERROR,
-                        states::SYNTAX_ERROR,
-                        &format!("Unknown database '{d}'"),
-                    )
-                    .await?;
-                    return Ok(());
+                if !crate::catalog::info_schema::is_info_schema_db(&d) {
+                    if let Err(err) = self.authorize_database_access(&d) {
+                        self.send_authz_error(&err).await?;
+                        return Ok(());
+                    }
+                    if !self.catalog.read().database_exists(&d) {
+                        self.send_error(
+                            codes::ER_BAD_DB_ERROR,
+                            states::SYNTAX_ERROR,
+                            &format!("Unknown database '{d}'"),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                 }
                 d
             }
@@ -3334,6 +3340,7 @@ impl QueryEngine {
                 vts.sort();
                 (Vec::new(), vts)
             } else {
+                let eff = self.session.effective_privileges(&self.acl_store).clone();
                 let catalog = self.catalog.read();
                 let mut tables: Vec<(
                     String,
@@ -3342,7 +3349,7 @@ impl QueryEngine {
                 )> = catalog
                     .list_tables()
                     .into_iter()
-                    .filter(|name| name.is_in(&db))
+                    .filter(|name| name.is_in(&db) && eff.has_any_on_table(&db, &name.table))
                     .filter_map(|name| {
                         let def = catalog.get_table(name)?;
                         let st = catalog.table_stats(def.id);
@@ -3354,7 +3361,7 @@ impl QueryEngine {
                 let mut views: Vec<String> = catalog
                     .get_view_names()
                     .into_iter()
-                    .filter(|v| v.is_in(&db))
+                    .filter(|v| v.is_in(&db) && eff.has_any_on_table(&db, &v.table))
                     .map(|v| v.table)
                     .collect();
                 views.sort();
@@ -6130,6 +6137,7 @@ impl QueryEngine {
         )
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list())
+        .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await?;
         executor.open().await?;
@@ -6181,7 +6189,7 @@ impl QueryEngine {
                     Err(e) => Err(e),
                 }
             };
-            let plan = match planned {
+            let (plan, part_plan_use) = match planned {
                 Ok((plan, plan_use, part_privs)) => {
                     let part_auth = match self.authorize_requirements(&part_privs) {
                         Ok(a) => a,
@@ -6206,7 +6214,7 @@ impl QueryEngine {
                             self.consistent_read(context, &plan_use).await?;
                         }
                     }
-                    plan
+                    (plan, plan_use)
                 }
                 Err(e) => {
                     // The statement is over: what its first sides locked is
@@ -6239,6 +6247,7 @@ impl QueryEngine {
             )
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list())
+            .with_privileges(self.info_schema_privileges(&part_plan_use))
             .with_collation(self.session.collation_connection);
             let mut executor = engine.build_async(plan).await?;
             executor.open().await?;
@@ -6637,6 +6646,7 @@ impl QueryEngine {
             )
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list())
+            .with_privileges(self.info_schema_privileges(&plan_use))
             .with_collation(self.session.collation_connection);
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
@@ -6913,6 +6923,26 @@ impl QueryEngine {
             .collect()
     }
 
+    /// Return the session's effective privileges for `information_schema`
+    /// row filtering, or `None` if `plan_use` does not touch `information_schema`
+    /// (zero cost on normal queries).
+    fn info_schema_privileges(
+        &mut self,
+        plan_use: &PlanUse,
+    ) -> Option<Arc<crate::sql::EffectivePrivileges>> {
+        let touches_is = plan_use
+            .used
+            .iter()
+            .any(|(name, _)| crate::catalog::info_schema::is_info_schema_db(&name.database));
+        if touches_is {
+            Some(Arc::new(
+                self.session.effective_privileges(&self.acl_store).clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The connections this session may see, for
     /// `information_schema.PROCESSLIST`.
     fn process_list(&mut self) -> crate::server::connections::ProcessList {
@@ -7026,6 +7056,11 @@ impl QueryEngine {
                 .trim_matches('`')
                 .trim_matches('"')
                 .trim_matches('\'');
+            if !crate::catalog::info_schema::is_info_schema_db(db_name) {
+                if let Err(err) = self.authorize_database_access(db_name) {
+                    return self.send_authz_error(&err).await.map(Some);
+                }
+            }
             let col_opt = if crate::catalog::info_schema::is_info_schema_db(db_name) {
                 Some((
                     crate::catalog::info_schema::INFO_SCHEMA_DB.to_string(),
@@ -7063,11 +7098,24 @@ impl QueryEngine {
         }
         // SHOW DATABASES
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
-            let databases = {
+            let eff = self.session.effective_privileges(&self.acl_store).clone();
+            let databases: Vec<String> = {
                 let catalog = self.catalog.read();
-                catalog.list_databases()
+                let mut dbs = catalog.list_databases();
+                if !dbs
+                    .iter()
+                    .any(|d| crate::catalog::info_schema::is_info_schema_db(d))
+                {
+                    dbs.push(crate::catalog::info_schema::INFO_SCHEMA_DB.to_string());
+                }
+                dbs.sort();
+                dbs
             };
-            let rows: Vec<Vec<String>> = databases.into_iter().map(|db| vec![db]).collect();
+            let rows: Vec<Vec<String>> = databases
+                .into_iter()
+                .filter(|db| eff.can_see_all_databases() || eff.has_any_on_database(db))
+                .map(|db| vec![db])
+                .collect();
             self.send_custom_result_set(&["Database"], &rows)
                 .await
                 .map(Some)
@@ -7102,17 +7150,20 @@ impl QueryEngine {
                     .trim_matches('\'')
                     .trim_matches('"')
                     .to_string();
-                if !crate::catalog::info_schema::is_info_schema_db(&db_name)
-                    && !self.catalog.read().database_exists(&db_name)
-                {
-                    return self
-                        .send_error(
-                            codes::ER_BAD_DB_ERROR,
-                            states::SYNTAX_ERROR,
-                            &format!("Unknown database '{db_name}'"),
-                        )
-                        .await
-                        .map(|_| Some(()));
+                if !crate::catalog::info_schema::is_info_schema_db(&db_name) {
+                    if let Err(err) = self.authorize_database_access(&db_name) {
+                        return self.send_authz_error(&err).await.map(Some);
+                    }
+                    if !self.catalog.read().database_exists(&db_name) {
+                        return self
+                            .send_error(
+                                codes::ER_BAD_DB_ERROR,
+                                states::SYNTAX_ERROR,
+                                &format!("Unknown database '{db_name}'"),
+                            )
+                            .await
+                            .map(|_| Some(()));
+                    }
                 }
                 db_name
             } else if let Some(db) = self.session.database.clone() {
@@ -7128,16 +7179,19 @@ impl QueryEngine {
                         .map(|vt| (vt.sql_name().to_string(), "SYSTEM VIEW"))
                         .collect()
                 } else {
+                    let eff = self.session.effective_privileges(&self.acl_store).clone();
                     let catalog = self.catalog.read();
                     let mut list: Vec<(String, &'static str)> = catalog
                         .get_tables_in_database(&db)
                         .into_iter()
+                        .filter(|t| eff.has_any_on_table(&db, t))
                         .map(|t| (t, "BASE TABLE"))
                         .collect();
                     list.extend(
                         catalog
                             .get_views_in_database(&db)
                             .into_iter()
+                            .filter(|v| eff.has_any_on_table(&db, v))
                             .map(|v| (v, "VIEW")),
                     );
                     list
@@ -7187,6 +7241,21 @@ impl QueryEngine {
                 ([bare], Some(db)) => self.table_name_parts(&[db, bare.clone()])?,
                 _ => self.table_name_parts(&parts)?,
             };
+
+            // Require any privilege on the table for DESCRIBE / SHOW COLUMNS
+            // (except information_schema and session temporary tables).
+            if !crate::catalog::info_schema::is_info_schema_db(&table_name.database)
+                && !self.temp.is_temp_table(&table_name)
+            {
+                if let Err(err) =
+                    self.authorize_requirements(&[crate::sql::PrivilegeRequirement::AnyOnTable {
+                        database: table_name.database.clone(),
+                        table: table_name.table.clone(),
+                    }])
+                {
+                    return self.send_authz_error(&err).await.map(Some);
+                }
+            }
 
             let table_def_opt =
                 if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
@@ -7550,6 +7619,13 @@ impl QueryEngine {
             } else {
                 None
             };
+            let eff = self.session.effective_privileges(&self.acl_store).clone();
+            let can_see_all_routines = eff
+                .has_privilege(&RequiredPrivilege::global(Privilege::Super))
+                || eff.has_privilege(&RequiredPrivilege::select(
+                    crate::catalog::system_tables::SYSTEM_DATABASE,
+                    crate::catalog::system_tables::SYSTEM_PROCEDURES,
+                ));
             let procs = {
                 let catalog = self.catalog.read();
                 catalog
@@ -7562,6 +7638,17 @@ impl QueryEngine {
             for proc in &procs {
                 let proc_is_func = proc.returns_type.is_some();
                 if proc_is_func != is_function {
+                    continue;
+                }
+                let kind = if proc_is_func {
+                    crate::sql::RoutineKind::Function
+                } else {
+                    crate::sql::RoutineKind::Procedure
+                };
+                if !can_see_all_routines
+                    && proc.definer != eff.account
+                    && !eff.has_any_on_routine(kind, &proc.database, &proc.name)
+                {
                     continue;
                 }
                 if let Some(ref pat) = like_pattern {
@@ -7581,10 +7668,10 @@ impl QueryEngine {
                     proc.database.clone(),
                     proc.name.clone(),
                     type_str.to_string(),
-                    "root@localhost".to_string(),
+                    proc.definer.to_string(),
                     "0000-00-00 00:00:00".to_string(),
                     "0000-00-00 00:00:00".to_string(),
-                    "DEFINER".to_string(),
+                    proc.sql_security.as_str().to_string(),
                     String::new(),
                     "utf8mb4".to_string(),
                     "utf8mb4_general_ci".to_string(),
@@ -7623,14 +7710,42 @@ impl QueryEngine {
             };
             let (raw_name, _) = extract_object_token(&sql_trimmed[offset..]);
             let (database, proc_name) = self.routine_name(raw_name)?;
-            let proc_name = proc_name.as_str();
+            let kind = if is_function {
+                crate::sql::RoutineKind::Function
+            } else {
+                crate::sql::RoutineKind::Procedure
+            };
             let proc_def = {
                 let catalog = self.catalog.read();
                 catalog
-                    .get_procedure(&database, proc_name)
+                    .get_procedure(&database, proc_name.as_str())
                     .filter(|def| def.returns_type.is_some() == is_function)
                     .cloned()
             };
+            let proc_name = proc_name.as_str();
+            // Visibility check for SHOW CREATE PROCEDURE/FUNCTION: definer,
+            // SELECT on mysql.procedures, SUPER, or routine privilege.
+            if let Some(ref def) = proc_def {
+                let allowed = {
+                    let eff = self.session.effective_privileges(&self.acl_store);
+                    def.definer == eff.account
+                        || eff.has_privilege(&RequiredPrivilege::global(Privilege::Super))
+                        || eff.has_privilege(&RequiredPrivilege::select(
+                            crate::catalog::system_tables::SYSTEM_DATABASE,
+                            crate::catalog::system_tables::SYSTEM_PROCEDURES,
+                        ))
+                        || eff.has_any_on_routine(kind, &database, proc_name)
+                };
+                if !allowed {
+                    let err = crate::sql::AuthzError::routine_access_denied(
+                        "SHOW CREATE",
+                        &self.session.user,
+                        &self.session.client_host,
+                        proc_name,
+                    );
+                    return self.send_authz_error(&err).await.map(Some);
+                }
+            }
             match proc_def {
                 Some(def) => {
                     // Reconstruct CREATE DDL
@@ -8768,10 +8883,20 @@ impl QueryEngine {
                 let substituted = substitute_new_refs(&trigger.body, &new_values);
 
                 // Execute the substituted statement through the full pipeline
-                // (in the trigger's database, which is its table's, whatever
-                // the database of the session that changed the table).
+                // (in the trigger's database and with the trigger's DEFINER
+                // security context, as MySQL triggers always run as DEFINER).
                 let sql = substituted.to_string();
                 let callers = self.session.database.clone();
+                if let Err(err) = self
+                    .session
+                    .push_definer_context(&self.acl_store, &trigger.definer)
+                {
+                    return Err(ProtocolError::Sql(crate::sql::SqlError::mysql(
+                        err.code,
+                        err.sql_state,
+                        err.message,
+                    )));
+                }
                 self.session
                     .set_database(Some(trigger.table_name.database.clone()));
                 self.trigger_depth += 1;
@@ -8781,6 +8906,7 @@ impl QueryEngine {
                 let depth = self.trigger_depth;
                 self.session.savepoints.retain(|s| s.level <= depth);
                 self.session.set_database(callers);
+                self.session.pop_security_context();
                 result
                     .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::InvalidOperation(e)))?;
             }
@@ -9450,12 +9576,39 @@ impl QueryEngine {
                 .await;
         };
 
+        // Check EXECUTE privilege on the procedure before entering its body.
+        if let Err(err) = self.authorize_requirements(&[RequiredPrivilege::execute_routine(
+            crate::sql::RoutineKind::Procedure,
+            &database,
+            &proc_name,
+        )
+        .into()])
+        {
+            return self.send_authz_error(&err).await;
+        }
+
+        // Switch security context for SQL SECURITY DEFINER procedures (MySQL 1449 if missing).
+        let pushed_definer = if proc_def.sql_security == crate::sql::SqlSecurity::Definer {
+            if let Err(err) = self
+                .session
+                .push_definer_context(&self.acl_store, &proc_def.definer)
+            {
+                return self.send_authz_error(&err).await;
+            }
+            true
+        } else {
+            false
+        };
+
         // The body runs in the procedure's database, whatever the
         // caller's: the names it uses mean what they meant to its author.
         let callers = self.session.database.clone();
         self.session.set_database(Some(database));
         let result = self.run_procedure(&proc_def, call_args).await;
         self.session.set_database(callers);
+        if pushed_definer {
+            self.session.pop_security_context();
+        }
         result
     }
 
@@ -10400,7 +10553,8 @@ impl QueryEngine {
                 .map_err(|e| e.to_string())?;
         }
         let columns = plan.output_columns_with_collation(self.session.collation_connection);
-        let result = self.run_select_buffered(plan, txn_context).await;
+        let privs = self.info_schema_privileges(&plan_use);
+        let result = self.run_select_buffered(plan, txn_context, privs).await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
                 .end_implicit_txn(txn_id, false)
@@ -10418,6 +10572,7 @@ impl QueryEngine {
         &mut self,
         plan: PhysicalPlan,
         txn_context: TransactionContext,
+        privs: Option<Arc<crate::sql::EffectivePrivileges>>,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
         let mvcc = self.mvcc.clone();
         let txn_context = Some(txn_context);
@@ -10431,6 +10586,7 @@ impl QueryEngine {
         )
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list())
+        .with_privileges(privs)
         .with_collation(self.session.collation_connection);
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;
 
@@ -10657,6 +10813,7 @@ impl QueryEngine {
         )
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list())
+        .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
@@ -11187,9 +11344,15 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
 /// SELECT (and locking-read UPDATE|DELETE|LOCK TABLES when `locking_read`)
 /// on every permanent table and view a query reads from, in its FROM clause,
 /// joins, and all subqueries inside expressions.
+///
+/// Expanded views carry [`ViewSecurity`] so the caller is checked on the view
+/// itself while underlying tables are checked under `DEFINER` (1449/1356) or
+/// `INVOKER` (1356) rights, recursively across nested views.
 fn select_privileges(
     select: &crate::planner::logical::ResolvedSelect,
     temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
     locking_read: bool,
     required: &mut Vec<crate::sql::PrivilegeRequirement>,
 ) {
@@ -11198,6 +11361,43 @@ fn select_privileges(
         .iter()
         .chain(select.joins.iter().map(|join| &join.table));
     for table_ref in refs {
+        if let (Some(vs), Some(inner)) = (&table_ref.view_security, &table_ref.inner_query) {
+            required.push(RequiredPrivilege::select(&vs.view.database, &vs.view.table).into());
+            if locking_read {
+                required.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::update(&vs.view.database, &vs.view.table),
+                    RequiredPrivilege::delete(&vs.view.database, &vs.view.table),
+                    RequiredPrivilege::lock_tables(&vs.view.database, &vs.view.table),
+                ]));
+            }
+            let mut inner_reqs = Vec::new();
+            select_privileges(
+                inner,
+                temp,
+                catalog,
+                &vs.view.database,
+                locking_read,
+                &mut inner_reqs,
+            );
+            match vs.sql_security {
+                crate::sql::SqlSecurity::Definer => {
+                    required.push(crate::sql::PrivilegeRequirement::AsViewDefiner {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        definer: vs.definer.clone(),
+                        requirements: inner_reqs,
+                    });
+                }
+                crate::sql::SqlSecurity::Invoker => {
+                    required.push(crate::sql::PrivilegeRequirement::AsViewInvoker {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        requirements: inner_reqs,
+                    });
+                }
+            }
+            continue;
+        }
         match (&table_ref.table, &table_ref.inner_query) {
             (Some(table), _) => {
                 if !crate::catalog::info_schema::is_info_schema_db(&table.database)
@@ -11213,20 +11413,22 @@ fn select_privileges(
                     }
                 }
             }
-            (None, Some(inner)) => select_privileges(inner, temp, locking_read, required),
+            (None, Some(inner)) => {
+                select_privileges(inner, temp, catalog, session_db, locking_read, required)
+            }
             // DUAL
             (None, None) => {}
         }
     }
-    // What its expressions read: a subquery anywhere in them.
+    // What its expressions read: a subquery or stored function anywhere in them.
     for item in &select.columns {
         if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
-            expr_privileges(expr, temp, required);
+            expr_privileges(expr, temp, catalog, session_db, required);
         }
     }
     for join in &select.joins {
         if let Some(condition) = &join.condition {
-            expr_privileges(condition, temp, required);
+            expr_privileges(condition, temp, catalog, session_db, required);
         }
     }
     let rest = select
@@ -11236,45 +11438,72 @@ fn select_privileges(
         .chain(&select.having)
         .chain(select.order_by.iter().map(|item| &item.expr));
     for expr in rest {
-        expr_privileges(expr, temp, required);
+        expr_privileges(expr, temp, catalog, session_db, required);
     }
 }
 
-/// The SELECT privileges the subqueries in `expr` need.
+/// The SELECT / EXECUTE privileges that subqueries and stored functions in `expr` need.
 fn expr_privileges(
     expr: &crate::planner::logical::ResolvedExpr,
     temp: &SessionStorage,
+    catalog: &Catalog,
+    session_db: &str,
     required: &mut Vec<crate::sql::PrivilegeRequirement>,
 ) {
     use crate::planner::logical::ResolvedExpr as E;
     match expr {
         E::Column(_) | E::Literal(_) | E::UserVariable { .. } => {}
         E::BinaryOp { left, right, .. } => {
-            expr_privileges(left, temp, required);
-            expr_privileges(right, temp, required);
+            expr_privileges(left, temp, catalog, session_db, required);
+            expr_privileges(right, temp, catalog, session_db, required);
         }
         E::UnaryOp { expr, .. }
         | E::IsNull { expr, .. }
         | E::BooleanTest { expr, .. }
         | E::Cast { expr, .. }
-        | E::Collate { expr, .. } => expr_privileges(expr, temp, required),
-        E::Function { args, .. } => {
+        | E::Collate { expr, .. } => expr_privileges(expr, temp, catalog, session_db, required),
+        E::Function { name, args, .. } => {
+            let lower = name.to_ascii_lowercase();
+            let (fn_db, fn_name) = match lower.split_once('.') {
+                Some((d, n)) => (d, n),
+                None => (session_db, lower.as_str()),
+            };
+            if let Some(def) = catalog.get_procedure(fn_db, fn_name) {
+                if def.returns_type.is_some() {
+                    required.push(
+                        RequiredPrivilege::execute_routine(
+                            crate::sql::RoutineKind::Function,
+                            &def.database,
+                            &def.name,
+                        )
+                        .into(),
+                    );
+                    if def.sql_security == crate::sql::SqlSecurity::Definer {
+                        required.push(crate::sql::PrivilegeRequirement::AsViewDefiner {
+                            database: def.database.clone(),
+                            view: def.name.clone(),
+                            definer: def.definer.clone(),
+                            requirements: Vec::new(),
+                        });
+                    }
+                }
+            }
             for arg in args {
-                expr_privileges(arg, temp, required);
+                expr_privileges(arg, temp, catalog, session_db, required);
             }
         }
         E::InList { expr, list, .. } => {
-            expr_privileges(expr, temp, required);
+            expr_privileges(expr, temp, catalog, session_db, required);
             for item in list {
-                expr_privileges(item, temp, required);
+                expr_privileges(item, temp, catalog, session_db, required);
             }
         }
         E::Between {
             expr, low, high, ..
         } => {
-            expr_privileges(expr, temp, required);
-            expr_privileges(low, temp, required);
-            expr_privileges(high, temp, required);
+            expr_privileges(expr, temp, catalog, session_db, required);
+            expr_privileges(low, temp, catalog, session_db, required);
+            expr_privileges(high, temp, catalog, session_db, required);
         }
         E::Case {
             operand,
@@ -11290,15 +11519,15 @@ fn expr_privileges(
                 .chain(results)
                 .chain(else_result.iter().map(|b| b.as_ref()))
             {
-                expr_privileges(e, temp, required);
+                expr_privileges(e, temp, catalog, session_db, required);
             }
         }
         E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
-            select_privileges(query, temp, false, required)
+            select_privileges(query, temp, catalog, session_db, false, required)
         }
         E::InSubquery { expr, query, .. } => {
-            expr_privileges(expr, temp, required);
-            select_privileges(query, temp, false, required);
+            expr_privileges(expr, temp, catalog, session_db, required);
+            select_privileges(query, temp, catalog, session_db, false, required);
         }
         E::WindowFunction {
             args,
@@ -11311,7 +11540,7 @@ fn expr_privileges(
                 .chain(partition_by)
                 .chain(order_by.iter().map(|(e, _)| e))
             {
-                expr_privileges(e, temp, required);
+                expr_privileges(e, temp, catalog, session_db, required);
             }
         }
     }

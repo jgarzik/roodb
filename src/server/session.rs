@@ -168,6 +168,12 @@ pub struct Session {
     pub active_roles: BTreeSet<crate::sql::AccountId>,
     /// Generation-tagged pre-flattened effective privileges (zero-lock hot path)
     cached_acl: Option<(u64, crate::sql::EffectivePrivileges)>,
+    /// Saved `(account, active_roles)` frames while executing inside a
+    /// `SQL SECURITY DEFINER` procedure, function, or trigger.
+    security_stack: Vec<(
+        Option<crate::sql::AccountId>,
+        BTreeSet<crate::sql::AccountId>,
+    )>,
 
     // Transaction state
     /// Active transaction ID (None = autocommit mode, no explicit transaction)
@@ -257,6 +263,7 @@ impl Session {
             client_host: "localhost".to_string(),
             active_roles: BTreeSet::new(),
             cached_acl: None,
+            security_stack: Vec::new(),
             // Transaction defaults
             current_txn: None,
             txn_view: None,
@@ -445,6 +452,46 @@ impl Session {
             "__sys_current_user".to_string(),
             Datum::String(account.to_string()),
         );
+    }
+
+    /// Push a `SQL SECURITY DEFINER` context onto the session security stack.
+    ///
+    /// Fails with MySQL 1449 (`ER_NO_SUCH_USER`) if `definer` no longer exists.
+    /// Callers MUST pair every `Ok(())` with [`Session::pop_security_context`].
+    pub fn push_definer_context(
+        &mut self,
+        acl_store: &crate::sql::AclStore,
+        definer: &crate::sql::AccountId,
+    ) -> Result<(), crate::sql::AuthzError> {
+        let snap = acl_store.snapshot();
+        if !snap.account_or_role_exists(definer) {
+            return Err(crate::sql::AuthzError::no_such_definer(definer));
+        }
+        let definer_roles = snap
+            .get_user(definer)
+            .map(|u| snap.login_roles(u, false))
+            .unwrap_or_default();
+        let prev_account = self.account.replace(definer.clone());
+        let prev_roles = std::mem::replace(&mut self.active_roles, definer_roles);
+        self.security_stack.push((prev_account, prev_roles));
+        self.cached_acl = None;
+        self.sync_current_user_var(definer);
+        self.user_variables.write().insert(
+            "__sys_current_role".to_string(),
+            Datum::String(Self::format_active_roles(&self.active_roles)),
+        );
+        Ok(())
+    }
+
+    /// Pop the innermost `SQL SECURITY DEFINER` frame and restore the caller's
+    /// account, active roles, and `CURRENT_USER()` / `CURRENT_ROLE()` state.
+    pub fn pop_security_context(&mut self) {
+        if let Some((prev_account, prev_roles)) = self.security_stack.pop() {
+            self.account = prev_account;
+            self.active_roles = prev_roles;
+            self.cached_acl = None;
+            self.sync_identity_vars();
+        }
     }
 
     /// Return the session's pre-flattened effective privileges.

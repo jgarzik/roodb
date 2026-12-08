@@ -226,15 +226,16 @@ impl QueryEngine {
         }
     }
 
-    /// Helper: require a set of [`PrivilegeRequirement`]s and return an
-    /// unforgeable [`Authorized`] proof token.
+    /// Helper: require a set of [`PrivilegeRequirement`]s (including any
+    /// nested `DEFINER` / `INVOKER` view sub-checks) and return an unforgeable
+    /// [`Authorized`] proof token.
     pub(super) fn authorize_requirements(
         &mut self,
         reqs: &[PrivilegeRequirement],
     ) -> Result<Authorized, AuthzError> {
         let client_host = self.session.client_host.clone();
         let eff = self.session.effective_privileges(&self.acl_store);
-        eff.authorize(reqs, &client_host)
+        eff.authorize_with_acl(&self.acl_store, reqs, &client_host)
     }
 
     /// Send an [`AuthzError`] to the client.

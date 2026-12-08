@@ -125,6 +125,8 @@ pub struct ExecutorEngine {
     temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     /// The connections the session may see (`information_schema.PROCESSLIST`)
     processes: Option<crate::server::connections::ProcessList>,
+    /// Caller's effective privileges for filtering `information_schema` tables
+    privileges: Option<Arc<crate::sql::EffectivePrivileges>>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -148,6 +150,7 @@ impl ExecutorEngine {
             catalog,
             temp: None,
             processes: None,
+            privileges: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -168,6 +171,7 @@ impl ExecutorEngine {
             catalog,
             temp: None,
             processes: None,
+            privileges: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -187,6 +191,7 @@ impl ExecutorEngine {
             catalog,
             temp: None,
             processes: None,
+            privileges: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -215,6 +220,16 @@ impl ExecutorEngine {
     #[must_use]
     pub fn with_processes(mut self, processes: crate::server::connections::ProcessList) -> Self {
         self.processes = Some(processes);
+        self
+    }
+
+    /// Filter `information_schema` tables by `privileges`.
+    #[must_use]
+    pub fn with_privileges(
+        mut self,
+        privileges: Option<Arc<crate::sql::EffectivePrivileges>>,
+    ) -> Self {
+        self.privileges = privileges;
         self
     }
 
@@ -822,6 +837,7 @@ impl ExecutorEngine {
                             Arc::clone(params),
                             self.user_variables.clone(),
                             self.processes.clone(),
+                            self.privileges.clone(),
                         )));
                     }
                 }
