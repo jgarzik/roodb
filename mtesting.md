@@ -110,19 +110,19 @@ Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
 recorded result is MySQL's output, line for line. Where RooDB cannot run a
 part yet, the extract drops it with a `# [RooDB-skip]` note, or adjusts it
 with a `# [RooDB-changed]` note, naming the reason and its roadmap item
-(MTS, MTD). Tier 44's known differences:
+(MTS). Tier 44's known differences:
 
 | Test | Known differences |
 |------|-------------------|
 | consistent_snapshot, lock_tables_lost_commit | No session counting (`count_sessions.inc`) |
 | trans_read_only | No `wait_until_disconnected.inc`; `@@` inside general expressions is not resolved |
 | commit | No `ALTER TABLE ... COMMENT`, `HANDLER`, stored functions that change rows; a write in a `READ ONLY` transaction is refused at `EXECUTE`, not `PREPARE` |
-| user_lock | Trigger body errors are 1105; `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types |
+| user_lock | `SIGNAL SQLSTATE` in trigger body (FT-12.3); `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types |
 | innodb_consistent | `innodb_lock_wait_timeout` set by the session |
-| temp_table_savepoint | No truncation when not strict; `UPDATE IGNORE`, `INTO OUTFILE`, `LOAD DATA`; `INSERT IGNORE` warnings |
-| lock | Multi-table `DELETE` (MTD); `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables, 1442, `LOW_PRIORITY` |
+| temp_table_savepoint | No truncation when not strict; `INTO OUTFILE`, `LOAD DATA`; `INSERT IGNORE` warnings |
+| lock | `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables |
 | implicit_commit | Statements not parsed yet: events, tablespaces, key caches, `HANDLER`, profiling, replication `SHOW`s, `ALTER VIEW/PROCEDURE/FUNCTION` |
-| sp_trans | Functions and triggers that change rows; `SQLEXCEPTION` handlers; multi-table `UPDATE` (MTD) |
+| sp_trans | Stored functions that change rows; `SQLEXCEPTION` handlers |
 | lock_multi | MyISAM `READ LOCAL` concurrent inserts; expression labels keep their parsed form (`GET_LOCK('l',100)`) |
 | deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC`; no `SHOW ENGINE INNODB STATUS` |
 
@@ -278,7 +278,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | HAVING with non-SELECT aggregates | HAVING clause can reference aggregates not in SELECT list |
 | CREATE VIEW / DROP VIEW | Raft-persisted views via mysql.views; survive restart; SHOW CREATE TABLE; SHOW TABLES includes views; JOIN with views; circular view guard (depth 32); query validation at CREATE time |
 | Boolean negation | `-(TRUE)` returns -1; `-(1 NOT IN (0))` works correctly |
-| CREATE TRIGGER / DROP TRIGGER | BEFORE/AFTER INSERT triggers; body stored as parsed AST; NEW.col substitution; fires via full SQL pipeline |
+| CREATE TRIGGER / DROP TRIGGER | Full `BEFORE`/`AFTER` `INSERT`/`UPDATE`/`DELETE` triggers via `RowMutator` + `EngineTriggerHost` across all single- and multi-table DML; compound `BEGIN ... END` bodies; mutable `NEW.col`, read-only `OLD.col`; DEFINER ACL; trigger-local savepoints (1305); errors 1362/1363/1422/1442; lossless MySQL error propagation |
 | Geometry types | POINT, LINESTRING, POLYGON, MULTILINESTRING, MULTIPOLYGON column types; stored as WKB binary |
 | ST_GeomFromText | WKT parser (POINT, LINESTRING, POLYGON, MULTILINESTRING, MULTIPOLYGON) → WKB |
 | ST_X, ST_Y | Extract X/Y coordinates from POINT geometry |
@@ -310,7 +310,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | TIMESTAMPADD | Add interval to datetime — supports DAY, MONTH, YEAR, HOUR, MINUTE, SECOND |
 | GROUP_CONCAT | Aggregate that concatenates string values with SEPARATOR, DISTINCT support |
 | ANY_VALUE | Aggregate returning arbitrary non-NULL value from group |
-| Multi-table DELETE fix | `DELETE t1 FROM t1 JOIN t2 ON cond` correctly deletes only matched rows |
+| Multi-table DELETE / UPDATE | Join-driven `MultiDelete` (`DELETE t1, t2 FROM ...`, `DELETE FROM ... USING ...`) and `MultiUpdate` (`UPDATE t1, t2 SET ...`, `UPDATE t1 JOIN t2 ... SET ...`) through `RowMutator` with outer/self/keyless joins, updatable views, `JOIN ... USING` / `NATURAL JOIN`, InnoDB RR `S`-locks, and MySQL errors 1066/1093/1109/1221/1288/1706 |
 | UTC_DATE/UTC_TIME/UTC_TIMESTAMP | UTC-based date/time functions (no local timezone offset) |
 | WEEKOFYEAR | ISO week number (equivalent to WEEK(date, 3)) |
 | ADDTIME/SUBTIME | Add/subtract time from datetime or time values, with cross-midnight rollover |
@@ -341,7 +341,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | ALTER TABLE error | Unknown ALTER TABLE operations now return error (was silent success) |
 | get_expr_type fix | GROUP BY type inference uses data_type() for all expr types (was fallback Int) |
 | INSERT ON DUPLICATE KEY UPDATE | Full ODKU: detect PK duplicate via storage lookup, apply UPDATE assignments to existing row |
-| UPDATE with JOIN | `UPDATE t1 JOIN t2 ON cond SET t1.b = val` — rewrite JOIN to IN-subquery filter |
+| JOIN ... USING & NATURAL JOIN | Proper column equality predicates and coalesced column deduplication in `SELECT *`, unqualified refs, and `ORDER BY` |
 | CTEs (WITH...AS) | Common Table Expressions — resolve CTE body, inject as derived table into main query |
 | Window functions | Full pipeline: resolver → planner → executor. ROW_NUMBER, RANK, DENSE_RANK, SUM/COUNT/AVG/MIN/MAX OVER, LEAD, LAG, FIRST_VALUE, LAST_VALUE, NTILE with PARTITION BY and ORDER BY |
 | Correlated subqueries | Outer scope chain in resolver (is_outer_ref), per-row substitution + inline async execution in the statement's own context (`StatementEnv`). EXISTS, NOT EXISTS, scalar subqueries. |
@@ -369,4 +369,4 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 
 Column names: MySQL uses original SQL text; RooDB reconstructs from resolved expression trees via `expr_to_sql()`. We record RooDB's output as our baseline rather than comparing against MySQL's expected results.
 
-Trimmed tests: Some official tests need features we don't support yet (triggers, stored procedures with CONTINUE HANDLER, views, geometry types, JSON, LOAD DATA INFILE). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner.
+Trimmed tests: Some official tests use features not yet supported (e.g. `SIGNAL`/`RESIGNAL`, `CONTINUE HANDLER FOR SQLEXCEPTION`, `FLUSH TABLES WITH READ LOCK`, `XA`, `HANDLER`, events). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner.

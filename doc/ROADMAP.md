@@ -10,32 +10,12 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| MTD | Multi-table DELETE and UPDATE |
 | FKC | Foreign keys and CHECK |
 | MIG | Data directory format versions and migration |
 | MTS | MySQL test suite |
 | OPT | Deep CPU and adaptive performance |
 
 ---
-
-## MTD — Multi-table DELETE and UPDATE
-
-`DELETE t1 FROM t1 JOIN t2 ON ...` and `UPDATE t1 JOIN t2 ...` work only
-as a rewrite: one target table, the join's equality pairs turned into
-`IN` subqueries, `WHERE` and `SET` seeing the target's columns alone. The
-comma and `USING` forms (`DELETE t1 FROM t1, t2`, `DELETE FROM t1 USING
-t1, t2`) fail with 1146.
-
-- A join-driven DML path: the statement's tables joined as a `SELECT`
-  would join them (any join, aliases, `WHERE` over every table), each
-  target's matching rows found once however many join rows name them, then
-  changed, with row locks, triggers, statement atomicity and table locks
-  as for one table.
-- `DELETE t1, t2 FROM ...`, `DELETE FROM t1, t2 USING ...` (several
-  targets); `UPDATE t1, t2 SET t1.a = t2.b, t2.c = ...` (several targets,
-  values from any joined table); MySQL's errors (1066 for a repeated name,
-  1093 for a target read in a subquery, 1706 / 1288 where they apply).
-- `ORDER BY` and `LIMIT` refused as MySQL refuses them for these forms.
 
 ## FKC — Foreign keys and CHECK
 
@@ -113,7 +93,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   rows), and the outer query's clause is applied to every scan of the
   statement by table name. The clause belongs on the scans of its own
   query block, set when the plan is built.
-- `JOIN ... USING` and `NATURAL JOIN` return a cross join.
 - `UNION DISTINCT` drops its right-hand side.
 - `IN (SELECT ...)` cannot refer to the outer query (error 1146), and over a
   `UNION` uses only its first `SELECT`.
@@ -134,15 +113,11 @@ finds. Known already, from an audit of SQL.md against a running server:
 - `AUTO_INCREMENT`: no error 1467 when the column's type runs out;
   `auto_increment_increment` and `auto_increment_offset` are not honoured;
   unsigned columns above `BIGINT`'s positive range.
-- `UPDATE` and `DELETE` triggers never fire; `BEFORE INSERT` runs after the
-  insert; `INSERT ... SELECT` fires nothing.
 - A foreign key to a missing table creates a table that cannot be used.
 - A table can be created under the name of a view.
 - `KILL` takes a literal ID only: `KILL @id` is a syntax error.
 - An integer display width (`INT(11)`) and `ZEROFILL` give no deprecation
   warning 1681; `ZEROFILL` is dropped (no zero padding).
-- `UPDATE LOW_PRIORITY` is not parsed; a trigger that changes its own
-  table is not refused (1442).
 - A temporary table used twice in one query (`FROM tt a, tt b`, or in a
   subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
 - `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
@@ -152,8 +127,6 @@ finds. Known already, from an audit of SQL.md against a running server:
 - Most native functions do not check their argument count (MySQL's 1582);
   only the user-lock functions and `SLEEP` are in the resolver's arity
   table.
-- A table named twice in one `FROM` under one name (`FROM t, t`) is
-  accepted (MySQL: 1066); holding table locks it is 1100.
 - A write prepared in a `READ ONLY` transaction is refused (1792) when it
   is executed; MySQL refuses the `PREPARE`.
 - `DEFAULT CURRENT_TIMESTAMP` makes inserts fail.
@@ -168,9 +141,8 @@ finds. Known already, from an audit of SQL.md against a running server:
   integer column is a type error (1105); MySQL stores 0 or 1.
 
 **Stored routines**
-- Every error a procedure or trigger body raises is reported as 1105
-  (`Procedure execution error: ...`, `Invalid operation: ...`), not with
-  its own code.
+- Every error a procedure body raises is reported as 1105
+  (`Procedure execution error: ...`), not with its own code.
 - A `CONTINUE HANDLER` whose action is a `BEGIN ... END` block does not
   parse (`Multiple statements not supported`).
 - Handlers take only `SQLSTATE 'xxxxx'`: not `SQLEXCEPTION`, `SQLWARNING`,
@@ -242,8 +214,7 @@ finds. Known already, from an audit of SQL.md against a running server:
 - An unknown command byte closes the connection without an error packet.
 - `XA` transactions.
 - `FLUSH TABLES WITH READ LOCK`.
-- Trigger bodies see the `INSERT`'s `VALUES` evaluated a second time; a
-  projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
+- A projection is evaluated past a `LIMIT` (up to a batch); `NOW()` is not
   fixed for a statement; every error of `DO` is reported as out of range.
 
 ## OPT — Deep CPU and adaptive performance

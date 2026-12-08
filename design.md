@@ -235,9 +235,11 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 | `Sort` | In-memory sort | Materializes all rows |
 | `Limit` | Row counting | Offset + limit support |
 | `SingleRow` | Constant eval | Expressions with no FROM clause |
-| `Insert` | DML | Collects RowChanges via `take_changes()` |
-| `Update` | DML | Scan + modify, collects RowChanges |
-| `Delete` | DML | Scan + lock, collects RowChanges (applied as tombstones) |
+| `Insert` | DML | Routes every row through `RowMutator` (triggers, indexes, ODKU/REPLACE) |
+| `Update` | DML | Scan + lock + `RowMutator` (`BEFORE`/`AFTER UPDATE` triggers, indexes) |
+| `Delete` | DML | Scan + lock + `RowMutator` (`BEFORE`/`AFTER DELETE` triggers, indexes) |
+| `MultiUpdate` | DML | Join-driven multi-target update via `RowMutator` (dedup per target alias) |
+| `MultiDelete` | DML | Join-driven multi-target delete via `RowMutator` (dedup by `(TableId, key)`) |
 | `CreateTable` | DDL | System table writes |
 | `DropTable` | DDL | System table deletes |
 | `CreateIndex` | DDL | Index metadata + backfill |
@@ -357,7 +359,7 @@ pub enum LogicalPlan {
     Sort { input, order_by },
     Limit { input, limit, offset },
     Distinct { input },
-    Insert, Update, Delete,
+    Insert, Update, Delete, MultiUpdate, MultiDelete,
     CreateTable, DropTable, CreateIndex, DropIndex,
 }
 ```

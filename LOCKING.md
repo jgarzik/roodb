@@ -317,8 +317,13 @@ so each index's gap range is isolated to its own key space.
   `READ COMMITTED`, freshly acquired record locks on that entry/row are released
   at once; on `NOWAIT` / timeout / deadlock, freshly acquired batch locks are
   released before returning the error.
-- *DML writers* (`INSERT`, `INSERT ... SELECT`, `CTAS`, `UPDATE`, `ODKU`) call
-  `lock_and_check_indexes` (`src/executor/index_maint.rs`) in ascending
+- *DML writers* (`INSERT`, `INSERT ... SELECT`, `CTAS`, `LOAD DATA`, `UPDATE`,
+  `DELETE`, `ODKU`, `REPLACE`, `MultiUpdate`, `MultiDelete`) all route through
+  the compile-time-sealed `RowMutator` choke point (`src/executor/row_mutator.rs`,
+  holding the private `DmlWriteProof` token required by
+  `TransactionContext::add_dml_change` and `index_maint::maintain_indexes`).
+  For secondary-index writes, `RowMutator` calls `lock_and_check_indexes`
+  (`src/executor/index_maint.rs`) in ascending
   `index_id` order for every maintained secondary index (`Public` and
   `WriteOnly`, unique and non-unique) whose index entry is newly inserted or
   moved. Each entry acquires an exclusive record lock on the full secondary
@@ -329,6 +334,11 @@ so each index's gap range is isolated to its own key space.
   before the full entry (`new_prefix < new_idx_key`, matching scan order) to
   serialize concurrent duplicate checks. Every freshly acquired lock is
   released if a duplicate check or lock wait fails.
+- *Multi-table `UPDATE` / `DELETE`* (`src/executor/multi_dml.rs`) run their
+  driving join with InnoDB `S`-locks on non-target joined tables under
+  `REPEATABLE READ` (snapshot reads under `READ COMMITTED`), and acquire
+  `X`-locks on matched target rows inside `RowMutator` before firing triggers
+  and mutating rows.
 - Because locking reads acquire `(secondary index → clustered row)` while
   primary-key DML acquires `(clustered row → secondary index)`, opposite-order
   concurrent access can form a cycle in `LockManager`'s wait-for graph and is
