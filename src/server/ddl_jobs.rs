@@ -954,6 +954,12 @@ impl DdlJobRunner {
         let mut max_auto_inc: u64 = 0;
         let mut row_num: u64 = 0;
         let mut cursor: Option<Vec<u8>> = None;
+        let compiled_checks = {
+            let cat = self.catalog.read();
+            crate::executor::constraints::compile_enforced_checks(&new_def, &cat)
+                .map_err(DdlJobError::Executor)?
+        };
+        let empty_user_vars = crate::server::session::UserVariables::default();
 
         // Stream all live rows from `old_table_id` into `new_table_id` in chunks.
         loop {
@@ -1064,6 +1070,14 @@ impl DdlJobRunner {
                 }
 
                 let new_row = Row::new(datums);
+                for chk in &compiled_checks {
+                    crate::executor::constraints::eval_check_constraint(
+                        chk,
+                        &new_row,
+                        &empty_user_vars,
+                    )
+                    .map_err(DdlJobError::Executor)?;
+                }
                 let new_rk = if !pk_col_indices.is_empty() {
                     let pk_values: Vec<Datum> = pk_col_indices
                         .iter()
@@ -1141,6 +1155,18 @@ impl DdlJobRunner {
             requested_auto_inc
         };
 
+        for fk in &mut new_def.foreign_keys {
+            if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
+                if *table_id == old_table_id {
+                    *table_id = new_table_id;
+                }
+            }
+        }
+        let repointed_children = crate::executor::constraints::repoint_children_table_id(
+            &self.catalog.read(),
+            old_table_id,
+            new_table_id,
+        );
         let mut record = TableRecord { def: new_def };
         let mut cs = ChangeSet::new();
         if *old_name == record.def.name {
@@ -1160,6 +1186,9 @@ impl DdlJobRunner {
             for trigger in moved_triggers {
                 cs.push(put_row(SYSTEM_TRIGGERS, &trigger_def_to_row(trigger)));
             }
+        }
+        for child in repointed_children {
+            cs.push(replace_table(&TableRecord { def: child }));
         }
         cs.forget_table(old_table_id);
         cs.push(RowChange::delete(job_storage_key(job.id)));

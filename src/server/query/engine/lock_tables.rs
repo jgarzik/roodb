@@ -502,6 +502,80 @@ impl QueryEngine {
                         }
                     }
                 }
+                // MySQL 8.0 LOCK TABLES FK prelocking: locking a parent WRITE
+                // acquires SNRW (write) on cascading/SET NULL child tables and
+                // SRO (read) on RESTRICT/NO ACTION child tables; locking a child
+                // WRITE acquires SRO (read) on referenced parent tables.
+                if self.session.foreign_key_checks {
+                    let catalog = self.catalog.read();
+                    let mut fk_queue: std::collections::VecDeque<(TableName, bool)> =
+                        trigger_roots.into_iter().map(|t| (t, true)).collect();
+                    let mut seen: std::collections::HashMap<TableName, bool> =
+                        std::collections::HashMap::new();
+                    while let Some((cur_name, cur_write)) = fk_queue.pop_front() {
+                        if seen.get(&cur_name).is_some_and(|&w| w >= cur_write) {
+                            continue;
+                        }
+                        seen.insert(cur_name.clone(), cur_write);
+                        let Some(cur_def) = catalog.get_table(&cur_name) else {
+                            continue;
+                        };
+                        if cur_write {
+                            // Child -> parent (read lock on parent for FK verification)
+                            for fk in &cur_def.foreign_keys {
+                                if let crate::catalog::ForeignKeyTarget::Bound {
+                                    table_id, ..
+                                } = &fk.target
+                                {
+                                    if let Some(parent) = catalog.table_by_id(*table_id) {
+                                        if parent.name != cur_name {
+                                            if !implicit.iter().any(|l| l.table == parent.name) {
+                                                implicit.push(TableLock {
+                                                    alias: parent.name.table.clone(),
+                                                    table: parent.name.clone(),
+                                                    write: false,
+                                                    implicit: true,
+                                                    covers: Vec::new(),
+                                                    temporary: false,
+                                                });
+                                            }
+                                            fk_queue.push_back((parent.name.clone(), false));
+                                        }
+                                    }
+                                }
+                            }
+                            // Parent -> referencing children (SNRW if CASCADE/SET NULL, else SRO)
+                            for child in catalog.referencing_tables(cur_def.id) {
+                                if child.id == cur_def.id {
+                                    continue;
+                                }
+                                let child_write = child.foreign_keys.iter().any(|fk| {
+                                    matches!(
+                                        fk.target,
+                                        crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                            if table_id == cur_def.id
+                                    ) && (fk.on_delete.modifies_child()
+                                        || fk.on_update.modifies_child())
+                                });
+                                if let Some(existing) =
+                                    implicit.iter_mut().find(|l| l.table == child.name)
+                                {
+                                    existing.write |= child_write;
+                                } else {
+                                    implicit.push(TableLock {
+                                        alias: child.name.table.clone(),
+                                        table: child.name.clone(),
+                                        write: child_write,
+                                        implicit: true,
+                                        covers: Vec::new(),
+                                        temporary: false,
+                                    });
+                                }
+                                fk_queue.push_back((child.name.clone(), child_write));
+                            }
+                        }
+                    }
+                }
             }
             locks.push(TableLock {
                 table,

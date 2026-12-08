@@ -138,6 +138,8 @@ pub struct ExecutorEngine {
     connection_collation: crate::collation::CollationId,
     /// Optional runtime trigger host for row-level BEFORE/AFTER DML triggers
     trigger_host: Option<Arc<dyn super::trigger::TriggerHost>>,
+    /// Whether `foreign_key_checks` is enabled for this session.
+    foreign_key_checks: bool,
 }
 
 impl ExecutorEngine {
@@ -159,6 +161,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            foreign_key_checks: true,
         }
     }
 
@@ -181,6 +184,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            foreign_key_checks: true,
         }
     }
 
@@ -202,6 +206,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            foreign_key_checks: true,
         }
     }
 
@@ -209,6 +214,13 @@ impl ExecutorEngine {
     #[must_use]
     pub fn with_trigger_host(mut self, host: Arc<dyn super::trigger::TriggerHost>) -> Self {
         self.trigger_host = Some(host);
+        self
+    }
+
+    /// Set whether `foreign_key_checks` is enabled for DDL and DML.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, enabled: bool) -> Self {
+        self.foreign_key_checks = enabled;
         self
     }
 
@@ -1715,6 +1727,7 @@ impl ExecutorEngine {
                         .with_indexes(indexes.clone())
                         .with_foreign_keys(foreign_keys.clone())
                         .with_check_constraints(check_constraints.clone())
+                        .with_foreign_key_checks(self.foreign_key_checks)
                         .with_auto_increment(*auto_increment)
                         .with_default_collation(*default_collation),
                     ))
@@ -1730,6 +1743,7 @@ impl ExecutorEngine {
                         .with_indexes(indexes.clone())
                         .with_foreign_keys(foreign_keys.clone())
                         .with_check_constraints(check_constraints.clone())
+                        .with_foreign_key_checks(self.foreign_key_checks)
                         .with_auto_increment(*auto_increment)
                         .with_default_collation(*default_collation),
                     ))
@@ -1749,6 +1763,7 @@ impl ExecutorEngine {
                 catalog: self.catalog.clone(),
                 mvcc: self.mvcc.clone(),
                 raft_node: self.raft_node.clone(),
+                foreign_key_checks: self.foreign_key_checks,
             }))),
 
             PhysicalPlan::RenameTable { pairs } => Ok(Box::new(RenameTable::new(
@@ -1777,6 +1792,7 @@ impl ExecutorEngine {
                     indexes: indexes.clone(),
                     foreign_keys: foreign_keys.clone(),
                     check_constraints: check_constraints.clone(),
+                    foreign_key_checks: self.foreign_key_checks,
                     auto_increment: *auto_increment,
                     default_collation: *default_collation,
                     if_not_exists: *if_not_exists,
@@ -1804,19 +1820,21 @@ impl ExecutorEngine {
                 name, if_exists, ..
             } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(DropTable::with_raft(
-                        name.clone(),
-                        *if_exists,
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                        self.mvcc.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropTable::with_raft(
+                            name.clone(),
+                            *if_exists,
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                            self.mvcc.clone(),
+                        )
+                        .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 } else {
-                    Ok(Box::new(DropTable::new(
-                        name.clone(),
-                        *if_exists,
-                        self.catalog.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropTable::new(name.clone(), *if_exists, self.catalog.clone())
+                            .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 }
             }
 
@@ -1824,10 +1842,11 @@ impl ExecutorEngine {
                 names, if_exists, ..
             } => {
                 // Validate all targets before dropping any table (atomic check
-                // matching MySQL 8.0: missing or protected tables abort the
-                // whole statement before any drop runs).
+                // matching MySQL 8.0: missing, protected, or FK-referenced tables
+                // abort the whole statement before any drop runs).
                 {
                     let catalog = self.catalog.read();
+                    let mut dropped_ids = std::collections::HashSet::new();
                     for name in names {
                         match catalog.get_table(name) {
                             Some(def)
@@ -1835,7 +1854,32 @@ impl ExecutorEngine {
                             {
                                 return Err(ExecutorError::NoSystemTableAccess(name.to_string()));
                             }
-                            Some(_) => {}
+                            Some(def) => {
+                                if self.foreign_key_checks {
+                                    for child in catalog.referencing_tables(def.id) {
+                                        if child.id == def.id || dropped_ids.contains(&child.id) {
+                                            continue;
+                                        }
+                                        if let Some(fk) = child.foreign_keys.iter().find(|fk| {
+                                            matches!(
+                                                fk.target,
+                                                crate::catalog::ForeignKeyTarget::Bound { table_id, .. }
+                                                    if table_id == def.id
+                                            )
+                                        }) {
+                                            return Err(ExecutorError::mysql(
+                                                3730,
+                                                "HY000",
+                                                format!(
+                                                    "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                                                    def.name.table, fk.name, child.name.table
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                dropped_ids.insert(def.id);
+                            }
                             None if !*if_exists => {
                                 return Err(ExecutorError::TableNotFound(name.to_string()));
                             }
@@ -1846,19 +1890,21 @@ impl ExecutorEngine {
                 let mut executors: Vec<Box<dyn Executor>> = Vec::new();
                 for name in names {
                     if let Some(ref raft_node) = self.raft_node {
-                        executors.push(Box::new(DropTable::with_raft(
-                            name.clone(),
-                            *if_exists,
-                            self.catalog.clone(),
-                            raft_node.clone(),
-                            self.mvcc.clone(),
-                        )));
+                        executors.push(Box::new(
+                            DropTable::with_raft(
+                                name.clone(),
+                                *if_exists,
+                                self.catalog.clone(),
+                                raft_node.clone(),
+                                self.mvcc.clone(),
+                            )
+                            .with_foreign_key_checks(self.foreign_key_checks),
+                        ));
                     } else {
-                        executors.push(Box::new(DropTable::new(
-                            name.clone(),
-                            *if_exists,
-                            self.catalog.clone(),
-                        )));
+                        executors.push(Box::new(
+                            DropTable::new(name.clone(), *if_exists, self.catalog.clone())
+                                .with_foreign_key_checks(self.foreign_key_checks),
+                        ));
                     }
                 }
                 Ok(Box::new(super::multi_exec::MultiExecutor::new(executors)))
@@ -1866,17 +1912,19 @@ impl ExecutorEngine {
 
             PhysicalPlan::TruncateTable { table } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(TruncateTable::with_raft(
-                        table.clone(),
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                    )))
+                    Ok(Box::new(
+                        TruncateTable::with_raft(
+                            table.clone(),
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                        )
+                        .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 } else {
-                    Ok(Box::new(TruncateTable::new(
-                        table.clone(),
-                        self.catalog.clone(),
-                        self.mvcc.clone(),
-                    )))
+                    Ok(Box::new(
+                        TruncateTable::new(table.clone(), self.catalog.clone(), self.mvcc.clone())
+                            .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 }
             }
 
@@ -1915,22 +1963,28 @@ impl ExecutorEngine {
                 lock,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(DropIndex::with_raft(
-                        name.clone(),
-                        table.clone(),
-                        *algorithm,
-                        *lock,
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropIndex::with_raft(
+                            name.clone(),
+                            table.clone(),
+                            *algorithm,
+                            *lock,
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                        )
+                        .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 } else {
-                    Ok(Box::new(DropIndex::new(
-                        name.clone(),
-                        table.clone(),
-                        *algorithm,
-                        *lock,
-                        self.catalog.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropIndex::new(
+                            name.clone(),
+                            table.clone(),
+                            *algorithm,
+                            *lock,
+                            self.catalog.clone(),
+                        )
+                        .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 }
             }
 
@@ -1976,19 +2030,21 @@ impl ExecutorEngine {
 
             PhysicalPlan::DropDatabase { name, if_exists } => {
                 if let Some(ref raft_node) = self.raft_node {
-                    Ok(Box::new(DropDatabase::with_raft(
-                        name.clone(),
-                        *if_exists,
-                        self.catalog.clone(),
-                        raft_node.clone(),
-                        self.mvcc.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropDatabase::with_raft(
+                            name.clone(),
+                            *if_exists,
+                            self.catalog.clone(),
+                            raft_node.clone(),
+                            self.mvcc.clone(),
+                        )
+                        .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 } else {
-                    Ok(Box::new(DropDatabase::new(
-                        name.clone(),
-                        *if_exists,
-                        self.catalog.clone(),
-                    )))
+                    Ok(Box::new(
+                        DropDatabase::new(name.clone(), *if_exists, self.catalog.clone())
+                            .with_foreign_key_checks(self.foreign_key_checks),
+                    ))
                 }
             }
 

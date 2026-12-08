@@ -2187,7 +2187,13 @@ impl QueryEngine {
                     let needs_rebuild = {
                         let catalog = self.catalog.read();
                         catalog.get_table(table).is_some_and(|def| {
-                            crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                            crate::executor::ddl::alter_ops_need_rebuild(
+                                def,
+                                ops,
+                                *algorithm,
+                                &catalog,
+                                self.session.foreign_key_checks,
+                            )
                         })
                     };
                     if needs_rebuild {
@@ -2214,7 +2220,12 @@ impl QueryEngine {
                     let needs_online_sec_rebuild = {
                         let catalog = self.catalog.read();
                         catalog.get_table(table).is_some_and(|def| {
-                            crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                            crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
+                                def,
+                                ops,
+                                &catalog,
+                                self.session.foreign_key_checks,
+                            )
                         })
                     };
                     if crate::executor::ddl::alter_ops_add_index(ops) || needs_online_sec_rebuild {
@@ -2311,7 +2322,8 @@ impl QueryEngine {
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection)
-            .with_trigger_host(trigger_host);
+            .with_trigger_host(trigger_host)
+            .with_foreign_key_checks(self.session.foreign_key_checks);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             executor.open().await?;
@@ -2533,7 +2545,7 @@ impl QueryEngine {
         };
 
         let old_name = table.clone();
-        let mut new_def = {
+        let (old_def, mut new_def, outcome) = {
             let catalog = self.catalog.read();
             let Some(def) = catalog.get_table(table) else {
                 return Err(ProtocolError::Executor(ExecutorError::mysql(
@@ -2547,12 +2559,52 @@ impl QueryEngine {
                     table.to_string(),
                 )));
             }
-            def.clone()
+            let old = def.clone();
+            let mut next = def.clone();
+            let outcome = apply_alter_table_ops(
+                &mut next,
+                ops,
+                algorithm,
+                lock,
+                &catalog,
+                self.session.foreign_key_checks,
+            )
+            .map_err(ProtocolError::Executor)?;
+            (old, next, outcome)
         };
 
-        let old_def = new_def.clone();
-        let requested_auto_inc = apply_alter_table_ops(&mut new_def, ops, algorithm, lock)
+        let requested_auto_inc = outcome.requested_auto_inc;
+        if !outcome.checks_to_validate.is_empty() {
+            crate::executor::constraints::validate_table_rows_against_checks(
+                &new_def,
+                &outcome.checks_to_validate,
+                self.mvcc.inner().as_ref(),
+            )
+            .await
             .map_err(ProtocolError::Executor)?;
+        }
+        if self.session.foreign_key_checks && !outcome.fks_to_validate.is_empty() {
+            for fk in &outcome.fks_to_validate {
+                let local_cat = {
+                    let cat = self.catalog.read();
+                    let mut c = crate::catalog::Catalog::new();
+                    if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &fk.target {
+                        if let Some(parent) = cat.table_by_id(*table_id) {
+                            c.register_table(parent.clone());
+                        }
+                    }
+                    c
+                };
+                crate::executor::constraints::validate_table_rows_against_fk(
+                    &new_def,
+                    fk,
+                    &local_cat,
+                    self.mvcc.inner().as_ref(),
+                )
+                .await
+                .map_err(ProtocolError::Executor)?;
+            }
+        }
 
         let shrinks_composite_secondary_index = old_def.indexes.iter().any(|old_idx| {
             !old_idx.is_primary()
@@ -2653,8 +2705,12 @@ impl QueryEngine {
         let recollated_ids =
             crate::executor::ddl::recollated_secondary_index_ids(&old_def, &new_def)
                 .unwrap_or_default();
+        let has_added_sec_index = new_def
+            .indexes
+            .iter()
+            .any(|idx| !idx.is_primary() && !old_ids.contains(&idx.id));
         let mut new_index_ids = Vec::new();
-        let job = if populated {
+        let job = if populated && (has_added_sec_index || !recollated_ids.is_empty()) {
             let job_id = self
                 .ddl_jobs
                 .alloc_job_id()
@@ -2818,18 +2874,30 @@ impl QueryEngine {
                 let needs_rebuild = {
                     let catalog = self.catalog.read();
                     catalog.get_table(table).is_some_and(|def| {
-                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
+                        crate::executor::ddl::alter_ops_need_rebuild(
+                            def,
+                            ops,
+                            *algorithm,
+                            &catalog,
+                            self.session.foreign_key_checks,
+                        )
                     })
                 };
                 if needs_rebuild {
                     self.alter_table_rebuild(table, ops, *algorithm, *lock, true)
                         .await?;
                     Ok(true)
-                } else if crate::executor::ddl::alter_ops_add_index(ops)
-                    || self.catalog.read().get_table(table).is_some_and(|def| {
-                        crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                } else if crate::executor::ddl::alter_ops_add_index(ops) || {
+                    let catalog = self.catalog.read();
+                    catalog.get_table(table).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
+                            def,
+                            ops,
+                            &catalog,
+                            self.session.foreign_key_checks,
+                        )
                     })
-                {
+                } {
                     self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                         .await?;
                     Ok(true)
@@ -2885,7 +2953,7 @@ impl QueryEngine {
         };
 
         let old_name = table.clone();
-        let old_def = {
+        let (old_def, mut new_def, outcome) = {
             let catalog = self.catalog.read();
             let Some(def) = catalog.get_table(table) else {
                 return Err(ProtocolError::Executor(ExecutorError::mysql(
@@ -2899,13 +2967,42 @@ impl QueryEngine {
                     table.to_string(),
                 )));
             }
-            def.clone()
+            let old = def.clone();
+            let mut next = def.clone();
+            let outcome = apply_alter_table_ops_for_rebuild(
+                &mut next,
+                ops,
+                algorithm,
+                lock,
+                &catalog,
+                self.session.foreign_key_checks,
+            )
+            .map_err(ProtocolError::Executor)?;
+            (old, next, outcome)
         };
-
-        let mut new_def = old_def.clone();
-        let requested_auto_inc =
-            apply_alter_table_ops_for_rebuild(&mut new_def, ops, algorithm, lock)
+        let requested_auto_inc = outcome.requested_auto_inc;
+        if self.session.foreign_key_checks && !outcome.fks_to_validate.is_empty() {
+            for fk in &outcome.fks_to_validate {
+                let local_cat = {
+                    let cat = self.catalog.read();
+                    let mut c = crate::catalog::Catalog::new();
+                    if let crate::catalog::ForeignKeyTarget::Bound { table_id, .. } = &fk.target {
+                        if let Some(parent) = cat.table_by_id(*table_id) {
+                            c.register_table(parent.clone());
+                        }
+                    }
+                    c
+                };
+                crate::executor::constraints::validate_table_rows_against_fk(
+                    &new_def,
+                    fk,
+                    &local_cat,
+                    self.mvcc.inner().as_ref(),
+                )
+                .await
                 .map_err(ProtocolError::Executor)?;
+            }
+        }
 
         let moved_triggers: Vec<TriggerDef> = {
             let catalog = self.catalog.read();
@@ -4261,26 +4358,50 @@ impl QueryEngine {
                     if let Err(e) = self.commit_for_temp_schema_change().await {
                         return TempDrop::Error(e);
                     }
+                    if ops.iter().any(|op| {
+                        matches!(op, crate::planner::logical::AlterTableOp::AddForeignKey(_))
+                    }) {
+                        return TempDrop::Error(crate::executor::ExecutorError::mysql(
+                            1215,
+                            "HY000",
+                            "Cannot add foreign key constraint",
+                        ));
+                    }
                     let old_name = table.clone();
-                    let needs_rebuild =
-                        crate::executor::ddl::alter_ops_need_rebuild(&old_def, &ops, algorithm)
-                            || crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
-                                &old_def, &ops,
-                            );
+                    let needs_rebuild = {
+                        let catalog = self.catalog.read();
+                        crate::executor::ddl::alter_ops_need_rebuild(
+                            &old_def,
+                            &ops,
+                            algorithm,
+                            &catalog,
+                            self.session.foreign_key_checks,
+                        ) || crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
+                            &old_def,
+                            &ops,
+                            &catalog,
+                            self.session.foreign_key_checks,
+                        )
+                    };
                     if needs_rebuild {
                         let new_table_id = crate::executor::encoding::local_table_id();
                         let mut new_def = old_def.clone();
                         new_def.id = new_table_id;
-                        let requested_auto_inc =
+                        let outcome = {
+                            let catalog = self.catalog.read();
                             match crate::executor::ddl::apply_alter_table_ops_for_rebuild(
                                 &mut new_def,
                                 &ops,
                                 algorithm,
                                 lock,
+                                &catalog,
+                                self.session.foreign_key_checks,
                             ) {
-                                Ok(req) => req,
+                                Ok(out) => out,
                                 Err(e) => return TempDrop::Error(e),
-                            };
+                            }
+                        };
+                        let requested_auto_inc = outcome.requested_auto_inc;
                         if new_def.name != old_name {
                             if crate::catalog::system_tables::is_system_table(&new_def.name) {
                                 return TempDrop::Error(
@@ -4350,12 +4471,33 @@ impl QueryEngine {
                     }
 
                     let mut def = old_def.clone();
-                    let requested_auto_inc = match crate::executor::ddl::apply_alter_table_ops(
-                        &mut def, &ops, algorithm, lock,
-                    ) {
-                        Ok(req) => req,
-                        Err(e) => return TempDrop::Error(e),
+                    let outcome = {
+                        let catalog = self.catalog.read();
+                        match crate::executor::ddl::apply_alter_table_ops(
+                            &mut def,
+                            &ops,
+                            algorithm,
+                            lock,
+                            &catalog,
+                            self.session.foreign_key_checks,
+                        ) {
+                            Ok(out) => out,
+                            Err(e) => return TempDrop::Error(e),
+                        }
                     };
+                    let requested_auto_inc = outcome.requested_auto_inc;
+                    if !outcome.checks_to_validate.is_empty() {
+                        if let Err(e) =
+                            crate::executor::constraints::validate_table_rows_against_checks(
+                                &def,
+                                &outcome.checks_to_validate,
+                                self.temp.as_ref(),
+                            )
+                            .await
+                        {
+                            return TempDrop::Error(e);
+                        }
+                    }
                     if def.name != old_name {
                         if crate::catalog::system_tables::is_system_table(&def.name) {
                             return TempDrop::Error(
@@ -5125,10 +5267,40 @@ impl QueryEngine {
             }
         };
         match plan {
-            PhysicalPlan::CreateTable { name, .. }
-            | PhysicalPlan::DropTable { name, .. }
-            | PhysicalPlan::TruncateTable { table: name } => {
+            PhysicalPlan::CreateTable {
+                name, foreign_keys, ..
+            }
+            | PhysicalPlan::CreateTableAs {
+                name, foreign_keys, ..
+            } => {
                 table(&mut names, name);
+                let catalog = self.catalog.read();
+                for fk in foreign_keys {
+                    if fk.ref_table != *name && !self.temp.is_temp_table(&fk.ref_table) {
+                        names.push((database_lock(&fk.ref_table.database), Shared));
+                        names.push((fk.ref_table.clone(), Shared));
+                    }
+                }
+                // If existing orphan child tables reference this newly created table,
+                // lock them Exclusive so re-binding is atomic against concurrent DML.
+                for child in catalog.unbound_referencing_tables(name) {
+                    if child.name != *name {
+                        names.push((database_lock(&child.name.database), Shared));
+                        names.push((child.name.clone(), Exclusive));
+                    }
+                }
+            }
+            PhysicalPlan::DropTable { name, .. } | PhysicalPlan::TruncateTable { table: name } => {
+                table(&mut names, name);
+                let catalog = self.catalog.read();
+                if let Some(def) = catalog.get_table(name) {
+                    for child in catalog.referencing_tables(def.id) {
+                        if child.name != *name {
+                            names.push((database_lock(&child.name.database), Shared));
+                            names.push((child.name.clone(), Exclusive));
+                        }
+                    }
+                }
             }
             PhysicalPlan::AlterTable {
                 table: name,
@@ -5145,18 +5317,42 @@ impl QueryEngine {
                 let use_shared_rebuild = !self.temp.is_temp_table(name)
                     && *lock != crate::planner::logical::AlterLock::Exclusive
                     && !renames
-                    && self.catalog.read().get_table(name).is_some_and(|def| {
-                        crate::executor::ddl::alter_ops_need_rebuild(def, ops, *algorithm)
-                    });
+                    && {
+                        let catalog = self.catalog.read();
+                        catalog.get_table(name).is_some_and(|def| {
+                            crate::executor::ddl::alter_ops_need_rebuild(
+                                def,
+                                ops,
+                                *algorithm,
+                                &catalog,
+                                self.session.foreign_key_checks,
+                            )
+                        })
+                    };
                 if use_shared_rebuild {
                     names.push((database_lock(&name.database), Shared));
                     names.push((name.clone(), crate::txn::MdlMode::SharedNoWrite));
                 } else {
                     table(&mut names, name);
                 }
+                let catalog = self.catalog.read();
+                if let Some(def) = catalog.get_table(name) {
+                    for child in catalog.referencing_tables(def.id) {
+                        if child.name != *name {
+                            names.push((database_lock(&child.name.database), Shared));
+                            names.push((child.name.clone(), Exclusive));
+                        }
+                    }
+                }
                 for op in ops {
                     if let crate::planner::logical::AlterTableOp::RenameTable { new_name } = op {
                         table(&mut names, new_name);
+                    }
+                    if let crate::planner::logical::AlterTableOp::AddForeignKey(fk) = op {
+                        if fk.ref_table != *name && !self.temp.is_temp_table(&fk.ref_table) {
+                            names.push((database_lock(&fk.ref_table.database), Shared));
+                            names.push((fk.ref_table.clone(), Shared));
+                        }
                     }
                 }
             }
@@ -5172,8 +5368,17 @@ impl QueryEngine {
                 }
             }
             PhysicalPlan::DropMultipleTables { names: tables, .. } => {
+                let catalog = self.catalog.read();
                 for name in tables {
                     table(&mut names, name);
+                    if let Some(def) = catalog.get_table(name) {
+                        for child in catalog.referencing_tables(def.id) {
+                            if !tables.contains(&child.name) {
+                                names.push((database_lock(&child.name.database), Shared));
+                                names.push((child.name.clone(), Exclusive));
+                            }
+                        }
+                    }
                 }
             }
             PhysicalPlan::CreateIndex { table: on, .. } => table(&mut names, on),
@@ -6322,7 +6527,6 @@ impl QueryEngine {
                 "Cannot add foreign key constraint",
             ))));
         }
-        let _ = check_constraints;
 
         if crate::catalog::system_tables::is_system_table(&name) {
             return Ok(Some(Err(QueryError::new(
@@ -6373,11 +6577,23 @@ impl QueryEngine {
                 .apply_index_spec(spec)
                 .map_err(|e| ProtocolError::Internal(e.to_string()))?;
         }
-
-        self.catalog
-            .read()
-            .validate_table(&table_def)
-            .map_err(|e| ProtocolError::Internal(e.to_string()))?;
+        {
+            let catalog = self.catalog.read();
+            for spec in &check_constraints {
+                match crate::executor::constraints::validate_and_compile_check(
+                    &table_def, spec, &catalog, None,
+                ) {
+                    Ok((chk, _)) => table_def.check_constraints.push(chk),
+                    Err(e) => {
+                        let (code, state, msg) = executor_error_code_and_state(&e);
+                        return Ok(Some(Err(QueryError::new(code, state, msg))));
+                    }
+                }
+            }
+            catalog
+                .validate_table(&table_def)
+                .map_err(|e| ProtocolError::Internal(e.to_string()))?;
+        }
 
         // For `CREATE TEMPORARY TABLE tmp AS SELECT ...`, acquire Shared MDL
         // on source tables and evaluate the SELECT BEFORE registering `tmp` in
@@ -10534,7 +10750,8 @@ impl QueryEngine {
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection)
-        .with_trigger_host(trigger_host);
+        .with_trigger_host(trigger_host)
+        .with_foreign_key_checks(self.session.foreign_key_checks);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
         let mut executor = engine.build_async(plan).await.map_err(|e| e.to_string())?;

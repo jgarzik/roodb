@@ -703,6 +703,14 @@ impl<'a> Resolver<'a> {
                             unique: true,
                         });
                     }
+                    sp::ColumnOption::Check(chk) => {
+                        let mut spec =
+                            convert_check_constraint_spec(chk, Some(col_def.name.clone()));
+                        if spec.name.is_none() {
+                            spec.name = opt_def.name.as_ref().map(|n| n.value.clone());
+                        }
+                        check_constraints.push(spec);
+                    }
                     _ => {}
                 }
             }
@@ -830,8 +838,8 @@ impl<'a> Resolver<'a> {
     fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
         use crate::sql::parser::{
-            ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL,
-            ALTER_TBL_CONVERT_SENTINEL,
+            ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
+            ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_CONVERT_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -861,6 +869,7 @@ impl<'a> Resolver<'a> {
                         .options
                         .iter()
                         .any(|o| matches!(o.option, sp::ColumnOption::Unique(_)));
+                    let col_name_for_chk = col.name.clone();
                     col.missing = encode_missing_default(&col)?;
                     ops.push(AlterTableOp::AddColumn {
                         column: col,
@@ -868,6 +877,16 @@ impl<'a> Resolver<'a> {
                         inline_primary_key,
                         inline_unique,
                     });
+                    for opt_def in &column_def.options {
+                        if let sp::ColumnOption::Check(chk) = &opt_def.option {
+                            let mut spec =
+                                convert_check_constraint_spec(chk, Some(col_name_for_chk.clone()));
+                            if spec.name.is_none() {
+                                spec.name = opt_def.name.as_ref().map(|n| n.value.clone());
+                            }
+                            ops.push(AlterTableOp::AddCheck(spec));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::DropColumn { column_names, .. } => {
                     for ident in column_names {
@@ -950,6 +969,14 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                     });
+                    for opt in options {
+                        if let sp::ColumnOption::Check(chk) = opt {
+                            ops.push(AlterTableOp::AddCheck(convert_check_constraint_spec(
+                                chk,
+                                Some(col_name.value.clone()),
+                            )));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::ChangeColumn {
                     old_name,
@@ -980,6 +1007,14 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                     });
+                    for opt in options {
+                        if let sp::ColumnOption::Check(chk) = opt {
+                            ops.push(AlterTableOp::AddCheck(convert_check_constraint_spec(
+                                chk,
+                                Some(new_name.value.clone()),
+                            )));
+                        }
+                    }
                 }
                 sp::AlterTableOperation::RenameColumn {
                     old_column_name,
@@ -1041,6 +1076,19 @@ impl<'a> Resolver<'a> {
                             name: idx_name.to_string(),
                             visible,
                         });
+                    } else if let Some(chk_name) =
+                        column_name.value.strip_prefix(ALTER_CHECK_ENF_PREFIX)
+                    {
+                        let enforced = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => {
+                                !value.to_string().to_uppercase().contains("NOT_ENFORCED")
+                            }
+                            _ => true,
+                        };
+                        ops.push(AlterTableOp::AlterCheck {
+                            name: chk_name.to_string(),
+                            enforced,
+                        });
                     } else {
                         match op {
                             sp::AlterColumnOperation::SetDefault { value } => {
@@ -1088,9 +1136,15 @@ impl<'a> Resolver<'a> {
                     });
                 }
                 sp::AlterTableOperation::DropConstraint { name, .. } => {
-                    ops.push(AlterTableOp::DropConstraint {
-                        name: name.value.clone(),
-                    });
+                    if let Some(chk_name) = name.value.strip_prefix(ALTER_DROP_CHECK_PREFIX) {
+                        ops.push(AlterTableOp::DropCheck {
+                            name: chk_name.to_string(),
+                        });
+                    } else {
+                        ops.push(AlterTableOp::DropConstraint {
+                            name: name.value.clone(),
+                        });
+                    }
                 }
                 sp::AlterTableOperation::RenameTable { table_name } => {
                     let target = match table_name {
@@ -1773,6 +1827,17 @@ impl<'a> Resolver<'a> {
         };
         let scope = Scope::single_table(&table.table, table_def);
         self.resolve_expr(&expr, &scope)
+    }
+
+    /// Resolve an already-parsed expression against a single table definition
+    /// (used for validating and compiling `CHECK` constraints).
+    pub fn resolve_table_expr(
+        &self,
+        expr: &sp::Expr,
+        table_def: &crate::catalog::TableDef,
+    ) -> SqlResult<ResolvedExpr> {
+        let scope = Scope::single_table(&table_def.name.table, table_def);
+        self.resolve_expr(expr, &scope)
     }
 
     /// Resolve a DML target name to its underlying base table, unwrapping simple

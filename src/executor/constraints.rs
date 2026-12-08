@@ -1,0 +1,2025 @@
+//! `CHECK` and `FOREIGN KEY` constraint validation, compilation, and helpers.
+//!
+//! Shared between DDL (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`)
+//! and runtime DML enforcement inside [`super::row_mutator::RowMutator`].
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use sqlparser::ast as sp;
+
+use crate::catalog::{
+    Catalog, CheckConstraintDef, CheckConstraintSpec, ColumnDef, DataType, ForeignKeyDef,
+    ForeignKeySpec, ForeignKeyTarget, IndexPartSpec, IndexSpec, ReferentialAction, TableDef,
+    TableName,
+};
+use crate::executor::encoding::TableId;
+use crate::server::session::UserVariables;
+use crate::sql::{Parser, Resolver};
+
+use super::datum::Datum;
+use super::error::{ExecutorError, ExecutorResult};
+use super::exec_expr::{evaluate, EvalCtx, ExecExpr};
+use super::row::Row;
+
+/// Maximum recursive cascade depth for `ON DELETE/UPDATE CASCADE | SET NULL`
+/// (matches InnoDB's documented limit of 15).
+pub const MAX_FK_CASCADE_DEPTH: u32 = 15;
+
+/// A compiled enforced `CHECK` constraint ready for per-row evaluation in
+/// [`super::row_mutator::RowMutator`] or DDL table-scan validation.
+#[derive(Clone)]
+pub struct CompiledCheck {
+    pub name: String,
+    pub expr: Arc<ExecExpr>,
+}
+
+/// Non-deterministic, session-dependent, or side-effecting functions disallowed
+/// in MySQL 8.0 `CHECK` constraints (MySQL error 3814).
+const DISALLOWED_CHECK_FUNCTIONS: &[&str] = &[
+    "BENCHMARK",
+    "CONNECTION_ID",
+    "CURDATE",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURTIME",
+    "DATABASE",
+    "DEFAULT",
+    "FOUND_ROWS",
+    "GET_LOCK",
+    "IS_FREE_LOCK",
+    "IS_USED_LOCK",
+    "LAST_INSERT_ID",
+    "LOAD_FILE",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "NOW",
+    "PS_CURRENT_THREAD_ID",
+    "PS_THREAD_ID",
+    "RAND",
+    "RANDOM_BYTES",
+    "RELEASE_ALL_LOCKS",
+    "RELEASE_LOCK",
+    "ROW_COUNT",
+    "SCHEMA",
+    "SESSION_USER",
+    "SLEEP",
+    "STATEMENT_DIGEST",
+    "STATEMENT_DIGEST_TEXT",
+    "SYSDATE",
+    "SYSTEM_USER",
+    "USER",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "UUID",
+    "UUID_SHORT",
+    "VALUES",
+    "VERSION",
+];
+
+/// Parse a standalone SQL boolean expression (as stored in `CHECK (...)`).
+pub fn parse_check_expr(expr_sql: &str) -> ExecutorResult<sp::Expr> {
+    let select_sql = format!("SELECT ({expr_sql})");
+    let stmt = Parser::parse_one(&select_sql).map_err(|e| {
+        ExecutorError::mysql(1064, "42000", format!("Invalid CHECK expression: {e}"))
+    })?;
+    match stmt {
+        sp::Statement::Query(q) => match *q.body {
+            sp::SetExpr::Select(sel) if sel.projection.len() == 1 => match &sel.projection[0] {
+                sp::SelectItem::UnnamedExpr(sp::Expr::Nested(inner)) => Ok((**inner).clone()),
+                sp::SelectItem::UnnamedExpr(e) => Ok(e.clone()),
+                _ => Err(ExecutorError::mysql(
+                    1064,
+                    "42000",
+                    format!("Invalid CHECK expression: {expr_sql}"),
+                )),
+            },
+            _ => Err(ExecutorError::mysql(
+                1064,
+                "42000",
+                format!("Invalid CHECK expression: {expr_sql}"),
+            )),
+        },
+        _ => Err(ExecutorError::mysql(
+            1064,
+            "42000",
+            format!("Invalid CHECK expression: {expr_sql}"),
+        )),
+    }
+}
+
+/// Walk a `CHECK` expression AST, enforcing MySQL 8.0's structural restrictions
+/// (errors 3814–3818, 1054) and collecting referenced [`ColumnDef::id`]s.
+fn validate_check_ast(
+    expr: &sp::Expr,
+    table: &TableDef,
+    check_name: &str,
+    inline_column: Option<&str>,
+    catalog: &Catalog,
+    referenced_cols: &mut Vec<u32>,
+) -> ExecutorResult<()> {
+    match expr {
+        sp::Expr::Subquery(_)
+        | sp::Expr::InSubquery { .. }
+        | sp::Expr::Exists { .. }
+        | sp::Expr::AnyOp { .. }
+        | sp::Expr::AllOp { .. } => {
+            return Err(ExecutorError::mysql(
+                3816,
+                "HY000",
+                format!("Check constraint '{check_name}' cannot contain subqueries."),
+            ));
+        }
+
+        sp::Expr::Value(val) => {
+            if matches!(val.value, sp::Value::Placeholder(_)) {
+                return Err(ExecutorError::mysql(
+                    3815,
+                    "HY000",
+                    format!("Variables cannot be used in the check constraint '{check_name}'."),
+                ));
+            }
+        }
+
+        sp::Expr::Identifier(ident) => {
+            let raw = ident.value.as_str();
+            if raw.starts_with('@') {
+                return Err(ExecutorError::mysql(
+                    3815,
+                    "HY000",
+                    format!("Variables cannot be used in the check constraint '{check_name}'."),
+                ));
+            }
+            // Some SQL keywords parsed as bare identifiers by sqlparser
+            let upper = raw.to_ascii_uppercase();
+            if DISALLOWED_CHECK_FUNCTIONS.contains(&upper.as_str()) {
+                return Err(ExecutorError::mysql(
+                    3814,
+                    "HY000",
+                    format!(
+                        "An expression of a check constraint '{check_name}' contains disallowed function: {}.",
+                        raw.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            record_check_column(table, check_name, inline_column, raw, referenced_cols)?;
+        }
+
+        sp::Expr::CompoundIdentifier(idents) => {
+            if let Some(first) = idents.first() {
+                if first.value.starts_with('@') {
+                    return Err(ExecutorError::mysql(
+                        3815,
+                        "HY000",
+                        format!("Variables cannot be used in the check constraint '{check_name}'."),
+                    ));
+                }
+            }
+            // Only `col` or `table.col` (matching this table) are allowed
+            let col_name = match idents.as_slice() {
+                [c] => c.value.as_str(),
+                [t, c] if t.value.eq_ignore_ascii_case(&table.name.table) => c.value.as_str(),
+                [db, t, c]
+                    if db.value.eq_ignore_ascii_case(&table.name.database)
+                        && t.value.eq_ignore_ascii_case(&table.name.table) =>
+                {
+                    c.value.as_str()
+                }
+                _ => {
+                    let full: Vec<&str> = idents.iter().map(|i| i.value.as_str()).collect();
+                    return Err(ExecutorError::mysql(
+                        1054,
+                        "42S22",
+                        format!(
+                            "Unknown column '{}' in 'check constraint {check_name} expression'",
+                            full.join(".")
+                        ),
+                    ));
+                }
+            };
+            record_check_column(table, check_name, inline_column, col_name, referenced_cols)?;
+        }
+
+        sp::Expr::Function(func) => {
+            let fn_name = func
+                .name
+                .0
+                .last()
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            let fn_clean = fn_name.trim_matches('`');
+            let fn_upper = fn_clean.to_ascii_uppercase();
+            let is_unix_ts_no_args = fn_upper == "UNIX_TIMESTAMP"
+                && match &func.args {
+                    sp::FunctionArguments::None => true,
+                    sp::FunctionArguments::List(l) => l.args.is_empty(),
+                    _ => false,
+                };
+            if DISALLOWED_CHECK_FUNCTIONS.contains(&fn_upper.as_str())
+                || is_unix_ts_no_args
+                || catalog
+                    .get_procedure(&table.name.database, fn_clean)
+                    .is_some()
+            {
+                return Err(ExecutorError::mysql(
+                    3814,
+                    "HY000",
+                    format!(
+                        "An expression of a check constraint '{check_name}' contains disallowed function: {}.",
+                        fn_clean.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            if func.over.is_some() {
+                return Err(ExecutorError::mysql(
+                    3814,
+                    "HY000",
+                    format!(
+                        "An expression of a check constraint '{check_name}' contains disallowed function: {}.",
+                        fn_clean.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            if let sp::FunctionArguments::List(list) = &func.args {
+                for arg in &list.args {
+                    match arg {
+                        sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                        | sp::FunctionArg::Named {
+                            arg: sp::FunctionArgExpr::Expr(e),
+                            ..
+                        }
+                        | sp::FunctionArg::ExprNamed {
+                            arg: sp::FunctionArgExpr::Expr(e),
+                            ..
+                        } => {
+                            validate_check_ast(
+                                e,
+                                table,
+                                check_name,
+                                inline_column,
+                                catalog,
+                                referenced_cols,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        sp::Expr::BinaryOp { left, right, .. } => {
+            validate_check_ast(
+                left,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                right,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::UnaryOp { expr: inner, .. }
+        | sp::Expr::Nested(inner)
+        | sp::Expr::IsNull(inner)
+        | sp::Expr::IsNotNull(inner)
+        | sp::Expr::IsTrue(inner)
+        | sp::Expr::IsNotTrue(inner)
+        | sp::Expr::IsFalse(inner)
+        | sp::Expr::IsNotFalse(inner)
+        | sp::Expr::IsUnknown(inner)
+        | sp::Expr::IsNotUnknown(inner)
+        | sp::Expr::Cast { expr: inner, .. }
+        | sp::Expr::Extract { expr: inner, .. }
+        | sp::Expr::Collate { expr: inner, .. }
+        | sp::Expr::Convert { expr: inner, .. } => {
+            validate_check_ast(
+                inner,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::IsDistinctFrom(l, r) | sp::Expr::IsNotDistinctFrom(l, r) => {
+            validate_check_ast(
+                l,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                r,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                low,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                high,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::InList { expr: e, list, .. } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            for item in list {
+                validate_check_ast(
+                    item,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+        }
+        sp::Expr::Like {
+            expr: e, pattern, ..
+        }
+        | sp::Expr::ILike {
+            expr: e, pattern, ..
+        }
+        | sp::Expr::RLike {
+            expr: e, pattern, ..
+        } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                pattern,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                validate_check_ast(
+                    op,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+            for cw in conditions {
+                validate_check_ast(
+                    &cw.condition,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+                validate_check_ast(
+                    &cw.result,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+            if let Some(el) = else_result {
+                validate_check_ast(
+                    el,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+        }
+        sp::Expr::Tuple(items) => {
+            for item in items {
+                validate_check_ast(
+                    item,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+        }
+        sp::Expr::Trim {
+            expr: e,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            if let Some(tw) = trim_what {
+                validate_check_ast(
+                    tw,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+            if let Some(chars) = trim_characters {
+                for ch in chars {
+                    validate_check_ast(
+                        ch,
+                        table,
+                        check_name,
+                        inline_column,
+                        catalog,
+                        referenced_cols,
+                    )?;
+                }
+            }
+        }
+        sp::Expr::Substring {
+            expr: e,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            if let Some(f) = substring_from {
+                validate_check_ast(
+                    f,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+            if let Some(l) = substring_for {
+                validate_check_ast(
+                    l,
+                    table,
+                    check_name,
+                    inline_column,
+                    catalog,
+                    referenced_cols,
+                )?;
+            }
+        }
+        sp::Expr::Interval(iv) => {
+            validate_check_ast(
+                &iv.value,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::Position { expr: e, r#in } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+            validate_check_ast(
+                r#in,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::Ceil { expr: e, .. } | sp::Expr::Floor { expr: e, .. } => {
+            validate_check_ast(
+                e,
+                table,
+                check_name,
+                inline_column,
+                catalog,
+                referenced_cols,
+            )?;
+        }
+        sp::Expr::TypedString(_) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_check_column(
+    table: &TableDef,
+    check_name: &str,
+    inline_column: Option<&str>,
+    col_name: &str,
+    referenced_cols: &mut Vec<u32>,
+) -> ExecutorResult<()> {
+    let col = table.get_column_ci(col_name).ok_or_else(|| {
+        ExecutorError::mysql(
+            1054,
+            "42S22",
+            format!("Unknown column '{col_name}' in 'check constraint {check_name} expression'"),
+        )
+    })?;
+    if let Some(inline_col) = inline_column {
+        if !col.name.eq_ignore_ascii_case(inline_col) {
+            return Err(ExecutorError::mysql(
+                3818,
+                "HY000",
+                format!("Column check constraint '{check_name}' references other column."),
+            ));
+        }
+    }
+    if col.auto_increment {
+        return Err(ExecutorError::mysql(
+            3817,
+            "HY000",
+            format!("Check constraint '{check_name}' cannot refer to an auto-increment column."),
+        ));
+    }
+    if !referenced_cols.contains(&col.id) {
+        referenced_cols.push(col.id);
+    }
+    Ok(())
+}
+
+/// True if `fk` has a referential action that mutates child column values
+/// (`ON DELETE SET NULL`, `ON UPDATE SET NULL`, or `ON UPDATE CASCADE`).
+/// MySQL 8.0 forbids referencing such columns in a `CHECK` constraint (error 3823).
+#[inline]
+pub fn fk_action_mutates_child_column(fk: &ForeignKeyDef) -> bool {
+    matches!(fk.on_delete, ReferentialAction::SetNull)
+        || matches!(
+            fk.on_update,
+            ReferentialAction::SetNull | ReferentialAction::Cascade
+        )
+}
+
+/// Validate a [`CheckConstraintSpec`] against `table` and `catalog`, resolve its
+/// constraint name, verify MySQL 8.0 restrictions (3814–3823), and compile the
+/// expression to an [`Arc<ExecExpr>`].
+pub fn validate_and_compile_check(
+    table: &TableDef,
+    spec: &CheckConstraintSpec,
+    catalog: &Catalog,
+    ignore_table: Option<&TableName>,
+) -> ExecutorResult<(CheckConstraintDef, Arc<ExecExpr>)> {
+    let name = match &spec.name {
+        Some(explicit) => {
+            if table.check_by_name_ci(explicit).is_some()
+                || catalog.check_name_exists_in_database(
+                    &table.name.database,
+                    explicit,
+                    ignore_table,
+                )
+            {
+                return Err(ExecutorError::mysql(
+                    3822,
+                    "HY000",
+                    format!("Duplicate check constraint name '{explicit}'."),
+                ));
+            }
+            explicit.clone()
+        }
+        None => table.next_check_name(|cand| {
+            catalog.check_name_exists_in_database(&table.name.database, cand, ignore_table)
+        }),
+    };
+
+    let ast = parse_check_expr(&spec.expr_sql)?;
+    let mut column_ids = Vec::new();
+    validate_check_ast(
+        &ast,
+        table,
+        &name,
+        spec.inline_column.as_deref(),
+        catalog,
+        &mut column_ids,
+    )?;
+
+    // Reject referencing columns modified by a foreign key referential action (3823).
+    for fk in &table.foreign_keys {
+        if fk_action_mutates_child_column(fk) {
+            for &cid in &column_ids {
+                if fk.column_ids.contains(&cid) {
+                    let col_name = table
+                        .get_column_by_id(cid)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("?");
+                    return Err(ExecutorError::mysql(
+                        3823,
+                        "HY000",
+                        format!(
+                            "Column '{col_name}' cannot be used in a check constraint '{name}': needed in a foreign key constraint '{}' referential action.",
+                            fk.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let resolver = Resolver::new(catalog).for_session(None, Some(table.name.database.clone()));
+    let resolved = resolver.resolve_table_expr(&ast, table).map_err(|e| {
+        ExecutorError::mysql(1064, "42000", format!("Invalid CHECK expression: {e}"))
+    })?;
+    let compiled = ExecExpr::compile_arc(&resolved);
+
+    let def = CheckConstraintDef {
+        name,
+        expr_sql: spec.expr_sql.clone(),
+        column_ids,
+        enforced: spec.enforced,
+    };
+    Ok((def, compiled))
+}
+
+/// Compile all currently enforced `CHECK` constraints of `table` into executable
+/// [`CompiledCheck`] evaluators. Returns an empty `Vec` with zero work when the
+/// table has no enforced `CHECK` constraints.
+pub fn compile_enforced_checks(
+    table: &TableDef,
+    catalog: &Catalog,
+) -> ExecutorResult<Vec<CompiledCheck>> {
+    if !table.has_enforced_checks() {
+        return Ok(Vec::new());
+    }
+    let resolver = Resolver::new(catalog).for_session(None, Some(table.name.database.clone()));
+    let mut compiled = Vec::with_capacity(table.check_constraints.len());
+    for chk in &table.check_constraints {
+        if !chk.enforced {
+            continue;
+        }
+        let ast = parse_check_expr(&chk.expr_sql)?;
+        let resolved = resolver.resolve_table_expr(&ast, table).map_err(|e| {
+            ExecutorError::Internal(format!(
+                "Failed to compile CHECK constraint '{}': {e}",
+                chk.name
+            ))
+        })?;
+        compiled.push(CompiledCheck {
+            name: chk.name.clone(),
+            expr: ExecExpr::compile_arc(&resolved),
+        });
+    }
+    Ok(compiled)
+}
+
+/// Evaluate a single compiled `CHECK` constraint against `row`.
+///
+/// Follows SQL three-valued logic: `NULL` and truthy values pass; falsy values
+/// fail with MySQL error 3819 (`ER_CHECK_CONSTRAINT_VIOLATED`).
+pub fn eval_check_constraint(
+    check: &CompiledCheck,
+    row: &Row,
+    user_variables: &UserVariables,
+) -> ExecutorResult<()> {
+    let ctx = EvalCtx::new(row, &[], user_variables);
+    let val = evaluate(&check.expr, &ctx)?;
+    if matches!(val, Datum::Null) || val.as_bool().unwrap_or(true) {
+        Ok(())
+    } else {
+        Err(ExecutorError::mysql(
+            3819,
+            "HY000",
+            format!("Check constraint '{}' is violated.", check.name),
+        ))
+    }
+}
+
+/// Check InnoDB foreign-key column type & collation compatibility between a
+/// child column and its referenced parent column (MySQL error 3780).
+pub fn fk_columns_compatible(child: &ColumnDef, parent: &ColumnDef) -> bool {
+    match (&child.data_type, &parent.data_type) {
+        // Exact match for fixed-width integer/sign families
+        (DataType::TinyInt, DataType::TinyInt)
+        | (DataType::SmallInt, DataType::SmallInt)
+        | (DataType::Int, DataType::Int)
+        | (DataType::BigInt, DataType::BigInt)
+        | (DataType::BigIntUnsigned, DataType::BigIntUnsigned)
+        | (DataType::Float, DataType::Float)
+        | (DataType::Double, DataType::Double)
+        | (DataType::Boolean, DataType::Boolean)
+        | (DataType::Timestamp, DataType::Timestamp)
+        | (DataType::Blob, DataType::Blob)
+        | (DataType::Bit(_), DataType::Bit(_))
+        | (DataType::Geometry, DataType::Geometry)
+        | (DataType::Json, DataType::Json) => true,
+
+        // DECIMAL must have exact same precision and scale
+        (
+            DataType::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            DataType::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) => p1 == p2 && s1 == s2,
+
+        // String types: InnoDB requires identical charset and collation
+        // (lengths may differ, e.g. VARCHAR(50) referencing VARCHAR(100)).
+        (DataType::Varchar(_) | DataType::Text, DataType::Varchar(_) | DataType::Text) => {
+            child.effective_collation() == parent.effective_collation()
+        }
+
+        _ => false,
+    }
+}
+
+/// Validate a [`ForeignKeySpec`], auto-create a missing child supporting index
+/// on `child`, and return the bound (or unbound under `foreign_key_checks = 0`)
+/// [`ForeignKeyDef`] plus an optional newly created child [`IndexDef`] ID.
+pub fn validate_and_bind_fk(
+    child: &mut TableDef,
+    spec: &ForeignKeySpec,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+    ignore_table: Option<&TableName>,
+) -> ExecutorResult<(ForeignKeyDef, Option<crate::executor::encoding::IndexId>)> {
+    // 1. Validate constraint name uniqueness within the database (1826).
+    let fk_name = match &spec.name {
+        Some(explicit) => {
+            if child.fk_by_name_ci(explicit).is_some()
+                || catalog.fk_name_exists_in_database(&child.name.database, explicit, ignore_table)
+            {
+                return Err(ExecutorError::mysql(
+                    1826,
+                    "HY000",
+                    format!("Duplicate foreign key constraint name '{explicit}'"),
+                ));
+            }
+            explicit.clone()
+        }
+        None => child.next_fk_name(|cand| {
+            catalog.fk_name_exists_in_database(&child.name.database, cand, ignore_table)
+        }),
+    };
+
+    if spec.columns.is_empty() {
+        return Err(ExecutorError::mysql(
+            1239,
+            "42000",
+            format!(
+                "Incorrect foreign key definition for '{fk_name}': Key reference and table reference don't match"
+            ),
+        ));
+    }
+
+    // 2. Resolve child column IDs (1072 if missing, 1830 if SET NULL on NOT NULL).
+    let mut child_col_ids = Vec::with_capacity(spec.columns.len());
+    let mut seen_child_cols = HashSet::new();
+    for col_name in &spec.columns {
+        let col = child.get_column_ci(col_name).ok_or_else(|| {
+            ExecutorError::mysql(
+                1072,
+                "42000",
+                format!("Key column '{col_name}' doesn't exist in table"),
+            )
+        })?;
+        if !seen_child_cols.insert(col.id) {
+            return Err(ExecutorError::mysql(
+                1215,
+                "HY000",
+                format!("Cannot add foreign key constraint '{fk_name}'"),
+            ));
+        }
+        if !col.nullable
+            && (matches!(spec.on_delete, ReferentialAction::SetNull)
+                || matches!(spec.on_update, ReferentialAction::SetNull))
+        {
+            return Err(ExecutorError::mysql(
+                1830,
+                "HY000",
+                format!(
+                    "Column '{}' cannot be NOT NULL: needed in a foreign key constraint '{fk_name}' SET NULL",
+                    col.name
+                ),
+            ));
+        }
+        child_col_ids.push(col.id);
+    }
+
+    // 3. Reject FK actions that mutate columns referenced by existing CHECKs (3823).
+    let candidate_mutates_child = matches!(spec.on_delete, ReferentialAction::SetNull)
+        || matches!(
+            spec.on_update,
+            ReferentialAction::SetNull | ReferentialAction::Cascade
+        );
+    if candidate_mutates_child {
+        for chk in &child.check_constraints {
+            for &cid in &child_col_ids {
+                if chk.column_ids.contains(&cid) {
+                    let col_name = child
+                        .get_column_by_id(cid)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("?");
+                    return Err(ExecutorError::mysql(
+                        3823,
+                        "HY000",
+                        format!(
+                            "Column '{col_name}' cannot be used in a check constraint '{}': needed in a foreign key constraint '{fk_name}' referential action.",
+                            chk.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. Auto-create a non-unique child secondary index if none supports child_col_ids.
+    let mut created_index_id = None;
+    if child.find_supporting_index(&child_col_ids).is_none() {
+        let preferred_name = spec.name.clone().filter(|n| child.get_index(n).is_none());
+        let parts: Vec<IndexPartSpec> = child_col_ids
+            .iter()
+            .filter_map(|&cid| {
+                child.get_column_by_id(cid).map(|c| IndexPartSpec {
+                    column: c.name.clone(),
+                    descending: false,
+                    prefix_len: None,
+                })
+            })
+            .collect();
+        let idx_spec = IndexSpec {
+            is_primary: false,
+            name: preferred_name,
+            parts,
+            unique: false,
+            visible: true,
+            comment: String::new(),
+        };
+        let idx_id = child
+            .apply_index_spec(&idx_spec)
+            .map_err(|e| ExecutorError::mysql(1215, "HY000", e.to_string()))?;
+        created_index_id = Some(idx_id);
+    }
+
+    // 5. Resolve parent table (self-reference or catalog lookup).
+    let is_self_ref = spec.ref_table == child.name;
+    let parent_opt: Option<&TableDef> = if is_self_ref {
+        Some(child)
+    } else {
+        catalog.get_table(&spec.ref_table)
+    };
+
+    let target = match parent_opt {
+        Some(parent) => {
+            if parent.is_temporary {
+                return Err(ExecutorError::mysql(
+                    1215,
+                    "HY000",
+                    "Cannot add foreign key constraint",
+                ));
+            }
+            // If `ref_columns` omitted, default to parent's PRIMARY KEY columns.
+            let ref_col_names: Vec<String> = if spec.ref_columns.is_empty() {
+                parent.primary_key().unwrap_or_default()
+            } else {
+                spec.ref_columns.clone()
+            };
+            if ref_col_names.len() != child_col_ids.len() {
+                return Err(ExecutorError::mysql(
+                    1239,
+                    "42000",
+                    format!(
+                        "Incorrect foreign key definition for '{fk_name}': Key reference and table reference don't match"
+                    ),
+                ));
+            }
+            let mut parent_col_ids = Vec::with_capacity(ref_col_names.len());
+            for (pos, rname) in ref_col_names.iter().enumerate() {
+                let pcol = parent.get_column_ci(rname).ok_or_else(|| {
+                    ExecutorError::mysql(
+                        3734,
+                        "HY000",
+                        format!(
+                            "Failed to add the foreign key constraint. Missing column '{rname}' for constraint '{fk_name}' in the referenced table '{}'",
+                            parent.name.table
+                        ),
+                    )
+                })?;
+                if foreign_key_checks {
+                    let ccol = child.get_column_by_id(child_col_ids[pos]).unwrap();
+                    if !fk_columns_compatible(ccol, pcol) {
+                        return Err(ExecutorError::mysql(
+                            3780,
+                            "HY000",
+                            format!(
+                                "Referencing column '{}' and referenced column '{}' in foreign key constraint '{fk_name}' are incompatible.",
+                                ccol.name, pcol.name
+                            ),
+                        ));
+                    }
+                }
+                parent_col_ids.push(pcol.id);
+            }
+            if foreign_key_checks && parent.find_supporting_index(&parent_col_ids).is_none() {
+                return Err(ExecutorError::mysql(
+                    1822,
+                    "HY000",
+                    format!(
+                        "Failed to add the foreign key constraint. Missing index for constraint '{fk_name}' in the referenced table '{}'",
+                        parent.name.table
+                    ),
+                ));
+            }
+            ForeignKeyTarget::Bound {
+                table_id: parent.id,
+                column_ids: parent_col_ids,
+            }
+        }
+        None => {
+            if foreign_key_checks {
+                return Err(ExecutorError::mysql(
+                    1824,
+                    "HY000",
+                    format!(
+                        "Failed to open the referenced table '{}'",
+                        spec.ref_table.table
+                    ),
+                ));
+            }
+            if !spec.ref_columns.is_empty() && spec.ref_columns.len() != child_col_ids.len() {
+                return Err(ExecutorError::mysql(
+                    1239,
+                    "42000",
+                    format!(
+                        "Incorrect foreign key definition for '{fk_name}': Key reference and table reference don't match"
+                    ),
+                ));
+            }
+            ForeignKeyTarget::Unbound {
+                table_name: spec.ref_table.clone(),
+                column_names: spec.ref_columns.clone(),
+            }
+        }
+    };
+
+    Ok((
+        ForeignKeyDef {
+            name: fk_name,
+            column_ids: child_col_ids,
+            target,
+            on_delete: spec.on_delete,
+            on_update: spec.on_update,
+            match_option: spec.match_option,
+        },
+        created_index_id,
+    ))
+}
+
+/// When a newly created table `parent` satisfies any previously `Unbound`
+/// foreign keys on existing child tables, validate (when `foreign_key_checks`)
+/// and return updated child [`TableDef`]s with their targets switched to `Bound`.
+pub fn rebind_orphan_children(
+    parent: &TableDef,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<Vec<TableDef>> {
+    let orphans = catalog.unbound_referencing_tables(&parent.name);
+    if orphans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut updated = Vec::new();
+    for child in orphans {
+        let mut next_child = child.clone();
+        let mut changed = false;
+        for fk in &mut next_child.foreign_keys {
+            let ForeignKeyTarget::Unbound {
+                table_name,
+                column_names,
+            } = &fk.target
+            else {
+                continue;
+            };
+            if *table_name != parent.name {
+                continue;
+            }
+            let ref_col_names: Vec<String> = if column_names.is_empty() {
+                parent.primary_key().unwrap_or_default()
+            } else {
+                column_names.clone()
+            };
+            if ref_col_names.len() != fk.column_ids.len() {
+                if foreign_key_checks {
+                    return Err(ExecutorError::mysql(
+                        1239,
+                        "42000",
+                        format!(
+                            "Incorrect foreign key definition for '{}': Key reference and table reference don't match",
+                            fk.name
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let mut parent_col_ids = Vec::with_capacity(ref_col_names.len());
+            let mut all_found = true;
+            for (pos, rname) in ref_col_names.iter().enumerate() {
+                let Some(pcol) = parent.get_column_ci(rname) else {
+                    if foreign_key_checks {
+                        return Err(ExecutorError::mysql(
+                            3734,
+                            "HY000",
+                            format!(
+                                "Failed to add the foreign key constraint. Missing column '{rname}' for constraint '{}' in the referenced table '{}'",
+                                fk.name, parent.name.table
+                            ),
+                        ));
+                    }
+                    all_found = false;
+                    break;
+                };
+                if foreign_key_checks {
+                    if let Some(ccol) = child.get_column_by_id(fk.column_ids[pos]) {
+                        if !fk_columns_compatible(ccol, pcol) {
+                            return Err(ExecutorError::mysql(
+                                3780,
+                                "HY000",
+                                format!(
+                                    "Referencing column '{}' and referenced column '{}' in foreign key constraint '{}' are incompatible.",
+                                    ccol.name, pcol.name, fk.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                parent_col_ids.push(pcol.id);
+            }
+            if !all_found {
+                continue;
+            }
+            if foreign_key_checks && parent.find_supporting_index(&parent_col_ids).is_none() {
+                return Err(ExecutorError::mysql(
+                    1822,
+                    "HY000",
+                    format!(
+                        "Failed to add the foreign key constraint. Missing index for constraint '{}' in the referenced table '{}'",
+                        fk.name, parent.name.table
+                    ),
+                ));
+            }
+            fk.target = ForeignKeyTarget::Bound {
+                table_id: parent.id,
+                column_ids: parent_col_ids,
+            };
+            changed = true;
+        }
+        if changed {
+            updated.push(next_child);
+        }
+    }
+    Ok(updated)
+}
+
+/// Produce updated child [`TableDef`]s whose `Bound` FKs pointing at `old_id`
+/// are re-pointed to `new_id` (used atomically when a parent table rebuilds via
+/// `switch_table`, e.g. `ALTER TABLE` rebuild or `TRUNCATE` under `foreign_key_checks = 0`).
+pub fn repoint_children_table_id(
+    catalog: &Catalog,
+    old_id: TableId,
+    new_id: TableId,
+) -> Vec<TableDef> {
+    let mut updated = Vec::new();
+    for child in catalog.referencing_tables(old_id) {
+        if child.id == old_id {
+            // Self-reference is updated on the rebuilt TableDef directly.
+            continue;
+        }
+        let mut next = child.clone();
+        let mut changed = false;
+        for fk in &mut next.foreign_keys {
+            if let ForeignKeyTarget::Bound { table_id, .. } = &mut fk.target {
+                if *table_id == old_id {
+                    *table_id = new_id;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            updated.push(next);
+        }
+    }
+    updated
+}
+
+/// Downgrade all `Bound` FKs referencing `dropped_parent` to `Unbound` (preserving
+/// its current table and column names) when `DROP TABLE` runs with
+/// `foreign_key_checks = 0`.
+pub fn unbind_children_on_drop(catalog: &Catalog, dropped_parent: &TableDef) -> Vec<TableDef> {
+    let mut updated = Vec::new();
+    for child in catalog.referencing_tables(dropped_parent.id) {
+        if child.id == dropped_parent.id {
+            continue;
+        }
+        let mut next = child.clone();
+        let mut changed = false;
+        for fk in &mut next.foreign_keys {
+            if let ForeignKeyTarget::Bound {
+                table_id,
+                column_ids,
+            } = &fk.target
+            {
+                if *table_id == dropped_parent.id {
+                    let column_names = column_ids
+                        .iter()
+                        .map(|&cid| {
+                            dropped_parent
+                                .get_column_by_id(cid)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    fk.target = ForeignKeyTarget::Unbound {
+                        table_name: dropped_parent.name.clone(),
+                        column_names,
+                    };
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            updated.push(next);
+        }
+    }
+    updated
+}
+
+/// Format the InnoDB foreign-key constraint violation suffix shared by MySQL
+/// errors 1451 (`ER_ROW_IS_REFERENCED_2`) and 1452 (`ER_NO_REFERENCED_ROW_2`).
+pub fn format_fk_violation_detail(
+    child: &TableDef,
+    fk: &ForeignKeyDef,
+    parent_name: &TableName,
+    parent_col_names: &[String],
+) -> String {
+    let child_cols: Vec<String> = fk
+        .column_ids
+        .iter()
+        .filter_map(|&cid| child.get_column_by_id(cid).map(|c| format!("`{}`", c.name)))
+        .collect();
+    let p_cols: Vec<String> = parent_col_names.iter().map(|c| format!("`{c}`")).collect();
+    format!(
+        "(`{}`.`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+        child.name.database,
+        child.name.table,
+        fk.name,
+        child_cols.join(", "),
+        parent_name.table,
+        p_cols.join(", ")
+    )
+}
+
+/// Encode the storage key prefix `[b't'][table_id][index_id][encoded_fk_vals...]`
+/// for looking up `fk_vals` in `table` using its supporting `index`.
+pub fn encode_fk_lookup_prefix(
+    table: &TableDef,
+    index: &crate::catalog::IndexDef,
+    fk_vals: &[Datum],
+) -> Vec<u8> {
+    use super::encoding::index_key_prefix;
+    use super::key::{self, KeyPart};
+
+    let mut buf = index_key_prefix(table.id, index.id);
+    for (part, val) in index.parts.iter().zip(fk_vals.iter()) {
+        let kp = KeyPart {
+            descending: part.descending,
+            prefix: part.prefix_len.map(|n| n as usize),
+            collation: table.index_part_collation(part),
+        };
+        key::encode_part(&mut buf, val, &kp);
+    }
+    buf
+}
+
+/// True if `fk_vals` is exempt from FK checking under `match_option` because
+/// of `NULL` values (`MATCH SIMPLE` / `PARTIAL`: any `NULL` skips; `MATCH FULL`:
+/// all `NULL` skips, partial `NULL` fails).
+///
+/// Returns `Ok(true)` if the row should skip FK validation (NULL bypass),
+/// `Ok(false)` if all columns are non-NULL and must match a parent row, or
+/// `Err(...)` for a partially-NULL `MATCH FULL` tuple.
+pub fn check_fk_null_semantics(
+    fk_vals: &[Datum],
+    match_option: crate::catalog::MatchOption,
+    child: &TableDef,
+    fk: &ForeignKeyDef,
+    parent_name: &TableName,
+    parent_col_names: &[String],
+) -> ExecutorResult<bool> {
+    let null_count = fk_vals.iter().filter(|d| d.is_null()).count();
+    if null_count == 0 {
+        return Ok(false);
+    }
+    match match_option {
+        crate::catalog::MatchOption::Simple | crate::catalog::MatchOption::Partial => Ok(true),
+        crate::catalog::MatchOption::Full => {
+            if null_count == fk_vals.len() {
+                Ok(true)
+            } else {
+                let detail = format_fk_violation_detail(child, fk, parent_name, parent_col_names);
+                Err(ExecutorError::mysql(
+                    1452,
+                    "23000",
+                    format!(
+                        "Cannot add or update a child row: a foreign key constraint fails {detail}"
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// Scan all committed rows of `table` in `storage` and verify every row passes
+/// every compiled `CHECK` constraint in `checks` (MySQL error 3819 on first
+/// violation). Used by `ALTER TABLE ADD CHECK`, `ALTER CHECK ENFORCED`, and
+/// column-type changes on tables with enforced `CHECK` constraints.
+pub async fn validate_table_rows_against_checks(
+    table: &TableDef,
+    checks: &[CompiledCheck],
+    storage: &dyn crate::storage::StorageEngine,
+) -> ExecutorResult<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let layout = super::rowcodec::TableLayout::new(table.id, table.row_shape()?);
+    let start = super::encoding::table_key_prefix(table.id);
+    let end = super::encoding::table_key_end(table.id);
+    let mut scan = storage
+        .open_scan(Some(start), Some(end))
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+    let empty_vars = UserVariables::default();
+    loop {
+        let chunk = scan
+            .next_chunk(4096)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            break;
+        }
+        for (_, value) in chunk {
+            let row = layout.decode(&value)?;
+            for chk in checks {
+                eval_check_constraint(chk, &row, &empty_vars)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan all committed rows of `child` in `storage` and verify every non-NULL
+/// key tuple for `fk` has a matching parent row in `storage` (MySQL error 1452
+/// on first orphan row). Used by `ALTER TABLE ADD FOREIGN KEY` when
+/// `foreign_key_checks = 1`.
+pub async fn validate_table_rows_against_fk(
+    child: &TableDef,
+    fk: &ForeignKeyDef,
+    catalog: &Catalog,
+    storage: &dyn crate::storage::StorageEngine,
+) -> ExecutorResult<()> {
+    let ForeignKeyTarget::Bound {
+        table_id: parent_id,
+        column_ids: parent_col_ids,
+    } = &fk.target
+    else {
+        return Ok(());
+    };
+    let parent = if *parent_id == child.id {
+        child
+    } else {
+        let Some(p) = catalog.table_by_id(*parent_id) else {
+            return Err(ExecutorError::mysql(
+                1824,
+                "HY000",
+                "Failed to open the referenced table",
+            ));
+        };
+        p
+    };
+    let parent_col_names: Vec<String> = parent_col_ids
+        .iter()
+        .filter_map(|&cid| parent.get_column_by_id(cid).map(|c| c.name.clone()))
+        .collect();
+    let Some(parent_idx) = parent.find_supporting_index(parent_col_ids) else {
+        return Err(ExecutorError::mysql(
+            1822,
+            "HY000",
+            format!(
+                "Failed to add the foreign key constraint. Missing index for constraint '{}' in the referenced table '{}'",
+                fk.name, parent.name.table
+            ),
+        ));
+    };
+
+    let child_col_positions: Vec<usize> = fk
+        .column_ids
+        .iter()
+        .filter_map(|&cid| child.get_column_index_by_id(cid))
+        .collect();
+    if child_col_positions.len() != fk.column_ids.len() {
+        return Ok(());
+    }
+
+    let layout = super::rowcodec::TableLayout::new(child.id, child.row_shape()?);
+    let start = super::encoding::table_key_prefix(child.id);
+    let end = super::encoding::table_key_end(child.id);
+    let mut scan = storage
+        .open_scan(Some(start), Some(end))
+        .await
+        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+
+    let exact_pk = parent_idx.is_primary() && parent_idx.parts.len() == parent_col_ids.len();
+
+    loop {
+        let chunk = scan
+            .next_chunk(4096)
+            .await
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if chunk.is_empty() {
+            break;
+        }
+        for (_, value) in chunk {
+            let row = layout.decode(&value)?;
+            let fk_vals: Vec<Datum> = child_col_positions
+                .iter()
+                .map(|&pos| row.get(pos).cloned().unwrap_or(Datum::Null))
+                .collect();
+            if check_fk_null_semantics(
+                &fk_vals,
+                fk.match_option,
+                child,
+                fk,
+                &parent.name,
+                &parent_col_names,
+            )? {
+                continue;
+            }
+            let prefix = encode_fk_lookup_prefix(parent, parent_idx, &fk_vals);
+            let exists = if exact_pk {
+                storage
+                    .get(&prefix)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?
+                    .is_some()
+            } else {
+                let upper = super::index_maint::prefix_end(&prefix);
+                let mut pscan = storage
+                    .open_scan(Some(prefix), Some(upper))
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                !pscan
+                    .next_chunk(1)
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?
+                    .is_empty()
+            };
+            if !exists {
+                let detail = format_fk_violation_detail(child, fk, &parent.name, &parent_col_names);
+                return Err(ExecutorError::mysql(
+                    1452,
+                    "23000",
+                    format!(
+                        "Cannot add or update a child row: a foreign key constraint fails {detail}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check if dropping `index` from `table` is forbidden because it is the sole
+/// `Public` index supporting a foreign key on `table` (child side) or on any
+/// referencing child table (parent side, when `foreign_key_checks = 1`).
+pub fn check_drop_index_fk_protection(
+    table: &TableDef,
+    index: &crate::catalog::IndexDef,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<()> {
+    // Child side: always protected regardless of foreign_key_checks (InnoDB rule).
+    for fk in &table.foreign_keys {
+        if TableDef::index_supports_columns(index, &fk.column_ids)
+            && table.supporting_index_count(&fk.column_ids) <= 1
+        {
+            return Err(ExecutorError::mysql(
+                1553,
+                "HY000",
+                format!(
+                    "Cannot drop index '{}': needed in a foreign key constraint",
+                    index.name
+                ),
+            ));
+        }
+    }
+    // Parent side: protected when foreign_key_checks = 1.
+    if foreign_key_checks && table.id.0 != 0 {
+        for child in catalog.referencing_tables(table.id) {
+            for fk in &child.foreign_keys {
+                if let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids,
+                } = &fk.target
+                {
+                    if *table_id == table.id
+                        && TableDef::index_supports_columns(index, column_ids)
+                        && table.supporting_index_count(column_ids) <= 1
+                    {
+                        return Err(ExecutorError::mysql(
+                            1553,
+                            "HY000",
+                            format!(
+                                "Cannot drop index '{}': needed in a foreign key constraint",
+                                index.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check if dropping `col_id` (`col_name`) on `table` is forbidden by any FK
+/// (child side: 1828; parent side: 1829) or multi-column CHECK constraint (3959).
+/// Single-column CHECK constraints referencing ONLY `col_id` are permitted and
+/// automatically dropped alongside the column (matching MySQL 8.0).
+pub fn check_drop_column_constraints(
+    table: &TableDef,
+    col_id: u32,
+    col_name: &str,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<()> {
+    // Child-side FK check (error 1828)
+    for fk in &table.foreign_keys {
+        if fk.column_ids.contains(&col_id) {
+            return Err(ExecutorError::mysql(
+                1828,
+                "HY000",
+                format!(
+                    "Cannot drop column '{col_name}': needed in a foreign key constraint '{}'",
+                    fk.name
+                ),
+            ));
+        }
+    }
+    // Parent-side FK check (error 1829)
+    if foreign_key_checks && table.id.0 != 0 {
+        for child in catalog.referencing_tables(table.id) {
+            if child.id == table.id {
+                continue;
+            }
+            for fk in &child.foreign_keys {
+                if let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids,
+                } = &fk.target
+                {
+                    if *table_id == table.id && column_ids.contains(&col_id) {
+                        return Err(ExecutorError::mysql(
+                            1829,
+                            "HY000",
+                            format!(
+                                "Cannot drop column '{col_name}': needed in a foreign key constraint '{}' of table '{}'",
+                                fk.name, child.name.table
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Multi-column CHECK constraint check (error 3959)
+    for chk in &table.check_constraints {
+        if chk.column_ids.contains(&col_id) && chk.column_ids.len() > 1 {
+            return Err(ExecutorError::mysql(
+                3959,
+                "HY000",
+                format!(
+                    "Check constraint '{}' uses column '{col_name}', hence column cannot be dropped or renamed.",
+                    chk.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check if renaming `col_id` (`col_name`) is forbidden by any CHECK constraint
+/// referencing it (MySQL error 3959).
+pub fn check_rename_column_constraints(
+    table: &TableDef,
+    col_id: u32,
+    col_name: &str,
+) -> ExecutorResult<()> {
+    for chk in &table.check_constraints {
+        if chk.column_ids.contains(&col_id) {
+            return Err(ExecutorError::mysql(
+                3959,
+                "HY000",
+                format!(
+                    "Check constraint '{}' uses column '{col_name}', hence column cannot be dropped or renamed.",
+                    chk.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that modifying `col_id` on `new_def` preserves FK type/collation
+/// compatibility (3780) and `SET NULL` nullability (1830) on both child and
+/// parent sides when `foreign_key_checks = 1`.
+pub fn check_modify_column_fk_compat(
+    new_def: &TableDef,
+    col_id: u32,
+    catalog: &Catalog,
+    foreign_key_checks: bool,
+) -> ExecutorResult<()> {
+    let Some(new_col) = new_def.get_column_by_id(col_id) else {
+        return Ok(());
+    };
+    // Child side: SET NULL requires nullable; compatible type with parent.
+    for fk in &new_def.foreign_keys {
+        if let Some(pos) = fk.column_ids.iter().position(|&id| id == col_id) {
+            if !new_col.nullable
+                && (matches!(fk.on_delete, ReferentialAction::SetNull)
+                    || matches!(fk.on_update, ReferentialAction::SetNull))
+            {
+                return Err(ExecutorError::mysql(
+                    1830,
+                    "HY000",
+                    format!(
+                        "Column '{}' cannot be NOT NULL: needed in a foreign key constraint '{}' SET NULL",
+                        new_col.name, fk.name
+                    ),
+                ));
+            }
+            if foreign_key_checks {
+                if let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids,
+                } = &fk.target
+                {
+                    let parent = if *table_id == new_def.id {
+                        Some(new_def)
+                    } else {
+                        catalog.table_by_id(*table_id)
+                    };
+                    if let Some(parent) = parent {
+                        if let Some(pcol) = column_ids
+                            .get(pos)
+                            .and_then(|&pid| parent.get_column_by_id(pid))
+                        {
+                            if !fk_columns_compatible(new_col, pcol) {
+                                return Err(ExecutorError::mysql(
+                                    3780,
+                                    "HY000",
+                                    format!(
+                                        "Referencing column '{}' and referenced column '{}' in foreign key constraint '{}' are incompatible.",
+                                        new_col.name, pcol.name, fk.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Parent side: compatible type with all referencing child columns.
+    if foreign_key_checks && new_def.id.0 != 0 {
+        for child in catalog.referencing_tables(new_def.id) {
+            if child.id == new_def.id {
+                continue;
+            }
+            for fk in &child.foreign_keys {
+                if let ForeignKeyTarget::Bound {
+                    table_id,
+                    column_ids,
+                } = &fk.target
+                {
+                    if *table_id == new_def.id {
+                        if let Some(pos) = column_ids.iter().position(|&id| id == col_id) {
+                            if let Some(ccol) = fk
+                                .column_ids
+                                .get(pos)
+                                .and_then(|&cid| child.get_column_by_id(cid))
+                            {
+                                if !fk_columns_compatible(ccol, new_col) {
+                                    return Err(ExecutorError::mysql(
+                                        3780,
+                                        "HY000",
+                                        format!(
+                                            "Referencing column '{}' and referenced column '{}' in foreign key constraint '{}' are incompatible.",
+                                            ccol.name, new_col.name, fk.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Constraint, MatchOption};
+    use crate::collation::CollationId;
+
+    fn mysql_code(err: ExecutorError) -> u16 {
+        match err {
+            ExecutorError::Mysql { code, .. } => code,
+            other => panic!("expected ExecutorError::Mysql, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_validation_enforces_mysql_error_codes() {
+        let mut catalog = Catalog::new();
+        catalog.create_database("db").unwrap();
+        let mut tbl = TableDef::new(TableName::new("db", "t"))
+            .with_id(TableId(10))
+            .column(
+                ColumnDef::new("id", DataType::Int)
+                    .nullable(false)
+                    .auto_increment(),
+            )
+            .column(ColumnDef::new("a", DataType::Int))
+            .column(ColumnDef::new("b", DataType::Int))
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+
+        // Valid check compiles and evaluates with SQL 3VL
+        let (chk, expr) = validate_and_compile_check(
+            &tbl,
+            &CheckConstraintSpec {
+                name: Some("chk_pos".into()),
+                expr_sql: "a > 0".into(),
+                enforced: true,
+                inline_column: Some("a".into()),
+            },
+            &catalog,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chk.name, "chk_pos");
+        assert_eq!(chk.column_ids, vec![tbl.get_column("a").unwrap().id]);
+        let cc = CompiledCheck {
+            name: chk.name.clone(),
+            expr,
+        };
+        let vars = UserVariables::default();
+        assert!(eval_check_constraint(
+            &cc,
+            &Row::new(vec![Datum::Int(1), Datum::Int(5), Datum::Null]),
+            &vars
+        )
+        .is_ok());
+        assert!(eval_check_constraint(
+            &cc,
+            &Row::new(vec![Datum::Int(1), Datum::Null, Datum::Null]),
+            &vars
+        )
+        .is_ok());
+        assert_eq!(
+            mysql_code(
+                eval_check_constraint(
+                    &cc,
+                    &Row::new(vec![Datum::Int(1), Datum::Int(0), Datum::Null]),
+                    &vars
+                )
+                .unwrap_err()
+            ),
+            3819
+        );
+        tbl.check_constraints.push(chk);
+
+        // Duplicate name -> 3822
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: Some("CHK_POS".into()),
+                        expr_sql: "b > 0".into(),
+                        enforced: true,
+                        inline_column: None,
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3822
+        );
+
+        // Non-deterministic function -> 3814
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: None,
+                        expr_sql: "a > RAND()".into(),
+                        enforced: true,
+                        inline_column: None,
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3814
+        );
+
+        // Variable -> 3815
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: None,
+                        expr_sql: "a > @x".into(),
+                        enforced: true,
+                        inline_column: None,
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3815
+        );
+
+        // Subquery -> 3816
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: None,
+                        expr_sql: "a IN (SELECT 1)".into(),
+                        enforced: true,
+                        inline_column: None,
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3816
+        );
+
+        // AUTO_INCREMENT column -> 3817
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: None,
+                        expr_sql: "id > 0".into(),
+                        enforced: true,
+                        inline_column: None,
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3817
+        );
+
+        // Inline column check referencing another column -> 3818
+        assert_eq!(
+            mysql_code(
+                validate_and_compile_check(
+                    &tbl,
+                    &CheckConstraintSpec {
+                        name: None,
+                        expr_sql: "a + b > 0".into(),
+                        enforced: true,
+                        inline_column: Some("a".into()),
+                    },
+                    &catalog,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3818
+        );
+    }
+
+    #[test]
+    fn fk_validation_auto_index_compat_and_rebind() {
+        let mut catalog = Catalog::new();
+        catalog.create_database("db").unwrap();
+
+        let parent = TableDef::new(TableName::new("db", "parent"))
+            .with_id(TableId(100))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("unindexed", DataType::Int))
+            .column(
+                ColumnDef::new("code", DataType::Varchar(20))
+                    .collation(CollationId::Utf8mb40900AiCi),
+            )
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+        catalog.create_table(parent).unwrap();
+
+        let mut child = TableDef::new(TableName::new("db", "child"))
+            .with_id(TableId(101))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("pid", DataType::Int))
+            .column(ColumnDef::new("bad_pid", DataType::BigInt))
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+
+        // Missing parent table -> 1824 when foreign_key_checks=1
+        assert_eq!(
+            mysql_code(
+                validate_and_bind_fk(
+                    &mut child,
+                    &ForeignKeySpec {
+                        name: None,
+                        columns: vec!["pid".into()],
+                        ref_table: TableName::new("db", "missing"),
+                        ref_columns: vec!["id".into()],
+                        on_delete: ReferentialAction::Restrict,
+                        on_update: ReferentialAction::Restrict,
+                        match_option: MatchOption::Simple,
+                    },
+                    &catalog,
+                    true,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            1824
+        );
+
+        // Missing parent index -> 1822
+        assert_eq!(
+            mysql_code(
+                validate_and_bind_fk(
+                    &mut child,
+                    &ForeignKeySpec {
+                        name: None,
+                        columns: vec!["pid".into()],
+                        ref_table: TableName::new("db", "parent"),
+                        ref_columns: vec!["unindexed".into()],
+                        on_delete: ReferentialAction::Restrict,
+                        on_update: ReferentialAction::Restrict,
+                        match_option: MatchOption::Simple,
+                    },
+                    &catalog,
+                    true,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            1822
+        );
+
+        // Type mismatch (BIGINT vs INT) -> 3780
+        assert_eq!(
+            mysql_code(
+                validate_and_bind_fk(
+                    &mut child,
+                    &ForeignKeySpec {
+                        name: None,
+                        columns: vec!["bad_pid".into()],
+                        ref_table: TableName::new("db", "parent"),
+                        ref_columns: vec!["id".into()],
+                        on_delete: ReferentialAction::Restrict,
+                        on_update: ReferentialAction::Restrict,
+                        match_option: MatchOption::Simple,
+                    },
+                    &catalog,
+                    true,
+                    None,
+                )
+                .unwrap_err()
+            ),
+            3780
+        );
+
+        // Valid FK binds by ID and auto-creates child index
+        let mut child2 = TableDef::new(TableName::new("db", "child"))
+            .with_id(TableId(101))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(ColumnDef::new("pid", DataType::Int))
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+        let (fk, created_idx) = validate_and_bind_fk(
+            &mut child2,
+            &ForeignKeySpec {
+                name: Some("fk_p".into()),
+                columns: vec!["pid".into()],
+                ref_table: TableName::new("db", "parent"),
+                ref_columns: vec!["id".into()],
+                on_delete: ReferentialAction::Cascade,
+                on_update: ReferentialAction::NoAction,
+                match_option: MatchOption::Simple,
+            },
+            &catalog,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(created_idx.is_some());
+        assert!(matches!(
+            fk.target,
+            ForeignKeyTarget::Bound {
+                table_id: TableId(100),
+                ..
+            }
+        ));
+        child2.foreign_keys.push(fk);
+
+        // Sole supporting child index cannot be dropped (1553)
+        let auto_idx = child2.get_index("fk_p").unwrap().clone();
+        assert_eq!(
+            mysql_code(
+                check_drop_index_fk_protection(&child2, &auto_idx, &catalog, true).unwrap_err()
+            ),
+            1553
+        );
+    }
+}
