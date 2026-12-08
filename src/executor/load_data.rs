@@ -23,7 +23,7 @@ use crate::txn::MvccStorage;
 
 use super::context::TransactionContext;
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, encode_row_key};
+use super::encoding::encode_row_key;
 use super::error::{ExecutorError, ExecutorResult};
 use super::eval::{clamp_to_type_boundary, coerce_to_column_type, StrictDmlGuard, StrictFlags};
 use super::exec_expr::eval;
@@ -334,7 +334,7 @@ pub async fn execute_load_data(
                     .iter()
                     .map(|&idx| row.get(idx).unwrap().clone())
                     .collect();
-                encode_pk_key(layout.id, &pk_values)
+                layout.encode_pk(&pk_values)
             } else {
                 encode_row_key(layout.id, row_id)
             };

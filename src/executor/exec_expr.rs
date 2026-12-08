@@ -2352,6 +2352,7 @@ fn compile_plan_exprs(
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }
+        | PhysicalPlan::AlterDatabase { .. }
         | PhysicalPlan::DropDatabase { .. }
         | PhysicalPlan::CreateView { .. }
         | PhysicalPlan::DropView { .. }

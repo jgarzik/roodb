@@ -50,6 +50,16 @@ pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
 /// `sqlparser` 0.61's `Statement::Update { returning, .. }`.
 pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
 pub const UPDATE_ORDER_DESC_SENTINEL: &str = "__roodb_upd_ord_desc__";
+/// Sentinel database name prefix used to carry `ALTER DATABASE [db] ...`
+/// through `sqlparser` 0.61's `Statement::CreateDatabase`.
+pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
+/// Sentinel column names used to carry `ALTER TABLE ... [DEFAULT] CHARACTER SET / COLLATE`
+/// and `ALTER TABLE ... CONVERT TO CHARACTER SET` through `AlterColumn`.
+pub const ALTER_TBL_CHARSET_SENTINEL: &str = "__roodb_tbl_charset__";
+pub const ALTER_TBL_CONVERT_SENTINEL: &str = "__roodb_tbl_convert__";
+/// Sentinel collation name emitted for MySQL's column-level `BINARY` attribute
+/// (e.g. `VARCHAR(10) BINARY`), resolved to the column charset's binary collation.
+pub const BINARY_COLLATE_SENTINEL: &str = "__roodb_binary__";
 
 /// `sql`'s statements, read by sqlparser's MySQL dialect with a user
 /// variable named by a quoted name read as MySQL reads it (see
@@ -909,6 +919,30 @@ impl Parser {
             }
         }
 
+        // Top-level `ALTER DATABASE|SCHEMA [db] [DEFAULT] CHARACTER SET|CHARSET [=] cs [[DEFAULT] COLLATE [=] col]`
+        if word_eq(0, "ALTER") && (word_eq(1, "DATABASE") || word_eq(1, "SCHEMA")) {
+            let mut k = 2usize;
+            let db_name = if is_ident_tok(k)
+                && !word_eq(k, "DEFAULT")
+                && !word_eq(k, "CHARACTER")
+                && !word_eq(k, "CHARSET")
+                && !word_eq(k, "COLLATE")
+            {
+                let name = unquote_ident(&toks[k]);
+                k += 1;
+                name
+            } else {
+                String::new()
+            };
+            let rest = if k < toks.len() {
+                sql[toks[k].start..].trim()
+            } else {
+                ""
+            };
+            let sentinel = quote_backtick(&format!("{ALTER_DB_SENTINEL}{db_name}"));
+            return Cow::Owned(format!("CREATE DATABASE {sentinel} {rest}"));
+        }
+
         // Top-level `DROP INDEX name ON table [ALGORITHM [=] a] [LOCK [=] l]`
         if is_drop_index && toks.len() >= 5 && is_ident_tok(2) && word_eq(3, "ON") {
             // Replace `ON` with `,` so sqlparser parses `[index_name, table_name]`.
@@ -1041,6 +1075,181 @@ impl Parser {
                     ));
                     idx += 4;
                     continue;
+                }
+                // `CONVERT TO CHARACTER SET|CHARSET [=] cs [COLLATE [=] col]`
+                if text.eq_ignore_ascii_case("CONVERT") && word_eq(idx + 1, "TO") {
+                    let mut k = idx + 2;
+                    let is_cs = if word_eq(k, "CHARACTER") && word_eq(k + 1, "SET") {
+                        k += 2;
+                        true
+                    } else if word_eq(k, "CHARSET") {
+                        k += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if is_cs {
+                        if toks.get(k).is_some_and(|t| {
+                            t.kind == TokKind::Other && &sql[t.start..t.end] == "="
+                        }) {
+                            k += 1;
+                        }
+                        if is_ident_tok(k) {
+                            let cs_name = unquote_ident(&toks[k]);
+                            let mut end_tok = k;
+                            k += 1;
+                            let mut col_name = String::new();
+                            if word_eq(k, "COLLATE") {
+                                k += 1;
+                                if toks.get(k).is_some_and(|t| {
+                                    t.kind == TokKind::Other && &sql[t.start..t.end] == "="
+                                }) {
+                                    k += 1;
+                                }
+                                if is_ident_tok(k) {
+                                    col_name = unquote_ident(&toks[k]);
+                                    end_tok = k;
+                                    k += 1;
+                                }
+                            }
+                            let sentinel = quote_backtick(ALTER_TBL_CONVERT_SENTINEL);
+                            let payload = format!("{cs_name}|{col_name}").replace('\'', "''");
+                            edits.push((
+                                toks[idx].start,
+                                toks[end_tok].end,
+                                format!("ALTER COLUMN {sentinel} SET DEFAULT '{payload}'"),
+                            ));
+                            idx = k;
+                            continue;
+                        }
+                    }
+                }
+                // Top-level table option in ALTER TABLE (immediately after table name or `,`):
+                // `[DEFAULT] CHARACTER SET|CHARSET [=] cs [[DEFAULT] COLLATE [=] col]`
+                // or `[DEFAULT] COLLATE [=] col`
+                let at_alter_clause_start = idx == 3
+                    || (idx >= 5
+                        && toks[3].kind == TokKind::Other
+                        && &sql[toks[3].start..toks[3].end] == "."
+                        && idx == 5)
+                    || toks.get(idx - 1).is_some_and(|t| t.kind == TokKind::Comma);
+                if at_alter_clause_start
+                    && (text.eq_ignore_ascii_case("DEFAULT")
+                        || text.eq_ignore_ascii_case("CHARACTER")
+                        || text.eq_ignore_ascii_case("CHARSET")
+                        || text.eq_ignore_ascii_case("COLLATE"))
+                {
+                    let mut k = idx;
+                    let mut cs_name = String::new();
+                    let mut col_name = String::new();
+                    let mut end_tok = None;
+                    let mut matched_any = false;
+                    loop {
+                        let start_k = k;
+                        if word_eq(k, "DEFAULT") {
+                            k += 1;
+                        }
+                        if word_eq(k, "CHARACTER") && word_eq(k + 1, "SET") {
+                            k += 2;
+                            if toks.get(k).is_some_and(|t| {
+                                t.kind == TokKind::Other && &sql[t.start..t.end] == "="
+                            }) {
+                                k += 1;
+                            }
+                            if is_ident_tok(k) {
+                                cs_name = unquote_ident(&toks[k]);
+                                end_tok = Some(k);
+                                k += 1;
+                                matched_any = true;
+                                continue;
+                            }
+                        } else if word_eq(k, "CHARSET") {
+                            k += 1;
+                            if toks.get(k).is_some_and(|t| {
+                                t.kind == TokKind::Other && &sql[t.start..t.end] == "="
+                            }) {
+                                k += 1;
+                            }
+                            if is_ident_tok(k) {
+                                cs_name = unquote_ident(&toks[k]);
+                                end_tok = Some(k);
+                                k += 1;
+                                matched_any = true;
+                                continue;
+                            }
+                        } else if word_eq(k, "COLLATE") {
+                            k += 1;
+                            if toks.get(k).is_some_and(|t| {
+                                t.kind == TokKind::Other && &sql[t.start..t.end] == "="
+                            }) {
+                                k += 1;
+                            }
+                            if is_ident_tok(k) {
+                                col_name = unquote_ident(&toks[k]);
+                                end_tok = Some(k);
+                                k += 1;
+                                matched_any = true;
+                                continue;
+                            }
+                        }
+                        k = start_k;
+                        break;
+                    }
+                    if matched_any {
+                        if let Some(et) = end_tok {
+                            let sentinel = quote_backtick(ALTER_TBL_CHARSET_SENTINEL);
+                            let payload = format!("{cs_name}|{col_name}").replace('\'', "''");
+                            edits.push((
+                                toks[idx].start,
+                                toks[et].end,
+                                format!("ALTER COLUMN {sentinel} SET DEFAULT '{payload}'"),
+                            ));
+                            idx = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 0b. Column-level `CHARSET <cs>` -> `CHARACTER SET <cs>` and
+            //     MySQL `VARCHAR(n) BINARY` / `CHAR(n) BINARY` / `TEXT BINARY` /
+            //     `CHARACTER SET cs BINARY` -> `COLLATE __roodb_binary__`.
+            if (in_create_body && depth == 1) || (is_alter_table && depth == 0) {
+                if text.eq_ignore_ascii_case("CHARSET") && is_ident_tok(idx + 1) {
+                    edits.push((tok.start, tok.end, "CHARACTER SET".to_string()));
+                    idx += 2;
+                    continue;
+                }
+                if text.eq_ignore_ascii_case("BINARY")
+                    && idx > 0
+                    && toks.get(idx + 1).is_none_or(|t| t.kind != TokKind::LParen)
+                {
+                    let prev_is_str_type_or_cs = match toks[idx - 1].kind {
+                        TokKind::RParen => true,
+                        TokKind::Word => {
+                            let prev = &sql[toks[idx - 1].start..toks[idx - 1].end];
+                            prev.eq_ignore_ascii_case("CHAR")
+                                || prev.eq_ignore_ascii_case("VARCHAR")
+                                || prev.eq_ignore_ascii_case("TEXT")
+                                || prev.eq_ignore_ascii_case("TINYTEXT")
+                                || prev.eq_ignore_ascii_case("MEDIUMTEXT")
+                                || prev.eq_ignore_ascii_case("LONGTEXT")
+                                || (idx >= 3
+                                    && word_eq(idx - 3, "CHARACTER")
+                                    && word_eq(idx - 2, "SET"))
+                                || (idx >= 2 && word_eq(idx - 2, "CHARSET"))
+                        }
+                        _ => false,
+                    };
+                    if prev_is_str_type_or_cs {
+                        edits.push((
+                            tok.start,
+                            tok.end,
+                            format!("COLLATE {BINARY_COLLATE_SENTINEL}"),
+                        ));
+                        idx += 1;
+                        continue;
+                    }
                 }
             }
 

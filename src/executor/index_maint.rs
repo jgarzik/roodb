@@ -32,6 +32,7 @@ pub struct MaintainedPart {
     pub col_name: String,
     pub descending: bool,
     pub prefix_len: Option<usize>,
+    pub collation: CollationId,
 }
 
 /// Pre-resolved metadata for one maintained secondary index (`Public` or
@@ -100,6 +101,7 @@ impl TableIndexes {
                 col_name,
                 descending: part.descending,
                 prefix_len: part.prefix_len.map(|n| n as usize),
+                collation: def.index_part_collation(part),
             });
         }
         if parts.is_empty() {
@@ -163,7 +165,7 @@ pub fn encode_index_prefix(
         let kp = KeyPart {
             descending: part.descending,
             prefix: part.prefix_len,
-            collation: CollationId::Binary,
+            collation: part.collation,
         };
         key::encode_part(&mut buf, datum, &kp);
     }

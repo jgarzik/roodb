@@ -483,6 +483,7 @@ pub enum AlterTableOp {
         inline_primary_key: bool,
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
+        collation: Option<crate::collation::CollationId>,
     },
     ChangeColumn {
         old_name: String,
@@ -494,6 +495,7 @@ pub enum AlterTableOp {
         inline_primary_key: bool,
         inline_unique: bool,
         place: Option<crate::catalog::ColumnPlace>,
+        collation: Option<crate::collation::CollationId>,
     },
     RenameColumn {
         old_name: String,
@@ -540,6 +542,10 @@ pub enum AlterTableOp {
         new_name: TableName,
     },
     AutoIncrement(u64),
+    /// `ALTER TABLE t [DEFAULT] CHARACTER SET ... [COLLATE ...]` (metadata-only).
+    DefaultCollation(crate::collation::CollationId),
+    /// `ALTER TABLE t CONVERT TO CHARACTER SET ... [COLLATE ...]` (re-collates all string columns).
+    ConvertToCollation(crate::collation::CollationId),
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +558,7 @@ pub enum ResolvedStatement {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
     },
     /// ALTER TABLE
     AlterTable {
@@ -591,7 +598,16 @@ pub enum ResolvedStatement {
         lock: AlterLock,
     },
     /// CREATE DATABASE
-    CreateDatabase { name: String, if_not_exists: bool },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+    },
+    /// ALTER DATABASE
+    AlterDatabase {
+        name: String,
+        collation: crate::collation::CollationId,
+    },
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
     /// INSERT (or REPLACE) with resolved columns
@@ -652,6 +668,7 @@ pub enum ResolvedStatement {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
         source: Box<ResolvedStatement>,
     },
 
@@ -858,6 +875,7 @@ pub enum LogicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
     },
 
     /// CREATE TABLE ... SELECT
@@ -868,6 +886,7 @@ pub enum LogicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
         source: Box<LogicalPlan>,
     },
 
@@ -914,7 +933,17 @@ pub enum LogicalPlan {
     },
 
     /// CREATE DATABASE
-    CreateDatabase { name: String, if_not_exists: bool },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+    },
+
+    /// ALTER DATABASE
+    AlterDatabase {
+        name: String,
+        collation: crate::collation::CollationId,
+    },
 
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
@@ -1077,6 +1106,7 @@ impl LogicalPlan {
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::DropIndex { .. }
             | LogicalPlan::CreateDatabase { .. }
+            | LogicalPlan::AlterDatabase { .. }
             | LogicalPlan::DropDatabase { .. }
             | LogicalPlan::CreateView { .. }
             | LogicalPlan::DropView { .. } => vec![],

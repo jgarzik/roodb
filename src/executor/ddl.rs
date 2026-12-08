@@ -17,8 +17,8 @@ use crate::catalog::system_tables::{
     SYSTEM_TRIGGERS, SYSTEM_VIEWS,
 };
 use crate::catalog::{
-    AlterError, Catalog, CatalogError, ColumnDef, Constraint, IndexSpec, TableDef, TableName,
-    TriggerDef, ViewDef,
+    AlterError, Catalog, CatalogError, ColumnDef, Constraint, DataType, IndexSpec, TableDef,
+    TableName, TriggerDef, ViewDef,
 };
 use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
 use crate::raft::{ChangeSet, RaftNode, RowChange};
@@ -184,6 +184,48 @@ pub fn apply_alter_table_ops(
             } => {
                 supports_instant = false;
             }
+            AlterTableOp::ModifyColumn {
+                name,
+                collation: Some(new_col),
+                ..
+            } => {
+                if let Some(col) = def.get_column_ci(name) {
+                    if col.effective_collation() != *new_col
+                        && def.indexes.iter().any(|idx| {
+                            !idx.is_primary() && idx.parts.iter().any(|p| p.column_id == col.id)
+                        })
+                    {
+                        supports_instant = false;
+                    }
+                }
+            }
+            AlterTableOp::ChangeColumn {
+                old_name,
+                collation: Some(new_col),
+                ..
+            } => {
+                if let Some(col) = def.get_column_ci(old_name) {
+                    if col.effective_collation() != *new_col
+                        && def.indexes.iter().any(|idx| {
+                            !idx.is_primary() && idx.parts.iter().any(|p| p.column_id == col.id)
+                        })
+                    {
+                        supports_instant = false;
+                    }
+                }
+            }
+            AlterTableOp::ConvertToCollation(new_col) => {
+                let touches_indexed_str = def.columns.iter().any(|col| {
+                    matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                        && col.effective_collation() != *new_col
+                        && def.indexes.iter().any(|idx| {
+                            !idx.is_primary() && idx.parts.iter().any(|p| p.column_id == col.id)
+                        })
+                });
+                if touches_indexed_str {
+                    supports_instant = false;
+                }
+            }
             AlterTableOp::RenameTable { .. } => {
                 allows_non_exclusive_lock = false;
             }
@@ -260,28 +302,46 @@ pub fn apply_alter_table_ops(
                 inline_primary_key,
                 inline_unique,
                 place,
+                collation,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type(name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
-                let col = def
-                    .columns
-                    .iter_mut()
-                    .find(|c| c.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
-                    })?;
-                if *auto_increment && !col.auto_increment {
-                    return Err(needs_rebuild(format!(
-                        "making column '{}' AUTO_INCREMENT",
-                        col.name
-                    )));
+                let (col_id, col_name, old_col_collation) = {
+                    let col = def
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
+                        })?;
+                    if *auto_increment && !col.auto_increment {
+                        return Err(needs_rebuild(format!(
+                            "making column '{}' AUTO_INCREMENT",
+                            col.name
+                        )));
+                    }
+                    let old_c = col.effective_collation();
+                    col.nullable = *nullable;
+                    col.default = default.clone();
+                    col.auto_increment = *auto_increment;
+                    (col.id, col.name.clone(), old_c)
+                };
+                if let Some(new_collation) = collation {
+                    if *new_collation != old_col_collation {
+                        let in_pk = def
+                            .primary_index()
+                            .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                        if in_pk {
+                            return Err(needs_rebuild(format!(
+                                "changing collation of primary key column '{col_name}'"
+                            )));
+                        }
+                        if let Some(col) = def.columns.iter_mut().find(|c| c.id == col_id) {
+                            col.collation = *new_collation;
+                        }
+                    }
                 }
-                let col_id = col.id;
-                let col_name = col.name.clone();
-                col.nullable = *nullable;
-                col.default = default.clone();
-                col.auto_increment = *auto_increment;
                 if *inline_primary_key {
                     let already_sole_pk = def
                         .primary_index()
@@ -334,31 +394,50 @@ pub fn apply_alter_table_ops(
                 inline_primary_key,
                 inline_unique,
                 place,
+                collation,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type(old_name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
-                let col = def
-                    .columns
-                    .iter_mut()
-                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
-                    .ok_or_else(|| {
-                        alter_error(
-                            AlterError::NoSuchColumn(old_name.clone()),
-                            &table_name,
-                            false,
-                        )
-                    })?;
-                if *auto_increment && !col.auto_increment {
-                    return Err(needs_rebuild(format!(
-                        "making column '{}' AUTO_INCREMENT",
-                        col.name
-                    )));
+                let (col_id, old_col_collation) = {
+                    let col = def
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                        .ok_or_else(|| {
+                            alter_error(
+                                AlterError::NoSuchColumn(old_name.clone()),
+                                &table_name,
+                                false,
+                            )
+                        })?;
+                    if *auto_increment && !col.auto_increment {
+                        return Err(needs_rebuild(format!(
+                            "making column '{}' AUTO_INCREMENT",
+                            col.name
+                        )));
+                    }
+                    let old_c = col.effective_collation();
+                    col.nullable = *nullable;
+                    col.default = default.clone();
+                    col.auto_increment = *auto_increment;
+                    (col.id, old_c)
+                };
+                if let Some(new_collation) = collation {
+                    if *new_collation != old_col_collation {
+                        let in_pk = def
+                            .primary_index()
+                            .is_some_and(|pk| pk.parts.iter().any(|p| p.column_id == col_id));
+                        if in_pk {
+                            return Err(needs_rebuild(format!(
+                                "changing collation of primary key column '{old_name}'"
+                            )));
+                        }
+                        if let Some(col) = def.columns.iter_mut().find(|c| c.id == col_id) {
+                            col.collation = *new_collation;
+                        }
+                    }
                 }
-                let col_id = col.id;
-                col.nullable = *nullable;
-                col.default = default.clone();
-                col.auto_increment = *auto_increment;
                 if *inline_primary_key {
                     let already_sole_pk = def
                         .primary_index()
@@ -579,6 +658,31 @@ pub fn apply_alter_table_ops(
             AlterTableOp::AutoIncrement(n) => {
                 requested_auto_inc = Some(*n);
             }
+
+            AlterTableOp::DefaultCollation(collation) => {
+                def.default_collation = *collation;
+            }
+
+            AlterTableOp::ConvertToCollation(collation) => {
+                def.default_collation = *collation;
+                let pk_col_ids: Vec<u32> = def
+                    .primary_index()
+                    .map(|pk| pk.parts.iter().map(|p| p.column_id).collect())
+                    .unwrap_or_default();
+                for col in &mut def.columns {
+                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+                        && col.effective_collation() != *collation
+                    {
+                        if pk_col_ids.contains(&col.id) {
+                            return Err(needs_rebuild(format!(
+                                "changing collation of primary key column '{}'",
+                                col.name
+                            )));
+                        }
+                        col.collation = *collation;
+                    }
+                }
+            }
         }
     }
 
@@ -764,6 +868,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 inline_primary_key,
                 inline_unique,
                 place,
+                collation,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(name, data_type.clone())
@@ -792,6 +897,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
+                if let Some(new_col) = collation {
+                    col.collation = *new_col;
+                }
                 if *inline_primary_key {
                     let already_sole_pk = def
                         .primary_index()
@@ -854,6 +962,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 inline_primary_key,
                 inline_unique,
                 place,
+                collation,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(old_name, data_type.clone())
@@ -885,6 +994,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
+                if let Some(new_col) = collation {
+                    col.collation = *new_col;
+                }
                 def.alter_rename_column(old_name, new_name)
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 if *inline_primary_key {
@@ -1131,6 +1243,19 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
 
             AlterTableOp::AutoIncrement(n) => {
                 requested_auto_inc = Some(*n);
+            }
+
+            AlterTableOp::DefaultCollation(collation) => {
+                def.default_collation = *collation;
+            }
+
+            AlterTableOp::ConvertToCollation(collation) => {
+                def.default_collation = *collation;
+                for col in &mut def.columns {
+                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+                        col.collation = *collation;
+                    }
+                }
             }
         }
     }
@@ -1494,6 +1619,53 @@ pub async fn compute_effective_auto_increment(
     Ok(Some(requested.max(max_val.saturating_add(1)).max(1)))
 }
 
+/// Returns `true` if `ops` changes the collation of any column covered by a
+/// secondary index on `def` (requiring online secondary-index replacement).
+pub fn alter_ops_rebuild_secondary_indexes(def: &TableDef, ops: &[AlterTableOp]) -> bool {
+    let mut probe = def.clone();
+    if apply_alter_table_ops(&mut probe, ops, AlterAlgorithm::Default, AlterLock::Default).is_err()
+    {
+        return false;
+    }
+    recollated_secondary_index_ids(def, &probe).is_some_and(|ids| !ids.is_empty())
+}
+
+/// Return IDs of `Public` secondary indexes in `old_def` whose key bytes change
+/// because at least one indexed column changed its `effective_collation()` in `new_def`.
+pub fn recollated_secondary_index_ids(
+    old_def: &TableDef,
+    new_def: &TableDef,
+) -> Option<Vec<super::encoding::IndexId>> {
+    let changed_col_ids: std::collections::HashSet<u32> = new_def
+        .columns
+        .iter()
+        .filter_map(|nc| {
+            old_def
+                .get_column_by_id(nc.id)
+                .filter(|oc| oc.effective_collation() != nc.effective_collation())
+                .map(|_| nc.id)
+        })
+        .collect();
+    if changed_col_ids.is_empty() {
+        return None;
+    }
+    let ids: Vec<_> = old_def
+        .indexes
+        .iter()
+        .filter(|idx| {
+            !idx.is_primary()
+                && idx.is_public()
+                && new_def.indexes.iter().any(|ni| ni.id == idx.id)
+                && idx
+                    .parts
+                    .iter()
+                    .any(|p| changed_col_ids.contains(&p.column_id))
+        })
+        .map(|idx| idx.id)
+        .collect();
+    Some(ids)
+}
+
 /// CREATE TABLE executor
 pub struct CreateTable {
     /// Table name
@@ -1506,6 +1678,8 @@ pub struct CreateTable {
     indexes: Vec<IndexSpec>,
     /// Optional explicit initial AUTO_INCREMENT value
     auto_increment: Option<u64>,
+    /// Default table collation
+    default_collation: crate::collation::CollationId,
     /// IF NOT EXISTS flag
     if_not_exists: bool,
     /// Catalog reference
@@ -1531,6 +1705,7 @@ impl CreateTable {
             constraints,
             indexes: Vec::new(),
             auto_increment: None,
+            default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
             catalog,
             raft_node: None,
@@ -1553,11 +1728,19 @@ impl CreateTable {
             constraints,
             indexes: Vec::new(),
             auto_increment: None,
+            default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
             done: false,
         }
+    }
+
+    /// Set the table's default collation.
+    #[must_use]
+    pub fn with_default_collation(mut self, collation: crate::collation::CollationId) -> Self {
+        self.default_collation = collation;
+        self
     }
 
     /// Attach index definitions (PRIMARY KEY and secondary indexes).
@@ -1625,7 +1808,7 @@ impl CreateTable {
         }
 
         // Build table definition
-        let mut table_def = TableDef::new(&self.name);
+        let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -3197,16 +3380,23 @@ impl_one_shot_ddl!(DropIndex);
 pub struct CreateDatabase {
     name: String,
     if_not_exists: bool,
+    collation: crate::collation::CollationId,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
     done: bool,
 }
 
 impl CreateDatabase {
-    pub fn new(name: String, if_not_exists: bool, catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub fn new(
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+        catalog: Arc<RwLock<Catalog>>,
+    ) -> Self {
         CreateDatabase {
             name,
             if_not_exists,
+            collation,
             catalog,
             raft_node: None,
             done: false,
@@ -3216,12 +3406,14 @@ impl CreateDatabase {
     pub fn with_raft(
         name: String,
         if_not_exists: bool,
+        collation: crate::collation::CollationId,
         catalog: Arc<RwLock<Catalog>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         CreateDatabase {
             name,
             if_not_exists,
+            collation,
             catalog,
             raft_node: Some(raft_node),
             done: false,
@@ -3248,10 +3440,10 @@ impl CreateDatabase {
         }
 
         if let Some(ref raft_node) = self.raft_node {
-            use crate::catalog::system_tables::SYSTEM_DATABASES;
+            use crate::catalog::system_tables::{database_to_row, SYSTEM_DATABASES};
 
             // The database's row, under its name
-            let row = Row::new(vec![Datum::String(self.name.clone())]);
+            let row = database_to_row(&self.name, self.collation);
             let change = crate::catalog::store::insert_row(SYSTEM_DATABASES, &row);
             let changeset = ChangeSet::new_with_changes(vec![change]);
 
@@ -3263,7 +3455,7 @@ impl CreateDatabase {
             // Direct catalog update (no Raft)
             let mut catalog = self.catalog.write();
             catalog
-                .create_database(&self.name)
+                .create_database_with_collation(&self.name, self.collation)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
         }
 
@@ -3273,6 +3465,85 @@ impl CreateDatabase {
 }
 
 impl_one_shot_ddl!(CreateDatabase);
+
+/// ALTER DATABASE executor
+pub struct AlterDatabase {
+    name: String,
+    collation: crate::collation::CollationId,
+    catalog: Arc<RwLock<Catalog>>,
+    raft_node: Option<Arc<RaftNode>>,
+    done: bool,
+}
+
+impl AlterDatabase {
+    pub fn new(
+        name: String,
+        collation: crate::collation::CollationId,
+        catalog: Arc<RwLock<Catalog>>,
+    ) -> Self {
+        AlterDatabase {
+            name,
+            collation,
+            catalog,
+            raft_node: None,
+            done: false,
+        }
+    }
+
+    pub fn with_raft(
+        name: String,
+        collation: crate::collation::CollationId,
+        catalog: Arc<RwLock<Catalog>>,
+        raft_node: Arc<RaftNode>,
+    ) -> Self {
+        AlterDatabase {
+            name,
+            collation,
+            catalog,
+            raft_node: Some(raft_node),
+            done: false,
+        }
+    }
+
+    async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        if crate::catalog::system_tables::is_system_database(&self.name) {
+            return Err(ExecutorError::mysql(
+                1044,
+                "42000",
+                format!("Access denied for user to database '{}'", self.name),
+            ));
+        }
+        {
+            let catalog = self.catalog.read();
+            if !catalog.database_exists(&self.name) {
+                return Err(ExecutorError::DatabaseNotFound(self.name.clone()));
+            }
+        }
+        if let Some(ref raft_node) = self.raft_node {
+            use crate::catalog::system_tables::{database_to_row, SYSTEM_DATABASES};
+
+            let row = database_to_row(&self.name, self.collation);
+            let change = crate::catalog::store::insert_row(SYSTEM_DATABASES, &row);
+            let changeset = ChangeSet::new_with_changes(vec![change]);
+            raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        } else {
+            let mut catalog = self.catalog.write();
+            catalog
+                .alter_database_collation(&self.name, self.collation)
+                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        }
+        self.done = true;
+        Ok(Some(Row::new(vec![Datum::Int(0)])))
+    }
+}
+
+impl_one_shot_ddl!(AlterDatabase);
 
 /// DROP DATABASE executor
 pub struct DropDatabase {
@@ -3419,7 +3690,6 @@ impl_one_shot_ddl!(DropDatabase);
 // ============ CREATE TABLE ... SELECT ============
 
 use super::context::TransactionContext;
-use super::encoding::encode_pk_key;
 
 /// CREATE TABLE ... SELECT executor
 ///
@@ -3432,6 +3702,7 @@ pub struct CreateTableAs {
     constraints: Vec<Constraint>,
     indexes: Vec<IndexSpec>,
     auto_increment: Option<u64>,
+    default_collation: crate::collation::CollationId,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
@@ -3448,6 +3719,7 @@ pub struct CreateTableAsParams {
     pub constraints: Vec<Constraint>,
     pub indexes: Vec<IndexSpec>,
     pub auto_increment: Option<u64>,
+    pub default_collation: crate::collation::CollationId,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub raft_node: Option<Arc<RaftNode>>,
@@ -3463,6 +3735,7 @@ impl CreateTableAs {
             constraints: params.constraints,
             indexes: params.indexes,
             auto_increment: params.auto_increment,
+            default_collation: params.default_collation,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
             raft_node: params.raft_node,
@@ -3500,7 +3773,7 @@ impl CreateTableAs {
         }
 
         // Build table definition
-        let mut table_def = TableDef::new(&self.name);
+        let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -3531,7 +3804,8 @@ impl CreateTableAs {
                 .map(super::encoding::TableId)
                 .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
             let table_def = table_def.with_id(id);
-            let layout = TableLayout::new(id, table_def.row_shape()?);
+            let layout = TableLayout::new(id, table_def.row_shape()?)
+                .with_pk_key_parts(table_def.pk_key_parts());
             let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             self.catalog
                 .read()
@@ -3555,7 +3829,8 @@ impl CreateTableAs {
         } else {
             // No Raft: update catalog directly
             let table_def = table_def.with_id(super::encoding::local_table_id());
-            let layout = TableLayout::new(table_def.id, table_def.row_shape()?);
+            let layout = TableLayout::new(table_def.id, table_def.row_shape()?)
+                .with_pk_key_parts(table_def.pk_key_parts());
             let indexes = super::index_maint::TableIndexes::from_table_def(&table_def);
             let mut catalog = self.catalog.write();
             catalog
@@ -3613,7 +3888,7 @@ impl Executor for CreateTableAs {
                         .iter()
                         .filter_map(|&idx| row.get(idx).ok().cloned())
                         .collect();
-                    encode_pk_key(layout.id, &pk_values)
+                    layout.encode_pk(&pk_values)
                 } else {
                     if batch_remaining == 0 {
                         next_local = allocate_row_id_batch(batch_size);

@@ -338,6 +338,7 @@ pub enum PhysicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
     },
 
     /// CREATE TABLE ... SELECT
@@ -348,6 +349,7 @@ pub enum PhysicalPlan {
         indexes: Vec<crate::catalog::IndexSpec>,
         auto_increment: Option<u64>,
         if_not_exists: bool,
+        default_collation: crate::collation::CollationId,
         source: Box<PhysicalPlan>,
     },
 
@@ -408,7 +410,17 @@ pub enum PhysicalPlan {
     },
 
     /// CREATE DATABASE
-    CreateDatabase { name: String, if_not_exists: bool },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        collation: crate::collation::CollationId,
+    },
+
+    /// ALTER DATABASE
+    AlterDatabase {
+        name: String,
+        collation: crate::collation::CollationId,
+    },
 
     /// DROP DATABASE
     DropDatabase { name: String, if_exists: bool },
@@ -568,6 +580,7 @@ impl PhysicalPlan {
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::DropIndex { .. }
             | PhysicalPlan::CreateDatabase { .. }
+            | PhysicalPlan::AlterDatabase { .. }
             | PhysicalPlan::DropDatabase { .. } => vec![],
 
             // Auth operations don't produce query output columns
@@ -953,6 +966,23 @@ impl PhysicalPlanner {
     /// Build a [`KeySchema`] for `table_name`'s primary key (single or composite).
     fn pk_key_schema(table_name: &TableName, catalog: SchemaView<'_>) -> Option<KeySchema> {
         let table_def = catalog.get_table(table_name)?;
+        if let Some(pk_idx) = table_def.primary_index() {
+            if pk_idx.parts.is_empty() {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(pk_idx.parts.len());
+            for part in &pk_idx.parts {
+                let col_idx = table_def.get_column_index_by_id(part.column_id)?;
+                let col = &table_def.columns[col_idx];
+                parts.push(
+                    KeyColumnSpec::plain(col_idx, col.data_type.clone())
+                        .with_descending(part.descending)
+                        .with_prefix(part.prefix_len.map(|n| n as usize))
+                        .with_collation(table_def.index_part_collation(part)),
+                );
+            }
+            return Some(KeySchema::new(parts, true));
+        }
         let pk_cols = table_def.primary_key()?;
         if pk_cols.is_empty() {
             return None;
@@ -960,8 +990,11 @@ impl PhysicalPlanner {
         let mut parts = Vec::with_capacity(pk_cols.len());
         for col_name in &pk_cols {
             let idx = table_def.get_column_index(col_name)?;
-            let dt = table_def.columns[idx].data_type.clone();
-            parts.push(KeyColumnSpec::plain(idx, dt));
+            let col = &table_def.columns[idx];
+            parts.push(
+                KeyColumnSpec::plain(idx, col.data_type.clone())
+                    .with_collation(col.effective_collation()),
+            );
         }
         Some(KeySchema::new(parts, true))
     }
@@ -1003,7 +1036,8 @@ impl PhysicalPlanner {
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_nullable(col.nullable)
                         .with_descending(part.descending)
-                        .with_prefix(part.prefix_len.map(|n| n as usize)),
+                        .with_prefix(part.prefix_len.map(|n| n as usize))
+                        .with_collation(table_def.index_part_collation(part)),
                 );
             }
             if valid && !parts.is_empty() {
@@ -1079,10 +1113,9 @@ impl PhysicalPlanner {
         if let Some(pk_cols) = table_def.primary_key() {
             for pk_name in &pk_cols {
                 if let Some(idx) = table_def.get_column_index(pk_name) {
-                    if crate::executor::key::is_decodable(
-                        &table_def.columns[idx].data_type,
-                        crate::collation::CollationId::Binary,
-                    ) {
+                    let col = &table_def.columns[idx];
+                    if crate::executor::key::is_decodable(&col.data_type, col.effective_collation())
+                    {
                         covered.insert(idx);
                     }
                 }
@@ -2593,6 +2626,7 @@ impl PhysicalPlanner {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             } => Ok(PhysicalPlan::CreateTable {
                 name,
                 columns,
@@ -2600,6 +2634,7 @@ impl PhysicalPlanner {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             }),
 
             LogicalPlan::CreateTableAs {
@@ -2609,6 +2644,7 @@ impl PhysicalPlanner {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None, None)?;
@@ -2619,6 +2655,7 @@ impl PhysicalPlanner {
                     indexes,
                     auto_increment,
                     if_not_exists,
+                    default_collation,
                     source: Box::new(source_plan),
                 })
             }
@@ -2707,10 +2744,16 @@ impl PhysicalPlanner {
             LogicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             } => Ok(PhysicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             }),
+
+            LogicalPlan::AlterDatabase { name, collation } => {
+                Ok(PhysicalPlan::AlterDatabase { name, collation })
+            }
 
             LogicalPlan::DropDatabase { name, if_exists } => {
                 Ok(PhysicalPlan::DropDatabase { name, if_exists })

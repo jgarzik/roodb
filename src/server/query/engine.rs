@@ -2029,6 +2029,12 @@ impl QueryEngine {
                     PrivilegeObject::Database(name.clone()),
                 )]
             }
+            ResolvedStatement::AlterDatabase { name, .. } => {
+                vec![RequiredPrivilege::new(
+                    Privilege::Alter,
+                    PrivilegeObject::Database(name.clone()),
+                )]
+            }
             ResolvedStatement::DropDatabase { name, .. } => {
                 vec![RequiredPrivilege::new(
                     Privilege::Drop,
@@ -2326,7 +2332,13 @@ impl QueryEngine {
                         self.lock_schema_change(&[(table.clone(), crate::txn::MdlMode::Exclusive)])
                             .await?;
                     }
-                    if crate::executor::ddl::alter_ops_add_index(ops) {
+                    let needs_online_sec_rebuild = {
+                        let catalog = self.catalog.read();
+                        catalog.get_table(table).is_some_and(|def| {
+                            crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                        })
+                    };
+                    if crate::executor::ddl::alter_ops_add_index(ops) || needs_online_sec_rebuild {
                         self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                             .await?;
                         // A RENAME among the operations moves the table's lock.
@@ -2587,6 +2599,9 @@ impl QueryEngine {
             kind: SchemaJobKind::AddIndexes {
                 table_id: def.id,
                 index_ids: new_index_ids,
+                replace_index_ids: Vec::new(),
+                column_collations: Vec::new(),
+                table_default_collation: None,
             },
             state: SchemaJobState::Running,
             cursor: None,
@@ -2753,6 +2768,9 @@ impl QueryEngine {
         };
 
         let old_ids: std::collections::HashSet<_> = old_def.indexes.iter().map(|i| i.id).collect();
+        let recollated_ids =
+            crate::executor::ddl::recollated_secondary_index_ids(&old_def, &new_def)
+                .unwrap_or_default();
         let mut new_index_ids = Vec::new();
         let job = if populated {
             let job_id = self
@@ -2766,6 +2784,63 @@ impl QueryEngine {
                     new_index_ids.push(idx.id);
                 }
             }
+            let mut column_collations = Vec::new();
+            let mut table_default_collation = None;
+            if !recollated_ids.is_empty() {
+                for new_col in &new_def.columns {
+                    if let Some(old_col) = old_def.get_column_by_id(new_col.id) {
+                        if old_col.effective_collation() != new_col.effective_collation() {
+                            column_collations.push((new_col.id, new_col.collation));
+                        }
+                    }
+                }
+                if new_def.default_collation != old_def.default_collation {
+                    table_default_collation = Some(new_def.default_collation);
+                }
+                let mut replacements = Vec::with_capacity(recollated_ids.len());
+                for &old_idx_id in &recollated_ids {
+                    if let Some(existing) = new_def.get_index_by_id(old_idx_id).cloned() {
+                        let new_parts: Vec<crate::catalog::IndexPart> = existing
+                            .parts
+                            .iter()
+                            .map(|p| {
+                                let new_col = new_def.index_part_collation(p);
+                                crate::catalog::IndexPart {
+                                    column_id: p.column_id,
+                                    descending: p.descending,
+                                    prefix_len: p.prefix_len,
+                                    collation: Some(new_col),
+                                }
+                            })
+                            .collect();
+                        let new_id = new_def.allocate_index_id();
+                        new_index_ids.push(new_id);
+                        replacements.push(crate::catalog::IndexDef {
+                            id: new_id,
+                            name: existing.name,
+                            parts: new_parts,
+                            unique: existing.unique,
+                            visible: existing.visible,
+                            comment: existing.comment,
+                            state: IndexState::WriteOnly { job_id },
+                        });
+                    }
+                }
+                for idx in &mut new_def.indexes {
+                    if recollated_ids.contains(&idx.id) {
+                        for p in &mut idx.parts {
+                            p.collation = Some(old_def.index_part_collation(p));
+                        }
+                    }
+                }
+                new_def.indexes.extend(replacements);
+                for col in &mut new_def.columns {
+                    if let Some(old_col) = old_def.get_column_by_id(col.id) {
+                        col.collation = old_col.collation;
+                    }
+                }
+                new_def.default_collation = old_def.default_collation;
+            }
             if new_index_ids.is_empty() {
                 None
             } else {
@@ -2775,6 +2850,9 @@ impl QueryEngine {
                     kind: SchemaJobKind::AddIndexes {
                         table_id: new_def.id,
                         index_ids: new_index_ids,
+                        replace_index_ids: recollated_ids,
+                        column_collations,
+                        table_default_collation,
                     },
                     state: SchemaJobState::Running,
                     cursor: None,
@@ -2865,7 +2943,11 @@ impl QueryEngine {
                     self.alter_table_rebuild(table, ops, *algorithm, *lock, true)
                         .await?;
                     Ok(true)
-                } else if crate::executor::ddl::alter_ops_add_index(ops) {
+                } else if crate::executor::ddl::alter_ops_add_index(ops)
+                    || self.catalog.read().get_table(table).is_some_and(|def| {
+                        crate::executor::ddl::alter_ops_rebuild_secondary_indexes(def, ops)
+                    })
+                {
                     self.online_alter_add_indexes(table, ops, *algorithm, *lock)
                         .await?;
                     Ok(true)
@@ -4938,7 +5020,8 @@ impl QueryEngine {
                     }
                 }
             }
-            PhysicalPlan::CreateDatabase { name, .. } => {
+            PhysicalPlan::CreateDatabase { name, .. }
+            | PhysicalPlan::AlterDatabase { name, .. } => {
                 names.push((database_lock(name), Exclusive));
             }
             PhysicalPlan::DropDatabase { name, .. } => {
@@ -5912,49 +5995,61 @@ impl QueryEngine {
         }
 
         // Extract table name, columns, constraints, indexes, and optional AS SELECT source
-        let (name, columns, constraints, indexes, auto_increment, if_not_exists, source_opt) =
-            match resolved {
-                crate::planner::logical::ResolvedStatement::CreateTable {
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                } => (
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    None,
-                ),
-                crate::planner::logical::ResolvedStatement::CreateTableAs {
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    source,
-                } => (
-                    name,
-                    columns,
-                    constraints,
-                    indexes,
-                    auto_increment,
-                    if_not_exists,
-                    Some(*source),
-                ),
-                _ => {
-                    return Ok(Some(Err(QueryError::new(
-                        1064,
-                        "42000",
-                        "Unexpected resolved statement for TEMPORARY TABLE",
-                    ))));
-                }
-            };
+        let (
+            name,
+            columns,
+            constraints,
+            indexes,
+            auto_increment,
+            if_not_exists,
+            default_collation,
+            source_opt,
+        ) = match resolved {
+            crate::planner::logical::ResolvedStatement::CreateTable {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                None,
+            ),
+            crate::planner::logical::ResolvedStatement::CreateTableAs {
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                source,
+            } => (
+                name,
+                columns,
+                constraints,
+                indexes,
+                auto_increment,
+                if_not_exists,
+                default_collation,
+                Some(*source),
+            ),
+            _ => {
+                return Ok(Some(Err(QueryError::new(
+                    1064,
+                    "42000",
+                    "Unexpected resolved statement for TEMPORARY TABLE",
+                ))));
+            }
+        };
 
         if crate::catalog::system_tables::is_system_table(&name) {
             return Ok(Some(Err(QueryError::new(
@@ -5990,7 +6085,9 @@ impl QueryEngine {
         // Its ID is this process's own: a temporary table's definition and rows
         // live exclusively in `self.temp` and never enter the shared catalog or Raft log.
         let table_id = crate::executor::encoding::local_table_id();
-        let mut table_def = crate::catalog::TableDef::new(&name).with_id(table_id);
+        let mut table_def = crate::catalog::TableDef::new(&name)
+            .default_collation(default_collation)
+            .with_id(table_id);
         table_def.is_temporary = true;
         for col in &columns {
             table_def = table_def.column(col.clone());

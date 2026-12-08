@@ -22,9 +22,9 @@ use super::analyze::AnalyzeTable;
 use super::auth::{AlterUser, CreateUser, DropUser, Grant, Revoke, SetPassword, ShowGrants};
 use super::context::TransactionContext;
 use super::ddl::{
-    AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex, CreateTable,
-    CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable, Materialize,
-    RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
+    AlterDatabase, AlterTable, AlterTableParams, CheckTable, CreateDatabase, CreateIndex,
+    CreateTable, CreateTableAs, CreateTableAsParams, DropDatabase, DropIndex, DropTable,
+    Materialize, RenameTable, ShowCreateTable, ShowIndex, TruncateTable,
 };
 use super::delete::{CompiledDeleteParams, Delete};
 use super::distinct::HashDistinct;
@@ -696,12 +696,43 @@ impl ExecutorEngine {
             .filter_map(|name| {
                 let idx = def.get_column_index(name)?;
                 let col = &def.columns[idx];
-                Some(crate::planner::key_span::KeyColumnSpec::plain(
-                    idx,
-                    col.data_type.clone(),
-                ))
+                Some(
+                    crate::planner::key_span::KeyColumnSpec::plain(idx, col.data_type.clone())
+                        .with_collation(col.effective_collation()),
+                )
             })
             .collect()
+    }
+
+    fn index_key_schema(
+        &self,
+        table: &crate::catalog::TableName,
+        index_id: super::encoding::IndexId,
+    ) -> Option<crate::planner::key_span::KeySchema> {
+        let def = self
+            .temp
+            .as_ref()
+            .and_then(|t| t.get_table(table))
+            .or_else(|| self.catalog.read().get_table(table).cloned())?;
+        let idx = def.get_index_by_id(index_id)?;
+        let mut parts = Vec::with_capacity(idx.parts.len());
+        for part in &idx.parts {
+            let col_idx = def.get_column_index_by_id(part.column_id)?;
+            let col = &def.columns[col_idx];
+            parts.push(
+                crate::planner::key_span::KeyColumnSpec::plain(col_idx, col.data_type.clone())
+                    .with_nullable(col.nullable)
+                    .with_descending(part.descending)
+                    .with_prefix(part.prefix_len.map(|n| n as usize))
+                    .with_collation(def.index_part_collation(part)),
+            );
+        }
+        Some(crate::planner::key_span::KeySchema::for_index(
+            idx.id,
+            idx.name.clone(),
+            parts,
+            idx.unique,
+        ))
     }
 
     fn table_indexes(
@@ -790,15 +821,17 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        vec![crate::planner::key_span::KeyColumnSpec::plain(
-                            *key_col_index,
-                            key_type.clone(),
-                        )],
-                        true,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            vec![crate::planner::key_span::KeyColumnSpec::plain(
+                                *key_col_index,
+                                key_type.clone(),
+                            )],
+                            true,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -846,19 +879,21 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    let parts = key_col_indices
-                        .iter()
-                        .zip(key_types.iter())
-                        .map(|(&ci, dt)| {
-                            crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
-                        })
-                        .collect();
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        parts,
-                        true,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        let parts = key_col_indices
+                            .iter()
+                            .zip(key_types.iter())
+                            .map(|(&ci, dt)| {
+                                crate::planner::key_span::KeyColumnSpec::plain(ci, dt.clone())
+                            })
+                            .collect();
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            parts,
+                            true,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -904,15 +939,17 @@ impl ExecutorEngine {
                     .as_ref()
                     .map(|_| Self::take_expr(exprs, cursor));
                 let sec_schema = (*index != super::encoding::ROWS).then(|| {
-                    crate::planner::key_span::KeySchema::for_index(
-                        *index,
-                        index_name.clone(),
-                        vec![crate::planner::key_span::KeyColumnSpec::plain(
-                            *key_col_index,
-                            key_type.clone(),
-                        )],
-                        false,
-                    )
+                    self.index_key_schema(table, *index).unwrap_or_else(|| {
+                        crate::planner::key_span::KeySchema::for_index(
+                            *index,
+                            index_name.clone(),
+                            vec![crate::planner::key_span::KeyColumnSpec::plain(
+                                *key_col_index,
+                                key_type.clone(),
+                            )],
+                            false,
+                        )
+                    })
                 });
                 let pk_parts = if *covering {
                     self.pk_key_parts(table)
@@ -1400,6 +1437,7 @@ impl ExecutorEngine {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(
@@ -1412,7 +1450,8 @@ impl ExecutorEngine {
                             raft_node.clone(),
                         )
                         .with_indexes(indexes.clone())
-                        .with_auto_increment(*auto_increment),
+                        .with_auto_increment(*auto_increment)
+                        .with_default_collation(*default_collation),
                     ))
                 } else {
                     Ok(Box::new(
@@ -1424,7 +1463,8 @@ impl ExecutorEngine {
                             self.catalog.clone(),
                         )
                         .with_indexes(indexes.clone())
-                        .with_auto_increment(*auto_increment),
+                        .with_auto_increment(*auto_increment)
+                        .with_default_collation(*default_collation),
                     ))
                 }
             }
@@ -1457,6 +1497,7 @@ impl ExecutorEngine {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
@@ -1466,6 +1507,7 @@ impl ExecutorEngine {
                     constraints: constraints.clone(),
                     indexes: indexes.clone(),
                     auto_increment: *auto_increment,
+                    default_collation: *default_collation,
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     raft_node: self.raft_node.clone(),
@@ -1624,11 +1666,13 @@ impl ExecutorEngine {
             PhysicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(CreateDatabase::with_raft(
                         name.clone(),
                         *if_not_exists,
+                        *collation,
                         self.catalog.clone(),
                         raft_node.clone(),
                     )))
@@ -1636,6 +1680,24 @@ impl ExecutorEngine {
                     Ok(Box::new(CreateDatabase::new(
                         name.clone(),
                         *if_not_exists,
+                        *collation,
+                        self.catalog.clone(),
+                    )))
+                }
+            }
+
+            PhysicalPlan::AlterDatabase { name, collation } => {
+                if let Some(ref raft_node) = self.raft_node {
+                    Ok(Box::new(AlterDatabase::with_raft(
+                        name.clone(),
+                        *collation,
+                        self.catalog.clone(),
+                        raft_node.clone(),
+                    )))
+                } else {
+                    Ok(Box::new(AlterDatabase::new(
+                        name.clone(),
+                        *collation,
                         self.catalog.clone(),
                     )))
                 }

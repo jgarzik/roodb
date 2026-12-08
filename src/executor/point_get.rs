@@ -16,7 +16,7 @@ use crate::server::session::UserVariables;
 
 use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, index_key_end, index_key_prefix};
+use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
@@ -276,7 +276,7 @@ impl Executor for PointGet {
         }
 
         // Encode the storage key using PK-based encoding
-        let storage_key = encode_pk_key(self.layout.id, &[key_datum]);
+        let storage_key = self.layout.encode_pk(&[key_datum]);
 
         // Do the O(log n) lookup
         let value = if let Some(ref ctx) = self.txn_context {

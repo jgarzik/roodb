@@ -436,11 +436,21 @@ impl ExplainOutput {
             PhysicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                ..
             } => {
                 writeln!(
                     out,
                     "{}CreateDatabase: {} (if_not_exists={})",
                     prefix, name, if_not_exists
+                )
+                .unwrap();
+            }
+
+            PhysicalPlan::AlterDatabase { name, collation } => {
+                writeln!(
+                    out,
+                    "{}AlterDatabase: {} (collation={})",
+                    prefix, name, collation
                 )
                 .unwrap();
             }

@@ -813,9 +813,9 @@ impl QueryEngine {
             PhysicalPlan::RenameTable { pairs } => {
                 pairs.iter().try_for_each(|(old_name, _)| changed(old_name))
             }
-            PhysicalPlan::CreateDatabase { .. } | PhysicalPlan::DropDatabase { .. } => {
-                Err(locked_or_active())
-            }
+            PhysicalPlan::CreateDatabase { .. }
+            | PhysicalPlan::AlterDatabase { .. }
+            | PhysicalPlan::DropDatabase { .. } => Err(locked_or_active()),
             _ => Ok(()),
         }
     }

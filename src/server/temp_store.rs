@@ -115,7 +115,7 @@ impl SessionStorage {
     /// this session.
     pub fn add_table(&self, def: TableDef) -> ExecutorResult<()> {
         let shape = def.row_shape()?;
-        let layout = TableLayout::new(def.id, shape);
+        let layout = TableLayout::new(def.id, shape).with_pk_key_parts(def.pk_key_parts());
         let (start, end) = table_range(def.id);
         let name = def.name.clone();
         let mut temp = self.temp.write();
@@ -138,7 +138,7 @@ impl SessionStorage {
     /// `def.name` while keeping all rows under `def.id`.
     pub fn replace_table(&self, old_name: &TableName, def: TableDef) -> ExecutorResult<()> {
         let shape = def.row_shape()?;
-        let layout = TableLayout::new(def.id, shape);
+        let layout = TableLayout::new(def.id, shape).with_pk_key_parts(def.pk_key_parts());
         let (start, end) = table_range(def.id);
         let new_name = def.name.clone();
         let mut temp = self.temp.write();
@@ -261,7 +261,7 @@ impl SessionStorage {
             return Ok(());
         }
         let shape = def.row_shape()?;
-        let layout = TableLayout::new(def.id, shape);
+        let layout = TableLayout::new(def.id, shape).with_pk_key_parts(def.pk_key_parts());
         let all_indexes = TableIndexes::from_table_def(def);
         let target_indexes: Vec<_> = all_indexes
             .indexes
@@ -342,7 +342,7 @@ impl SessionStorage {
         use crate::executor::datum::Datum;
         use crate::executor::ddl::convert_datum_for_rebuild;
         use crate::executor::encoding::{
-            decode_datum, encode_pk_key, encode_row_key, index_key_end, index_key_prefix, ROWS,
+            decode_datum, encode_row_key, index_key_end, index_key_prefix, ROWS,
         };
         use crate::executor::error::ExecutorError;
         use crate::executor::index_maint::{
@@ -383,8 +383,10 @@ impl SessionStorage {
         }
         new_def.is_temporary = true;
 
-        let old_layout = TableLayout::new(old_def.id, old_def.row_shape()?);
-        let new_layout = TableLayout::new(new_def.id, new_def.row_shape()?);
+        let old_layout = TableLayout::new(old_def.id, old_def.row_shape()?)
+            .with_pk_key_parts(old_def.pk_key_parts());
+        let new_layout = TableLayout::new(new_def.id, new_def.row_shape()?)
+            .with_pk_key_parts(new_def.pk_key_parts());
         let pk_col_indices: Vec<usize> = new_def
             .primary_index()
             .map(|pk| new_def.index_column_indices(pk))
@@ -490,7 +492,7 @@ impl SessionStorage {
                     }
                     pk_vals.push(v);
                 }
-                let rk = encode_pk_key(new_def.id, &pk_vals);
+                let rk = new_layout.encode_pk(&pk_vals);
                 if !seen_pks.insert(rk.clone()) {
                     let dup_val = pk_vals
                         .iter()
@@ -593,7 +595,7 @@ impl SessionStorage {
     ) -> ExecutorResult<(u64, u64)> {
         use crate::executor::datum::Datum;
         use crate::executor::ddl::convert_datum_for_rebuild;
-        use crate::executor::encoding::{encode_pk_key, encode_row_key};
+        use crate::executor::encoding::encode_row_key;
         use crate::executor::error::ExecutorError;
         use crate::executor::index_maint::{
             encode_index_key, encode_index_prefix, format_duplicate_values, TableIndexes,
@@ -605,7 +607,8 @@ impl SessionStorage {
             return Ok((0, 0));
         }
 
-        let layout = TableLayout::new(def.id, def.row_shape()?);
+        let layout =
+            TableLayout::new(def.id, def.row_shape()?).with_pk_key_parts(def.pk_key_parts());
         let pk_col_indices: Vec<usize> = def
             .primary_index()
             .map(|pk| def.index_column_indices(pk))
@@ -714,7 +717,7 @@ impl SessionStorage {
                     }
                     pk_vals.push(v);
                 }
-                let rk = encode_pk_key(def.id, &pk_vals);
+                let rk = layout.encode_pk(&pk_vals);
                 if !seen_pks.insert(rk.clone()) {
                     let dup_val = pk_vals
                         .iter()

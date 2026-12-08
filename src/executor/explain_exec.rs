@@ -235,7 +235,8 @@ fn public_visible_schemas(def: &TableDef) -> Vec<KeySchema> {
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_nullable(col.nullable)
                         .with_descending(part.descending)
-                        .with_prefix(part.prefix_len.map(|n| n as usize)),
+                        .with_prefix(part.prefix_len.map(|n| n as usize))
+                        .with_collation(def.index_part_collation(part)),
                 );
             } else {
                 valid = false;
@@ -874,6 +875,7 @@ fn collect_explain_rows(
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::DropIndex { .. }
         | PhysicalPlan::CreateDatabase { .. }
+        | PhysicalPlan::AlterDatabase { .. }
         | PhysicalPlan::DropDatabase { .. }
         | PhysicalPlan::CreateUser { .. }
         | PhysicalPlan::DropUser { .. }

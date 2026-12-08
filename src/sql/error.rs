@@ -96,5 +96,15 @@ impl From<sqlparser::parser::ParserError> for SqlError {
     }
 }
 
+impl From<crate::collation::CollationError> for SqlError {
+    fn from(err: crate::collation::CollationError) -> Self {
+        SqlError::Mysql {
+            code: err.mysql_code(),
+            state: err.sql_state(),
+            message: err.to_string(),
+        }
+    }
+}
+
 /// Result type for SQL operations
 pub type SqlResult<T> = Result<T, SqlError>;

@@ -61,6 +61,17 @@ pub enum SchemaJobKind {
     AddIndexes {
         table_id: TableId,
         index_ids: Vec<IndexId>,
+        /// Optional old `Public` index IDs to atomically drop and forget on
+        /// cutover (used by online collation-change index rebuilds).
+        #[serde(default)]
+        replace_index_ids: Vec<IndexId>,
+        /// Optional `(column_id, new_collation)` updates applied atomically on
+        /// cutover (used by online collation-change index rebuilds).
+        #[serde(default)]
+        column_collations: Vec<(u32, crate::collation::CollationId)>,
+        /// Optional new table default collation applied atomically on cutover.
+        #[serde(default)]
+        table_default_collation: Option<crate::collation::CollationId>,
     },
     /// `LOCK=SHARED` table rebuild staging rows under `new_table_id` before an
     /// atomic `SwitchTable` from `old_table_id`.
@@ -373,6 +384,7 @@ impl DdlJobRunner {
         let SchemaJobKind::AddIndexes {
             table_id,
             ref index_ids,
+            ..
         } = job.kind
         else {
             return Err(DdlJobError::Internal(
@@ -609,6 +621,19 @@ impl DdlJobRunner {
         interrupt: Option<&Interrupt>,
         held_exclusive_mdl: bool,
     ) -> Result<(), DdlJobError> {
+        let (replace_index_ids, column_collations, table_default_collation) = match &job.kind {
+            SchemaJobKind::AddIndexes {
+                replace_index_ids,
+                column_collations,
+                table_default_collation,
+                ..
+            } => (
+                replace_index_ids.as_slice(),
+                column_collations.as_slice(),
+                *table_default_collation,
+            ),
+            _ => (&[][..], &[][..], None),
+        };
         let mdl = if !held_exclusive_mdl {
             self.lock_table_by_id_exclusive(job.id, table_id).await?
         } else {
@@ -648,6 +673,11 @@ impl DdlJobRunner {
                     && idx.state == (IndexState::WriteOnly { job_id: job.id })
                 {
                     idx.state = IndexState::Public;
+                    if !replace_index_ids.is_empty() {
+                        for part in &mut idx.parts {
+                            part.collation = None;
+                        }
+                    }
                     promoted_any = true;
                 }
             }
@@ -656,20 +686,39 @@ impl DdlJobRunner {
                 return Ok(());
             }
 
-            let record = TableRecord { def: table_def };
-            let changes = vec![
-                replace_table(&record),
-                RowChange::delete(job_storage_key(job.id)),
-            ];
-            self.propose(ChangeSet::new_with_changes(changes))
-                .await
-                .map_err(|msg| {
-                    if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
-                        DdlJobError::NotPrimary
-                    } else {
-                        DdlJobError::Internal(msg)
+            for &(col_id, new_col) in column_collations {
+                if let Some(col) = table_def.columns.iter_mut().find(|c| c.id == col_id) {
+                    col.collation = new_col;
+                }
+            }
+            if let Some(tbl_col) = table_default_collation {
+                table_def.default_collation = tbl_col;
+            }
+            let mut dropped_old_ids = Vec::new();
+            if !replace_index_ids.is_empty() {
+                table_def.indexes.retain(|idx| {
+                    let drop_it = replace_index_ids.contains(&idx.id);
+                    if drop_it {
+                        dropped_old_ids.push(idx.id);
                     }
-                })
+                    !drop_it
+                });
+            }
+
+            let record = TableRecord { def: table_def };
+            let mut cs = ChangeSet::new();
+            cs.push(replace_table(&record));
+            cs.push(RowChange::delete(job_storage_key(job.id)));
+            for old_idx_id in dropped_old_ids {
+                cs.forget_index(table_id, old_idx_id);
+            }
+            self.propose(cs).await.map_err(|msg| {
+                if msg.contains("read-only") || msg.contains(NOT_PRIMARY) {
+                    DdlJobError::NotPrimary
+                } else {
+                    DdlJobError::Internal(msg)
+                }
+            })
         }
         .await;
 
@@ -696,6 +745,8 @@ impl DdlJobRunner {
         let SchemaJobKind::AddIndexes {
             table_id,
             ref index_ids,
+            ref replace_index_ids,
+            ..
         } = job.kind
         else {
             return Ok(());
@@ -718,6 +769,15 @@ impl DdlJobRunner {
                     }
                     !drop_it
                 });
+                if !replace_index_ids.is_empty() {
+                    for idx in &mut table_def.indexes {
+                        if replace_index_ids.contains(&idx.id) {
+                            for part in &mut idx.parts {
+                                part.collation = None;
+                            }
+                        }
+                    }
+                }
                 if !removed.is_empty() {
                     let record = TableRecord { def: table_def };
                     cs.push(replace_table(&record));
@@ -858,13 +918,15 @@ impl DdlJobRunner {
             old_def
                 .row_shape()
                 .map_err(|e| DdlJobError::Internal(e.to_string()))?,
-        );
+        )
+        .with_pk_key_parts(old_def.pk_key_parts());
         let new_layout = TableLayout::new(
             new_table_id,
             new_def
                 .row_shape()
                 .map_err(|e| DdlJobError::Internal(e.to_string()))?,
-        );
+        )
+        .with_pk_key_parts(new_def.pk_key_parts());
         let pk_col_indices: Vec<usize> = new_def
             .primary_index()
             .map(|pk| new_def.index_column_indices(pk))
@@ -1007,7 +1069,7 @@ impl DdlJobRunner {
                         .iter()
                         .map(|&i| new_row.get(i).cloned().unwrap_or(Datum::Null))
                         .collect();
-                    encode_pk_key(new_table_id, &pk_values)
+                    new_layout.encode_pk(&pk_values)
                 } else {
                     let rid = next_row_id;
                     next_row_id += 1;
@@ -1227,6 +1289,9 @@ mod tests {
             kind: SchemaJobKind::AddIndexes {
                 table_id: TableId(2048),
                 index_ids: vec![1, 2],
+                replace_index_ids: Vec::new(),
+                column_collations: Vec::new(),
+                table_default_collation: None,
             },
             state: SchemaJobState::Running,
             cursor: Some(vec![b't', 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 1]),

@@ -178,6 +178,7 @@ impl PredicatePushdown {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -186,6 +187,7 @@ impl PredicatePushdown {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source: Box::new(self.transform(*source)),
             },
 
@@ -333,6 +335,7 @@ impl FilterMerge {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -341,6 +344,7 @@ impl FilterMerge {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source: Box::new(self.transform(*source)),
             },
 
@@ -497,6 +501,7 @@ impl PredicateNormalize {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -505,6 +510,7 @@ impl PredicateNormalize {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source: Box::new(self.transform(*source)),
             },
 

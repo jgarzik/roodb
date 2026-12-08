@@ -508,6 +508,7 @@ async fn test_create_and_drop_table() {
         indexes: vec![],
         auto_increment: None,
         if_not_exists: false,
+        default_collation: roodb::catalog::DEFAULT_SCHEMA_COLLATION,
     };
 
     let mut exec = engine.build(create_plan).unwrap();

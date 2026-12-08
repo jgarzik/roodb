@@ -17,7 +17,7 @@ use crate::server::session::UserVariables;
 
 use super::context::TransactionContext;
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, encode_row_key};
+use super::encoding::encode_row_key;
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
@@ -361,7 +361,7 @@ impl Executor for Insert {
                     .iter()
                     .map(|&idx| row.get(idx).unwrap().clone())
                     .collect();
-                encode_pk_key(self.layout.id, &pk_values)
+                self.layout.encode_pk(&pk_values)
             } else {
                 encode_row_key(self.layout.id, row_id)
             };
@@ -684,7 +684,7 @@ pub(crate) async fn execute_odku(
             .iter()
             .map(|&idx| updated_row.get(idx).unwrap().clone())
             .collect();
-        encode_pk_key(layout.id, &pk_values)
+        layout.encode_pk(&pk_values)
     } else {
         old_rk.clone()
     };

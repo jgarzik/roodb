@@ -310,7 +310,6 @@ impl LsmRaftStorage {
     /// the log is applied, the catalog follows each entry instead.)
     async fn rebuild_catalog_from_system_tables(&self) -> Result<(), StorageError> {
         use crate::catalog::store::scan_rows;
-        use crate::executor::Datum;
 
         // Every table's record: its definition and its indexes.
         let mut records: Vec<TableRecord> = Vec::new();
@@ -331,15 +330,13 @@ impl LsmRaftStorage {
             }
         }
 
-        let database_names: Vec<String> = scan_rows(self.storage.as_ref(), SYSTEM_DATABASES)
-            .await
-            .map_err(read_err)?
-            .into_iter()
-            .filter_map(|stored| match stored.row.values().first() {
-                Some(Datum::String(name)) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
+        let databases: Vec<(String, crate::collation::CollationId)> =
+            scan_rows(self.storage.as_ref(), SYSTEM_DATABASES)
+                .await
+                .map_err(read_err)?
+                .iter()
+                .filter_map(|stored| crate::catalog::system_tables::row_to_database(&stored.row))
+                .collect();
         let view_defs: Vec<crate::catalog::ViewDef> =
             scan_rows(self.storage.as_ref(), SYSTEM_VIEWS)
                 .await
@@ -432,8 +429,8 @@ impl LsmRaftStorage {
 
         // Rebuild databases
         catalog.clear_user_databases();
-        for db_name in database_names {
-            catalog.register_database(db_name);
+        for (db_name, db_col) in databases {
+            catalog.register_database_with_collation(db_name, db_col);
         }
 
         // Rebuild procedures
@@ -1342,14 +1339,16 @@ impl LsmRaftStorage {
             return;
         }
         if table == system_table_id(SYSTEM_DATABASES) {
-            // Database name changes — update catalog directly
+            // Database name/collation changes — update catalog directly
             if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
-                if let Some(crate::executor::Datum::String(db_name)) = row.values().first() {
+                if let Some((db_name, db_col)) =
+                    crate::catalog::system_tables::row_to_database(&row)
+                {
                     let mut catalog = self.catalog.write();
                     if is_delete {
-                        let _ = catalog.drop_database(db_name);
+                        let _ = catalog.drop_database(&db_name);
                     } else {
-                        catalog.register_database(db_name.clone());
+                        catalog.register_database_with_collation(db_name, db_col);
                     }
                 }
             }
@@ -2100,6 +2099,7 @@ mod tests {
                 column_id: rec.def.columns[0].id,
                 descending: false,
                 prefix_len: None,
+                collation: None,
             }],
             unique: true,
             visible: true,

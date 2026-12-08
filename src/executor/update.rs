@@ -15,7 +15,7 @@ use crate::server::session::UserVariables;
 
 use super::context::TransactionContext;
 use super::datum::Datum;
-use super::encoding::{encode_pk_key, table_key_end, table_key_prefix};
+use super::encoding::{table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
@@ -190,7 +190,7 @@ impl Update {
                 .iter()
                 .map(|&idx| row.get(idx).unwrap().clone())
                 .collect();
-            encode_pk_key(self.layout.id, &pk_values)
+            self.layout.encode_pk(&pk_values)
         } else {
             old_key.clone()
         };
@@ -302,7 +302,7 @@ impl Update {
         let Some(key_datum) = super::key::for_point(key_datum, self.key_type.as_ref()) else {
             return Ok(());
         };
-        let storage_key = encode_pk_key(self.layout.id, &[key_datum]);
+        let storage_key = self.layout.encode_pk(&[key_datum]);
 
         let ctx = self.txn_context.as_ref().ok_or_else(|| {
             super::error::ExecutorError::Internal("UPDATE requires transaction context".to_string())
@@ -410,7 +410,7 @@ impl Update {
                 }
             }
             if valid {
-                storage_keys.push(encode_pk_key(self.layout.id, &tuple_vals));
+                storage_keys.push(self.layout.encode_pk(&tuple_vals));
             }
         }
         if storage_keys.is_empty() {

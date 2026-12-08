@@ -15,8 +15,14 @@ pub mod store;
 pub use name::TableName;
 pub use stats::TableStats;
 
+use crate::collation::CollationId;
 use crate::executor::rowcodec::TableLayout;
 pub mod system_tables;
+
+/// Default collation for newly created user databases, tables, and columns.
+/// Switched to `CollationId::DEFAULT` (`utf8mb4_0900_ai_ci`) once resolver and
+/// executor collation propagation lands.
+pub const DEFAULT_SCHEMA_COLLATION: CollationId = CollationId::Binary;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -238,11 +244,22 @@ pub struct ColumnDef {
     pub default: Option<String>,
     /// Auto-increment column
     pub auto_increment: bool,
+    /// Column collation (used for string columns; `Binary` for binary/blob).
+    #[serde(default = "default_schema_collation")]
+    pub collation: CollationId,
+}
+
+fn default_schema_collation() -> CollationId {
+    DEFAULT_SCHEMA_COLLATION
 }
 
 impl ColumnDef {
     /// Create a new column definition
     pub fn new(name: impl Into<String>, data_type: DataType) -> Self {
+        let collation = match data_type {
+            DataType::Blob | DataType::Geometry => CollationId::Binary,
+            _ => DEFAULT_SCHEMA_COLLATION,
+        };
         Self {
             id: 0,
             missing: None,
@@ -251,6 +268,22 @@ impl ColumnDef {
             nullable: true,
             default: None,
             auto_increment: false,
+            collation,
+        }
+    }
+
+    /// Set column collation.
+    #[must_use]
+    pub fn collation(mut self, collation: CollationId) -> Self {
+        self.collation = collation;
+        self
+    }
+
+    /// Effective collation for comparisons and index key encoding.
+    pub fn effective_collation(&self) -> CollationId {
+        match self.data_type {
+            DataType::Blob | DataType::Geometry => CollationId::Binary,
+            _ => self.collation,
         }
     }
 
@@ -303,6 +336,12 @@ pub struct IndexPart {
     pub descending: bool,
     /// Optional prefix length in characters (for string/binary prefix indexes).
     pub prefix_len: Option<u32>,
+    /// Optional collation override used during online collation-change index
+    /// rebuilds so the old `Public` index and new `WriteOnly` replacement index
+    /// encode keys under their respective collations simultaneously. `None`
+    /// inherits the owning column's [`ColumnDef::effective_collation`].
+    #[serde(default)]
+    pub collation: Option<CollationId>,
 }
 
 impl IndexPart {
@@ -312,6 +351,7 @@ impl IndexPart {
             column_id,
             descending: false,
             prefix_len: None,
+            collation: None,
         }
     }
 }
@@ -435,6 +475,9 @@ pub struct TableDef {
     pub indexes: Vec<IndexDef>,
     /// Whether this is a temporary table (session-scoped, not persisted)
     pub is_temporary: bool,
+    /// Default table collation (inherited by new string columns without explicit COLLATE).
+    #[serde(default = "default_schema_collation")]
+    pub default_collation: CollationId,
 }
 
 impl TableDef {
@@ -450,19 +493,74 @@ impl TableDef {
             next_index_id: 1,
             indexes: Vec::new(),
             is_temporary: false,
+            default_collation: DEFAULT_SCHEMA_COLLATION,
         }
+    }
+
+    /// Set the table's default collation.
+    #[must_use]
+    pub fn default_collation(mut self, collation: CollationId) -> Self {
+        self.default_collation = collation;
+        self
+    }
+
+    /// Effective collation for an index key part.
+    pub fn index_part_collation(&self, part: &IndexPart) -> CollationId {
+        part.collation.unwrap_or_else(|| {
+            self.get_column_by_id(part.column_id)
+                .map_or(CollationId::Binary, ColumnDef::effective_collation)
+        })
+    }
+
+    /// KeyPart descriptors for this table's primary key columns, in PK order.
+    pub fn pk_key_parts(&self) -> Vec<crate::executor::key::KeyPart> {
+        if let Some(pk) = self.primary_index() {
+            return pk
+                .parts
+                .iter()
+                .map(|part| crate::executor::key::KeyPart {
+                    descending: part.descending,
+                    prefix: part.prefix_len.map(|n| n as usize),
+                    collation: self.index_part_collation(part),
+                })
+                .collect();
+        }
+        if let Some(pk_names) = self.primary_key() {
+            return pk_names
+                .iter()
+                .map(|name| {
+                    let col = self
+                        .get_column(name)
+                        .map_or(CollationId::Binary, ColumnDef::effective_collation);
+                    crate::executor::key::KeyPart {
+                        descending: false,
+                        prefix: None,
+                        collation: col,
+                    }
+                })
+                .collect();
+        }
+        Vec::new()
     }
 
     /// Whether `other`, another version of this table's definition, stores
     /// and indexes its rows as this one does: the same table, the same
-    /// columns (by number, type, nullability and what a row without them
-    /// reads as) in the same order, and the same indexes. What only names
+    /// columns (by number, type, nullability, collation and what a row without
+    /// them reads as) in the same order, and the same indexes. What only names
     /// or describes - column and index names, defaults, constraints,
     /// index visibility and comments - may differ. A REPEATABLE READ
     /// snapshot taken before such a change can still read the table, as
     /// InnoDB's can after a change that only touches metadata.
     pub fn stores_rows_as(&self, other: &TableDef) -> bool {
-        let column = |c: &ColumnDef| (c.id, c.data_type.clone(), c.nullable, c.missing.clone());
+        let column = |c: &ColumnDef| {
+            (
+                c.id,
+                c.data_type.clone(),
+                c.nullable,
+                c.collation,
+                c.missing.clone(),
+            )
+        };
         let index = |i: &IndexDef| (i.id, i.parts.clone(), i.unique, i.state);
         self.id == other.id
             && self
@@ -983,6 +1081,7 @@ impl TableDef {
                 column_id: col.id,
                 descending: part.descending,
                 prefix_len: part.prefix_len,
+                collation: None,
             });
         }
         if spec.is_primary {
@@ -1304,8 +1403,8 @@ pub struct Catalog {
     schema_version: u64,
     /// `schema_version` again, for those who do not hold the catalog.
     version_cell: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Known databases
-    databases: HashSet<String>,
+    /// Known databases mapped to their default collation.
+    databases: HashMap<String, CollationId>,
     /// Stored procedures by name
     procedures: HashMap<(String, String), ProcedureDef>,
     /// Views by name
@@ -1329,9 +1428,15 @@ impl Catalog {
     /// Create a new empty catalog
     pub fn new() -> Self {
         // The databases every server has. The rest are created.
-        let databases = HashSet::from([
-            system_tables::SYSTEM_DATABASE.to_string(),
-            system_tables::INFORMATION_SCHEMA.to_string(),
+        let databases = HashMap::from([
+            (
+                system_tables::SYSTEM_DATABASE.to_string(),
+                CollationId::DEFAULT,
+            ),
+            (
+                system_tables::INFORMATION_SCHEMA.to_string(),
+                CollationId::Utf8mb3GeneralCi,
+            ),
         ]);
         Self {
             tables: HashMap::new(),
@@ -1482,19 +1587,53 @@ impl Catalog {
 
     // ============ Database operations ============
 
-    /// Create a database
+    /// Create a database with the default collation.
     pub fn create_database(&mut self, name: &str) -> Result<(), DatabaseError> {
-        if self.databases.contains(name) {
+        self.create_database_with_collation(name, DEFAULT_SCHEMA_COLLATION)
+    }
+
+    /// Create a database with an explicit default collation.
+    pub fn create_database_with_collation(
+        &mut self,
+        name: &str,
+        collation: CollationId,
+    ) -> Result<(), DatabaseError> {
+        if self.databases.contains_key(name) {
             return Err(DatabaseError::DatabaseExists(name.to_string()));
         }
-        self.databases.insert(name.to_string());
+        self.databases.insert(name.to_string(), collation);
         self.bump_version();
         Ok(())
     }
 
+    /// Update an existing database's default collation (`ALTER DATABASE`).
+    pub fn alter_database_collation(
+        &mut self,
+        name: &str,
+        collation: CollationId,
+    ) -> Result<(), DatabaseError> {
+        let Some(slot) = self.databases.get_mut(name) else {
+            return Err(DatabaseError::DatabaseNotFound(name.to_string()));
+        };
+        *slot = collation;
+        self.bump_version();
+        Ok(())
+    }
+
+    /// Default collation for `name`, or [`DEFAULT_SCHEMA_COLLATION`] if unknown.
+    pub fn database_collation(&self, name: &str) -> CollationId {
+        if let Some(&col) = self.databases.get(name) {
+            return col;
+        }
+        if name.eq_ignore_ascii_case(system_tables::INFORMATION_SCHEMA) {
+            return CollationId::Utf8mb3GeneralCi;
+        }
+        DEFAULT_SCHEMA_COLLATION
+    }
+
     /// Drop a database
     pub fn drop_database(&mut self, name: &str) -> Result<(), DatabaseError> {
-        if !self.databases.remove(name) {
+        if self.databases.remove(name).is_none() {
             return Err(DatabaseError::DatabaseNotFound(name.to_string()));
         }
         self.bump_version();
@@ -1504,13 +1643,13 @@ impl Catalog {
     /// Check if a database exists. (`information_schema` in any case, as
     /// MySQL has it.)
     pub fn database_exists(&self, name: &str) -> bool {
-        self.databases.contains(name)
+        self.databases.contains_key(name)
             || name.eq_ignore_ascii_case(system_tables::INFORMATION_SCHEMA)
     }
 
     /// List all databases (sorted)
     pub fn list_databases(&self) -> Vec<String> {
-        let mut dbs: Vec<String> = self.databases.iter().cloned().collect();
+        let mut dbs: Vec<String> = self.databases.keys().cloned().collect();
         dbs.sort();
         dbs
     }
@@ -1545,13 +1684,21 @@ impl Catalog {
 
     /// Register a database directly (for rebuilding from storage)
     pub fn register_database(&mut self, name: String) {
-        self.databases.insert(name);
+        self.databases
+            .entry(name)
+            .or_insert(DEFAULT_SCHEMA_COLLATION);
+    }
+
+    /// Register a database with an explicit collation (for rebuilding from storage
+    /// or applying replicated `mysql.databases` updates).
+    pub fn register_database_with_collation(&mut self, name: String, collation: CollationId) {
+        self.databases.insert(name, collation);
     }
 
     /// Clear the databases that were created (for re-initialization)
     pub fn clear_user_databases(&mut self) {
         self.databases
-            .retain(|name| system_tables::is_system_database(name));
+            .retain(|name, _| system_tables::is_system_database(name));
     }
 
     // ============ Table operations ============
@@ -1591,10 +1738,13 @@ impl Catalog {
             }
         }
 
-        // Validate table indexes: non-empty parts, valid column IDs, unique IDs
-        // and case-insensitive names within the table.
+        // Validate table indexes: non-empty parts, valid column IDs, unique IDs,
+        // and unique case-insensitive names among Public indexes (and within each
+        // WriteOnly job, allowing a WriteOnly replacement index to share a name
+        // with the Public index it is replacing during online collation changes).
         let mut seen_ids = HashSet::new();
-        let mut seen_names = HashSet::new();
+        let mut seen_public_names = HashSet::new();
+        let mut seen_writeonly_names: HashSet<(u64, String)> = HashSet::new();
         for index in &def.indexes {
             if index.parts.is_empty() {
                 return Err(CatalogError::InvalidConstraint(format!(
@@ -1615,8 +1765,17 @@ impl Catalog {
                 )));
             }
             let lower_name = index.name.to_ascii_lowercase();
-            if !seen_names.insert(lower_name) {
-                return Err(CatalogError::IndexExists(index.name.clone()));
+            match index.state {
+                IndexState::Public => {
+                    if !seen_public_names.insert(lower_name) {
+                        return Err(CatalogError::IndexExists(index.name.clone()));
+                    }
+                }
+                IndexState::WriteOnly { job_id } => {
+                    if !seen_writeonly_names.insert((job_id, lower_name)) {
+                        return Err(CatalogError::IndexExists(index.name.clone()));
+                    }
+                }
             }
             for part in &index.parts {
                 if def.get_column_by_id(part.column_id).is_none() {
@@ -1775,8 +1934,10 @@ impl Catalog {
         // is known but cannot be read.
         match def.row_shape() {
             Ok(shape) => {
-                self.layouts
-                    .insert(def.name.clone(), TableLayout::new(def.id, shape));
+                self.layouts.insert(
+                    def.name.clone(),
+                    TableLayout::new(def.id, shape).with_pk_key_parts(def.pk_key_parts()),
+                );
             }
             Err(e) => {
                 tracing::error!(table = %def.name, error = %e, "A table's columns give no row shape");
@@ -2311,6 +2472,7 @@ mod tests {
                 column_id: c_id,
                 descending: false,
                 prefix_len: Some(5),
+                collation: None,
             }],
             true,
             true,

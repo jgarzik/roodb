@@ -367,15 +367,45 @@ impl<'a> Resolver<'a> {
                 self.resolve_revoke(&revoke.privileges, objects, &revoke.grantees)
             }
 
-            // CREATE DATABASE / SCHEMA
+            // CREATE DATABASE / SCHEMA (and normalized ALTER DATABASE / SCHEMA)
             sp::Statement::CreateDatabase {
                 db_name,
                 if_not_exists,
+                default_charset,
+                default_collation,
                 ..
-            } => Ok(ResolvedStatement::CreateDatabase {
-                name: database_name(&db_name),
-                if_not_exists,
-            }),
+            } => {
+                use crate::collation::CollationId;
+                let raw_name = database_name(&db_name);
+                if let Some(target) = raw_name.strip_prefix(crate::sql::parser::ALTER_DB_SENTINEL) {
+                    let target_name = if target.is_empty() {
+                        self.database.clone().ok_or(SqlError::NoDatabaseSelected)?
+                    } else {
+                        target.to_string()
+                    };
+                    let inherited = self.catalog.database_collation(&target_name);
+                    let collation = CollationId::resolve_spec(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        inherited,
+                    )?;
+                    Ok(ResolvedStatement::AlterDatabase {
+                        name: target_name,
+                        collation,
+                    })
+                } else {
+                    let collation = CollationId::resolve_spec(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        crate::catalog::DEFAULT_SCHEMA_COLLATION,
+                    )?;
+                    Ok(ResolvedStatement::CreateDatabase {
+                        name: raw_name,
+                        if_not_exists,
+                        collation,
+                    })
+                }
+            }
 
             // ANALYZE TABLE
             sp::Statement::Analyze(analyze) => {
@@ -528,8 +558,12 @@ impl<'a> Resolver<'a> {
                 indexes,
                 auto_increment: None,
                 if_not_exists,
+                default_collation: src_def.default_collation,
             });
         }
+
+        let db_collation = self.catalog.database_collation(&name.database);
+        let table_collation = extract_create_table_collation(&create.table_options, db_collation)?;
 
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
@@ -544,7 +578,7 @@ impl<'a> Resolver<'a> {
             std::collections::HashMap::new();
 
         for col in &create.columns {
-            let col_def = convert_column_def(col)?;
+            let col_def = convert_column_def_with_default(col, table_collation)?;
             let lower = col_def.name.to_ascii_lowercase();
             if !seen_cols.insert(lower.clone()) {
                 return Err(SqlError::mysql(
@@ -689,6 +723,7 @@ impl<'a> Resolver<'a> {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation: table_collation,
                 source: Box::new(resolved),
             });
         }
@@ -702,16 +737,24 @@ impl<'a> Resolver<'a> {
             indexes,
             auto_increment,
             if_not_exists,
+            default_collation: table_collation,
         })
     }
 
     /// Resolve ALTER TABLE into a typed list of operations, ALGORITHM, and LOCK.
     fn resolve_alter_table(&self, alter: &sp::AlterTable) -> SqlResult<ResolvedStatement> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
-        use crate::sql::parser::{ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX};
+        use crate::sql::parser::{
+            ALTER_INDEX_VIS_PREFIX, ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL,
+            ALTER_TBL_CONVERT_SENTINEL,
+        };
 
         let table = self.canonical(&alter.name)?;
         reject_info_schema_write(&table)?;
+        let mut effective_table_collation = self
+            .table(&table)
+            .map(|t| t.default_collation)
+            .unwrap_or_else(|| self.catalog.database_collation(&table.database));
         let mut ops = Vec::new();
         let mut algorithm = AlterAlgorithm::Default;
         let mut lock = AlterLock::Default;
@@ -723,7 +766,8 @@ impl<'a> Resolver<'a> {
                     column_position,
                     ..
                 } => {
-                    let mut col = convert_column_def(column_def)?;
+                    let mut col =
+                        convert_column_def_with_default(column_def, effective_table_collation)?;
                     let inline_primary_key = column_def
                         .options
                         .iter()
@@ -797,6 +841,12 @@ impl<'a> Resolver<'a> {
                 } => {
                     let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let collation = resolve_alter_column_collation(
+                        &new_type,
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                        effective_table_collation,
+                    )?;
                     ops.push(AlterTableOp::ModifyColumn {
                         name: col_name.value.clone(),
                         data_type: new_type,
@@ -808,6 +858,7 @@ impl<'a> Resolver<'a> {
                         place: column_position
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
+                        collation,
                     });
                 }
                 sp::AlterTableOperation::ChangeColumn {
@@ -819,6 +870,12 @@ impl<'a> Resolver<'a> {
                 } => {
                     let new_type = convert_data_type(data_type)?;
                     let opts = extract_alter_column_options(options);
+                    let collation = resolve_alter_column_collation(
+                        &new_type,
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                        effective_table_collation,
+                    )?;
                     ops.push(AlterTableOp::ChangeColumn {
                         old_name: old_name.value.clone(),
                         new_name: new_name.value.clone(),
@@ -831,6 +888,7 @@ impl<'a> Resolver<'a> {
                         place: column_position
                             .as_ref()
                             .map(|p| convert_column_place(Some(p))),
+                        collation,
                     });
                 }
                 sp::AlterTableOperation::RenameColumn {
@@ -853,7 +911,36 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
-                    if let Some(idx_name) = column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX) {
+                    if column_name.value == ALTER_TBL_CHARSET_SENTINEL
+                        || column_name.value == ALTER_TBL_CONVERT_SENTINEL
+                    {
+                        let raw = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => match value {
+                                sp::Expr::Value(v) => match &v.value {
+                                    sp::Value::SingleQuotedString(s) => s.clone(),
+                                    _ => value.to_string(),
+                                },
+                                _ => value.to_string(),
+                            },
+                            _ => String::new(),
+                        };
+                        let (cs_part, col_part) = raw.split_once('|').unwrap_or((raw.as_str(), ""));
+                        let cs_opt = (!cs_part.is_empty()).then_some(cs_part);
+                        let col_opt = (!col_part.is_empty()).then_some(col_part);
+                        let resolved = crate::collation::CollationId::resolve_spec(
+                            cs_opt,
+                            col_opt,
+                            effective_table_collation,
+                        )?;
+                        effective_table_collation = resolved;
+                        if column_name.value == ALTER_TBL_CONVERT_SENTINEL {
+                            ops.push(AlterTableOp::ConvertToCollation(resolved));
+                        } else {
+                            ops.push(AlterTableOp::DefaultCollation(resolved));
+                        }
+                    } else if let Some(idx_name) =
+                        column_name.value.strip_prefix(ALTER_INDEX_VIS_PREFIX)
+                    {
                         let visible = match op {
                             sp::AlterColumnOperation::SetDefault { value } => {
                                 !value.to_string().to_uppercase().contains("INVISIBLE")
@@ -4318,8 +4405,63 @@ pub fn convert_column_def_pub(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
     convert_column_def(col)
 }
 
-/// Convert column definition
+/// Convert column definition using the default schema collation.
 fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
+    convert_column_def_with_default(col, crate::catalog::DEFAULT_SCHEMA_COLLATION)
+}
+
+/// Resolve an optional `(charset, collation)` pair on a column (supporting
+/// `BINARY_COLLATE_SENTINEL` for `VARCHAR(n) BINARY`).
+fn resolve_column_collation_spec(
+    data_type: &DataType,
+    charset_name: Option<&str>,
+    collation_name: Option<&str>,
+    inherited: crate::collation::CollationId,
+) -> SqlResult<crate::collation::CollationId> {
+    use crate::collation::{CharsetId, CollationError, CollationId};
+    if matches!(data_type, DataType::Blob | DataType::Geometry) {
+        return Ok(CollationId::Binary);
+    }
+    if collation_name == Some(crate::sql::parser::BINARY_COLLATE_SENTINEL) {
+        let cs = match charset_name {
+            Some(name) => CharsetId::from_name(name)
+                .ok_or_else(|| CollationError::UnknownCharset(name.to_string()))?,
+            None => inherited.charset(),
+        };
+        return Ok(cs.binary_collation());
+    }
+    Ok(CollationId::resolve_spec(
+        charset_name,
+        collation_name,
+        inherited,
+    )?)
+}
+
+fn resolve_alter_column_collation(
+    data_type: &DataType,
+    charset_name: Option<&str>,
+    collation_name: Option<&str>,
+    table_default: crate::collation::CollationId,
+) -> SqlResult<Option<crate::collation::CollationId>> {
+    if matches!(data_type, DataType::Varchar(_) | DataType::Text) {
+        Ok(Some(resolve_column_collation_spec(
+            data_type,
+            charset_name,
+            collation_name,
+            table_default,
+        )?))
+    } else if matches!(data_type, DataType::Blob | DataType::Geometry) {
+        Ok(Some(crate::collation::CollationId::Binary))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Convert column definition with an inherited table default collation.
+fn convert_column_def_with_default(
+    col: &sp::ColumnDef,
+    table_default_collation: crate::collation::CollationId,
+) -> SqlResult<ColumnDef> {
     let name = col.name.value.clone();
 
     // Check if this is a VARCHAR with length > 65535 (would be promoted to TEXT)
@@ -4341,7 +4483,9 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
 
     let data_type = convert_data_type(&col.data_type)?;
 
-    let mut col_def = ColumnDef::new(name, data_type);
+    let mut col_def = ColumnDef::new(name, data_type.clone());
+    let mut col_charset: Option<String> = None;
+    let mut col_collation: Option<String> = None;
 
     for option in &col.options {
         match &option.option {
@@ -4353,6 +4497,22 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
             }
             sp::ColumnOption::Default(expr) => {
                 col_def = col_def.default(expr.to_string());
+            }
+            sp::ColumnOption::CharacterSet(name) => {
+                col_charset = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            sp::ColumnOption::Collation(name) => {
+                col_collation = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
             }
             sp::ColumnOption::Unique(_) => {
                 // Unique constraint on column — no special handling needed
@@ -4374,6 +4534,14 @@ fn convert_column_def(col: &sp::ColumnDef) -> SqlResult<ColumnDef> {
             _ => {}
         }
     }
+
+    let resolved_collation = resolve_column_collation_spec(
+        &data_type,
+        col_charset.as_deref(),
+        col_collation.as_deref(),
+        table_default_collation,
+    )?;
+    col_def = col_def.collation(resolved_collation);
 
     // MySQL 8.0+ allows defaults on TEXT/BLOB columns (relaxed from older versions)
 
@@ -4920,6 +5088,8 @@ struct AlterColOptions {
     auto_increment: bool,
     inline_primary_key: bool,
     inline_unique: bool,
+    charset: Option<String>,
+    collation: Option<String>,
 }
 
 fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
@@ -4929,12 +5099,30 @@ fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions
         auto_increment: false,
         inline_primary_key: false,
         inline_unique: false,
+        charset: None,
+        collation: None,
     };
     for option in options {
         match option {
             sp::ColumnOption::Null => out.nullable = true,
             sp::ColumnOption::NotNull => out.nullable = false,
             sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
+            sp::ColumnOption::CharacterSet(name) => {
+                out.charset = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            sp::ColumnOption::Collation(name) => {
+                out.collation = Some(
+                    name.0
+                        .last()
+                        .map(|p| p.to_string().trim_matches('`').to_string())
+                        .unwrap_or_default(),
+                );
+            }
             sp::ColumnOption::PrimaryKey(_) => {
                 out.nullable = false;
                 out.inline_primary_key = true;
@@ -5043,6 +5231,50 @@ fn parse_auto_increment_value(val: &sp::Value) -> SqlResult<u64> {
             "Invalid AUTO_INCREMENT value '{other}'"
         ))),
     }
+}
+
+fn extract_create_table_collation(
+    opts: &sp::CreateTableOptions,
+    inherited: crate::collation::CollationId,
+) -> SqlResult<crate::collation::CollationId> {
+    let list = match opts {
+        sp::CreateTableOptions::Plain(v)
+        | sp::CreateTableOptions::With(v)
+        | sp::CreateTableOptions::Options(v)
+        | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+        sp::CreateTableOptions::None => return Ok(inherited),
+    };
+    let mut charset_name: Option<String> = None;
+    let mut collation_name: Option<String> = None;
+    for opt in list {
+        if let sp::SqlOption::KeyValue { key, value } = opt {
+            let k = key.value.to_ascii_uppercase();
+            let val_str = match value {
+                sp::Expr::Identifier(id) => id.value.clone(),
+                sp::Expr::Value(v) => match &v.value {
+                    sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                        s.clone()
+                    }
+                    _ => value.to_string().trim_matches('\'').to_string(),
+                },
+                _ => value.to_string().trim_matches('`').to_string(),
+            };
+            if k == "CHARSET"
+                || k == "DEFAULT CHARSET"
+                || k == "CHARACTER SET"
+                || k == "DEFAULT CHARACTER SET"
+            {
+                charset_name = Some(val_str);
+            } else if k == "COLLATE" || k == "DEFAULT COLLATE" {
+                collation_name = Some(val_str);
+            }
+        }
+    }
+    Ok(crate::collation::CollationId::resolve_spec(
+        charset_name.as_deref(),
+        collation_name.as_deref(),
+        inherited,
+    )?)
 }
 
 fn extract_create_table_auto_increment(opts: &sp::CreateTableOptions) -> SqlResult<Option<u64>> {

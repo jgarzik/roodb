@@ -115,6 +115,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
@@ -122,6 +123,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
             }),
             ResolvedStatement::CreateTableAs {
                 name,
@@ -130,6 +132,7 @@ impl LogicalPlanBuilder {
                 indexes,
                 auto_increment,
                 if_not_exists,
+                default_collation,
                 source,
             } => {
                 let source_plan = Self::build(*source)?;
@@ -140,6 +143,7 @@ impl LogicalPlanBuilder {
                     indexes,
                     auto_increment,
                     if_not_exists,
+                    default_collation,
                     source: Box::new(source_plan),
                 })
             }
@@ -294,10 +298,15 @@ impl LogicalPlanBuilder {
             ResolvedStatement::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             } => Ok(LogicalPlan::CreateDatabase {
                 name,
                 if_not_exists,
+                collation,
             }),
+            ResolvedStatement::AlterDatabase { name, collation } => {
+                Ok(LogicalPlan::AlterDatabase { name, collation })
+            }
             ResolvedStatement::DropDatabase { name, if_exists } => {
                 Ok(LogicalPlan::DropDatabase { name, if_exists })
             }

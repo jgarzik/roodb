@@ -17,9 +17,7 @@ use crate::txn::MvccStorage;
 
 use super::context::{RowStream, TransactionContext};
 use super::datum::Datum;
-use super::encoding::{
-    encode_pk_key, index_key_end, index_key_prefix, table_key_end, table_key_prefix,
-};
+use super::encoding::{index_key_end, index_key_prefix, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
 use super::eval::StrictFlags;
 use super::exec_expr::eval;
@@ -239,8 +237,7 @@ impl Executor for MultiGet {
                 }
             }
             if valid {
-                self.storage_keys
-                    .push(encode_pk_key(self.layout.id, &tuple_vals));
+                self.storage_keys.push(self.layout.encode_pk(&tuple_vals));
             }
         }
         // Sort ascending & deduplicate: ensures deterministic output, avoids
