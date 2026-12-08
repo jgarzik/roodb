@@ -316,7 +316,7 @@ impl TypeChecker {
                         .as_ref()
                         .is_some_and(|e| Self::expr_has_non_aggregate_column(e))
             }
-            ResolvedExpr::UserVariable { .. } => false,
+            ResolvedExpr::UserVariable { .. } | ResolvedExpr::SystemVariable { .. } => false,
             _ => false,
         }
     }

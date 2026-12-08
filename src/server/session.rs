@@ -232,6 +232,14 @@ pub struct Session {
     pub character_set_client: crate::collation::CharsetId,
     /// Results character set (`@@SESSION.character_set_results`; `None` when set to `NULL`)
     pub character_set_results: Option<crate::collation::CharsetId>,
+    /// Session `auto_increment_increment` (1..=65535, default 1)
+    pub auto_increment_increment: u64,
+    /// Session `auto_increment_offset` (1..=65535, default 1)
+    pub auto_increment_offset: u64,
+    /// Session `time_zone` (default `"SYSTEM"`)
+    pub time_zone: String,
+    /// Session overrides for MySQL 8.0 compatibility system variables
+    pub compat_sysvars: HashMap<crate::sql::SysVar, crate::sql::SysVarValue>,
 }
 
 impl Session {
@@ -279,6 +287,10 @@ impl Session {
             collation_connection: crate::collation::CollationId::DEFAULT,
             character_set_client: crate::collation::CharsetId::Utf8mb4,
             character_set_results: Some(crate::collation::CharsetId::Utf8mb4),
+            auto_increment_increment: 1,
+            auto_increment_offset: 1,
+            time_zone: "SYSTEM".to_string(),
+            compat_sysvars: HashMap::new(),
             // Temporary tables
         }
     }
@@ -330,6 +342,21 @@ impl Session {
         self.foreign_key_checks = defaults.foreign_key_checks;
     }
 
+    /// Take the `GLOBAL` values of dynamic system variables, as a session does
+    /// at login and reset.
+    pub fn apply_global_sysvars(&mut self, global: &crate::sql::GlobalSysVars) {
+        self.sql_mode = global.sql_mode;
+        self.diagnostics.set_max_error_count(global.max_error_count);
+        self.auto_increment_increment = global.auto_increment_increment;
+        self.auto_increment_offset = global.auto_increment_offset;
+        self.collation_connection = global.collation_connection;
+        self.character_set_client = global.character_set_client;
+        self.character_set_results = global.character_set_results;
+        self.time_zone = global.time_zone.clone();
+        self.compat_sysvars = global.compat.clone();
+        self.sync_sql_mode_flags();
+    }
+
     /// Return the session to its state at login: variables, SQL modes,
     /// autocommit, isolation level, warnings and SQL-level prepared
     /// statements. The user, the selected database and any open
@@ -347,6 +374,10 @@ impl Session {
         self.diagnostics.clear();
         self.sql_prepared_stmts.clear();
         self.sql_mode = SqlMode::DEFAULT;
+        self.auto_increment_increment = 1;
+        self.auto_increment_offset = 1;
+        self.time_zone = "SYSTEM".to_string();
+        self.compat_sysvars.clear();
         self.user_variables.write().clear();
         self.init_eval_flags();
     }

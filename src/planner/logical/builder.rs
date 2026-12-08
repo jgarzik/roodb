@@ -1736,6 +1736,7 @@ impl LogicalPlanBuilder {
                 )
             }
             ResolvedExpr::UserVariable { name } => format!("@{}", name),
+            ResolvedExpr::SystemVariable { display_name, .. } => display_name.clone(),
             ResolvedExpr::Case { .. } => "CASE".to_string(),
             ResolvedExpr::BooleanTest { expr, test } => {
                 format!("{} IS {:?}", Self::expr_to_sql(expr), test)

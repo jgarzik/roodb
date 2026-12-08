@@ -1105,6 +1105,7 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
             ResolvedExpr::Literal(_) => {}
             ResolvedExpr::Column(_)
             | ResolvedExpr::UserVariable { .. }
+            | ResolvedExpr::SystemVariable { .. }
             | ResolvedExpr::ScalarSubquery { .. }
             | ResolvedExpr::InSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. }

@@ -194,6 +194,12 @@ pub enum ResolvedExpr {
     },
     /// User variable reference (@var)
     UserVariable { name: String },
+    /// System variable reference (@@[global.|session.|local.]var)
+    SystemVariable {
+        var: crate::sql::SysVar,
+        scope: crate::sql::SysVarScope,
+        display_name: String,
+    },
     /// CASE expression (simple and searched)
     Case {
         /// Simple CASE: the operand to compare against; None for searched CASE
@@ -277,6 +283,13 @@ impl ResolvedExpr {
                 _ => CollationAttr::numeric(connection_collation),
             },
             ResolvedExpr::UserVariable { .. } => CollationAttr::implicit(connection_collation),
+            ResolvedExpr::SystemVariable { var, .. } => {
+                if var.data_type().is_string() {
+                    CollationAttr::sysconst(connection_collation)
+                } else {
+                    CollationAttr::numeric(connection_collation)
+                }
+            }
             ResolvedExpr::Cast { target_type, .. } => match target_type {
                 DataType::Blob | DataType::Geometry => CollationAttr::implicit(CollationId::Binary),
                 DataType::Varchar(_) | DataType::Text => {
@@ -456,6 +469,7 @@ impl ResolvedExpr {
             ResolvedExpr::BooleanTest { .. } => DataType::Boolean,
             ResolvedExpr::Cast { target_type, .. } => target_type.clone(),
             ResolvedExpr::UserVariable { .. } => DataType::Text,
+            ResolvedExpr::SystemVariable { var, .. } => var.data_type(),
             ResolvedExpr::Case { result_type, .. } => result_type.clone(),
             ResolvedExpr::ScalarSubquery { result_type, .. } => result_type.clone(),
             ResolvedExpr::InSubquery { .. } => DataType::Boolean,
@@ -483,6 +497,7 @@ impl ResolvedExpr {
             ResolvedExpr::BooleanTest { .. } => false, // Always returns true/false, never NULL
             ResolvedExpr::Cast { expr, .. } => expr.is_nullable(),
             ResolvedExpr::UserVariable { .. } => true,
+            ResolvedExpr::SystemVariable { var, .. } => var.is_nullable(),
             ResolvedExpr::Case {
                 results,
                 else_result,

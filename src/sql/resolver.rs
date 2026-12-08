@@ -4410,9 +4410,36 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Resolve a `@@[global.|session.|local.]var` reference in a general expression.
+    fn resolve_system_variable(
+        explicit_scope: Option<crate::sql::SysVarScope>,
+        raw_name: &str,
+        display_name: &str,
+    ) -> SqlResult<ResolvedExpr> {
+        let lower = raw_name.trim().to_ascii_lowercase();
+        let Some(var) = crate::sql::SysVar::lookup(&lower) else {
+            return Err(SqlError::mysql(
+                1193,
+                "HY000",
+                format!("Unknown system variable '{lower}'"),
+            ));
+        };
+        let scope = var
+            .resolve_read_scope(explicit_scope)
+            .map_err(|(code, state, msg)| SqlError::mysql(code, state, msg))?;
+        Ok(ResolvedExpr::SystemVariable {
+            var,
+            scope,
+            display_name: display_name.to_ascii_lowercase(),
+        })
+    }
+
     /// Resolve expression
     fn resolve_expr(&self, expr: &sp::Expr, scope: &Scope) -> SqlResult<ResolvedExpr> {
         match expr {
+            sp::Expr::Identifier(ident) if ident.value.starts_with("@@") => {
+                Self::resolve_system_variable(None, &ident.value[2..], &ident.value)
+            }
             sp::Expr::Identifier(ident)
                 if ident.value.starts_with('@') && !ident.value.starts_with("@@") =>
             {
@@ -4422,7 +4449,28 @@ impl<'a> Resolver<'a> {
             }
             sp::Expr::Identifier(ident) => self.resolve_column(None, &ident.value, scope),
             sp::Expr::CompoundIdentifier(idents) => {
-                if idents.len() == 2 {
+                if idents.len() == 2 && idents[0].value.starts_with("@@") {
+                    let raw_scope = &idents[0].value[2..];
+                    let explicit_scope = if raw_scope.eq_ignore_ascii_case("global") {
+                        crate::sql::SysVarScope::Global
+                    } else if raw_scope.eq_ignore_ascii_case("session")
+                        || raw_scope.eq_ignore_ascii_case("local")
+                    {
+                        crate::sql::SysVarScope::Session
+                    } else {
+                        return Err(SqlError::mysql(
+                            1193,
+                            "HY000",
+                            format!("Unknown system variable '{}'", idents[1].value),
+                        ));
+                    };
+                    let display = format!(
+                        "@@{}.{}",
+                        raw_scope.to_ascii_lowercase(),
+                        idents[1].value.to_ascii_lowercase()
+                    );
+                    Self::resolve_system_variable(Some(explicit_scope), &idents[1].value, &display)
+                } else if idents.len() == 2 {
                     self.resolve_column(Some(&idents[0].value), &idents[1].value, scope)
                 } else {
                     Err(SqlError::Unsupported("Compound identifier".to_string()))

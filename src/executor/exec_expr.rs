@@ -524,6 +524,13 @@ pub enum ExecExpr {
     },
     /// User variable read `@var` (name pre-lowercased).
     UserVariable(String),
+    /// System variable read `@@[global.|session.|local.]var`, backed by a
+    /// precomputed reserved slot in `EvalCtx::vars` populated per statement.
+    SystemVariable {
+        var: crate::sql::SysVar,
+        scope: crate::sql::SysVarScope,
+        slot_key: String,
+    },
     Case {
         operand: Option<Box<ExecExpr>>,
         conditions: Vec<ExecExpr>,
@@ -604,6 +611,11 @@ impl ExecExpr {
             ResolvedExpr::Literal(Literal::Placeholder(idx)) => ExecExpr::Param(*idx),
             ResolvedExpr::Literal(lit) => ExecExpr::Literal(Datum::from_literal(lit)),
             ResolvedExpr::UserVariable { name } => ExecExpr::UserVariable(name.to_lowercase()),
+            ResolvedExpr::SystemVariable { var, scope, .. } => ExecExpr::SystemVariable {
+                var: *var,
+                scope: *scope,
+                slot_key: crate::sql::SysVar::slot_key(*scope, *var),
+            },
 
             ResolvedExpr::BinaryOp {
                 left,
@@ -991,6 +1003,7 @@ impl ExecExpr {
             | ExecExpr::Param(_)
             | ExecExpr::Column(_)
             | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
             | ExecExpr::WindowFunction => false,
         }
     }
@@ -1060,6 +1073,7 @@ impl ExecExpr {
             | ExecExpr::Param(_)
             | ExecExpr::Column(_)
             | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
             | ExecExpr::WindowFunction => false,
         }
     }
@@ -1129,6 +1143,7 @@ impl ExecExpr {
             | ExecExpr::Param(_)
             | ExecExpr::Column(_)
             | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
             | ExecExpr::ScalarSubquery { .. }
             | ExecExpr::ExistsSubquery { .. }
             | ExecExpr::WindowFunction => false,
@@ -1225,6 +1240,107 @@ impl ExecExpr {
             }
             ExecExpr::Literal(_)
             | ExecExpr::Param(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
+            | ExecExpr::WindowFunction => {}
+        }
+    }
+
+    /// Collect all system variables referenced anywhere in this expression
+    /// (including nested subqueries) so `QueryEngine` can snapshot their live
+    /// values once per statement execution.
+    pub fn collect_sysvars(&self, out: &mut Vec<(crate::sql::SysVarScope, crate::sql::SysVar)>) {
+        match self {
+            ExecExpr::SystemVariable { var, scope, .. } => {
+                let entry = (*scope, *var);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::Function { args: v, .. } => {
+                for e in v {
+                    e.collect_sysvars(out);
+                }
+            }
+            ExecExpr::Correlated { test, query, .. } => {
+                if let SubqueryTest::In { expr, .. } = test {
+                    expr.collect_sysvars(out);
+                }
+                collect_sysvars_in_select(query, out);
+            }
+            ExecExpr::Awaits(expr)
+            | ExecExpr::Assign { expr, .. }
+            | ExecExpr::UnaryOp { expr, .. }
+            | ExecExpr::IsNull { expr, .. }
+            | ExecExpr::BooleanTest { expr, .. }
+            | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::Regex { expr, .. }
+            | ExecExpr::Cast { expr, .. } => expr.collect_sysvars(out),
+            ExecExpr::BinaryOp { left, right, .. } => {
+                left.collect_sysvars(out);
+                right.collect_sysvars(out);
+            }
+            ExecExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_sysvars(out);
+                low.collect_sysvars(out);
+                high.collect_sysvars(out);
+            }
+            ExecExpr::InDynamic { expr, list, .. } => {
+                expr.collect_sysvars(out);
+                for item in list {
+                    item.collect_sysvars(out);
+                }
+            }
+            ExecExpr::InParameterized { expr, items, .. } => {
+                expr.collect_sysvars(out);
+                for item in items {
+                    item.collect_sysvars(out);
+                }
+            }
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.collect_sysvars(out);
+                then_expr.collect_sysvars(out);
+                else_expr.collect_sysvars(out);
+            }
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    op.collect_sysvars(out);
+                }
+                for c in conditions {
+                    c.collect_sysvars(out);
+                }
+                for r in results {
+                    r.collect_sysvars(out);
+                }
+                if let Some(el) = else_result {
+                    el.collect_sysvars(out);
+                }
+            }
+            ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
+                collect_sysvars_in_select(query, out);
+            }
+            ExecExpr::InSubquery { expr, query, .. } => {
+                expr.collect_sysvars(out);
+                collect_sysvars_in_select(query, out);
+            }
+            ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::Column(_)
             | ExecExpr::UserVariable(_)
             | ExecExpr::WindowFunction => {}
         }
@@ -1533,8 +1649,137 @@ fn collect_resolved_expr_columns_inner(
                 stack.push(inner);
                 collect_outer_refs_in_select(query, out);
             }
-            ResolvedExpr::Literal(_) | ResolvedExpr::UserVariable { .. } => {}
+            ResolvedExpr::Literal(_)
+            | ResolvedExpr::UserVariable { .. }
+            | ResolvedExpr::SystemVariable { .. } => {}
         }
+    }
+}
+
+fn collect_sysvars_in_resolved_expr(
+    root: &ResolvedExpr,
+    out: &mut Vec<(crate::sql::SysVarScope, crate::sql::SysVar)>,
+) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            ResolvedExpr::SystemVariable { var, scope, .. } => {
+                let entry = (*scope, *var);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::Collate { expr, .. } => stack.push(expr),
+            ResolvedExpr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            ResolvedExpr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for item in list {
+                    stack.push(item);
+                }
+            }
+            ResolvedExpr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for c in conditions {
+                    stack.push(c);
+                }
+                for r in results {
+                    stack.push(r);
+                }
+                if let Some(el) = else_result {
+                    stack.push(el);
+                }
+            }
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    stack.push(a);
+                }
+                for p in partition_by {
+                    stack.push(p);
+                }
+                for (o, _) in order_by {
+                    stack.push(o);
+                }
+            }
+            ResolvedExpr::ScalarSubquery { query, .. }
+            | ResolvedExpr::ExistsSubquery { query, .. } => {
+                collect_sysvars_in_select(query, out);
+            }
+            ResolvedExpr::InSubquery { expr, query, .. } => {
+                stack.push(expr);
+                collect_sysvars_in_select(query, out);
+            }
+            ResolvedExpr::Column(_)
+            | ResolvedExpr::Literal(_)
+            | ResolvedExpr::UserVariable { .. } => {}
+        }
+    }
+}
+
+fn collect_sysvars_in_select(
+    select: &ResolvedSelect,
+    out: &mut Vec<(crate::sql::SysVarScope, crate::sql::SysVar)>,
+) {
+    for item in &select.columns {
+        if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+            collect_sysvars_in_resolved_expr(expr, out);
+        }
+    }
+    for tbl in &select.from {
+        if let Some(ref inner) = tbl.inner_query {
+            collect_sysvars_in_select(inner, out);
+        }
+    }
+    for join in &select.joins {
+        if let Some(ref inner) = join.table.inner_query {
+            collect_sysvars_in_select(inner, out);
+        }
+        if let Some(ref cond) = join.condition {
+            collect_sysvars_in_resolved_expr(cond, out);
+        }
+    }
+    if let Some(f) = &select.filter {
+        collect_sysvars_in_resolved_expr(f, out);
+    }
+    for g in &select.group_by {
+        collect_sysvars_in_resolved_expr(g, out);
+    }
+    if let Some(h) = &select.having {
+        collect_sysvars_in_resolved_expr(h, out);
+    }
+    for o in &select.order_by {
+        collect_sysvars_in_resolved_expr(&o.expr, out);
     }
 }
 
@@ -1694,6 +1939,12 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
         ExecExpr::UserVariable(name) => {
             Ok(ctx.vars.read().get(name).cloned().unwrap_or(Datum::Null))
         }
+        ExecExpr::SystemVariable { slot_key, .. } => Ok(ctx
+            .vars
+            .read()
+            .get(slot_key)
+            .cloned()
+            .unwrap_or(Datum::Null)),
 
         ExecExpr::Assign { name, expr } => {
             let rval = evaluate(expr, ctx)?;
@@ -2253,6 +2504,7 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
             | ExecExpr::Param(_)
             | ExecExpr::Column(_)
             | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
             | ExecExpr::WindowFunction
             | ExecExpr::ScalarSubquery { .. }
             | ExecExpr::InSubquery { .. }
@@ -2292,6 +2544,9 @@ pub struct CompiledPlan {
     /// An expression may wait (see [`ExecExpr::contains_awaiting`]): the
     /// executor marks it when it is built.
     pub has_awaiting: bool,
+    /// Distinct `(scope, var)` system variables referenced anywhere in this plan.
+    /// Empty for queries without `@@var` expressions (zero hot-path overhead).
+    pub referenced_sysvars: Vec<(crate::sql::SysVarScope, crate::sql::SysVar)>,
 }
 
 impl CompiledPlan {
@@ -2315,6 +2570,10 @@ impl CompiledPlan {
             &mut has_param_in,
         );
         let has_awaiting = exprs.iter().any(|e| e.contains_awaiting());
+        let mut referenced_sysvars = Vec::new();
+        for e in &exprs {
+            e.collect_sysvars(&mut referenced_sysvars);
+        }
         Self {
             physical,
             output_columns,
@@ -2322,6 +2581,7 @@ impl CompiledPlan {
             has_subqueries,
             has_param_in,
             has_awaiting,
+            referenced_sysvars,
         }
     }
 }

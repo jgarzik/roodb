@@ -14,6 +14,7 @@ pub mod parser;
 pub mod privileges;
 pub mod resolver;
 pub mod sql_mode;
+pub mod sysvar;
 pub mod txn_stmt;
 pub mod typecheck;
 
@@ -31,4 +32,8 @@ pub use privileges::{
 };
 pub use resolver::{convert_data_type, Resolver};
 pub use sql_mode::SqlMode;
+pub use sysvar::{
+    parse_bool_sysvar, parse_set_assignments, parse_uint_sysvar, GlobalSysVars, ParsedSetItem,
+    SysVar, SysVarKind, SysVarScope, SysVarSpec, SysVarValue, VarMutability, VarScopeSpec,
+};
 pub use typecheck::TypeChecker;

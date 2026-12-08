@@ -791,6 +791,7 @@ fn is_pure_deterministic(root: &ResolvedExpr) -> bool {
         match expr {
             ResolvedExpr::Column(_) | ResolvedExpr::Literal(_) => {}
             ResolvedExpr::UserVariable { .. }
+            | ResolvedExpr::SystemVariable { .. }
             | ResolvedExpr::ScalarSubquery { .. }
             | ResolvedExpr::InSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. }
