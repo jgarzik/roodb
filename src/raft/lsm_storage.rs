@@ -103,6 +103,8 @@ pub struct LsmRaftStorage {
     cached_membership: Arc<RwLock<StoredMembership>>,
     /// The next AUTO_INCREMENT value of each table, as held in memory.
     auto_increment: Arc<crate::txn::AutoIncrement>,
+    /// Lock-free-read ACL store kept in sync with auth system tables.
+    acl_store: Arc<crate::sql::AclStore>,
     /// The version of each stored table's definition, by the table's ID,
     /// as the log applied so far leaves it. Kept from the table records
     /// alone (not from the catalog, which also holds each node's sessions'
@@ -150,6 +152,9 @@ struct ChangesetPlan {
     auto_inc_ops: Vec<AutoIncOp>,
     /// In-memory `TableStats` updates to apply after `storage.write_batch`.
     stats_ops: Vec<StatsOp>,
+    /// Whether this changeset mutated any auth system table (`mysql.users`,
+    /// `mysql.grants`, `mysql.roles`, `mysql.role_grants`).
+    acl_dirty: bool,
 }
 
 /// A change to a table as the catalog sees it.
@@ -187,6 +192,7 @@ impl LsmRaftStorage {
             cached_last_applied: Arc::new(RwLock::new(None)),
             cached_membership: Arc::new(RwLock::new(StoredMembership::default())),
             auto_increment: Arc::new(crate::txn::AutoIncrement::new()),
+            acl_store: Arc::new(crate::sql::AclStore::new()),
             table_versions: Default::default(),
         };
 
@@ -227,6 +233,11 @@ impl LsmRaftStorage {
     /// what is stored.
     pub fn auto_increment(&self) -> Arc<crate::txn::AutoIncrement> {
         self.auto_increment.clone()
+    }
+
+    /// The Raft-synchronized ACL store, shared with the server and sessions.
+    pub fn acl_store(&self) -> Arc<crate::sql::AclStore> {
+        self.acl_store.clone()
     }
 
     /// The state machine's position as flushed to disk: what a restart would
@@ -399,6 +410,11 @@ impl LsmRaftStorage {
             }
         }
 
+        self.acl_store
+            .reload_from_storage(self.storage.as_ref())
+            .await
+            .map_err(read_err)?;
+
         // Update catalog (clear and rebuild)
         let mut catalog = self.catalog.write();
 
@@ -477,7 +493,7 @@ impl LsmRaftStorage {
         }
         catalog.replace_index_stats(loaded_index_stats);
 
-        tracing::info!("Rebuilt catalog from system tables");
+        tracing::info!("Rebuilt catalog and ACL store from system tables");
         Ok(())
     }
 
@@ -1327,6 +1343,10 @@ impl LsmRaftStorage {
                 return Ok(Err(e.to_string()));
             }
         }
+        plan.acl_dirty = changeset.changes.iter().any(|c| {
+            c.table()
+                .is_some_and(crate::catalog::system_tables::is_auth_system_table_id)
+        });
         Ok(Ok(plan))
     }
 
@@ -1450,6 +1470,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let mut membership_change = None;
             let mut reserved_row_ids = None;
             let mut seeded = false;
+            let mut acl_dirty = false;
 
             let response = match &entry.payload {
                 EntryPayload::Blank => CommandResponse::Ok(None),
@@ -1551,6 +1572,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                             dropped_tables = plan.dropped_tables;
                             auto_inc_ops = plan.auto_inc_ops;
                             stats_ops = plan.stats_ops;
+                            acl_dirty = plan.acl_dirty;
                             CommandResponse::Ok(None)
                         }
                         Err(message) => {
@@ -1599,9 +1621,14 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 }
             }
             // The seed brings rows of the system tables with it: let the
-            // catalog see them.
+            // catalog and ACL store see them.
             if seeded {
                 self.rebuild_catalog_from_system_tables().await?;
+            } else if acl_dirty {
+                self.acl_store
+                    .reload_from_storage(self.storage.as_ref())
+                    .await
+                    .map_err(read_err)?;
             }
             // Only now that the reservation is recorded may the IDs be used.
             if let Some(upto) = reserved_row_ids {

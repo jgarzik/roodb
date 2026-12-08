@@ -17,8 +17,10 @@ pub mod typecheck;
 pub use error::{SqlError, SqlResult};
 pub use parser::Parser;
 pub use privileges::{
-    check_privilege, check_privileges, GrantEntry, HostPattern, Privilege, PrivilegeObject,
-    RequiredPrivilege,
+    check_privilege, check_privileges, AccountId, AclSnapshot, AclStore, AclUser, Authorized,
+    AuthzError, DefaultRoles, DynamicPrivs, EffectivePrivileges, GrantEntry, HostPattern,
+    Privilege, PrivilegeObject, PrivilegeRequirement, RequiredPrivilege, RoutineKind, SqlSecurity,
+    StaticPrivs,
 };
 pub use resolver::{convert_data_type, Resolver};
 pub use typecheck::TypeChecker;

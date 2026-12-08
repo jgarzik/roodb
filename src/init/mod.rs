@@ -116,30 +116,35 @@ pub async fn initialize_database(
         Datum::Bool(false),                            // password_expired
         Datum::Null,                                   // created_at
         Datum::Null,                                   // updated_at
+        Datum::Null,                                   // default_roles
     ]);
 
-    // Create ALL PRIVILEGES grant on *.* with GRANT OPTION
-    let grant_row = Row::new(vec![
-        Datum::String(ROOT_USER.to_string()),               // grantee
-        Datum::String(DEFAULT_HOST.to_string()),            // grantee_host
-        Datum::String("USER".to_string()),                  // grantee_type
-        Datum::String(Privilege::All.to_str().to_string()), // privilege
-        Datum::String("GLOBAL".to_string()),                // object_type
-        Datum::Null,                                        // database_name (null for global)
-        Datum::Null,                                        // table_name (null for global)
-        Datum::Bool(true),                                  // with_grant_option
-        Datum::Null,                                        // granted_by
-        Datum::Null,                                        // granted_at
-    ]);
+    // Create ALL PRIVILEGES + all dynamic admin privileges on *.* with GRANT OPTION for root@%
+    let make_global_grant = |priv_str: &str| {
+        Row::new(vec![
+            Datum::String(ROOT_USER.to_string()),    // grantee
+            Datum::String(DEFAULT_HOST.to_string()), // grantee_host
+            Datum::String("USER".to_string()),       // grantee_type
+            Datum::String(priv_str.to_string()),     // privilege
+            Datum::String("GLOBAL".to_string()),     // object_type
+            Datum::Null,                             // database_name (null for global)
+            Datum::Null,                             // table_name (null for global)
+            Datum::Bool(true),                       // with_grant_option
+            Datum::Null,                             // granted_by
+            Datum::Null,                             // granted_at
+        ])
+    };
+    let mut initial_rows: Vec<(&str, Row)> = vec![
+        (SYSTEM_USERS, user_row),
+        (SYSTEM_GRANTS, make_global_grant(Privilege::All.to_str())),
+    ];
+    for dyn_priv in Privilege::ALL_DYNAMIC {
+        initial_rows.push((SYSTEM_GRANTS, make_global_grant(dyn_priv.to_str())));
+    }
 
     // Each row under its key.
     use crate::catalog::store::initial_row;
-    for (table, row) in [
-        (SYSTEM_USERS, &user_row),
-        (SYSTEM_GRANTS, &grant_row),
-        // (No databases: a new server has the system's own, and those
-        // its users create.)
-    ] {
+    for (table, row) in &initial_rows {
         let (key, value) = initial_row(table, row);
         storage
             .put(&key, &value)

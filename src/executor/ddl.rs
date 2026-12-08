@@ -2501,6 +2501,8 @@ impl RenameTable {
                 let orig_view = ViewDef {
                     name: orig_name,
                     query_sql: def.query_sql.clone(),
+                    definer: def.definer.clone(),
+                    sql_security: def.sql_security,
                 };
                 view_drops.push(orig_view);
                 view_creates.push(def);

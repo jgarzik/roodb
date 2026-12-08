@@ -7992,6 +7992,8 @@ impl QueryEngine {
         let view_def = ViewDef {
             name: view_name.clone(),
             query_sql: query_sql.to_string(),
+            definer: crate::sql::AccountId::root(),
+            sql_security: crate::sql::SqlSecurity::Definer,
         };
 
         // The view's row, under its name.
@@ -8600,6 +8602,8 @@ impl QueryEngine {
             params: our_params,
             body_sql,
             returns_type: None,
+            definer: crate::sql::AccountId::root(),
+            sql_security: crate::sql::SqlSecurity::Definer,
         };
 
         // Write to system.procedures via Raft
@@ -8971,6 +8975,8 @@ impl QueryEngine {
             params: our_params,
             body_sql: body_sql.clone(),
             returns_type: Some(returns_type),
+            definer: crate::sql::AccountId::root(),
+            sql_security: crate::sql::SqlSecurity::Definer,
         };
 
         // Store via Raft (reuse procedure storage)
