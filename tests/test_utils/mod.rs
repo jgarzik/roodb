@@ -47,7 +47,7 @@ pub fn create_test_database(port: u16, patience: std::time::Duration) -> Result<
                 match create_test_database_on(port).await {
                     Ok(()) => return Ok(()),
                     Err(e) if start.elapsed() >= patience => return Err(e.to_string()),
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
                 }
             }
         })

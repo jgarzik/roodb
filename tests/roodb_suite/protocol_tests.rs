@@ -400,11 +400,15 @@ async fn test_server_integration_e2e() {
     let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let config = LsmConfig {
         dir: data_dir.clone(),
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let log_store = LogStore::open(
         factory.clone(),
-        LogStoreConfig::for_data_dir(&data_dir, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&data_dir, Durability::Os)
+        },
     )
     .await
     .unwrap();
@@ -515,11 +519,15 @@ async fn test_transaction_begin_commit() {
     let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let config = LsmConfig {
         dir: data_dir.clone(),
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let log_store = LogStore::open(
         factory.clone(),
-        LogStoreConfig::for_data_dir(&data_dir, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&data_dir, Durability::Os)
+        },
     )
     .await
     .unwrap();
@@ -630,11 +638,15 @@ async fn test_transaction_rollback() {
     let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let config = LsmConfig {
         dir: data_dir.clone(),
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let log_store = LogStore::open(
         factory.clone(),
-        LogStoreConfig::for_data_dir(&data_dir, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&data_dir, Durability::Os)
+        },
     )
     .await
     .unwrap();
@@ -747,11 +759,15 @@ async fn test_autocommit() {
     let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
     let config = LsmConfig {
         dir: data_dir.clone(),
+        total_cache_bytes: 16 * 1024 * 1024,
         ..Default::default()
     };
     let log_store = LogStore::open(
         factory.clone(),
-        LogStoreConfig::for_data_dir(&data_dir, Durability::Os),
+        LogStoreConfig {
+            segment_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&data_dir, Durability::Os)
+        },
     )
     .await
     .unwrap();

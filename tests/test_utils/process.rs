@@ -2,6 +2,7 @@
 //! stop the server - cleanly or by killing it - and start it again.
 
 use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mysql_async::{Opts, OptsBuilder, SslOpts};
@@ -10,6 +11,71 @@ use tempfile::TempDir;
 use super::certs::{write_raft_cluster_certs, RaftCertFiles};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default lightweight resource limits applied to test server processes unless
+/// explicitly overridden by a test's `env` slice.
+const TEST_SERVER_DEFAULTS: &[(&str, &str)] = &[
+    ("ROODB_WORKER_THREADS", "2"),
+    ("ROODB_CONNECTION_THREADS", "2"),
+    ("ROODB_CACHE_MB", "16"),
+    ("ROODB_LOG_SEGMENT_MB", "1"),
+    ("ROODB_LOG_BUDGET_MB", "4"),
+];
+
+/// Bounds how many standalone/primary test servers run concurrently so
+/// parallel `cargo test` runs do not exhaust host CPU, threads, or RAM.
+struct ServerLimiter {
+    active: Mutex<usize>,
+    limit: usize,
+    ready: Condvar,
+}
+
+impl ServerLimiter {
+    fn global() -> &'static Self {
+        static LIMITER: OnceLock<ServerLimiter> = OnceLock::new();
+        LIMITER.get_or_init(|| {
+            let default_limit = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(4, 12))
+                .unwrap_or(4);
+            let limit = std::env::var("ROODB_TEST_MAX_SERVERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(default_limit);
+            Self {
+                active: Mutex::new(0),
+                limit,
+                ready: Condvar::new(),
+            }
+        })
+    }
+}
+
+struct ServerPermit;
+
+impl ServerPermit {
+    fn acquire() -> Self {
+        let limiter = ServerLimiter::global();
+        let mut active = limiter.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limiter.limit {
+            active = limiter
+                .ready
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for ServerPermit {
+    fn drop(&mut self) {
+        let limiter = ServerLimiter::global();
+        let mut active = limiter.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        limiter.ready.notify_one();
+    }
+}
 
 /// A `roodb` server under test.
 pub struct ServerProcess {
@@ -20,6 +86,9 @@ pub struct ServerProcess {
     join: Option<String>,
     port: u16,
     child: Option<Child>,
+    /// Held while a standalone/primary server is running (joiners share their
+    /// primary's slot so multi-node clusters cannot deadlock on permits).
+    permit: Option<ServerPermit>,
     /// Extra environment for the server, e.g. `ROODB_DURABILITY`.
     env: Vec<(String, String)>,
     /// Whether the tests' database is still to be created: on a server
@@ -49,20 +118,39 @@ pub fn free_port() -> u16 {
     let mut taken = TAKEN_PORTS.lock().unwrap();
     for step in 0..COUNT {
         let port = FIRST + (start + step) % COUNT;
-        let clash = taken
-            .iter()
-            .any(|&t| t == port || t + 1000 == port || t == port + 1000);
-        if clash {
+        let raft_port = port + 1000;
+        if taken.contains(&port) || taken.contains(&raft_port) {
             continue;
         }
         let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-            && std::net::TcpListener::bind(("127.0.0.1", port + 1000)).is_ok();
+            && std::net::TcpListener::bind(("127.0.0.1", raft_port)).is_ok();
         if free {
             taken.push(port);
+            taken.push(raft_port);
             return port;
         }
     }
     panic!("no free port pair found");
+}
+
+/// Find a single free port (no companion Raft port) that no other server of
+/// this test process has reserved.
+pub fn free_single_port() -> u16 {
+    const FIRST: u16 = 29_000;
+    const COUNT: u16 = 4_000;
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    let mut taken = TAKEN_PORTS.lock().unwrap();
+    for step in 0..COUNT {
+        let port = FIRST + (start + step) % COUNT;
+        if taken.contains(&port) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            taken.push(port);
+            return port;
+        }
+    }
+    panic!("no free port found");
 }
 
 impl ServerProcess {
@@ -86,6 +174,7 @@ impl ServerProcess {
             join: None,
             port: free_port(),
             child: None,
+            permit: None,
             env: env
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -104,6 +193,7 @@ impl ServerProcess {
             join: Some(self.raft_addr()),
             port: free_port(),
             child: None,
+            permit: None,
             env: self.env.clone(),
             needs_test_database: false,
         }
@@ -123,6 +213,7 @@ impl ServerProcess {
             join: Some(member.raft_addr()),
             port: self.port,
             child: None,
+            permit: None,
             env: self.env.clone(),
             needs_test_database: false,
         }
@@ -168,6 +259,11 @@ impl ServerProcess {
             // to standard error. Both are wanted when a test fails.
             .stdout(log.try_clone().expect("clone log handle"))
             .stderr(log);
+        for (key, value) in TEST_SERVER_DEFAULTS {
+            if !self.env.iter().any(|(k, _)| k == key) {
+                command.env(key, value);
+            }
+        }
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -186,6 +282,9 @@ impl ServerProcess {
     /// exit, and return what it logged.
     pub fn start_expecting_exit(&mut self) -> String {
         assert!(self.child.is_none(), "server already running");
+        if self.join.is_none() && self.permit.is_none() {
+            self.permit = Some(ServerPermit::acquire());
+        }
         // Kept, so that it is killed with this value if it does not exit.
         self.child = Some(self.spawn());
         let start = Instant::now();
@@ -195,15 +294,19 @@ impl ServerProcess {
                 "the server is still running:\n{}",
                 self.log_tail()
             );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
         self.child = None;
+        self.permit = None;
         self.log_tail()
     }
 
     /// Start the server and wait until it accepts connections.
     pub fn start(&mut self) {
         assert!(self.child.is_none(), "server already running");
+        if self.join.is_none() && self.permit.is_none() {
+            self.permit = Some(ServerPermit::acquire());
+        }
         let mut child = self.spawn();
 
         let start = Instant::now();
@@ -222,7 +325,7 @@ impl ServerProcess {
                 "server did not start within {STARTUP_TIMEOUT:?}:\n{}",
                 self.log_tail()
             );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
         // Something answered on the port. If our server has exited, it was
         // not ours.
@@ -279,6 +382,7 @@ impl ServerProcess {
         let mut child = self.child.take().expect("server not running");
         child.kill().expect("kill server");
         child.wait().expect("reap server");
+        self.permit = None;
     }
 
     /// Ask the server to stop (SIGTERM on Unix, Ctrl-Break to its process
@@ -290,14 +394,16 @@ impl ServerProcess {
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait().expect("poll server") {
+                self.permit = None;
                 return status;
             }
             if start.elapsed() > STARTUP_TIMEOUT {
                 let _ = child.kill();
                 let _ = child.wait();
+                self.permit = None;
                 panic!("server ignored the stop request:\n{}", self.log_tail());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -361,5 +467,6 @@ impl Drop for ServerProcess {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.permit = None;
     }
 }
