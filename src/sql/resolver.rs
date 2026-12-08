@@ -3316,7 +3316,7 @@ impl<'a> Resolver<'a> {
         let mut rq = self.resolve_set_expr(query.body.as_ref(), outer_scope)?;
         match &mut rq {
             ResolvedQuery::Select(select) => {
-                self.resolve_query_order_limit(select, query)?;
+                self.resolve_query_order_limit(select, query, outer_scope)?;
             }
             ResolvedQuery::Union(union) => {
                 self.resolve_union_order_limit(union, query)?;
@@ -3498,11 +3498,16 @@ impl<'a> Resolver<'a> {
         &self,
         result: &mut ResolvedSelect,
         query: &sp::Query,
+        outer_scope: Option<&Scope>,
     ) -> SqlResult<()> {
         // Handle ORDER BY
         if let Some(order_by) = &query.order_by {
             // Need to create scope from the resolved tables
-            let mut scope = Scope::new();
+            let mut scope = if let Some(outer) = outer_scope {
+                Scope::with_outer(outer)
+            } else {
+                Scope::new()
+            };
             for table_ref in &result.from {
                 let alias = table_ref
                     .alias
@@ -5278,13 +5283,14 @@ impl<'a> Resolver<'a> {
             }
 
             // IN subquery: expr [NOT] IN (SELECT ...)
+            // Pass outer scope for correlated IN subquery support
             sp::Expr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
-                let inner_query = self.resolve_query_inner(subquery, None)?;
+                let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
                 Ok(ResolvedExpr::InSubquery {
                     expr: Box::new(resolved_expr),
                     query: Box::new(inner_query),

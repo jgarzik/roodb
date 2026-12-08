@@ -2301,10 +2301,14 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     collation,
                 } => {
                     let left = eval_part(expr, ctx).await?;
+                    let values = env.values(query, ctx.row).await?;
+                    if values.is_empty() {
+                        // SQL/MySQL 3VL: `x IN ()` is FALSE and `x NOT IN ()` is TRUE even for NULL.
+                        return Ok(Datum::Bool(*negated));
+                    }
                     if left.is_null() {
                         return Ok(Datum::Null);
                     }
-                    let values = env.values(query, ctx.row).await?;
                     Ok(in_values(&left, &values, *negated, *collation))
                 }
             },
