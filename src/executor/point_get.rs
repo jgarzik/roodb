@@ -14,7 +14,7 @@ use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::{RowStream, TransactionContext};
+use super::context::{RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix};
 use super::error::ExecutorResult;
@@ -48,6 +48,8 @@ pub struct PointGet {
     mvcc: Arc<MvccStorage>,
     /// Transaction context
     txn_context: Option<TransactionContext>,
+    /// Optional per-scan row lock specification (`FOR UPDATE` / `FOR SHARE`).
+    scan_lock: Option<ScanLock>,
     /// The fetched row (if any, primary key path)
     result: Option<Row>,
     /// Secondary index scanner (when `secondary_schema.is_some()`)
@@ -110,6 +112,7 @@ impl PointGet {
             covering: false,
             mvcc,
             txn_context,
+            scan_lock: None,
             result: None,
             secondary_scanner: None,
             returned: false,
@@ -130,6 +133,13 @@ impl PointGet {
         self.secondary_schema = schema;
         self.pk_parts = pk_parts;
         self.covering = covering;
+        self
+    }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
         self
     }
 
@@ -252,26 +262,36 @@ impl Executor for PointGet {
             let end = prefix_end(&prefix);
             let ranges = vec![KeyRange::bounded(prefix, end)];
             let stream = if let Some(ref ctx) = self.txn_context {
-                ctx.open_multi_range_stream(&self.table, &self.mvcc, ranges, &idx_low, &idx_high)
-                    .await?
+                ctx.open_multi_range_stream(
+                    &self.table,
+                    &self.mvcc,
+                    ranges,
+                    &idx_low,
+                    &idx_high,
+                    self.scan_lock,
+                )
+                .await?
             } else {
                 let scan = self.mvcc.inner().open_multi_range(ranges).await?;
                 RowStream::from_raw(scan)
             };
-            self.secondary_scanner = Some(SecondaryIndexScanner::new(
-                self.table.clone(),
-                self.layout.clone(),
-                sec_schema.clone(),
-                self.pk_parts.clone(),
-                self.covering,
-                self.remaining_filter.clone(),
-                Arc::clone(&self.params),
-                Arc::clone(&self.mvcc),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-                self.required_cols.as_deref(),
-                stream,
-            )?);
+            self.secondary_scanner = Some(
+                SecondaryIndexScanner::new(
+                    self.table.clone(),
+                    self.layout.clone(),
+                    sec_schema.clone(),
+                    self.pk_parts.clone(),
+                    self.covering,
+                    self.remaining_filter.clone(),
+                    Arc::clone(&self.params),
+                    Arc::clone(&self.mvcc),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    self.required_cols.as_deref(),
+                    stream,
+                )?
+                .with_scan_lock(self.scan_lock),
+            );
             return Ok(());
         }
 
@@ -280,12 +300,12 @@ impl Executor for PointGet {
 
         // Do the O(log n) lookup
         let value = if let Some(ref ctx) = self.txn_context {
-            if ctx.read_locks(&self.table) {
+            if let Some(lock) = ctx.effective_scan_lock(self.scan_lock, &self.table) {
                 // SELECT ... FOR UPDATE / FOR SHARE: lock the row, then
                 // read it as it stands. If there is no row, lock the gap it
                 // would be in (REPEATABLE READ), so that it stays missing.
                 use super::context::LockedRow;
-                match ctx.locked_read(&self.mvcc, &storage_key).await? {
+                match ctx.locked_read(&self.mvcc, &storage_key, lock).await? {
                     LockedRow::Row { data, new_lock } => {
                         self.result = self.row_filter().decode(&data).await?;
                         if self.result.is_none() && new_lock && !ctx.locks_gaps() {

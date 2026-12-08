@@ -57,12 +57,14 @@ impl PredicatePushdown {
                         filter: None,
                         index_hints,
                         include_storage_key,
+                        scan_lock,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
                         filter: Some(predicate),
                         index_hints,
                         include_storage_key,
+                        scan_lock,
                     },
                     // Merge filter into scan if scan already has filter (AND them)
                     LogicalPlan::Scan {
@@ -71,6 +73,7 @@ impl PredicatePushdown {
                         filter: Some(existing),
                         index_hints,
                         include_storage_key,
+                        scan_lock,
                     } => LogicalPlan::Scan {
                         table,
                         columns,
@@ -82,6 +85,7 @@ impl PredicatePushdown {
                         }),
                         index_hints,
                         include_storage_key,
+                        scan_lock,
                     },
                     // Otherwise keep the filter
                     other => LogicalPlan::Filter {
@@ -474,12 +478,14 @@ impl PredicateNormalize {
                 filter,
                 index_hints,
                 include_storage_key,
+                scan_lock,
             } => LogicalPlan::Scan {
                 table,
                 columns,
                 filter: filter.map(|p| normalize_filter_predicate_with_collation(p, cc)),
                 index_hints,
                 include_storage_key,
+                scan_lock,
             },
 
             LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
@@ -2348,6 +2354,7 @@ mod tests {
             filter: None,
             index_hints: Vec::new(),
             include_storage_key: false,
+            scan_lock: None,
         }
     }
 

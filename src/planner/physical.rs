@@ -96,6 +96,8 @@ pub enum PhysicalPlan {
         /// When true (multi-table DML target scan), append `Datum::Bytes(storage_key)`
         /// as the trailing column of every emitted row.
         include_storage_key: bool,
+        /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE`).
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Point lookup by primary key or unique secondary index
@@ -119,6 +121,8 @@ pub enum PhysicalPlan {
         remaining_filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
+        /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE`).
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Batched multi-key lookup (primary key or unique secondary index)
@@ -141,6 +145,8 @@ pub enum PhysicalPlan {
         remaining_filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
+        /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE`).
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Range scan by key bounds (primary or single-column ascending secondary index)
@@ -171,6 +177,8 @@ pub enum PhysicalPlan {
         key_type: DataType,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
+        /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE`).
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Multi-range streaming scan over disjoint/composite key spans (static or placeholder-dynamic)
@@ -191,6 +199,8 @@ pub enum PhysicalPlan {
         remaining_filter: Option<ResolvedExpr>,
         /// Subset of output column positions required by ancestors (`None` = all)
         required_cols: Option<Vec<usize>>,
+        /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE`).
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Proven-empty result set (0 rows, zero storage I/O)
@@ -942,6 +952,698 @@ impl PhysicalPlan {
             self,
             PhysicalPlan::ShowIndex { .. } | PhysicalPlan::ShowCreateTable { .. }
         )
+    }
+
+    /// Strongest per-scan locking-read mode (`Exclusive` > `Shared`) present
+    /// anywhere in this physical plan, including nested derived tables and
+    /// subqueries inside expressions.
+    pub fn max_scan_lock_mode(&self) -> Option<crate::txn::LockMode> {
+        use crate::txn::LockMode;
+        fn merge(a: Option<LockMode>, b: Option<LockMode>) -> Option<LockMode> {
+            match (a, b) {
+                (Some(LockMode::Exclusive), _) | (_, Some(LockMode::Exclusive)) => {
+                    Some(LockMode::Exclusive)
+                }
+                (Some(LockMode::Shared), _) | (_, Some(LockMode::Shared)) => Some(LockMode::Shared),
+                (None, None) => None,
+            }
+        }
+        fn select_lock_mode(sel: &crate::planner::logical::ResolvedSelect) -> Option<LockMode> {
+            let mut acc = None;
+            for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+                acc = merge(acc, t.scan_lock.map(|l| l.mode));
+                if let Some(ref inner) = t.inner_query {
+                    acc = merge(acc, select_lock_mode(inner));
+                }
+            }
+            for j in &sel.joins {
+                if let Some(ref c) = j.condition {
+                    acc = merge(acc, expr_lock_mode(c));
+                }
+            }
+            if let Some(ref f) = sel.filter {
+                acc = merge(acc, expr_lock_mode(f));
+            }
+            for item in &sel.columns {
+                if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+                    acc = merge(acc, expr_lock_mode(expr));
+                }
+            }
+            if let Some(ref h) = sel.having {
+                acc = merge(acc, expr_lock_mode(h));
+            }
+            for ob in &sel.order_by {
+                acc = merge(acc, expr_lock_mode(&ob.expr));
+            }
+            acc
+        }
+        fn expr_lock_mode(expr: &ResolvedExpr) -> Option<LockMode> {
+            match expr {
+                ResolvedExpr::ScalarSubquery { query, .. }
+                | ResolvedExpr::ExistsSubquery { query, .. } => select_lock_mode(query),
+                ResolvedExpr::InSubquery { expr, query, .. } => {
+                    merge(expr_lock_mode(expr), select_lock_mode(query))
+                }
+                ResolvedExpr::BinaryOp { left, right, .. } => {
+                    merge(expr_lock_mode(left), expr_lock_mode(right))
+                }
+                ResolvedExpr::UnaryOp { expr, .. }
+                | ResolvedExpr::Cast { expr, .. }
+                | ResolvedExpr::IsNull { expr, .. }
+                | ResolvedExpr::BooleanTest { expr, .. }
+                | ResolvedExpr::Collate { expr, .. } => expr_lock_mode(expr),
+                ResolvedExpr::Function { args, .. } => {
+                    args.iter().fold(None, |a, e| merge(a, expr_lock_mode(e)))
+                }
+                ResolvedExpr::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    let mut acc = operand.as_deref().and_then(expr_lock_mode);
+                    for c in conditions {
+                        acc = merge(acc, expr_lock_mode(c));
+                    }
+                    for r in results {
+                        acc = merge(acc, expr_lock_mode(r));
+                    }
+                    merge(acc, else_result.as_deref().and_then(expr_lock_mode))
+                }
+                ResolvedExpr::InList { expr, list, .. } => {
+                    let acc = expr_lock_mode(expr);
+                    list.iter().fold(acc, |a, e| merge(a, expr_lock_mode(e)))
+                }
+                ResolvedExpr::Between {
+                    expr, low, high, ..
+                } => merge(
+                    expr_lock_mode(expr),
+                    merge(expr_lock_mode(low), expr_lock_mode(high)),
+                ),
+                ResolvedExpr::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    let mut acc = args.iter().fold(None, |a, e| merge(a, expr_lock_mode(e)));
+                    for p in partition_by {
+                        acc = merge(acc, expr_lock_mode(p));
+                    }
+                    for (o, _) in order_by {
+                        acc = merge(acc, expr_lock_mode(o));
+                    }
+                    acc
+                }
+                _ => None,
+            }
+        }
+        match self {
+            PhysicalPlan::TableScan {
+                filter, scan_lock, ..
+            } => merge(
+                scan_lock.map(|l| l.mode),
+                filter.as_ref().and_then(expr_lock_mode),
+            ),
+            PhysicalPlan::PointGet {
+                remaining_filter,
+                scan_lock,
+                ..
+            }
+            | PhysicalPlan::MultiGet {
+                remaining_filter,
+                scan_lock,
+                ..
+            }
+            | PhysicalPlan::RangeScan {
+                remaining_filter,
+                scan_lock,
+                ..
+            }
+            | PhysicalPlan::MultiRange {
+                remaining_filter,
+                scan_lock,
+                ..
+            } => merge(
+                scan_lock.map(|l| l.mode),
+                remaining_filter.as_ref().and_then(expr_lock_mode),
+            ),
+            PhysicalPlan::Filter { input, predicate } => {
+                merge(input.max_scan_lock_mode(), expr_lock_mode(predicate))
+            }
+            PhysicalPlan::Project { input, expressions } => {
+                let mut acc = input.max_scan_lock_mode();
+                for (e, _) in expressions {
+                    acc = merge(acc, expr_lock_mode(e));
+                }
+                acc
+            }
+            PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                condition,
+                ..
+            } => merge(
+                merge(left.max_scan_lock_mode(), right.max_scan_lock_mode()),
+                condition.as_ref().and_then(expr_lock_mode),
+            ),
+            PhysicalPlan::HashJoin { left, right, .. }
+            | PhysicalPlan::Union { left, right, .. } => {
+                merge(left.max_scan_lock_mode(), right.max_scan_lock_mode())
+            }
+            PhysicalPlan::HashAggregate {
+                input,
+                group_by,
+                aggregates,
+            } => {
+                let mut acc = input.max_scan_lock_mode();
+                for g in group_by {
+                    acc = merge(acc, expr_lock_mode(g));
+                }
+                for (agg, _) in aggregates {
+                    for a in &agg.args {
+                        acc = merge(acc, expr_lock_mode(a));
+                    }
+                }
+                acc
+            }
+            PhysicalPlan::Sort {
+                input, order_by, ..
+            } => {
+                let mut acc = input.max_scan_lock_mode();
+                for (e, _) in order_by {
+                    acc = merge(acc, expr_lock_mode(e));
+                }
+                acc
+            }
+            PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::HashDistinct { input }
+            | PhysicalPlan::Window { input, .. }
+            | PhysicalPlan::InsertSelect { source: input, .. }
+            | PhysicalPlan::CreateTableAs { source: input, .. }
+            | PhysicalPlan::MultiDelete { source: input, .. }
+            | PhysicalPlan::MultiUpdate { source: input, .. } => input.max_scan_lock_mode(),
+            PhysicalPlan::Insert { values, .. } => {
+                let mut acc = None;
+                for row in values {
+                    for e in row {
+                        acc = merge(acc, expr_lock_mode(e));
+                    }
+                }
+                acc
+            }
+            PhysicalPlan::Update {
+                assignments,
+                filter,
+                ..
+            } => {
+                let mut acc = filter.as_ref().and_then(expr_lock_mode);
+                for (_, e) in assignments {
+                    acc = merge(acc, expr_lock_mode(e));
+                }
+                acc
+            }
+            PhysicalPlan::Delete { filter, .. } => filter.as_ref().and_then(expr_lock_mode),
+            _ => None,
+        }
+    }
+
+    /// True if any scan in this plan (including inside subqueries) carries a
+    /// `FOR UPDATE` or `FOR SHARE` lock.
+    pub fn has_locking_read(&self) -> bool {
+        self.max_scan_lock_mode().is_some()
+    }
+
+    /// True if any scan in this plan (including inside subqueries) carries a
+    /// `FOR UPDATE` (exclusive) lock.
+    pub fn has_exclusive_locking_read(&self) -> bool {
+        self.max_scan_lock_mode() == Some(crate::txn::LockMode::Exclusive)
+    }
+
+    /// Collect all tables scanned with an exclusive `FOR UPDATE` lock anywhere
+    /// in this plan (including nested subqueries in expressions).
+    pub fn exclusive_lock_tables(&self) -> Vec<TableName> {
+        use crate::txn::LockMode;
+        fn collect_expr(expr: &ResolvedExpr, out: &mut Vec<TableName>) {
+            use ResolvedExpr as E;
+            match expr {
+                E::Column(_)
+                | E::Literal(_)
+                | E::UserVariable { .. }
+                | E::SystemVariable { .. } => {}
+                E::BinaryOp { left, right, .. } => {
+                    collect_expr(left, out);
+                    collect_expr(right, out);
+                }
+                E::UnaryOp { expr, .. }
+                | E::IsNull { expr, .. }
+                | E::BooleanTest { expr, .. }
+                | E::Cast { expr, .. }
+                | E::Collate { expr, .. } => collect_expr(expr, out),
+                E::Function { args, .. } => {
+                    for a in args {
+                        collect_expr(a, out);
+                    }
+                }
+                E::InList { expr, list, .. } => {
+                    collect_expr(expr, out);
+                    for e in list {
+                        collect_expr(e, out);
+                    }
+                }
+                E::Between {
+                    expr, low, high, ..
+                } => {
+                    collect_expr(expr, out);
+                    collect_expr(low, out);
+                    collect_expr(high, out);
+                }
+                E::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(o) = operand {
+                        collect_expr(o, out);
+                    }
+                    for c in conditions {
+                        collect_expr(c, out);
+                    }
+                    for r in results {
+                        collect_expr(r, out);
+                    }
+                    if let Some(e) = else_result {
+                        collect_expr(e, out);
+                    }
+                }
+                E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
+                    collect_select(query, out);
+                }
+                E::InSubquery { expr, query, .. } => {
+                    collect_expr(expr, out);
+                    collect_select(query, out);
+                }
+                E::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    for e in args
+                        .iter()
+                        .chain(partition_by)
+                        .chain(order_by.iter().map(|(e, _)| e))
+                    {
+                        collect_expr(e, out);
+                    }
+                }
+            }
+        }
+        fn collect_table_ref(
+            t: &crate::planner::logical::ResolvedTableRef,
+            out: &mut Vec<TableName>,
+        ) {
+            if let Some(ref inner) = t.inner_query {
+                collect_select(inner, out);
+                return;
+            }
+            if t.scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                if let Some(ref tbl) = t.table {
+                    out.push(tbl.clone());
+                }
+            }
+        }
+        fn collect_select(s: &crate::planner::logical::ResolvedSelect, out: &mut Vec<TableName>) {
+            for t in &s.from {
+                collect_table_ref(t, out);
+            }
+            for j in &s.joins {
+                collect_table_ref(&j.table, out);
+                if let Some(ref c) = j.condition {
+                    collect_expr(c, out);
+                }
+            }
+            if let Some(ref f) = s.filter {
+                collect_expr(f, out);
+            }
+            for item in &s.columns {
+                if let crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } = item {
+                    collect_expr(expr, out);
+                }
+            }
+            if let Some(ref h) = s.having {
+                collect_expr(h, out);
+            }
+            for o in &s.order_by {
+                collect_expr(&o.expr, out);
+            }
+        }
+        fn collect_plan(plan: &PhysicalPlan, out: &mut Vec<TableName>) {
+            match plan {
+                PhysicalPlan::TableScan {
+                    table,
+                    scan_lock,
+                    filter,
+                    ..
+                } => {
+                    if scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                        out.push(table.clone());
+                    }
+                    if let Some(f) = filter {
+                        collect_expr(f, out);
+                    }
+                }
+                PhysicalPlan::PointGet {
+                    table,
+                    scan_lock,
+                    key_value,
+                    remaining_filter,
+                    ..
+                } => {
+                    if scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                        out.push(table.clone());
+                    }
+                    collect_expr(key_value, out);
+                    if let Some(f) = remaining_filter {
+                        collect_expr(f, out);
+                    }
+                }
+                PhysicalPlan::MultiGet {
+                    table,
+                    scan_lock,
+                    keys,
+                    remaining_filter,
+                    ..
+                } => {
+                    if scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                        out.push(table.clone());
+                    }
+                    for k in keys.iter().flatten() {
+                        collect_expr(k, out);
+                    }
+                    if let Some(f) = remaining_filter {
+                        collect_expr(f, out);
+                    }
+                }
+                PhysicalPlan::RangeScan {
+                    table,
+                    scan_lock,
+                    start_key,
+                    end_key,
+                    remaining_filter,
+                    ..
+                } => {
+                    if scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                        out.push(table.clone());
+                    }
+                    if let Some(s) = start_key {
+                        collect_expr(s, out);
+                    }
+                    if let Some(e) = end_key {
+                        collect_expr(e, out);
+                    }
+                    if let Some(f) = remaining_filter {
+                        collect_expr(f, out);
+                    }
+                }
+                PhysicalPlan::MultiRange {
+                    table,
+                    scan_lock,
+                    remaining_filter,
+                    ..
+                } => {
+                    if scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
+                        out.push(table.clone());
+                    }
+                    if let Some(f) = remaining_filter {
+                        collect_expr(f, out);
+                    }
+                }
+                PhysicalPlan::Filter { input, predicate } => {
+                    collect_plan(input, out);
+                    collect_expr(predicate, out);
+                }
+                PhysicalPlan::Project { input, expressions } => {
+                    collect_plan(input, out);
+                    for (e, _) in expressions {
+                        collect_expr(e, out);
+                    }
+                }
+                PhysicalPlan::NestedLoopJoin {
+                    left,
+                    right,
+                    condition,
+                    ..
+                }
+                | PhysicalPlan::HashJoin {
+                    left,
+                    right,
+                    condition,
+                    ..
+                } => {
+                    collect_plan(left, out);
+                    collect_plan(right, out);
+                    if let Some(c) = condition {
+                        collect_expr(c, out);
+                    }
+                }
+                PhysicalPlan::HashAggregate {
+                    input,
+                    group_by,
+                    aggregates,
+                    ..
+                } => {
+                    collect_plan(input, out);
+                    for g in group_by {
+                        collect_expr(g, out);
+                    }
+                    for (a, _) in aggregates {
+                        for arg in &a.args {
+                            collect_expr(arg, out);
+                        }
+                    }
+                }
+                PhysicalPlan::Sort {
+                    input, order_by, ..
+                } => {
+                    collect_plan(input, out);
+                    for (e, _) in order_by {
+                        collect_expr(e, out);
+                    }
+                }
+                PhysicalPlan::Limit { input, .. } | PhysicalPlan::HashDistinct { input } => {
+                    collect_plan(input, out);
+                }
+                PhysicalPlan::Window {
+                    input,
+                    window_funcs,
+                    ..
+                } => {
+                    collect_plan(input, out);
+                    for (_, _, args, part, ord, _) in window_funcs {
+                        for e in args.iter().chain(part).chain(ord.iter().map(|(e, _)| e)) {
+                            collect_expr(e, out);
+                        }
+                    }
+                }
+                PhysicalPlan::Union { left, right, .. } => {
+                    collect_plan(left, out);
+                    collect_plan(right, out);
+                }
+                PhysicalPlan::InsertSelect { source, .. }
+                | PhysicalPlan::CreateTableAs { source, .. }
+                | PhysicalPlan::MultiDelete { source, .. }
+                | PhysicalPlan::MultiUpdate { source, .. } => {
+                    collect_plan(source, out);
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect_plan(self, &mut out);
+        out
+    }
+
+    /// True if any table scan in this plan (or nested subquery) has NO explicit
+    /// `ScanLock`, meaning it performs a plain MVCC read that should use the
+    /// transaction's consistent read view under `REPEATABLE READ`.
+    pub fn has_unlocked_scan(&self) -> bool {
+        fn expr_has_unlocked(expr: &ResolvedExpr) -> bool {
+            use ResolvedExpr as E;
+            match expr {
+                E::Column(_)
+                | E::Literal(_)
+                | E::UserVariable { .. }
+                | E::SystemVariable { .. } => false,
+                E::BinaryOp { left, right, .. } => {
+                    expr_has_unlocked(left) || expr_has_unlocked(right)
+                }
+                E::UnaryOp { expr, .. }
+                | E::IsNull { expr, .. }
+                | E::BooleanTest { expr, .. }
+                | E::Cast { expr, .. }
+                | E::Collate { expr, .. } => expr_has_unlocked(expr),
+                E::Function { args, .. } => args.iter().any(expr_has_unlocked),
+                E::InList { expr, list, .. } => {
+                    expr_has_unlocked(expr) || list.iter().any(expr_has_unlocked)
+                }
+                E::Between {
+                    expr, low, high, ..
+                } => expr_has_unlocked(expr) || expr_has_unlocked(low) || expr_has_unlocked(high),
+                E::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    operand.as_deref().is_some_and(expr_has_unlocked)
+                        || conditions.iter().any(expr_has_unlocked)
+                        || results.iter().any(expr_has_unlocked)
+                        || else_result.as_deref().is_some_and(expr_has_unlocked)
+                }
+                E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
+                    select_has_unlocked(query)
+                }
+                E::InSubquery { expr, query, .. } => {
+                    expr_has_unlocked(expr) || select_has_unlocked(query)
+                }
+                E::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    args.iter().any(expr_has_unlocked)
+                        || partition_by.iter().any(expr_has_unlocked)
+                        || order_by.iter().any(|(e, _)| expr_has_unlocked(e))
+                }
+            }
+        }
+        fn table_ref_has_unlocked(t: &crate::planner::logical::ResolvedTableRef) -> bool {
+            if let Some(ref inner) = t.inner_query {
+                return select_has_unlocked(inner);
+            }
+            t.table.is_some() && t.scan_lock.is_none()
+        }
+        fn select_has_unlocked(s: &crate::planner::logical::ResolvedSelect) -> bool {
+            s.from.iter().any(table_ref_has_unlocked)
+                || s.joins.iter().any(|j| {
+                    table_ref_has_unlocked(&j.table)
+                        || j.condition.as_ref().is_some_and(expr_has_unlocked)
+                })
+                || s.filter.as_ref().is_some_and(expr_has_unlocked)
+                || s.columns.iter().any(|item| match item {
+                    crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } => {
+                        expr_has_unlocked(expr)
+                    }
+                    _ => false,
+                })
+                || s.having.as_ref().is_some_and(expr_has_unlocked)
+                || s.order_by.iter().any(|o| expr_has_unlocked(&o.expr))
+        }
+
+        match self {
+            PhysicalPlan::TableScan {
+                scan_lock, filter, ..
+            } => scan_lock.is_none() || filter.as_ref().is_some_and(expr_has_unlocked),
+            PhysicalPlan::PointGet {
+                scan_lock,
+                key_value,
+                remaining_filter,
+                ..
+            } => {
+                scan_lock.is_none()
+                    || expr_has_unlocked(key_value)
+                    || remaining_filter.as_ref().is_some_and(expr_has_unlocked)
+            }
+            PhysicalPlan::MultiGet {
+                scan_lock,
+                keys,
+                remaining_filter,
+                ..
+            } => {
+                scan_lock.is_none()
+                    || keys.iter().flatten().any(expr_has_unlocked)
+                    || remaining_filter.as_ref().is_some_and(expr_has_unlocked)
+            }
+            PhysicalPlan::RangeScan {
+                scan_lock,
+                start_key,
+                end_key,
+                remaining_filter,
+                ..
+            } => {
+                scan_lock.is_none()
+                    || start_key.as_ref().is_some_and(expr_has_unlocked)
+                    || end_key.as_ref().is_some_and(expr_has_unlocked)
+                    || remaining_filter.as_ref().is_some_and(expr_has_unlocked)
+            }
+            PhysicalPlan::MultiRange {
+                scan_lock,
+                remaining_filter,
+                ..
+            } => scan_lock.is_none() || remaining_filter.as_ref().is_some_and(expr_has_unlocked),
+            PhysicalPlan::Filter { input, predicate } => {
+                input.has_unlocked_scan() || expr_has_unlocked(predicate)
+            }
+            PhysicalPlan::Project { input, expressions } => {
+                input.has_unlocked_scan() || expressions.iter().any(|(e, _)| expr_has_unlocked(e))
+            }
+            PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                condition,
+                ..
+            }
+            | PhysicalPlan::HashJoin {
+                left,
+                right,
+                condition,
+                ..
+            } => {
+                left.has_unlocked_scan()
+                    || right.has_unlocked_scan()
+                    || condition.as_ref().is_some_and(expr_has_unlocked)
+            }
+            PhysicalPlan::HashAggregate {
+                input,
+                group_by,
+                aggregates,
+                ..
+            } => {
+                input.has_unlocked_scan()
+                    || group_by.iter().any(expr_has_unlocked)
+                    || aggregates
+                        .iter()
+                        .any(|(a, _)| a.args.iter().any(expr_has_unlocked))
+            }
+            PhysicalPlan::Sort {
+                input, order_by, ..
+            } => input.has_unlocked_scan() || order_by.iter().any(|(e, _)| expr_has_unlocked(e)),
+            PhysicalPlan::Limit { input, .. } | PhysicalPlan::HashDistinct { input } => {
+                input.has_unlocked_scan()
+            }
+            PhysicalPlan::Window {
+                input,
+                window_funcs,
+                ..
+            } => {
+                input.has_unlocked_scan()
+                    || window_funcs.iter().any(|(_, _, args, part, ord, _)| {
+                        args.iter().any(expr_has_unlocked)
+                            || part.iter().any(expr_has_unlocked)
+                            || ord.iter().any(|(e, _)| expr_has_unlocked(e))
+                    })
+            }
+            PhysicalPlan::Union { left, right, .. } => {
+                left.has_unlocked_scan() || right.has_unlocked_scan()
+            }
+            _ => false,
+        }
     }
 
     pub fn is_ddl(&self) -> bool {
@@ -1835,6 +2537,7 @@ impl PhysicalPlanner {
             filter,
             index_hints,
             include_storage_key: false,
+            scan_lock: None,
         } = input
         else {
             return None;
@@ -1983,6 +2686,7 @@ impl PhysicalPlanner {
             ext,
             (covering, reverse),
             required_cols,
+            None,
         );
         Some(PhysicalPlan::Limit {
             input: Box::new(scan),
@@ -2000,6 +2704,7 @@ impl PhysicalPlanner {
         ext: AccessExtraction,
         (covering, reverse): (bool, bool),
         required_cols: Option<Vec<usize>>,
+        scan_lock: Option<crate::executor::context::ScanLock>,
     ) -> PhysicalPlan {
         let remaining_filter = Self::combine_and(ext.residual);
         let index = schema.index_id;
@@ -2031,6 +2736,7 @@ impl PhysicalPlanner {
                                         key_type: schema.parts[0].data_type.clone(),
                                         remaining_filter,
                                         required_cols,
+                                        scan_lock,
                                     };
                                 }
                             }
@@ -2055,6 +2761,7 @@ impl PhysicalPlanner {
                                         key_types,
                                         remaining_filter,
                                         required_cols,
+                                        scan_lock,
                                     };
                                 }
                             }
@@ -2114,6 +2821,7 @@ impl PhysicalPlanner {
                                     inclusive_end,
                                     remaining_filter,
                                     required_cols,
+                                    scan_lock,
                                 };
                             }
                         }
@@ -2130,6 +2838,7 @@ impl PhysicalPlanner {
                     key_schema: schema,
                     remaining_filter,
                     required_cols,
+                    scan_lock,
                 }
             }
             RangeSource::Dynamic(dyn_expr) => {
@@ -2146,6 +2855,7 @@ impl PhysicalPlanner {
                             key_type: schema.parts[0].data_type.clone(),
                             remaining_filter,
                             required_cols,
+                            scan_lock,
                         };
                     }
                     if !reverse {
@@ -2165,6 +2875,7 @@ impl PhysicalPlanner {
                                 key_types,
                                 remaining_filter,
                                 required_cols,
+                                scan_lock,
                             };
                         }
                     }
@@ -2188,6 +2899,7 @@ impl PhysicalPlanner {
                             inclusive_end,
                             remaining_filter,
                             required_cols,
+                            scan_lock,
                         };
                     }
                 }
@@ -2201,6 +2913,7 @@ impl PhysicalPlanner {
                     key_schema: schema,
                     remaining_filter,
                     required_cols,
+                    scan_lock,
                 }
             }
         }
@@ -2376,6 +3089,7 @@ impl PhysicalPlanner {
                 filter,
                 index_hints,
                 include_storage_key,
+                scan_lock,
             } => {
                 if include_storage_key {
                     if let Some(ref f) = filter {
@@ -2389,6 +3103,7 @@ impl PhysicalPlanner {
                         filter,
                         required_cols: None,
                         include_storage_key: true,
+                        scan_lock,
                     });
                 }
 
@@ -2422,6 +3137,7 @@ impl PhysicalPlanner {
                             ext,
                             (covering, false),
                             required_cols,
+                            scan_lock,
                         ));
                     }
                 }
@@ -2431,6 +3147,7 @@ impl PhysicalPlanner {
                     filter,
                     required_cols,
                     include_storage_key: false,
+                    scan_lock,
                 })
             }
 
@@ -2573,6 +3290,7 @@ impl PhysicalPlanner {
                     filter,
                     index_hints,
                     include_storage_key: false,
+                    scan_lock,
                 } = *input
                 {
                     if let Some(ref f) = filter {
@@ -2610,6 +3328,7 @@ impl PhysicalPlanner {
                             ext,
                             (covering, reverse),
                             scan_required_cols,
+                            scan_lock,
                         ));
                     }
                     let child_needed = needed.map(|mut set| {
@@ -2625,6 +3344,7 @@ impl PhysicalPlanner {
                             filter,
                             index_hints,
                             include_storage_key: false,
+                            scan_lock,
                         },
                         catalog,
                         child_needed,
@@ -3507,6 +4227,7 @@ mod tests {
             filter: Some(filter),
             index_hints: Vec::new(),
             include_storage_key: false,
+            scan_lock: None,
         };
         let plan = PhysicalPlanner::plan(logical, &catalog).unwrap();
         match plan {

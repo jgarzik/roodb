@@ -140,6 +140,7 @@ async fn test_table_scan_all_rows() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -187,6 +188,7 @@ async fn test_table_scan_with_filter() {
         }),
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -232,6 +234,7 @@ async fn test_project_single_column() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     // SELECT name FROM users
@@ -289,6 +292,7 @@ async fn test_sort_descending() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     // SELECT * FROM users ORDER BY id DESC
@@ -344,6 +348,7 @@ async fn test_limit_offset() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     // SELECT * FROM users LIMIT 2 OFFSET 1
@@ -384,6 +389,7 @@ async fn test_count_aggregate() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     // SELECT COUNT(*) FROM users
@@ -626,6 +632,7 @@ async fn test_distinct() {
         filter: None,
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     let plan = PhysicalPlan::HashDistinct {
@@ -689,6 +696,7 @@ async fn test_full_query_pipeline() {
         }),
         required_cols: None,
         include_storage_key: false,
+        scan_lock: None,
     };
 
     let project = PhysicalPlan::Project {

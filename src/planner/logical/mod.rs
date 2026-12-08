@@ -606,6 +606,9 @@ pub struct ResolvedTableRef {
     /// Local column-index sets of PRIMARY KEY and UNIQUE NOT NULL indexes on
     /// this table, used for `ONLY_FULL_GROUP_BY` functional-dependency checks.
     pub unique_not_null_keys: Vec<Vec<usize>>,
+    /// Per-scan locking-read directive (`FOR UPDATE` / `FOR SHARE [NOWAIT | SKIP LOCKED]`)
+    /// resolved once for this query block.
+    pub scan_lock: Option<crate::executor::context::ScanLock>,
 }
 
 /// Resolved ORDER BY item
@@ -1078,6 +1081,9 @@ pub enum LogicalPlan {
         /// When true (multi-table DML target scan), append `Datum::Bytes(storage_key)`
         /// as the trailing column of every emitted row.
         include_storage_key: bool,
+        /// Per-scan locking-read directive resolved from this query block's
+        /// `FOR UPDATE` / `FOR SHARE` clause.
+        scan_lock: Option<crate::executor::context::ScanLock>,
     },
 
     /// Filter rows based on a predicate

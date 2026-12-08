@@ -909,6 +909,7 @@ impl ExecutorEngine {
                 filter,
                 required_cols,
                 include_storage_key,
+                scan_lock,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 if crate::catalog::info_schema::is_info_schema_db(&table.database) {
@@ -944,7 +945,8 @@ impl ExecutorEngine {
                         schema_types,
                         required_cols.clone(),
                     )
-                    .with_storage_key(*include_storage_key),
+                    .with_storage_key(*include_storage_key)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -959,6 +961,7 @@ impl ExecutorEngine {
                 key_type,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let key_expr = Self::take_expr(exprs, cursor);
                 let rem_filter = remaining_filter
@@ -995,7 +998,8 @@ impl ExecutorEngine {
                         rem_filter,
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1010,6 +1014,7 @@ impl ExecutorEngine {
                 key_types,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let mut compiled_keys = Vec::with_capacity(keys.len());
                 for tuple in keys {
@@ -1057,7 +1062,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                         required_cols.clone(),
                     )
-                    .with_secondary_schema(sec_schema, pk_parts, *covering),
+                    .with_secondary_schema(sec_schema, pk_parts, *covering)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1076,6 +1082,7 @@ impl ExecutorEngine {
                 remaining_filter,
                 key_type,
                 required_cols,
+                scan_lock,
             } => {
                 let start_expr = start_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
                 let end_expr = end_key.as_ref().map(|_| Self::take_expr(exprs, cursor));
@@ -1119,7 +1126,8 @@ impl ExecutorEngine {
                         self.user_variables.clone(),
                     )
                     .with_secondary_schema(sec_schema, pk_parts, *covering)
-                    .with_reverse(*reverse),
+                    .with_reverse(*reverse)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1133,6 +1141,7 @@ impl ExecutorEngine {
                 key_schema,
                 remaining_filter,
                 required_cols,
+                scan_lock,
             } => {
                 let compiled_source =
                     range_source.take_compiled(&mut || Self::take_expr(exprs, cursor));
@@ -1158,7 +1167,8 @@ impl ExecutorEngine {
                         required_cols.clone(),
                     )
                     .with_covering(pk_parts, *covering)
-                    .with_reverse(*reverse),
+                    .with_reverse(*reverse)
+                    .with_scan_lock(*scan_lock),
                 ))
             }
 
@@ -1642,12 +1652,7 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            ctx.with_read_lock(super::context::ReadLock {
-                                mode: crate::txn::LockMode::Shared,
-                                wait: super::context::LockWait::Wait,
-                                of: Vec::new(),
-                                of_tables: non_target_tables.clone(),
-                            })
+                            ctx.with_shared_tables(non_target_tables.clone())
                         } else {
                             ctx
                         };
@@ -1689,12 +1694,7 @@ impl ExecutorEngine {
                 if !non_target_tables.is_empty() {
                     if let Some(ctx) = source_engine.txn_context.take() {
                         let ctx = if ctx.locks_gaps() {
-                            ctx.with_read_lock(super::context::ReadLock {
-                                mode: crate::txn::LockMode::Shared,
-                                wait: super::context::LockWait::Wait,
-                                of: Vec::new(),
-                                of_tables: non_target_tables.clone(),
-                            })
+                            ctx.with_shared_tables(non_target_tables.clone())
                         } else {
                             ctx
                         };
@@ -2339,6 +2339,7 @@ mod tests {
             filter: None,
             required_cols: None,
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let mut exec = engine.build(plan).unwrap();
@@ -2396,6 +2397,7 @@ mod tests {
             }),
             required_cols: Some(vec![0]),
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let project = PhysicalPlan::Project {
@@ -2448,6 +2450,7 @@ mod tests {
             filter: None,
             required_cols: None,
             include_storage_key: false,
+            scan_lock: None,
         };
 
         let limit = PhysicalPlan::Limit {

@@ -14,7 +14,7 @@ use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::{RowStream, TransactionContext};
+use super::context::{RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
@@ -37,6 +37,8 @@ pub struct TableScan {
     mvcc: Arc<MvccStorage>,
     /// Transaction context (for MVCC visibility)
     txn_context: Option<TransactionContext>,
+    /// Optional per-scan row lock specification (`FOR UPDATE` / `FOR SHARE`).
+    scan_lock: Option<ScanLock>,
     /// Streaming storage/MVCC/locking source (opened in open())
     stream: Option<RowStream>,
     /// Current chunk of raw values (decoded lazily in next())
@@ -126,6 +128,7 @@ impl TableScan {
             params,
             mvcc,
             txn_context,
+            scan_lock: None,
             stream: None,
             raw_pairs: Vec::new(),
             raw_keys: Vec::new(),
@@ -145,6 +148,13 @@ impl TableScan {
         self.include_storage_key = include;
         self
     }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
+        self
+    }
 }
 
 #[async_trait]
@@ -161,6 +171,7 @@ impl Executor for TableScan {
                 end.clone(),
                 &prefix,
                 &end,
+                self.scan_lock,
             )
             .await?
         } else {

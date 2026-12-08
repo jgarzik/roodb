@@ -2577,6 +2577,7 @@ impl<'a> Resolver<'a> {
                     view_security: vs.clone(),
                     include_storage_key: true,
                     unique_not_null_keys: Vec::new(),
+                    scan_lock: None,
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -3160,6 +3161,7 @@ impl<'a> Resolver<'a> {
                     view_security: vs.clone(),
                     include_storage_key: true,
                     unique_not_null_keys: Vec::new(),
+                    scan_lock: None,
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
@@ -3323,6 +3325,12 @@ impl<'a> Resolver<'a> {
                 return Err(SqlError::Parse(
                     "UNION requires at least 2 operands".to_string(),
                 ));
+            }
+
+            if !query.locks.is_empty() {
+                for leaf in &mut leaves {
+                    Self::apply_select_locks(leaf, &query.locks)?;
+                }
             }
 
             // Fold leaves right-associatively: [A,B,C] with flags [all_ab, all_bc]
@@ -3557,7 +3565,91 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        Self::apply_select_locks(result, &query.locks)?;
+
         Ok(())
+    }
+
+    /// Resolve per-block `FOR UPDATE` / `FOR SHARE [OF t1, ...] [NOWAIT | SKIP LOCKED]`
+    /// clauses onto the `ResolvedTableRef`s of this query block.
+    fn apply_select_locks(select: &mut ResolvedSelect, locks: &[sp::LockClause]) -> SqlResult<()> {
+        use crate::executor::context::{LockWait, ScanLock};
+        use crate::txn::LockMode;
+
+        if locks.is_empty() {
+            return Ok(());
+        }
+
+        for lock in locks {
+            let mode = match lock.lock_type {
+                sp::LockType::Update => LockMode::Exclusive,
+                sp::LockType::Share => LockMode::Shared,
+            };
+            let wait = match lock.nonblock {
+                None => LockWait::Wait,
+                Some(sp::NonBlock::Nowait) => LockWait::NoWait,
+                Some(sp::NonBlock::SkipLocked) => LockWait::SkipLocked,
+            };
+            let scan_lock = ScanLock { mode, wait };
+
+            match &lock.of {
+                Some(of_name) => {
+                    let target = of_name.to_string().trim_matches('`').to_string();
+                    let mut matched = false;
+                    for t in select
+                        .from
+                        .iter_mut()
+                        .chain(select.joins.iter_mut().map(|j| &mut j.table))
+                    {
+                        let known_as = t.alias.as_deref().unwrap_or(&t.name);
+                        if known_as.eq_ignore_ascii_case(&target) {
+                            Self::apply_scan_lock_to_table_ref(t, scan_lock);
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        return Err(SqlError::mysql(
+                            3568,
+                            "HY000",
+                            format!("Unresolved table name `{target}` in locking clause."),
+                        ));
+                    }
+                }
+                None => {
+                    for t in select
+                        .from
+                        .iter_mut()
+                        .chain(select.joins.iter_mut().map(|j| &mut j.table))
+                    {
+                        Self::apply_scan_lock_to_table_ref(t, scan_lock);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply `lock` to a table reference, propagating into expanded views
+    /// (`view_security.is_some()`) without crossing into derived tables or
+    /// nested subqueries.
+    fn apply_scan_lock_to_table_ref(
+        tbl: &mut ResolvedTableRef,
+        lock: crate::executor::context::ScanLock,
+    ) {
+        tbl.scan_lock = Some(match tbl.scan_lock {
+            Some(existing) => existing.merge(lock),
+            None => lock,
+        });
+        if tbl.view_security.is_some() {
+            if let Some(ref mut inner) = tbl.inner_query {
+                for t in &mut inner.from {
+                    Self::apply_scan_lock_to_table_ref(t, lock);
+                }
+                for j in &mut inner.joins {
+                    Self::apply_scan_lock_to_table_ref(&mut j.table, lock);
+                }
+            }
+        }
     }
 
     /// Given a 1-based ordinal, return the corresponding expression from the
@@ -3965,6 +4057,7 @@ impl<'a> Resolver<'a> {
                         view_security: None,
                         include_storage_key: false,
                         unique_not_null_keys: Vec::new(),
+                        scan_lock: None,
                     });
                 }
 
@@ -4016,6 +4109,7 @@ impl<'a> Resolver<'a> {
                             view_security: None,
                             include_storage_key: false,
                             unique_not_null_keys: Vec::new(),
+                            scan_lock: None,
                         });
                     }
                 }
@@ -4045,6 +4139,7 @@ impl<'a> Resolver<'a> {
                             view_security: None,
                             include_storage_key: false,
                             unique_not_null_keys: Vec::new(),
+                            scan_lock: None,
                         });
                     }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
@@ -4112,6 +4207,7 @@ impl<'a> Resolver<'a> {
                         view_security: None,
                         include_storage_key: false,
                         unique_not_null_keys,
+                        scan_lock: None,
                     });
                 }
 
@@ -4224,6 +4320,7 @@ impl<'a> Resolver<'a> {
                             view_security: Some(view_security),
                             include_storage_key: false,
                             unique_not_null_keys: Vec::new(),
+                            scan_lock: None,
                         });
                     }
                 }
@@ -4281,6 +4378,7 @@ impl<'a> Resolver<'a> {
                     view_security: None,
                     include_storage_key: false,
                     unique_not_null_keys: Vec::new(),
+                    scan_lock: None,
                 })
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),

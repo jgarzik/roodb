@@ -15,7 +15,7 @@ use crate::server::session::UserVariables;
 use crate::storage::KeyRange;
 use crate::txn::MvccStorage;
 
-use super::context::{RowStream, TransactionContext};
+use super::context::{RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
@@ -53,6 +53,7 @@ pub struct MultiGet {
     params: Arc<[Datum]>,
     mvcc: Arc<MvccStorage>,
     txn_context: Option<TransactionContext>,
+    scan_lock: Option<ScanLock>,
     user_variables: UserVariables,
     /// Subset of column positions required by ancestors (`None` = all).
     required_cols: Option<Vec<usize>>,
@@ -98,6 +99,7 @@ impl MultiGet {
             params,
             mvcc,
             txn_context,
+            scan_lock: None,
             user_variables,
             required_cols,
             storage_keys: Vec::new(),
@@ -121,6 +123,13 @@ impl MultiGet {
         self.secondary_schema = schema;
         self.pk_parts = pk_parts;
         self.covering = covering;
+        self
+    }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
         self
     }
 }
@@ -185,26 +194,36 @@ impl Executor for MultiGet {
             }
             let stream = if let Some(ref txn_ctx) = self.txn_context {
                 txn_ctx
-                    .open_multi_range_stream(&self.table, &self.mvcc, ranges, &idx_low, &idx_high)
+                    .open_multi_range_stream(
+                        &self.table,
+                        &self.mvcc,
+                        ranges,
+                        &idx_low,
+                        &idx_high,
+                        self.scan_lock,
+                    )
                     .await?
             } else {
                 let scan = self.mvcc.inner().open_multi_range(ranges).await?;
                 RowStream::from_raw(scan)
             };
-            self.secondary_scanner = Some(SecondaryIndexScanner::new(
-                self.table.clone(),
-                self.layout.clone(),
-                sec_schema.clone(),
-                self.pk_parts.clone(),
-                self.covering,
-                self.remaining_filter.clone(),
-                Arc::clone(&self.params),
-                Arc::clone(&self.mvcc),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-                self.required_cols.as_deref(),
-                stream,
-            )?);
+            self.secondary_scanner = Some(
+                SecondaryIndexScanner::new(
+                    self.table.clone(),
+                    self.layout.clone(),
+                    sec_schema.clone(),
+                    self.pk_parts.clone(),
+                    self.covering,
+                    self.remaining_filter.clone(),
+                    Arc::clone(&self.params),
+                    Arc::clone(&self.mvcc),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    self.required_cols.as_deref(),
+                    stream,
+                )?
+                .with_scan_lock(self.scan_lock),
+            );
             return Ok(());
         }
 
@@ -371,10 +390,11 @@ impl Executor for MultiGet {
             self.val_cursor = 0;
 
             if let Some(ref ctx) = self.txn_context {
-                let pairs = if ctx.read_locks(&self.table) {
+                let pairs = if let Some(lock) = ctx.effective_scan_lock(self.scan_lock, &self.table)
+                {
                     let low = table_key_prefix(self.layout.id);
                     let high = table_key_end(self.layout.id);
-                    ctx.locked_multi_get(&self.mvcc, key_slice, &low, &high)
+                    ctx.locked_multi_get(&self.mvcc, key_slice, &low, &high, lock)
                         .await?
                 } else {
                     ctx.multi_get_visible(&self.mvcc, key_slice).await?

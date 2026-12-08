@@ -660,6 +660,7 @@ impl LogicalPlanBuilder {
             filter: None,
             index_hints: table.index_hints.clone(),
             include_storage_key: table.include_storage_key,
+            scan_lock: table.scan_lock,
         }
     }
 

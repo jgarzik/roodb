@@ -15,7 +15,7 @@ use crate::txn::MvccStorage;
 
 use crate::server::session::UserVariables;
 
-use super::context::{RowStream, TransactionContext};
+use super::context::{RowStream, ScanLock, TransactionContext};
 use super::datum::Datum;
 use super::encoding::{index_key_end, index_key_prefix, table_key_end, table_key_prefix};
 use super::error::ExecutorResult;
@@ -59,6 +59,8 @@ pub struct RangeScan {
     mvcc: Arc<MvccStorage>,
     /// Transaction context
     txn_context: Option<TransactionContext>,
+    /// Optional per-scan row lock specification (`FOR UPDATE` / `FOR SHARE`).
+    scan_lock: Option<ScanLock>,
     /// Streaming storage/MVCC/locking source (opened in open())
     stream: Option<RowStream>,
     /// Secondary index scanner (when `secondary_schema.is_some()`).
@@ -152,6 +154,7 @@ impl RangeScan {
             reverse: false,
             mvcc,
             txn_context,
+            scan_lock: None,
             stream: None,
             secondary_scanner: None,
             raw_pairs: Vec::new(),
@@ -181,6 +184,13 @@ impl RangeScan {
     #[must_use]
     pub fn with_reverse(mut self, reverse: bool) -> Self {
         self.reverse = reverse;
+        self
+    }
+
+    /// Attach a per-scan locking-read clause (`FOR UPDATE` / `FOR SHARE`).
+    #[must_use]
+    pub fn with_scan_lock(mut self, scan_lock: Option<ScanLock>) -> Self {
+        self.scan_lock = scan_lock;
         self
     }
 
@@ -299,6 +309,7 @@ impl Executor for RangeScan {
                 (start_key, end_key),
                 (&idx_low, &idx_high),
                 self.reverse,
+                self.scan_lock,
             )
             .await?
         } else {
@@ -317,20 +328,23 @@ impl Executor for RangeScan {
         };
 
         if let Some(ref sec_schema) = self.secondary_schema {
-            self.secondary_scanner = Some(SecondaryIndexScanner::new(
-                self.table.clone(),
-                self.layout.clone(),
-                sec_schema.clone(),
-                self.pk_parts.clone(),
-                self.covering,
-                self.remaining_filter.clone(),
-                Arc::clone(&self.params),
-                Arc::clone(&self.mvcc),
-                self.txn_context.clone(),
-                self.user_variables.clone(),
-                self.required_cols.as_deref(),
-                stream,
-            )?);
+            self.secondary_scanner = Some(
+                SecondaryIndexScanner::new(
+                    self.table.clone(),
+                    self.layout.clone(),
+                    sec_schema.clone(),
+                    self.pk_parts.clone(),
+                    self.covering,
+                    self.remaining_filter.clone(),
+                    Arc::clone(&self.params),
+                    Arc::clone(&self.mvcc),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                    self.required_cols.as_deref(),
+                    stream,
+                )?
+                .with_scan_lock(self.scan_lock),
+            );
             return Ok(());
         }
 

@@ -178,7 +178,6 @@ impl EngineTriggerHost {
                 &self.temp,
                 &catalog_guard,
                 database,
-                false,
             );
             let logical = LogicalPlanBuilder::build(resolved)
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
@@ -378,7 +377,6 @@ impl EngineTriggerHost {
                 &self.temp,
                 &catalog_guard,
                 database,
-                false,
             );
 
             // Collect tables used by this trigger statement into the nested active set.
