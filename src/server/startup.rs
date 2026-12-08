@@ -49,6 +49,10 @@ pub struct ServerSettings {
     pub log_segment_mb: u64,
     /// Threads that serve client connections; 0 means one per core.
     pub connection_threads: usize,
+    /// Async runtime worker threads; 0 means one per core.
+    pub worker_threads: usize,
+    /// Unified LSM memory budget in MiB (block cache + memtables).
+    pub cache_mb: usize,
     /// Directory `LOAD DATA INFILE` is restricted to (`None` = disabled,
     /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
     pub secure_file_priv: Option<String>,
@@ -202,6 +206,17 @@ fn raft_port(settings: &ServerSettings) -> Result<u16, RunError> {
     Ok(raft_port)
 }
 
+/// Build the server's multi-threaded Tokio runtime. `worker_threads == 0`
+/// uses Tokio's default (one worker thread per CPU core).
+pub fn build_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if worker_threads > 0 {
+        builder.worker_threads(worker_threads);
+    }
+    builder.build()
+}
+
 /// Run a server until `stop` completes (or the node is removed from its
 /// cluster), then stop it cleanly: stop accepting, close the connections,
 /// shut Raft down, and flush and close storage.
@@ -251,6 +266,7 @@ pub async fn run(
     tracing::info!(backend = %io.backend(), "I/O engine started");
     let storage_config = LsmConfig {
         dir: settings.data_dir.clone(),
+        total_cache_bytes: settings.cache_mb.max(8).saturating_mul(1024 * 1024),
         ..Default::default()
     };
     let storage: Arc<dyn StorageEngine> = Arc::new(
@@ -574,6 +590,8 @@ mod tests {
             log_budget_mb: 16,
             log_segment_mb: 1,
             connection_threads: 1,
+            worker_threads: 1,
+            cache_mb: 16,
             secure_file_priv: None,
             ddl_backfill_batch_size: crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         };
