@@ -547,6 +547,12 @@ fn resolved_write_targets(stmt: &ResolvedStatement) -> Vec<TableName> {
         | ResolvedStatement::InsertSelect { table, .. }
         | ResolvedStatement::Update { table, .. }
         | ResolvedStatement::Delete { table, .. } => vec![table.clone()],
+        ResolvedStatement::MultiDelete { targets, .. } => {
+            targets.iter().map(|t| t.table.clone()).collect()
+        }
+        ResolvedStatement::MultiUpdate { targets, .. } => {
+            targets.iter().map(|t| t.table.clone()).collect()
+        }
         _ => Vec::new(),
     }
 }

@@ -468,6 +468,9 @@ impl CostEstimator {
             | PhysicalPlan::CheckTable { .. }
             | PhysicalPlan::Explain { .. }
             | PhysicalPlan::DropMultipleTables { .. } => Cost::zero(),
+            PhysicalPlan::MultiDelete { source, .. } | PhysicalPlan::MultiUpdate { source, .. } => {
+                Self::estimate_node(source, catalog)
+            }
         }
     }
 }

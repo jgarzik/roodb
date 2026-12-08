@@ -39,6 +39,16 @@ impl TypeChecker {
                 ..
             } => Self::check_update(assignments, filter),
             ResolvedStatement::Delete { filter, .. } => Self::check_delete(filter),
+            ResolvedStatement::MultiDelete { source, .. } => Self::check_select(source),
+            ResolvedStatement::MultiUpdate {
+                source, targets, ..
+            } => {
+                Self::check_select(source)?;
+                for target in targets {
+                    Self::check_update(&target.assignments, &None)?;
+                }
+                Ok(())
+            }
             ResolvedStatement::Select(select) => Self::check_select(select),
             ResolvedStatement::CreateTableAs { source, .. } => Self::check(source),
             ResolvedStatement::CreateView { .. } | ResolvedStatement::DropView { .. } => Ok(()),

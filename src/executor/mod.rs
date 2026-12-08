@@ -31,6 +31,7 @@ pub mod json;
 pub mod key;
 pub mod limit;
 pub mod load_data;
+pub mod multi_dml;
 pub mod multi_exec;
 pub mod multi_get;
 pub mod multi_range;

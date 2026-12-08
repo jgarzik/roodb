@@ -319,6 +319,22 @@ impl ExplainOutput {
                 }
             }
 
+            PhysicalPlan::MultiDelete {
+                source, targets, ..
+            } => {
+                let names: Vec<String> = targets.iter().map(|t| t.table.to_string()).collect();
+                writeln!(out, "{}MultiDelete: {}", prefix, names.join(", ")).unwrap();
+                Self::format_node(source, indent + 1, out);
+            }
+
+            PhysicalPlan::MultiUpdate {
+                source, targets, ..
+            } => {
+                let names: Vec<String> = targets.iter().map(|t| t.table.to_string()).collect();
+                writeln!(out, "{}MultiUpdate: {}", prefix, names.join(", ")).unwrap();
+                Self::format_node(source, indent + 1, out);
+            }
+
             PhysicalPlan::CreateTable { name, .. } => {
                 writeln!(out, "{}CreateTable: {}", prefix, name).unwrap();
             }

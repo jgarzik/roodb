@@ -2278,8 +2278,8 @@ impl QueryEngine {
                 PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. } => {
                     OkCommand::Insert
                 }
-                PhysicalPlan::Update { .. } => OkCommand::Update,
-                PhysicalPlan::Delete { .. } => OkCommand::Delete,
+                PhysicalPlan::Update { .. } | PhysicalPlan::MultiUpdate { .. } => OkCommand::Update,
+                PhysicalPlan::Delete { .. } | PhysicalPlan::MultiDelete { .. } => OkCommand::Delete,
                 _ => OkCommand::None,
             };
 
@@ -11140,6 +11140,146 @@ pub(super) fn required_privileges_for_stmt(
             }
             for expr in filter.iter().chain(order_by.iter().map(|(e, _)| e)) {
                 expr_privileges(expr, temp, catalog, db, &mut privs);
+            }
+            privs
+        }
+        ResolvedStatement::MultiDelete {
+            source, targets, ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            for target in targets {
+                if let Some(vs) = &target.view_security {
+                    privs.push(RequiredPrivilege::delete(&vs.view.database, &vs.view.table).into());
+                    let base_req = vec![RequiredPrivilege::delete(
+                        &target.table.database,
+                        &target.table.table,
+                    )
+                    .into()];
+                    let wrapped = match vs.sql_security {
+                        crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                            database: vs.view.database.clone(),
+                            view: vs.view.table.clone(),
+                            definer: vs.definer.clone(),
+                            requirements: base_req,
+                        },
+                        crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                            database: vs.view.database.clone(),
+                            view: vs.view.table.clone(),
+                            requirements: base_req,
+                        },
+                    };
+                    privs.push(wrapped);
+                } else if !temp.is_temp_table(&target.table) {
+                    privs.push(
+                        RequiredPrivilege::delete(&target.table.database, &target.table.table)
+                            .into(),
+                    );
+                }
+            }
+            // Non-target tables read in the driving join + expressions in ON/WHERE need SELECT.
+            let target_tables: std::collections::HashSet<&TableName> =
+                targets.iter().map(|t| &t.table).collect();
+            for tr in source
+                .from
+                .iter()
+                .chain(source.joins.iter().map(|j| &j.table))
+            {
+                if tr.inner_query.is_some() {
+                    select_privileges(
+                        tr.inner_query.as_deref().unwrap(),
+                        temp,
+                        catalog,
+                        db,
+                        false,
+                        &mut privs,
+                    );
+                } else if let Some(ref tbl) = tr.table {
+                    if !target_tables.contains(tbl)
+                        && !temp.is_temp_table(tbl)
+                        && !crate::catalog::info_schema::is_info_schema_db(&tbl.database)
+                    {
+                        privs.push(RequiredPrivilege::select(&tbl.database, &tbl.table).into());
+                    }
+                }
+            }
+            for join in &source.joins {
+                if let Some(ref cond) = join.condition {
+                    expr_privileges(cond, temp, catalog, db, &mut privs);
+                }
+            }
+            if let Some(ref filter) = source.filter {
+                expr_privileges(filter, temp, catalog, db, &mut privs);
+            }
+            privs
+        }
+        ResolvedStatement::MultiUpdate {
+            source, targets, ..
+        } => {
+            let mut privs: Vec<PR> = Vec::new();
+            for target in targets {
+                if let Some(vs) = &target.view_security {
+                    privs.push(RequiredPrivilege::update(&vs.view.database, &vs.view.table).into());
+                    let base_req = vec![RequiredPrivilege::update(
+                        &target.table.database,
+                        &target.table.table,
+                    )
+                    .into()];
+                    let wrapped = match vs.sql_security {
+                        crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                            database: vs.view.database.clone(),
+                            view: vs.view.table.clone(),
+                            definer: vs.definer.clone(),
+                            requirements: base_req,
+                        },
+                        crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                            database: vs.view.database.clone(),
+                            view: vs.view.table.clone(),
+                            requirements: base_req,
+                        },
+                    };
+                    privs.push(wrapped);
+                } else if !temp.is_temp_table(&target.table) {
+                    privs.push(
+                        RequiredPrivilege::update(&target.table.database, &target.table.table)
+                            .into(),
+                    );
+                }
+                for a in &target.assignments {
+                    expr_privileges(&a.value, temp, catalog, db, &mut privs);
+                }
+            }
+            let target_tables: std::collections::HashSet<&TableName> =
+                targets.iter().map(|t| &t.table).collect();
+            for tr in source
+                .from
+                .iter()
+                .chain(source.joins.iter().map(|j| &j.table))
+            {
+                if tr.inner_query.is_some() {
+                    select_privileges(
+                        tr.inner_query.as_deref().unwrap(),
+                        temp,
+                        catalog,
+                        db,
+                        false,
+                        &mut privs,
+                    );
+                } else if let Some(ref tbl) = tr.table {
+                    if !target_tables.contains(tbl)
+                        && !temp.is_temp_table(tbl)
+                        && !crate::catalog::info_schema::is_info_schema_db(&tbl.database)
+                    {
+                        privs.push(RequiredPrivilege::select(&tbl.database, &tbl.table).into());
+                    }
+                }
+            }
+            for join in &source.joins {
+                if let Some(ref cond) = join.condition {
+                    expr_privileges(cond, temp, catalog, db, &mut privs);
+                }
+            }
+            if let Some(ref filter) = source.filter {
+                expr_privileges(filter, temp, catalog, db, &mut privs);
             }
             privs
         }

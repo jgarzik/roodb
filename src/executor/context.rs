@@ -177,6 +177,16 @@ impl TransactionContext {
         self
     }
 
+    /// Attach a [`ReadLock`] onto an existing `LockHandle` (used by join-driven
+    /// multi-table DML to take InnoDB `S` locks on non-target joined tables under
+    /// `REPEATABLE READ`).
+    pub fn with_read_lock(mut self, read: ReadLock) -> Self {
+        if let Some(ref mut locks) = self.locks {
+            locks.read = Some(read);
+        }
+        self
+    }
+
     /// Whether this statement takes row locks.
     pub fn locks_rows(&self) -> bool {
         self.locks.is_some()
