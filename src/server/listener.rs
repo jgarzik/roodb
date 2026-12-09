@@ -56,13 +56,15 @@ impl RooDbServer {
             raft_node.auto_increment(),
             raft_node.xa_registry(),
         ));
+        let mut ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
+        ctx.port = addr.port();
         Self {
             addr,
             tls_acceptor: TlsAcceptor::from(tls_config.server_config()),
             tds_acceptors: TdsAcceptors::new(&tls_config),
             tds_addr: None,
             connection_threads: 0,
-            ctx: ServerContext::new(storage, catalog, txn_manager, raft_node),
+            ctx,
         }
     }
 
@@ -82,6 +84,16 @@ impl RooDbServer {
     /// Configure `--secure-file-priv` for `LOAD DATA INFILE`.
     pub fn secure_file_priv(mut self, dir: Option<String>) -> Self {
         self.ctx.secure_file_priv = dir;
+        self
+    }
+
+    /// Record the server's data directory path for `@@datadir`.
+    pub fn data_dir(mut self, dir: &std::path::Path) -> Self {
+        let mut s = dir.to_string_lossy().into_owned();
+        if !s.ends_with(std::path::MAIN_SEPARATOR) && !s.ends_with('/') {
+            s.push(std::path::MAIN_SEPARATOR);
+        }
+        self.ctx.data_dir = s;
         self
     }
 
@@ -119,7 +131,13 @@ impl RooDbServer {
     }
 
     /// As `bind`, with the client listener already bound.
-    async fn bind_with_listener(self, listener: TcpListener) -> Result<BoundServer, ServerError> {
+    async fn bind_with_listener(
+        mut self,
+        listener: TcpListener,
+    ) -> Result<BoundServer, ServerError> {
+        if let Ok(local) = listener.local_addr() {
+            self.ctx.port = local.port();
+        }
         let tds_listener = match self.tds_addr {
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,

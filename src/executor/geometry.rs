@@ -136,7 +136,8 @@ pub fn st_area(wkb: &[u8]) -> Result<f64, String> {
 
 // ============ WKB encoding ============
 
-fn encode_point(x: f64, y: f64) -> Vec<u8> {
+/// Encode an `(x, y)` coordinate pair as a MySQL SRID-0 WKB POINT.
+pub fn encode_point(x: f64, y: f64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(SRID_LEN + 1 + 4 + 16);
     buf.extend_from_slice(&0u32.to_le_bytes()); // SRID
     buf.push(0x01); // little-endian

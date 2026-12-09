@@ -352,6 +352,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             true, // ascending
         )];
@@ -390,6 +391,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             false, // descending
         )];
@@ -426,6 +428,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             true,
         )];
@@ -460,6 +463,7 @@ mod tests {
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
 
         for asc in [true, false] {

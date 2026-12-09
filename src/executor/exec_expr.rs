@@ -2999,6 +2999,7 @@ fn compile_plan_exprs(
             input,
             group_by,
             aggregates,
+            ..
         } => {
             compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for g in group_by {
@@ -3557,6 +3558,7 @@ mod tests {
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let regex_expr = ResolvedExpr::Function {
             name: "REGEXP".to_string(),
@@ -3616,6 +3618,7 @@ mod tests {
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let in_expr = ResolvedExpr::InList {
             expr: Box::new(col),

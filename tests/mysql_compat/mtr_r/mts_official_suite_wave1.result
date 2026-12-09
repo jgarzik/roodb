@@ -1,0 +1,328 @@
+SELECT @@global.have_dynamic_loading, @@global.have_profiling, @@global.log_bin, @@global.have_geometry;
+@@global.have_dynamic_loading	@@global.have_profiling	@@global.log_bin	@@global.have_geometry
+NO	NO	0	YES
+SELECT LENGTH(@@global.version_compile_os) > 0, LENGTH(@@global.version_compile_machine) > 0, LENGTH(@@global.datadir) > 0;
+LENGTH(@@global.version_compile_os) > 0	LENGTH(@@global.version_compile_machine) > 0	LENGTH(@@global.datadir) > 0
+1	1	1
+SELECT @@global.innodb_stats_transient_sample_pages;
+@@global.innodb_stats_transient_sample_pages
+8
+SET @save_pages = @@global.innodb_stats_transient_sample_pages;
+SET GLOBAL innodb_stats_transient_sample_pages = 16;
+SELECT @@global.innodb_stats_transient_sample_pages;
+@@global.innodb_stats_transient_sample_pages
+16
+SET GLOBAL innodb_stats_transient_sample_pages = @save_pages;
+SET SESSION low_priority_updates = 1;
+SELECT @@session.low_priority_updates;
+@@session.low_priority_updates
+1
+SET SESSION low_priority_updates = DEFAULT;
+SELECT 0b10101 + 0, 0b0 + 0, 0b11111111 + 0, '0b101';
+0b10101 + 0	0b0 + 0	0b11111111 + 0	'0b101'
+21	0	255	0b101
+SELECT POSITION(BINARY 'll' IN 'hello'), POSITION('A' IN BINARY 'a');
+POSITION(BINARY 'll' IN 'hello')	POSITION('A' IN BINARY 'a')
+3	0
+SELECT BINARY 'a' = 'A', BINARY 'a' = 'a';
+BINARY 'a' = 'A'	BINARY 'a' = 'a'
+0	1
+CREATE TABLE w1_a (id INT PRIMARY KEY, name VARCHAR(20));
+CREATE TABLE w1_b (id INT PRIMARY KEY, score INT);
+INSERT INTO w1_a VALUES (1, 'Alpha'), (2, 'Beta');
+INSERT INTO w1_b VALUES (1, 100);
+SELECT w1_a.id, w1_b.score FROM { oj w1_a LEFT OUTER JOIN w1_b ON (w1_a.id = w1_b.id) } ORDER BY w1_a.id;
+id	score
+1	100
+2	NULL
+ANALYZE TABLE w1_a, w1_b;
+Table	Op	Msg_type	Msg_text
+test.w1_a	analyze	status	OK
+test.w1_b	analyze	status	OK
+ANALYZE NO_WRITE_TO_BINLOG TABLE w1_a, w1_missing;
+Table	Op	Msg_type	Msg_text
+test.w1_a	analyze	status	OK
+test.w1_missing	analyze	Error	Table 'test.w1_missing' doesn't exist
+test.w1_missing	analyze	status	Operation failed
+ALTER TABLE w1_a ADD COLUMN (extra INT DEFAULT 7, tag VARCHAR(10));
+ALTER TABLE w1_a COMMENT 'wave1 table';
+ALTER TABLE w1_a ORDER BY id DESC;
+SELECT id, extra FROM w1_a ORDER BY id;
+id	extra
+1	7
+2	7
+SELECT DISTINCT SUBSTRING(name, 1, 3) AS prefix FROM w1_a HAVING prefix LIKE 'A%';
+prefix
+Alp
+SELECT REPEAT('x', '-5'), SPACE('-5'), REPEAT('x', '999999999999999999999999999999');
+REPEAT('x', '-5')	SPACE('-5')	REPEAT('x', '999999999999999999999999999999')
+		NULL
+CREATE TABLE w1_bin_cs (a VARCHAR(10) CHARACTER SET binary CHECK (a <> '')) CHARACTER SET binary ENGINE=InnoDB;
+DROP TABLE w1_bin_cs;
+SELECT RPAD('a', 9223372036854775807, 'x'), LPAD('a', 9223372036854775807, 'x'), RPAD('a', 5, ''), REPEAT('x', 999999999999);
+RPAD('a', 9223372036854775807, 'x')	LPAD('a', 9223372036854775807, 'x')	RPAD('a', 5, '')	REPEAT('x', 999999999999)
+NULL	NULL		NULL
+CREATE TABLE w1_sales (yr INT, region VARCHAR(16), prod VARCHAR(16), amt INT);
+INSERT INTO w1_sales VALUES
+(2024, 'East', 'Pen', 10),
+(2024, 'East', 'Pad', 20),
+(2024, 'West', 'Pen', 30),
+(2025, 'West', 'Pen', 40),
+(2025, 'West', 'Pad', 50);
+SELECT yr, region, prod, SUM(amt) AS total, GROUPING(yr, region, prod) AS gmask
+FROM w1_sales GROUP BY yr, region, prod WITH ROLLUP;
+yr	region	prod	total	gmask
+2024	East	Pad	20	0
+2024	East	Pen	10	0
+2024	East	NULL	30	1
+2024	West	Pen	30	0
+2024	West	NULL	30	1
+2024	NULL	NULL	60	3
+2025	West	Pad	50	0
+2025	West	Pen	40	0
+2025	West	NULL	90	1
+2025	NULL	NULL	90	3
+NULL	NULL	NULL	150	7
+SELECT IF(GROUPING(yr), 'ALL', CAST(yr AS CHAR)) AS y, COUNT(DISTINCT prod) AS prods, SUM(amt) AS total
+FROM w1_sales GROUP BY yr WITH ROLLUP HAVING SUM(amt) >= 60;
+y	prods	total
+2024	2	60
+2025	2	90
+ALL	2	150
+SELECT yr, SUM(amt) FROM w1_sales WHERE yr = 1900 GROUP BY yr WITH ROLLUP;
+yr	SUM(amt)
+SELECT yr, SUM(amt) FROM w1_sales GROUP BY yr WITH ROLLUP ORDER BY GROUPING(yr), yr;
+yr	SUM(amt)
+2024	60
+2025	90
+NULL	150
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2024 GROUP BY yr WITH ROLLUP)
+UNION ALL
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2025 GROUP BY yr WITH ROLLUP);
+yr	SUM(amt)	GROUPING(yr)
+2024	60	0
+NULL	60	1
+2025	90	0
+NULL	90	1
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP;
+ERROR HY000: Argument 1 of GROUPING function is not in GROUP BY
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP
+UNION ALL
+SELECT yr, 0 FROM w1_sales GROUP BY yr;
+ERROR HY000: Argument 1 of GROUPING function is not in GROUP BY
+CREATE TABLE w1_es (id INT PRIMARY KEY, e ENUM('small','medium','large'), s SET('a','b','c'));
+INSERT INTO w1_es VALUES (1, 1, 7), (2, 2, 5), (3, 'LARGE', 'c,a,c'), (4, '3', 0), (5, NULL, NULL);
+SELECT id, e, s FROM w1_es ORDER BY id;
+id	e	s
+1	small	a,b,c
+2	medium	a,c
+3	large	a,c
+4	large	
+5	NULL	NULL
+UPDATE w1_es SET e = 3, s = 6 WHERE id = 1;
+SELECT id, e, s FROM w1_es WHERE id = 1;
+id	e	s
+1	large	b,c
+DESCRIBE w1_es;
+Field	Type	Null	Key	Default	Extra
+id	INT	NO	PRI	NULL	
+e	enum('small','medium','large')	YES		NULL	
+s	set('a','b','c')	YES		NULL	
+SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w1_es' ORDER BY ORDINAL_POSITION;
+COLUMN_NAME	DATA_TYPE	COLUMN_TYPE
+id	int	int
+e	enum	enum('small','medium','large')
+s	set	set('a','b','c')
+INSERT INTO w1_es VALUES (6, 18446744073709551616, 'a');
+ERROR 01000: Data truncated for column 'e' at row 1
+INSERT INTO w1_es VALUES (6, 'huge', 'a');
+ERROR 01000: Data truncated for column 'e' at row 1
+INSERT INTO w1_es VALUES (6, 4, 'a');
+ERROR 01000: Data truncated for column 'e' at row 1
+INSERT INTO w1_es VALUES (6, 'small', 8);
+ERROR 01000: Data truncated for column 's' at row 1
+INSERT INTO w1_es VALUES (6, 'small', 'a,z');
+ERROR 01000: Data truncated for column 's' at row 1
+SET @save_mode = @@session.sql_mode;
+SET sql_mode = '';
+INSERT INTO w1_es VALUES (6, 'huge', 9);
+Warnings:
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+INSERT INTO w1_es VALUES (7, 0, -1);
+Warnings:
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+SELECT id, e, s FROM w1_es WHERE id IN (6, 7) ORDER BY id;
+id	e	s
+6		a
+7		
+SET sql_mode = @save_mode;
+CREATE TABLE w1_base (id INT PRIMARY KEY, name VARCHAR(20), val INT DEFAULT 99);
+CREATE VIEW w1_v_reord AS SELECT name AS n, id AS k FROM w1_base;
+CREATE VIEW w1_v_expr AS SELECT id, id + 1 AS plus1 FROM w1_base;
+CREATE VIEW w1_v_agg AS SELECT COUNT(*) AS cnt FROM w1_base;
+INSERT INTO w1_v_reord VALUES ('one', 1);
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two');
+INSERT INTO w1_v_reord SET k = 3, n = 'three';
+INSERT INTO w1_v_reord SELECT 'four', 4;
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two_upd') ON DUPLICATE KEY UPDATE n = VALUES(n);
+SELECT id, name, val FROM w1_base ORDER BY id;
+id	name	val
+1	one	99
+2	two_upd	99
+3	three	99
+4	four	99
+INSERT INTO w1_v_reord (k, k) VALUES (5, 6);
+ERROR 42000: Column 'k' specified twice
+INSERT INTO w1_v_expr (id, plus1) VALUES (5, 6);
+ERROR HY000: Column 'plus1' is not updatable
+INSERT INTO w1_v_expr VALUES (5, 6);
+ERROR HY000: The target table w1_v_expr of the INSERT is not insertable-into
+INSERT INTO w1_v_agg VALUES (1);
+ERROR HY000: The target table w1_v_agg of the INSERT is not insertable-into
+EXPLAIN FORMAT=JSON SELECT 1;
+EXPLAIN
+{
+  "query_block": {
+    "cost_info": {
+      "query_cost": "1.10"
+    },
+    "message": "No tables used",
+    "select_id": 1
+  }
+}
+EXPLAIN FORMAT=JSON SELECT id, name FROM w1_base WHERE id = 1;
+EXPLAIN
+{
+  "query_block": {
+    "cost_info": {
+      "query_cost": "6.10"
+    },
+    "select_id": 1,
+    "table": {
+      "access_type": "const",
+      "filtered": "100.00",
+      "key": "PRIMARY",
+      "key_length": "4",
+      "possible_keys": [
+        "PRIMARY"
+      ],
+      "ref": [
+        "const"
+      ],
+      "rows_examined_per_scan": 1,
+      "rows_produced_per_join": 1,
+      "table_name": "w1_base"
+    }
+  }
+}
+EXPLAIN FORMAT=JSON SELECT id FROM w1_base WHERE id = 1 UNION ALL SELECT id FROM w1_base WHERE id = 2;
+EXPLAIN
+{
+  "query_block": {
+    "cost_info": {
+      "query_cost": "12.20"
+    },
+    "select_id": 1,
+    "union_result": {
+      "access_type": "ALL",
+      "query_specifications": [
+        {
+          "cacheable": true,
+          "dependent": false,
+          "query_block": {
+            "cost_info": {
+              "query_cost": "6.10"
+            },
+            "select_id": 1,
+            "table": {
+              "access_type": "const",
+              "filtered": "100.00",
+              "key": "PRIMARY",
+              "key_length": "4",
+              "possible_keys": [
+                "PRIMARY"
+              ],
+              "ref": [
+                "const"
+              ],
+              "rows_examined_per_scan": 1,
+              "rows_produced_per_join": 1,
+              "table_name": "w1_base"
+            }
+          }
+        },
+        {
+          "cacheable": true,
+          "dependent": false,
+          "query_block": {
+            "cost_info": {
+              "query_cost": "6.10"
+            },
+            "select_id": 2,
+            "table": {
+              "access_type": "const",
+              "filtered": "100.00",
+              "key": "PRIMARY",
+              "key_length": "4",
+              "possible_keys": [
+                "PRIMARY"
+              ],
+              "ref": [
+                "const"
+              ],
+              "rows_examined_per_scan": 1,
+              "rows_produced_per_join": 1,
+              "table_name": "w1_base"
+            }
+          }
+        }
+      ],
+      "table_name": "<union1,2>",
+      "using_temporary_table": false
+    }
+  }
+}
+SELECT COUNT(test.w1_base.name) FROM w1_base;
+COUNT(test.w1_base.name)
+4
+SELECT COUNT(test.w1_v_reord.n) FROM test.w1_v_reord;
+COUNT(test.w1_v_reord.n)
+4
+SELECT wrong_db.w1_base.name FROM test.w1_base;
+ERROR 42S22: Column 'wrong_db.w1_base.name' not found
+SELECT ST_X(POINT(3.5, 4.5)), ST_Y(POINT(3.5, 4.5));
+ST_X(POINT(3.5, 4.5))	ST_Y(POINT(3.5, 4.5))
+3.5	4.5
+SELECT 1 FROM (SELECT 1) AS a GROUP BY SUM(1);
+ERROR HY000: Invalid use of group function
+SELECT id FROM w1_base WHERE SUM(val) > 0;
+ERROR HY000: Invalid use of group function
+SELECT BENCHMARK(10, (SELECT 1, 2));
+ERROR 21000: Operand should contain 1 column(s)
+SELECT RANDOM_BYTES(0);
+ERROR 22003: length value is out of range in 'random_bytes'
+SELECT RANDOM_BYTES(1025);
+ERROR 22003: length value is out of range in 'random_bytes'
+SELECT CAST('abc' AS JSON);
+ERROR 22032: Invalid JSON text in argument 1 to function cast_as_json: "Invalid value." at position 0.
+SELECT JSON_SCHEMA_VALIDATION_REPORT(POINT(1, 1), '{}');
+ERROR 22032: Invalid data type for JSON data in argument 1 to function json_schema_validation_report; a JSON string or JSON type is required.
+CREATE TABLE w1_bad_json (i INT, j JSON NOT NULL PRIMARY KEY);
+ERROR 42000: JSON column 'j' cannot be used in key specification.
+SELECT GROUP_CONCAT('3') OVER ();
+ERROR 42000: This version of RooDB doesn't yet support 'GROUP_CONCAT() OVER (...)'
+SHOW BINARY LOGS;
+ERROR HY000: You are not using binary logging
+DROP VIEW w1_v_agg, w1_v_expr, w1_v_reord;
+DROP TABLE w1_base, w1_es, w1_sales, w1_b, w1_a;

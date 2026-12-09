@@ -253,6 +253,8 @@ pub enum PhysicalPlan {
         group_by: Vec<ResolvedExpr>,
         /// (aggregate function, output alias)
         aggregates: Vec<(AggregateFunc, String)>,
+        /// Emit MySQL `WITH ROLLUP` super-aggregate rows
+        with_rollup: bool,
     },
 
     /// In-memory sort (optionally bounded to a top-K heap when `limit` is pushed down)
@@ -543,8 +545,8 @@ pub enum PhysicalPlan {
     /// SHOW CREATE TABLE
     ShowCreateTable { table: TableName, is_view: bool },
 
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
 
@@ -861,7 +863,8 @@ impl PhysicalPlan {
             // EXPLAIN returns MySQL-format 12-column result set (TRADITIONAL)
             // or single-column EXPLAIN text (FORMAT=TREE).
             PhysicalPlan::Explain { format, .. } => match format {
-                crate::planner::logical::ExplainFormat::Tree => vec![OutputColumn {
+                crate::planner::logical::ExplainFormat::Tree
+                | crate::planner::logical::ExplainFormat::Json => vec![OutputColumn {
                     id: 0,
                     name: "EXPLAIN".to_string(),
                     data_type: DataType::Text,
@@ -1172,6 +1175,7 @@ impl PhysicalPlan {
                 input,
                 group_by,
                 aggregates,
+                ..
             } => {
                 let mut acc = input.max_scan_lock_mode();
                 for g in group_by {
@@ -3429,8 +3433,9 @@ impl PhysicalPlanner {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
-                if group_by.is_empty() {
+                if group_by.is_empty() && !with_rollup {
                     if let Some(min_max_input) =
                         Self::try_plan_min_max_from_index(&input, &aggregates, catalog)
                     {
@@ -3438,6 +3443,7 @@ impl PhysicalPlanner {
                             input: Box::new(min_max_input),
                             group_by,
                             aggregates,
+                            with_rollup: false,
                         });
                     }
                 }
@@ -3457,6 +3463,7 @@ impl PhysicalPlanner {
                     input: Box::new(Self::plan_node(*input, catalog, Some(child_needed), None)?),
                     group_by,
                     aggregates,
+                    with_rollup,
                 })
             }
 
@@ -4058,7 +4065,7 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::ShowCreateTable { table, is_view })
             }
 
-            LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
+            LogicalPlan::AnalyzeTable { tables } => Ok(PhysicalPlan::AnalyzeTable { tables }),
             LogicalPlan::CheckTable { tables } => Ok(PhysicalPlan::CheckTable { tables }),
 
             LogicalPlan::Explain { inner, format } => {
@@ -4352,6 +4359,7 @@ mod tests {
             is_outer_ref: true,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let eq_filter = ResolvedExpr::BinaryOp {
             left: Box::new(outer_col.clone()),
@@ -4385,6 +4393,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let filter = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

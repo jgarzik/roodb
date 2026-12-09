@@ -920,6 +920,7 @@ impl ExecutorEngine {
                     is_outer_ref: false,
                     collation: c.effective_collation(),
                     type_meta: c.type_meta,
+                    enum_set: c.enum_set.clone().map(std::sync::Arc::new),
                 })
                 .collect()
         };
@@ -1332,6 +1333,7 @@ impl ExecutorEngine {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_group = Vec::with_capacity(group_by.len());
@@ -1368,14 +1370,17 @@ impl ExecutorEngine {
                         .with_order_by(order_by),
                     );
                 }
-                Ok(Box::new(HashAggregate::from_compiled(
-                    input_exec,
-                    compiled_group,
-                    group_collations,
-                    compiled_aggs,
-                    Arc::clone(params),
-                    self.user_variables.clone(),
-                )))
+                Ok(Box::new(
+                    HashAggregate::from_compiled(
+                        input_exec,
+                        compiled_group,
+                        group_collations,
+                        compiled_aggs,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
+                    .with_rollup(*with_rollup),
+                ))
             }
 
             PhysicalPlan::Sort {
@@ -2270,12 +2275,12 @@ impl ExecutorEngine {
                 )))
             }
 
-            PhysicalPlan::AnalyzeTable { table } => {
+            PhysicalPlan::AnalyzeTable { tables } => {
                 let raft_node = self.raft_node.clone().ok_or_else(|| {
                     ExecutorError::Internal("ANALYZE TABLE requires Raft".to_string())
                 })?;
                 Ok(Box::new(AnalyzeTable::new(
-                    table.clone(),
+                    tables.clone(),
                     self.mvcc.clone(),
                     self.catalog.clone(),
                     self.temp.clone(),
@@ -2452,6 +2457,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })),
                 op: BinaryOp::Gt,
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -2475,6 +2481,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 }),
                 "id".to_string(),
             )],

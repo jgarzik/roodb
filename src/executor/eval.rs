@@ -9,6 +9,79 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
 
+/// Default MySQL `max_allowed_packet` (64 MiB) cap for string-producing
+/// functions (`LPAD`, `RPAD`, `REPEAT`, `SPACE`) so huge lengths return `NULL`
+/// instead of hanging or exhausting memory.
+const MAX_STRING_ALLOC_BYTES: usize = 67_108_864;
+
+/// Classification of a string length / repeat count against [`MAX_STRING_ALLOC_BYTES`].
+enum BoundedStringLen {
+    Negative,
+    Bounded(usize),
+    Overflow,
+}
+
+/// Parse a string length/repeat count bounded by [`MAX_STRING_ALLOC_BYTES`],
+/// distinguishing negative counts (which return `""` for `REPEAT`/`SPACE` and
+/// `NULL` for `LPAD`/`RPAD`) from overflows (which return `NULL`).
+fn parse_bounded_string_len(d: &Datum) -> BoundedStringLen {
+    let max = MAX_STRING_ALLOC_BYTES as i128;
+    let classify_i128 = |val: i128| {
+        if val < 0 {
+            BoundedStringLen::Negative
+        } else if val > max {
+            BoundedStringLen::Overflow
+        } else {
+            BoundedStringLen::Bounded(val as usize)
+        }
+    };
+    let classify_f64 = |f: f64| {
+        if f.is_nan() {
+            BoundedStringLen::Overflow
+        } else if f < 0.0 {
+            BoundedStringLen::Negative
+        } else if !f.is_finite() || f > max as f64 {
+            BoundedStringLen::Overflow
+        } else {
+            BoundedStringLen::Bounded(f.round() as usize)
+        }
+    };
+    match d {
+        Datum::Int(v) => classify_i128(i128::from(*v)),
+        Datum::UnsignedInt(v) => classify_i128(i128::from(*v)),
+        Datum::Bool(b) => BoundedStringLen::Bounded(usize::from(*b)),
+        Datum::Float(f) => classify_f64(*f),
+        Datum::Decimal { value, scale } => {
+            let Some(divisor) = 10_i128.checked_pow(u32::from(*scale)) else {
+                return BoundedStringLen::Bounded(0);
+            };
+            let q = *value / divisor;
+            let r = *value % divisor;
+            let rounded = if r.abs().saturating_mul(2) >= divisor {
+                if *value >= 0 {
+                    q + 1
+                } else {
+                    q - 1
+                }
+            } else {
+                q
+            };
+            classify_i128(rounded)
+        }
+        Datum::String(s) => {
+            let t = s.trim();
+            if let Ok(v) = t.parse::<i128>() {
+                classify_i128(v)
+            } else if let Ok(f) = t.parse::<f64>() {
+                classify_f64(f)
+            } else {
+                classify_i128(i128::from(d.as_int().unwrap_or(0)))
+            }
+        }
+        other => classify_i128(i128::from(other.as_int().unwrap_or(0))),
+    }
+}
+
 /// Convert a Datum::Bytes (hex literal) to Datum::UnsignedInt for numeric comparison
 fn bytes_to_int(datum: &Datum) -> Datum {
     match datum {
@@ -1821,10 +1894,11 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 Datum::Json(_) => Ok(val.clone()),
                 Datum::String(s) => match serde_json::from_str(s) {
                     Ok(v) => Ok(Datum::Json(v)),
-                    Err(_) => Err(ExecutorError::InvalidOperation(format!(
-                        "Invalid JSON text: {}",
-                        s
-                    ))),
+                    Err(_) => Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        "Invalid JSON text in argument 1 to function cast_as_json: \"Invalid value.\" at position 0.",
+                    )),
                 },
                 _ => {
                     let s = val.to_display_string();
@@ -2418,31 +2492,42 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let s = args[0].to_display_string();
-            let len_val = args[1].as_int().unwrap_or(0);
-            if len_val < 0 {
+            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
-            }
-            let len = len_val as usize;
+            };
+            let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
                 args[2].to_display_string()
             } else {
                 " ".to_string()
             };
             if len == 0 {
-                Ok(Datum::String(String::new()))
-            } else if pad.is_empty() || len <= s.len() {
-                Ok(Datum::String(s.chars().take(len).collect()))
-            } else {
-                let need = len - s.len();
-                let mut result = String::with_capacity(len);
-                let pad_chars: Vec<char> = pad.chars().collect();
-                for i in 0..need {
-                    result.push(pad_chars[i % pad_chars.len()]);
-                }
-                result.push_str(&s);
-                Ok(Datum::String(result))
+                return Ok(Datum::String(String::new()));
             }
+            let s_chars = s.chars().count();
+            if len <= s_chars {
+                return Ok(Datum::String(s.chars().take(len).collect()));
+            }
+            if pad.is_empty() {
+                return Ok(Datum::String(String::new()));
+            }
+            let need = len - s_chars;
+            let pad_chars: Vec<char> = pad.chars().collect();
+            let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+            if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
+            {
+                return Ok(Datum::Null);
+            }
+            let mut result = String::with_capacity(
+                s.len()
+                    .saturating_add(need.saturating_mul(max_char_bytes))
+                    .min(MAX_STRING_ALLOC_BYTES),
+            );
+            for i in 0..need {
+                result.push(pad_chars[i % pad_chars.len()]);
+            }
+            result.push_str(&s);
+            Ok(Datum::String(result))
         }
 
         "RPAD" => {
@@ -2454,30 +2539,41 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let s = args[0].to_display_string();
-            let len_val = args[1].as_int().unwrap_or(0);
-            if len_val < 0 {
+            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
-            }
-            let len = len_val as usize;
+            };
+            let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
                 args[2].to_display_string()
             } else {
                 " ".to_string()
             };
             if len == 0 {
-                Ok(Datum::String(String::new()))
-            } else if pad.is_empty() || len <= s.len() {
-                Ok(Datum::String(s.chars().take(len).collect()))
-            } else {
-                let need = len - s.len();
-                let mut result = s;
-                let pad_chars: Vec<char> = pad.chars().collect();
-                for i in 0..need {
-                    result.push(pad_chars[i % pad_chars.len()]);
-                }
-                Ok(Datum::String(result))
+                return Ok(Datum::String(String::new()));
             }
+            let s_chars = s.chars().count();
+            if len <= s_chars {
+                return Ok(Datum::String(s.chars().take(len).collect()));
+            }
+            if pad.is_empty() {
+                return Ok(Datum::String(String::new()));
+            }
+            let need = len - s_chars;
+            let pad_chars: Vec<char> = pad.chars().collect();
+            let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+            if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
+            {
+                return Ok(Datum::Null);
+            }
+            let mut result = s;
+            result.reserve(
+                need.saturating_mul(max_char_bytes)
+                    .min(MAX_STRING_ALLOC_BYTES),
+            );
+            for i in 0..need {
+                result.push(pad_chars[i % pad_chars.len()]);
+            }
+            Ok(Datum::String(result))
         }
 
         "LEFT" => {
@@ -2550,7 +2646,22 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let s = args[0].to_display_string();
-            let n = args[1].as_int().unwrap_or(0).max(0) as usize;
+            let n = match parse_bounded_string_len(&args[1]) {
+                BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
+                    return Ok(Datum::String(String::new()));
+                }
+                BoundedStringLen::Overflow => {
+                    return Ok(if s.is_empty() {
+                        Datum::String(String::new())
+                    } else {
+                        Datum::Null
+                    });
+                }
+                BoundedStringLen::Bounded(v) => v,
+            };
+            if s.len().saturating_mul(n) > MAX_STRING_ALLOC_BYTES {
+                return Ok(Datum::Null);
+            }
             Ok(Datum::String(s.repeat(n)))
         }
 
@@ -2563,7 +2674,13 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            let n = args[0].as_int().unwrap_or(0).max(0) as usize;
+            let n = match parse_bounded_string_len(&args[0]) {
+                BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
+                    return Ok(Datum::String(String::new()));
+                }
+                BoundedStringLen::Overflow => return Ok(Datum::Null),
+                BoundedStringLen::Bounded(v) => v,
+            };
             Ok(Datum::String(" ".repeat(n)))
         }
 
@@ -4825,6 +4942,24 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "POINT" => {
+            if args.len() != 2 {
+                return Err(ExecutorError::mysql(
+                    1582,
+                    "42000",
+                    "Incorrect parameter count in the call to native function 'point'",
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            let x = args[0].as_float().unwrap_or(0.0);
+            let y = args[1].as_float().unwrap_or(0.0);
+            Ok(Datum::Geometry(crate::executor::geometry::encode_point(
+                x, y,
+            )))
+        }
+
         // ── Crypto functions ──
         "RANDOM_BYTES" => {
             if args.len() != 1 {
@@ -4837,8 +4972,10 @@ pub(crate) fn eval_function_upper(
             }
             let len = args[0].as_int().unwrap_or(0);
             if !(1..=1024).contains(&len) {
-                return Err(ExecutorError::InvalidOperation(
-                    "RANDOM_BYTES length must be 1..1024".to_string(),
+                return Err(ExecutorError::mysql(
+                    1690,
+                    "22003",
+                    "length value is out of range in 'random_bytes'",
                 ));
             }
             let mut buf = vec![0u8; len as usize];
@@ -5635,13 +5772,54 @@ pub(crate) fn eval_function_upper(
                     name_upper
                 )));
             }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            if matches!(args[0], Datum::Geometry(_)) {
+                return Err(ExecutorError::mysql(
+                    3146,
+                    "22032",
+                    format!(
+                        "Invalid data type for JSON data in argument 1 to function {}; a JSON string or JSON type is required.",
+                        name_upper.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            if matches!(args[1], Datum::Geometry(_)) {
+                return Err(ExecutorError::mysql(
+                    3146,
+                    "22032",
+                    format!(
+                        "Invalid data type for JSON data in argument 2 to function {}; a JSON string or JSON type is required.",
+                        name_upper.to_ascii_lowercase()
+                    ),
+                ));
+            }
             let schema = match crate::executor::json::parse_json_arg(&args[0]) {
                 Some(v) => v,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        format!(
+                            "Invalid JSON text in argument 1 to function {}: \"Invalid value.\" at position 0.",
+                            name_upper.to_ascii_lowercase()
+                        ),
+                    ));
+                }
             };
             let doc = match crate::executor::json::parse_json_arg(&args[1]) {
                 Some(v) => v,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        format!(
+                            "Invalid JSON text in argument 2 to function {}: \"Invalid value.\" at position 0.",
+                            name_upper.to_ascii_lowercase()
+                        ),
+                    ));
+                }
             };
             // Basic schema validation: check "type" constraint
             let valid = validate_json_schema(&schema, &doc);
@@ -5746,6 +5924,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "GET_LOCK",
     "GREATEST",
     "GROUP_CONCAT",
+    "GROUPING",
     "HEX",
     "HOUR",
     "IF",
@@ -5834,6 +6013,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "PERIOD_ADD",
     "PERIOD_DIFF",
     "PI",
+    "POINT",
     "POSITION",
     "POW",
     "POWER",
@@ -7652,6 +7832,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         })
     }
 

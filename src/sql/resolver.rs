@@ -387,6 +387,23 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::CheckTable { tables })
             }
             sp::Statement::Drop {
+                object_type: sp::ObjectType::Table,
+                names,
+                ..
+            } if names.len() >= 2
+                && names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .is_some_and(|id| id.value == crate::sql::parser::ANALYZE_TABLE_SENTINEL) =>
+            {
+                let mut tables = Vec::with_capacity(names.len() - 1);
+                for name in &names[1..] {
+                    tables.push(self.canonical(name)?);
+                }
+                Ok(ResolvedStatement::AnalyzeTable { tables })
+            }
+            sp::Statement::Drop {
                 object_type,
                 names,
                 if_exists,
@@ -531,10 +548,9 @@ impl<'a> Resolver<'a> {
                     Some(name) => self.canonical(name)?,
                     None => return Err(SqlError::Parse("a table name is required".to_string())),
                 };
-                // Verify table exists
-                self.table(&table)
-                    .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
-                Ok(ResolvedStatement::AnalyzeTable { table })
+                Ok(ResolvedStatement::AnalyzeTable {
+                    tables: vec![table],
+                })
             }
 
             // TRUNCATE TABLE — resolved as a schema change (replaces table ID,
@@ -566,9 +582,13 @@ impl<'a> Resolver<'a> {
                         sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TREE)
                         | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TREE),
                     ) => ExplainFormat::Tree,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::JSON)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::JSON),
+                    ) => ExplainFormat::Json,
                     Some(other) => {
                         return Err(SqlError::NotSupportedYet(format!(
-                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE)"
+                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE, FORMAT=JSON)"
                         )));
                     }
                 };
@@ -892,6 +912,7 @@ impl<'a> Resolver<'a> {
         use crate::sql::parser::{
             ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
             ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_CONVERT_SENTINEL,
+            ALTER_TBL_NOOP_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -1003,6 +1024,7 @@ impl<'a> Resolver<'a> {
                     let opts = extract_alter_column_options(options);
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
+                    let enum_set = extract_enum_set_def(data_type, &col_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -1022,6 +1044,7 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                         type_meta,
+                        enum_set,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1042,6 +1065,7 @@ impl<'a> Resolver<'a> {
                     let opts = extract_alter_column_options(options);
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
+                    let enum_set = extract_enum_set_def(data_type, &new_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -1062,6 +1086,7 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                         type_meta,
+                        enum_set,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1092,6 +1117,9 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
+                    if column_name.value == ALTER_TBL_NOOP_SENTINEL {
+                        continue;
+                    }
                     if column_name.value == ALTER_TBL_CHARSET_SENTINEL
                         || column_name.value == ALTER_TBL_CONVERT_SENTINEL
                     {
@@ -1388,7 +1416,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let table = match &insert.table {
+        let raw_table = match &insert.table {
             sp::TableObject::TableName(name) => self.canonical(name)?,
             other => {
                 return Err(SqlError::Unsupported(format!(
@@ -1396,16 +1424,69 @@ impl<'a> Resolver<'a> {
                 )))
             }
         };
-        reject_info_schema_write(&table)?;
+        reject_info_schema_write(&raw_table)?;
 
-        let table_def = self
-            .table(&table)
-            .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
+        let (table, table_def, view_security, _view_filter, view_col_map, view_col_order) =
+            self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
+        reject_info_schema_write(&table)?;
         self.record_temp_open(&table, &table.table)?;
+
+        // Helper to resolve an explicit column name (mapping view aliases -> base column index).
+        let resolve_target_col_idx = |col_name: &str| -> SqlResult<usize> {
+            if let Some(ref map) = view_col_map {
+                let lower = col_name.to_lowercase();
+                match map.get(&lower) {
+                    Some(Some(idx)) => Ok(*idx),
+                    Some(None) => Err(SqlError::mysql(
+                        1348,
+                        "HY000",
+                        format!("Column '{}' is not updatable", col_name),
+                    )),
+                    None => Err(SqlError::ColumnNotFound(col_name.to_string())),
+                }
+            } else {
+                table_def
+                    .get_column_index(col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.to_string()))
+            }
+        };
+
+        // Helper to resolve implicit column order when INSERT omits column list.
+        let implicit_target_indices = || -> SqlResult<Vec<usize>> {
+            if let Some(ref ordered) = view_col_order {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(ordered.len());
+                for (_, mapped) in ordered {
+                    match mapped {
+                        Some(idx) if seen.insert(*idx) => out.push(*idx),
+                        _ => {
+                            return Err(SqlError::mysql(
+                                1471,
+                                "HY000",
+                                format!(
+                                    "The target table {} of the INSERT is not insertable-into",
+                                    raw_table.table
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok((0..table_def.columns.len()).collect())
+            }
+        };
 
         // Handle INSERT ... SET syntax by converting to INSERT ... VALUES
         if !insert.assignments.is_empty() {
-            return self.resolve_insert_set(insert, &table, table_def);
+            return self.resolve_insert_set(
+                insert,
+                &table,
+                &raw_table.table,
+                table_def,
+                view_security,
+                view_col_map.as_ref(),
+            );
         }
 
         // Build column list (explicit or all columns)
@@ -1432,25 +1513,31 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: false,
                         collation: col_def.effective_collation(),
                         type_meta: col_def.type_meta,
+                        enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
                     })
                     .collect();
 
                 // Build column_map: maps source column index → target column index.
-                // When no explicit column list, source maps 1:1 to all table columns.
-                // When explicit, only the named columns are mapped.
+                // When no explicit column list on a base table, source maps 1:1 to all table columns.
+                // When inserting into a view without explicit columns, map via the view's ordered columns.
                 let column_map = if insert.columns.is_empty() {
-                    None
+                    if view_col_order.is_some() {
+                        Some(implicit_target_indices()?)
+                    } else {
+                        None
+                    }
                 } else {
-                    let mut map = Vec::new();
+                    let mut map = Vec::with_capacity(insert.columns.len());
+                    let mut seen = HashSet::with_capacity(insert.columns.len());
                     for col_ident in &insert.columns {
-                        let col_name = &col_ident.value;
-                        // Validate column exists
-                        let _ = table_def
-                            .get_column(col_name)
-                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-                        let idx = table_def
-                            .get_column_index(col_name)
-                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+                        let idx = resolve_target_col_idx(&col_ident.value)?;
+                        if !seen.insert(idx) {
+                            return Err(SqlError::mysql(
+                                1110,
+                                "42000",
+                                format!("Column '{}' specified twice", col_ident.value),
+                            ));
+                        }
                         map.push(idx);
                     }
                     Some(map)
@@ -1459,8 +1546,10 @@ impl<'a> Resolver<'a> {
                 let on_duplicate = self.resolve_odku_assignments(
                     insert,
                     &table,
+                    &raw_table.table,
                     table_def,
                     column_map.as_deref(),
+                    view_col_map.as_ref(),
                 )?;
 
                 return Ok(ResolvedStatement::InsertSelect {
@@ -1471,6 +1560,7 @@ impl<'a> Resolver<'a> {
                     ignore: insert.ignore,
                     replace: insert.replace_into,
                     on_duplicate,
+                    view_security,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -1478,26 +1568,37 @@ impl<'a> Resolver<'a> {
         let is_empty_insert =
             insert.columns.is_empty() && values_rows_ref.first().is_some_and(|row| row.is_empty());
 
-        let specified_columns: Vec<String> = if is_empty_insert {
+        let specified_col_indices: Vec<(usize, String)> = if is_empty_insert {
             // INSERT INTO t1 () VALUES () — no columns specified, use defaults
             Vec::new()
         } else if insert.columns.is_empty() {
-            table_def.columns.iter().map(|c| c.name.clone()).collect()
+            implicit_target_indices()?
+                .into_iter()
+                .map(|idx| (idx, table_def.columns[idx].name.clone()))
+                .collect()
         } else {
-            insert.columns.iter().map(|c| c.value.clone()).collect()
+            let mut v = Vec::with_capacity(insert.columns.len());
+            let mut seen = HashSet::with_capacity(insert.columns.len());
+            for col_ident in &insert.columns {
+                let idx = resolve_target_col_idx(&col_ident.value)?;
+                if !seen.insert(idx) {
+                    return Err(SqlError::mysql(
+                        1110,
+                        "42000",
+                        format!("Column '{}' specified twice", col_ident.value),
+                    ));
+                }
+                v.push((idx, table_def.columns[idx].name.clone()));
+            }
+            v
         };
 
         // Resolve specified columns and get their indices
         let mut column_indices = Vec::new();
-        for col_name in &specified_columns {
-            let col_def = table_def
-                .get_column(col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            let idx = table_def
-                .get_column_index(col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+        for (idx, col_name) in &specified_col_indices {
+            let col_def = &table_def.columns[*idx];
             column_indices.push((
-                idx,
+                *idx,
                 col_def.nullable || col_def.auto_increment,
                 col_name.clone(),
             ));
@@ -1521,16 +1622,17 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             });
         }
 
         // Resolve values - expand to full rows
         let mut resolved_values = Vec::new();
         for row in values_rows_ref {
-            if row.len() != specified_columns.len() {
+            if row.len() != specified_col_indices.len() {
                 return Err(SqlError::InvalidOperation(format!(
                     "INSERT has {} columns but {} values",
-                    specified_columns.len(),
+                    specified_col_indices.len(),
                     row.len()
                 )));
             }
@@ -1626,12 +1728,14 @@ impl<'a> Resolver<'a> {
         let on_duplicate = self.resolve_odku_assignments(
             insert,
             &table,
+            &raw_table.table,
             table_def,
-            if insert.columns.is_empty() {
+            if insert.columns.is_empty() && view_col_order.is_none() {
                 None
             } else {
                 Some(&specified_col_indices)
             },
+            view_col_map.as_ref(),
         )?;
 
         Ok(ResolvedStatement::Insert {
@@ -1641,6 +1745,7 @@ impl<'a> Resolver<'a> {
             ignore: insert.ignore,
             replace: insert.replace_into,
             on_duplicate,
+            view_security,
         })
     }
 
@@ -1654,28 +1759,54 @@ impl<'a> Resolver<'a> {
         &self,
         insert: &sp::Insert,
         table: &TableName,
+        target_alias: &str,
         table_def: &crate::catalog::TableDef,
         specified_col_indices: Option<&[usize]>,
+        view_col_map: Option<&HashMap<String, Option<usize>>>,
     ) -> SqlResult<Vec<(usize, ResolvedExpr)>> {
         let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on else {
             return Ok(Vec::new());
         };
 
-        let mut odku_scope = Scope::single_table(&table.table, table_def);
+        let mut odku_scope = Scope::new();
+        if let Some(map) = view_col_map {
+            odku_scope.add_view_over_table(target_alias, table_def, map);
+        } else {
+            odku_scope.add_table(&table.table, &table.table, table_def);
+        }
         let offset = table_def.columns.len();
 
         let mut values_cols = HashMap::with_capacity(offset);
-        for (idx, col_def) in table_def.columns.iter().enumerate() {
-            values_cols.insert(
-                col_def.name.to_lowercase(),
-                (
-                    col_def.name.clone(),
-                    idx,
-                    col_def.data_type.clone(),
-                    col_def.nullable || col_def.auto_increment,
-                    col_def.effective_collation(),
-                ),
-            );
+        if let Some(map) = view_col_map {
+            for (view_col, maybe_idx) in map {
+                if let Some(idx) = maybe_idx {
+                    if let Some(col_def) = table_def.columns.get(*idx) {
+                        values_cols.insert(
+                            view_col.clone(),
+                            (
+                                view_col.clone(),
+                                *idx,
+                                col_def.data_type.clone(),
+                                col_def.nullable || col_def.auto_increment,
+                                col_def.effective_collation(),
+                            ),
+                        );
+                    }
+                }
+            }
+        } else {
+            for (idx, col_def) in table_def.columns.iter().enumerate() {
+                values_cols.insert(
+                    col_def.name.to_lowercase(),
+                    (
+                        col_def.name.clone(),
+                        idx,
+                        col_def.data_type.clone(),
+                        col_def.nullable || col_def.auto_increment,
+                        col_def.effective_collation(),
+                    ),
+                );
+            }
         }
 
         let (row_alias, alias_cols, allow_bare_col_alias) = if let Some(ref ia) =
@@ -1685,7 +1816,7 @@ impl<'a> Resolver<'a> {
                 Some(sp::ObjectNamePart::Identifier(id)) => id.value.clone(),
                 _ => ia.row_alias.to_string(),
             };
-            if alias_name.eq_ignore_ascii_case(&table.table) {
+            if alias_name.eq_ignore_ascii_case(target_alias) {
                 return Err(SqlError::InvalidOperation(format!(
                     "Not unique table/alias: '{}'",
                     alias_name
@@ -1745,9 +1876,23 @@ impl<'a> Resolver<'a> {
         let mut resolved = Vec::with_capacity(assignments.len());
         for assign in assignments {
             let col_name = extract_assignment_target(&assign.target)?;
-            let col_idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let col_idx = if let Some(map) = view_col_map {
+                match map.get(&col_name.to_lowercase()) {
+                    Some(Some(idx)) => *idx,
+                    Some(None) => {
+                        return Err(SqlError::mysql(
+                            1348,
+                            "HY000",
+                            format!("Column '{}' is not updatable", col_name),
+                        ))
+                    }
+                    None => return Err(SqlError::ColumnNotFound(col_name.clone())),
+                }
+            } else {
+                table_def
+                    .get_column_index(&col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
             let value = if let sp::Expr::Identifier(ident) = &assign.value {
                 if ident.value == "__ROODB_DEFAULT__" {
                     let col_def = &table_def.columns[col_idx];
@@ -1773,9 +1918,17 @@ impl<'a> Resolver<'a> {
         &self,
         insert: &sp::Insert,
         table: &TableName,
+        target_alias: &str,
         table_def: &crate::catalog::TableDef,
+        view_security: Option<crate::planner::logical::ViewSecurity>,
+        view_col_map: Option<&HashMap<String, Option<usize>>>,
     ) -> SqlResult<ResolvedStatement> {
-        let scope = Scope::single_table(&table.table, table_def);
+        let mut scope = Scope::new();
+        if let Some(map) = view_col_map {
+            scope.add_view_over_table(target_alias, table_def, map);
+        } else {
+            scope.add_table(&table.table, &table.table, table_def);
+        }
 
         // Build resolved columns for all table columns
         let mut resolved_columns = Vec::new();
@@ -1790,6 +1943,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             });
         }
 
@@ -1804,9 +1958,30 @@ impl<'a> Resolver<'a> {
         let mut specified_indices = HashSet::new();
         for assign in &insert.assignments {
             let col_name = extract_assignment_target(&assign.target)?;
-            let idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let idx = if let Some(map) = view_col_map {
+                match map.get(&col_name.to_lowercase()) {
+                    Some(Some(i)) => *i,
+                    Some(None) => {
+                        return Err(SqlError::mysql(
+                            1348,
+                            "HY000",
+                            format!("Column '{}' is not updatable", col_name),
+                        ))
+                    }
+                    None => return Err(SqlError::ColumnNotFound(col_name.clone())),
+                }
+            } else {
+                table_def
+                    .get_column_index(&col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
+            if !specified_indices.insert(idx) {
+                return Err(SqlError::mysql(
+                    1110,
+                    "42000",
+                    format!("Column '{}' specified twice", col_name),
+                ));
+            }
             let resolved_expr = if let sp::Expr::Identifier(ident) = &assign.value {
                 if ident.value == "__ROODB_DEFAULT__" {
                     let col_def = &table_def.columns[idx];
@@ -1821,7 +1996,6 @@ impl<'a> Resolver<'a> {
             } else {
                 self.resolve_expr(&assign.value, &scope)?
             };
-            specified_indices.insert(idx);
             full_row[idx] = resolved_expr;
         }
 
@@ -1834,7 +2008,14 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let on_duplicate = self.resolve_odku_assignments(insert, table, table_def, None)?;
+        let on_duplicate = self.resolve_odku_assignments(
+            insert,
+            table,
+            target_alias,
+            table_def,
+            None,
+            view_col_map,
+        )?;
 
         Ok(ResolvedStatement::Insert {
             table: table.clone(),
@@ -1843,6 +2024,7 @@ impl<'a> Resolver<'a> {
             ignore: insert.ignore,
             replace: insert.replace_into,
             on_duplicate,
+            view_security,
         })
     }
 
@@ -1901,7 +2083,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve a DML target name to its underlying base table, unwrapping simple
-    /// single-table updatable views and refusing non-updatable views with MySQL 1288.
+    /// single-table updatable views and refusing non-updatable views with MySQL
+    /// error 1288 (UPDATE/DELETE) or 1471 (INSERT).
     #[allow(clippy::type_complexity)]
     fn resolve_updatable_target(
         &self,
@@ -1914,22 +2097,54 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, Option<usize>>>,
     )> {
+        let (base, def, sec, filter, map, _order) =
+            self.resolve_updatable_target_ordered(target_name, verb)?;
+        Ok((base, def, sec, filter, map))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_updatable_target_ordered(
+        &self,
+        target_name: &TableName,
+        verb: &str,
+    ) -> SqlResult<(
+        TableName,
+        &'a crate::catalog::TableDef,
+        Option<ViewSecurity>,
+        Option<ResolvedExpr>,
+        Option<HashMap<String, Option<usize>>>,
+        Option<Vec<(String, Option<usize>)>>,
+    )> {
         if let Some(def) = self.table(target_name) {
-            return Ok((target_name.clone(), def, None, None, None));
+            return Ok((target_name.clone(), def, None, None, None, None));
         }
 
         if let Some(view_def) = self.catalog.get_view(target_name) {
             self.used.borrow_mut().push(target_name.clone());
             let depth = self.view_depth.get();
+            let non_updatable = || {
+                if verb.eq_ignore_ascii_case("INSERT") {
+                    SqlError::mysql(
+                        1471,
+                        "HY000",
+                        format!(
+                            "The target table {} of the INSERT is not insertable-into",
+                            target_name.table
+                        ),
+                    )
+                } else {
+                    SqlError::mysql(
+                        1288,
+                        "HY000",
+                        format!(
+                            "The target table {} of the {} is not updatable",
+                            target_name.table, verb
+                        ),
+                    )
+                }
+            };
             if depth >= 32 {
-                return Err(SqlError::mysql(
-                    1288,
-                    "HY000",
-                    format!(
-                        "The target table {} of the {} is not updatable",
-                        target_name.table, verb
-                    ),
-                ));
+                return Err(non_updatable());
             }
             let view_sql = view_def.query_sql.clone();
             let view_db = view_def.name.database.clone();
@@ -1937,17 +2152,6 @@ impl<'a> Resolver<'a> {
                 view: view_def.name.clone(),
                 definer: view_def.definer.clone(),
                 sql_security: view_def.sql_security,
-            };
-
-            let non_updatable = || {
-                SqlError::mysql(
-                    1288,
-                    "HY000",
-                    format!(
-                        "The target table {} of the {} is not updatable",
-                        target_name.table, verb
-                    ),
-                )
             };
 
             let parsed = crate::sql::Parser::parse_one(&view_sql).map_err(|_| non_updatable())?;
@@ -1995,8 +2199,8 @@ impl<'a> Resolver<'a> {
                 raw_sql: None,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
-            let (base_name, base_def, _inner_sec, inner_filter, inner_map) =
-                view_resolver.resolve_updatable_target(&canonical_inner, verb)?;
+            let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
+                view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
             for u in view_resolver.used.borrow().iter() {
                 self.used.borrow_mut().push(u.clone());
             }
@@ -2012,18 +2216,22 @@ impl<'a> Resolver<'a> {
                 scope.add_table(&inner_table_alias, &base_name.table, base_def);
             }
 
-            // Check projection items: no aggregates/window functions; map column names.
+            // Check projection items: no aggregates/window functions; map column names & order.
             let mut col_map: HashMap<String, Option<usize>> = HashMap::new();
+            let mut col_order: Vec<(String, Option<usize>)> = Vec::new();
             for item in &select.projection {
                 match item {
                     sp::SelectItem::Wildcard(_) | sp::SelectItem::QualifiedWildcard(_, _) => {
-                        if let Some(ref m) = inner_map {
-                            for (k, v) in m {
+                        if let Some(ref ord) = inner_order {
+                            for (k, v) in ord {
                                 col_map.insert(k.clone(), *v);
+                                col_order.push((k.clone(), *v));
                             }
                         } else {
                             for (idx, col) in base_def.columns.iter().enumerate() {
-                                col_map.insert(col.name.to_lowercase(), Some(idx));
+                                let k = col.name.to_lowercase();
+                                col_map.insert(k.clone(), Some(idx));
+                                col_order.push((k, Some(idx)));
                             }
                         }
                     }
@@ -2033,7 +2241,11 @@ impl<'a> Resolver<'a> {
                             return Err(non_updatable());
                         }
                         if let ResolvedExpr::Column(c) = resolved {
-                            col_map.insert(c.name.to_lowercase(), Some(c.index));
+                            let k = c.name.to_lowercase();
+                            col_map.insert(k.clone(), Some(c.index));
+                            col_order.push((k, Some(c.index)));
+                        } else {
+                            col_order.push((expr.to_string().to_lowercase(), None));
                         }
                     }
                     sp::SelectItem::ExprWithAlias { expr, alias } => {
@@ -2046,7 +2258,9 @@ impl<'a> Resolver<'a> {
                         } else {
                             None
                         };
-                        col_map.insert(alias.value.to_lowercase(), mapped);
+                        let k = alias.value.to_lowercase();
+                        col_map.insert(k.clone(), mapped);
+                        col_order.push((k, mapped));
                     }
                 }
             }
@@ -2073,6 +2287,7 @@ impl<'a> Resolver<'a> {
                 Some(view_security),
                 combined_filter,
                 Some(col_map),
+                Some(col_order),
             ));
         }
 
@@ -2204,6 +2419,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_tables, &value)?;
@@ -2738,6 +2954,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_base_vec, &value)?;
@@ -2791,6 +3008,7 @@ impl<'a> Resolver<'a> {
             joins: resolved_joins,
             filter: resolved_filter,
             group_by: Vec::new(),
+            with_rollup: false,
             having: None,
             order_by: Vec::new(),
             limit: None,
@@ -3342,6 +3560,7 @@ impl<'a> Resolver<'a> {
             joins: resolved_joins,
             filter: resolved_filter,
             group_by: Vec::new(),
+            with_rollup: false,
             having: None,
             order_by: Vec::new(),
             limit: None,
@@ -3423,6 +3642,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: false,
                         collation: *coll,
                         type_meta: Default::default(),
+                        enum_set: None,
                     }),
                     alias: Some(name.clone()),
                 })
@@ -3446,6 +3666,7 @@ impl<'a> Resolver<'a> {
                 joins: Vec::new(),
                 filter: None,
                 group_by: Vec::new(),
+                with_rollup: false,
                 having: None,
                 order_by: Vec::new(),
                 limit: None,
@@ -3612,6 +3833,7 @@ impl<'a> Resolver<'a> {
                                             is_outer_ref: false,
                                             collation,
                                             type_meta: Default::default(),
+                                            enum_set: None,
                                         }),
                                         ascending: item.options.asc.unwrap_or(true),
                                     });
@@ -3684,7 +3906,12 @@ impl<'a> Resolver<'a> {
                         crate::catalog::info_schema::is_info_schema_db(&t.database)
                     })
                 {
-                    scope.add_derived_table(&alias, &table_ref.columns);
+                    let db = table_ref
+                        .table
+                        .as_ref()
+                        .filter(|_| alias.eq_ignore_ascii_case(&table_ref.name))
+                        .map(|t| t.database.as_str());
+                    scope.add_derived_table_with_db(&alias, db, &table_ref.columns);
                 } else if let Some(table_def) = self.table_of(table_ref) {
                     scope.add_table(&alias, &table_ref.name, table_def);
                 }
@@ -3700,7 +3927,13 @@ impl<'a> Resolver<'a> {
                         crate::catalog::info_schema::is_info_schema_db(&t.database)
                     })
                 {
-                    scope.add_derived_table(&alias, &join.table.columns);
+                    let db = join
+                        .table
+                        .table
+                        .as_ref()
+                        .filter(|_| alias.eq_ignore_ascii_case(&join.table.name))
+                        .map(|t| t.database.as_str());
+                    scope.add_derived_table_with_db(&alias, db, &join.table.columns);
                 } else if let Some(table_def) = self.table_of(&join.table) {
                     scope.add_table(&alias, &join.table.name, table_def);
                 }
@@ -3736,7 +3969,14 @@ impl<'a> Resolver<'a> {
                     }
                     // Try resolving against table scope first, then SELECT aliases
                     let resolved = match self.resolve_expr(&item.expr, &scope) {
-                        Ok(expr) => expr,
+                        Ok(mut expr) => {
+                            // Validate and rewrite any `GROUPING(...)` calls written
+                            // directly in ORDER BY (ordinal/alias copies from
+                            // `result.columns` were already rewritten during SELECT body
+                            // resolution).
+                            Self::validate_and_rewrite_grouping_expr(&mut expr, &result.group_by)?;
+                            expr
+                        }
                         Err(SqlError::ColumnNotFound(missing_name)) => {
                             // Check if it matches a SELECT alias
                             if let sp::Expr::Identifier(ident) = &item.expr {
@@ -3791,6 +4031,123 @@ impl<'a> Resolver<'a> {
         Self::apply_select_locks(result, &query.locks)?;
 
         Ok(())
+    }
+
+    /// Validate and rewrite `GROUPING(e1, e2, ...)` calls inside `expr`:
+    /// each argument must match an expression in `group_by` (else MySQL error 3580),
+    /// and is rewritten to `Literal::Integer(group_by_index)` for O(1) bitmask
+    /// evaluation in `HashAggregate`.
+    fn validate_and_rewrite_grouping_expr(
+        expr: &mut ResolvedExpr,
+        group_by: &[ResolvedExpr],
+    ) -> SqlResult<()> {
+        fn expr_matches_group(a: &ResolvedExpr, b: &ResolvedExpr) -> bool {
+            match (a, b) {
+                (ResolvedExpr::Column(ca), ResolvedExpr::Column(cb)) => {
+                    ca.index == cb.index && ca.name.eq_ignore_ascii_case(&cb.name)
+                }
+                _ => format!("{a:?}") == format!("{b:?}"),
+            }
+        }
+        match expr {
+            ResolvedExpr::Function { name, args, .. } if name.eq_ignore_ascii_case("GROUPING") => {
+                let mut indices = Vec::with_capacity(args.len());
+                for (pos, arg) in args.iter().enumerate() {
+                    let Some(idx) = group_by.iter().position(|g| expr_matches_group(arg, g)) else {
+                        return Err(SqlError::mysql(
+                            3580,
+                            "HY000",
+                            format!(
+                                "Argument {} of GROUPING function is not in GROUP BY",
+                                pos + 1
+                            ),
+                        ));
+                    };
+                    indices.push(ResolvedExpr::Literal(Literal::Integer(idx as i64)));
+                }
+                *args = indices;
+                Ok(())
+            }
+            ResolvedExpr::Function { args, order_by, .. } => {
+                for a in args {
+                    Self::validate_and_rewrite_grouping_expr(a, group_by)?;
+                }
+                for (ob, _) in order_by {
+                    Self::validate_and_rewrite_grouping_expr(ob, group_by)?;
+                }
+                Ok(())
+            }
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                Self::validate_and_rewrite_grouping_expr(left, group_by)?;
+                Self::validate_and_rewrite_grouping_expr(right, group_by)
+            }
+            ResolvedExpr::UnaryOp { expr: inner, .. }
+            | ResolvedExpr::Cast { expr: inner, .. }
+            | ResolvedExpr::IsNull { expr: inner, .. }
+            | ResolvedExpr::BooleanTest { expr: inner, .. }
+            | ResolvedExpr::Collate { expr: inner, .. }
+            | ResolvedExpr::InSubquery { expr: inner, .. } => {
+                Self::validate_and_rewrite_grouping_expr(inner, group_by)
+            }
+            ResolvedExpr::Between {
+                expr: target,
+                low,
+                high,
+                ..
+            } => {
+                Self::validate_and_rewrite_grouping_expr(target, group_by)?;
+                Self::validate_and_rewrite_grouping_expr(low, group_by)?;
+                Self::validate_and_rewrite_grouping_expr(high, group_by)
+            }
+            ResolvedExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    Self::validate_and_rewrite_grouping_expr(a, group_by)?;
+                }
+                for p in partition_by {
+                    Self::validate_and_rewrite_grouping_expr(p, group_by)?;
+                }
+                for (ob, _) in order_by {
+                    Self::validate_and_rewrite_grouping_expr(ob, group_by)?;
+                }
+                Ok(())
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    Self::validate_and_rewrite_grouping_expr(op, group_by)?;
+                }
+                for c in conditions {
+                    Self::validate_and_rewrite_grouping_expr(c, group_by)?;
+                }
+                for r in results {
+                    Self::validate_and_rewrite_grouping_expr(r, group_by)?;
+                }
+                if let Some(e) = else_result {
+                    Self::validate_and_rewrite_grouping_expr(e, group_by)?;
+                }
+                Ok(())
+            }
+            ResolvedExpr::InList {
+                expr: target, list, ..
+            } => {
+                Self::validate_and_rewrite_grouping_expr(target, group_by)?;
+                for item in list {
+                    Self::validate_and_rewrite_grouping_expr(item, group_by)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Match a `FOR UPDATE OF <name>` / `FOR SHARE OF <name>` target against a
@@ -4055,9 +4412,35 @@ impl<'a> Resolver<'a> {
                     Scope::new()
                 };
 
-                let mut resolved_from = Vec::with_capacity(select.from.len());
-                for table in &select.from {
-                    let table_ref = self.resolve_table_factor(&table.relation)?;
+                // Unwrap any parenthesized `TableFactor::NestedJoin` (e.g. `FROM (t1 LEFT JOIN t2 ...)`
+                // or ODBC `{ oj ... }`) into flat `(base_relation, joins)` items.
+                fn unwrap_nested_join<'a>(
+                    twj: &'a sp::TableWithJoins,
+                    out_joins: &mut Vec<&'a sp::Join>,
+                ) -> &'a sp::TableFactor {
+                    let base = match &twj.relation {
+                        sp::TableFactor::NestedJoin {
+                            table_with_joins, ..
+                        } => unwrap_nested_join(table_with_joins, out_joins),
+                        other => other,
+                    };
+                    for j in &twj.joins {
+                        out_joins.push(j);
+                    }
+                    base
+                }
+
+                let mut flat_from: Vec<(&sp::TableFactor, Vec<&sp::Join>)> =
+                    Vec::with_capacity(select.from.len());
+                for twj in &select.from {
+                    let mut joins = Vec::new();
+                    let base = unwrap_nested_join(twj, &mut joins);
+                    flat_from.push((base, joins));
+                }
+
+                let mut resolved_from = Vec::with_capacity(flat_from.len());
+                for (relation, _) in &flat_from {
+                    let table_ref = self.resolve_table_factor(relation)?;
                     let alias = table_ref
                         .alias
                         .clone()
@@ -4076,7 +4459,12 @@ impl<'a> Resolver<'a> {
                         })
                     {
                         // Derived table, view, or virtual information_schema table
-                        scope.add_derived_table_unique(&alias, &table_ref.columns)?;
+                        let db = table_ref
+                            .table
+                            .as_ref()
+                            .filter(|_| alias.eq_ignore_ascii_case(&table_ref.name))
+                            .map(|t| t.database.as_str());
+                        scope.add_derived_table_unique_with_db(&alias, db, &table_ref.columns)?;
                     } else {
                         let table_def = self
                             .table_of(&table_ref)
@@ -4088,11 +4476,23 @@ impl<'a> Resolver<'a> {
 
                 // Add joined tables to scope (supporting ON, USING, and NATURAL JOIN)
                 let mut resolved_joins = Vec::new();
-                for table_with_joins in &select.from {
-                    for join in &table_with_joins.joins {
+                for (_, joins) in &flat_from {
+                    let mut queue: std::collections::VecDeque<&sp::Join> =
+                        joins.iter().copied().collect();
+                    while let Some(join) = queue.pop_front() {
+                        let mut nested_tail: Vec<&sp::Join> = Vec::new();
+                        let join_relation = match &join.relation {
+                            sp::TableFactor::NestedJoin {
+                                table_with_joins, ..
+                            } => unwrap_nested_join(table_with_joins, &mut nested_tail),
+                            other => other,
+                        };
+                        for nj in nested_tail.into_iter().rev() {
+                            queue.push_front(nj);
+                        }
                         let left_aliases: Vec<String> =
                             scope.table_order.iter().map(|(a, _)| a.clone()).collect();
-                        let table_ref = self.resolve_table_factor(&join.relation)?;
+                        let table_ref = self.resolve_table_factor(join_relation)?;
 
                         let alias = table_ref
                             .alias
@@ -4105,7 +4505,16 @@ impl<'a> Resolver<'a> {
                                 crate::catalog::info_schema::is_info_schema_db(&t.database)
                             })
                         {
-                            scope.add_derived_table_unique(&alias, &table_ref.columns)?;
+                            let db = table_ref
+                                .table
+                                .as_ref()
+                                .filter(|_| alias.eq_ignore_ascii_case(&table_ref.name))
+                                .map(|t| t.database.as_str());
+                            scope.add_derived_table_unique_with_db(
+                                &alias,
+                                db,
+                                &table_ref.columns,
+                            )?;
                         } else {
                             let table_def = self
                                 .table_of(&table_ref)
@@ -4150,9 +4559,41 @@ impl<'a> Resolver<'a> {
                 // MySQL uses the alias and emits warning 1052 (ambiguous column).
                 let mut resolved_group_by = Vec::new();
                 let select_col_count = Self::select_column_count(&resolved_columns);
-                match &select.group_by {
-                    sp::GroupByExpr::Expressions(exprs, _) => {
+                let with_rollup = match &select.group_by {
+                    sp::GroupByExpr::Expressions(exprs, modifiers) => {
+                        let mut rollup = modifiers
+                            .iter()
+                            .any(|m| matches!(m, sp::GroupByWithModifier::Rollup));
+                        let mut flat_exprs: Vec<&sp::Expr> = Vec::with_capacity(exprs.len());
                         for expr in exprs {
+                            match expr {
+                                sp::Expr::Rollup(groups) => {
+                                    rollup = true;
+                                    for g in groups {
+                                        for item in g {
+                                            flat_exprs.push(item);
+                                        }
+                                    }
+                                }
+                                sp::Expr::Function(func)
+                                    if func.name.to_string().eq_ignore_ascii_case("ROLLUP") =>
+                                {
+                                    rollup = true;
+                                    if let sp::FunctionArguments::List(arg_list) = &func.args {
+                                        for arg in &arg_list.args {
+                                            if let sp::FunctionArg::Unnamed(
+                                                sp::FunctionArgExpr::Expr(e),
+                                            ) = arg
+                                            {
+                                                flat_exprs.push(e);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => flat_exprs.push(expr),
+                            }
+                        }
+                        for expr in flat_exprs {
                             // Check for ordinal (numeric literal) — GROUP BY 1
                             if let sp::Expr::Value(val_with_span) = expr {
                                 if let sp::Value::Number(n, _) = &val_with_span.value {
@@ -4215,18 +4656,31 @@ impl<'a> Resolver<'a> {
                                 Err(e) => return Err(e),
                             }
                         }
+                        rollup
                     }
                     sp::GroupByExpr::All(_) => {
                         return Err(SqlError::Unsupported("GROUP BY ALL".to_string()));
                     }
-                }
+                };
 
                 // Resolve HAVING — aliases from SELECT list are valid here
-                let resolved_having = if let Some(h) = &select.having {
+                let mut resolved_having = if let Some(h) = &select.having {
                     Some(self.resolve_expr_with_aliases(h, &scope, &resolved_columns)?)
                 } else {
                     None
                 };
+
+                // Validate and rewrite `GROUPING(...)` in SELECT items and HAVING
+                // here (inside `resolve_select_body_inner`) so UNION branches,
+                // derived tables, and subqueries are always validated & rewritten.
+                for item in &mut resolved_columns {
+                    if let ResolvedSelectItem::Expr { expr, .. } = item {
+                        Self::validate_and_rewrite_grouping_expr(expr, &resolved_group_by)?;
+                    }
+                }
+                if let Some(ref mut having) = resolved_having {
+                    Self::validate_and_rewrite_grouping_expr(having, &resolved_group_by)?;
+                }
 
                 Ok(ResolvedSelect {
                     distinct: select.distinct.is_some(),
@@ -4235,6 +4689,7 @@ impl<'a> Resolver<'a> {
                     joins: resolved_joins,
                     filter: resolved_filter,
                     group_by: resolved_group_by,
+                    with_rollup,
                     having: resolved_having,
                     order_by: Vec::new(), // Filled in by resolve_query
                     limit: None,
@@ -4727,6 +5182,7 @@ impl<'a> Resolver<'a> {
                                 .get(local_idx)
                                 .copied()
                                 .unwrap_or_default(),
+                            enum_set: None,
                         });
                     }
                 }
@@ -4762,6 +5218,7 @@ impl<'a> Resolver<'a> {
                                 .get(local_idx)
                                 .copied()
                                 .unwrap_or_default(),
+                            enum_set: None,
                         }
                     })
                     .collect();
@@ -4870,6 +5327,66 @@ impl<'a> Resolver<'a> {
                     negated: true,
                 })
             }
+            sp::Expr::Nested(inner) => self.resolve_expr_with_aliases(inner, scope, select_columns),
+            sp::Expr::Like {
+                expr,
+                pattern,
+                negated,
+                ..
+            } => {
+                let resolved_left = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let resolved_right =
+                    self.resolve_expr_with_aliases(pattern, scope, select_columns)?;
+                let _ = ResolvedExpr::comparison_collation(
+                    &resolved_left,
+                    &resolved_right,
+                    "like",
+                    self.connection_collation,
+                )?;
+                let op = if *negated {
+                    BinaryOp::NotLike
+                } else {
+                    BinaryOp::Like
+                };
+                Ok(ResolvedExpr::BinaryOp {
+                    left: Box::new(resolved_left),
+                    op,
+                    right: Box::new(resolved_right),
+                    result_type: DataType::Boolean,
+                })
+            }
+            sp::Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let e = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let lo = self.resolve_expr_with_aliases(low, scope, select_columns)?;
+                let hi = self.resolve_expr_with_aliases(high, scope, select_columns)?;
+                Ok(ResolvedExpr::Between {
+                    expr: Box::new(e),
+                    low: Box::new(lo),
+                    high: Box::new(hi),
+                    negated: *negated,
+                })
+            }
+            sp::Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let target = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let items: SqlResult<Vec<ResolvedExpr>> = list
+                    .iter()
+                    .map(|item| self.resolve_expr_with_aliases(item, scope, select_columns))
+                    .collect();
+                Ok(ResolvedExpr::InList {
+                    expr: Box::new(target),
+                    list: items?,
+                    negated: *negated,
+                })
+            }
             // All other expression types: normal resolution
             _ => self.resolve_expr(expr, scope),
         }
@@ -4956,6 +5473,18 @@ impl<'a> Resolver<'a> {
                     Self::resolve_system_variable(Some(explicit_scope), &idents[1].value, &display)
                 } else if idents.len() == 2 {
                     self.resolve_column(Some(&idents[0].value), &idents[1].value, scope)
+                } else if idents.len() == 3 {
+                    // MySQL 3-part `db.table.column` qualified column reference:
+                    // verify that the in-scope unaliased table/view belongs to `db`.
+                    let db_name = &idents[0].value;
+                    let tbl_name = &idents[1].value;
+                    let col_name = &idents[2].value;
+                    if !scope.has_table_in_db(db_name, tbl_name) {
+                        return Err(SqlError::ColumnNotFound(format!(
+                            "{db_name}.{tbl_name}.{col_name}"
+                        )));
+                    }
+                    self.resolve_column(Some(tbl_name), col_name, scope)
                 } else {
                     Err(SqlError::Unsupported("Compound identifier".to_string()))
                 }
@@ -5133,6 +5662,7 @@ impl<'a> Resolver<'a> {
                             is_outer_ref: false,
                             collation: *collation,
                             type_meta: Default::default(),
+                            enum_set: None,
                         }));
                     }
                 }
@@ -5278,6 +5808,13 @@ impl<'a> Resolver<'a> {
                                 ));
                             }
                         }
+                    }
+                    // Reject non-windowable aggregate functions used with OVER (...) (MySQL 1235)
+                    if matches!(
+                        name.as_str(),
+                        "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "GROUPING"
+                    ) {
+                        return Err(SqlError::NotSupportedYet(format!("{name}() OVER (...)")));
                     }
                     // Infer result type for window functions
                     let wf_result_type = match name.as_str() {
@@ -5591,6 +6128,19 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedExpr::Literal(Literal::String(s)))
             }
 
+            sp::Expr::Position { expr, r#in } => {
+                let substr = self.resolve_expr(expr, scope)?;
+                let haystack = self.resolve_expr(r#in, scope)?;
+                Ok(ResolvedExpr::Function {
+                    name: "POSITION".to_string(),
+                    args: vec![substr, haystack],
+                    distinct: false,
+                    result_type: DataType::BigInt,
+                    separator: None,
+                    order_by: Vec::new(),
+                })
+            }
+
             // Prefixed: _charset 'string' (charset introducer)
             sp::Expr::Prefixed { prefix, value } => {
                 let cs_name = prefix.value.trim_start_matches('_');
@@ -5901,6 +6451,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: is_outer,
                         collation: *collation,
                         type_meta: Default::default(),
+                        enum_set: None,
                     }));
                 }
             }
@@ -5929,6 +6480,7 @@ impl<'a> Resolver<'a> {
                     .get(local_idx)
                     .copied()
                     .unwrap_or_default(),
+                enum_set: None,
             }))
         } else {
             let mut found: Option<(
@@ -6001,6 +6553,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: is_outer,
                         collation,
                         type_meta,
+                        enum_set: None,
                     }))
                 }
                 None => Err(SqlError::ColumnNotFound(name.to_string())),
@@ -6142,6 +6695,7 @@ impl<'a> Resolver<'a> {
                             is_outer_ref: false,
                             collation: col_info.3,
                             type_meta: Default::default(),
+                            enum_set: None,
                         });
                     }
                 }
@@ -6181,6 +6735,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: r_col_info.3,
                 type_meta: Default::default(),
+                enum_set: None,
             };
 
             // Suppress the shadowed side from `SELECT *` and unqualified lookups.
@@ -6302,10 +6857,11 @@ impl<'a> Resolver<'a> {
     fn scalar_subquery_result_type(&self, query: &ResolvedQuery) -> SqlResult<DataType> {
         let col_count = query.output_column_count();
         if col_count != 1 {
-            return Err(SqlError::InvalidOperation(format!(
-                "Scalar subquery must return exactly one column, got {}",
-                col_count
-            )));
+            return Err(SqlError::mysql(
+                1241,
+                "21000",
+                "Operand should contain 1 column(s)",
+            ));
         }
         let meta = query.output_columns_meta(self.connection_collation);
         Ok(meta
@@ -6592,6 +7148,10 @@ struct Scope {
 
 #[derive(Clone)]
 struct TableInfo {
+    /// Owning database name for unaliased tables/views/information_schema tables,
+    /// used to validate 3-part `db.table.column` references. `None` for derived
+    /// tables, CTEs, and aliased tables.
+    database: Option<String>,
     columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
     col_metas: Vec<crate::catalog::ColumnTypeMeta>,
     column_offset: usize,
@@ -6667,9 +7227,10 @@ impl Scope {
         Ok(())
     }
 
-    fn add_derived_table_unique(
+    fn add_derived_table_unique_with_db(
         &mut self,
         alias: &str,
+        database: Option<&str>,
         columns: &[(String, DataType, bool, crate::collation::CollationId)],
     ) -> SqlResult<()> {
         let key = alias.to_lowercase();
@@ -6680,19 +7241,40 @@ impl Scope {
                 format!("Not unique table/alias: '{}'", alias),
             ));
         }
-        self.add_derived_table(alias, columns);
+        self.add_derived_table_with_db(alias, database, columns);
         Ok(())
     }
 
-    fn add_table(&mut self, alias: &str, _real_name: &str, table_def: &crate::catalog::TableDef) {
+    fn has_table_in_db(&self, db: &str, tbl: &str) -> bool {
+        let key = tbl.to_lowercase();
+        if let Some(info) = self.tables.get(&key) {
+            return info
+                .database
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(db));
+        }
+        self.outer
+            .as_ref()
+            .is_some_and(|outer| outer.has_table_in_db(db, tbl))
+    }
+
+    fn add_table(&mut self, alias: &str, real_name: &str, table_def: &crate::catalog::TableDef) {
         // A table is referred to by its own name, without its database.
+        // Record its owning database only when unaliased so `db.table.col`
+        // validates against the exact in-scope database.
         let column_offset = self.total_columns;
         let num_columns = table_def.columns.len();
+        let database = if alias.eq_ignore_ascii_case(real_name) {
+            Some(table_def.name.database.clone())
+        } else {
+            None
+        };
 
         // Store with original case but also support case-insensitive lookups
         self.tables.insert(
             alias.to_lowercase(),
             TableInfo {
+                database,
                 columns: table_def
                     .columns
                     .iter()
@@ -6751,6 +7333,7 @@ impl Scope {
         self.tables.insert(
             alias.to_lowercase(),
             TableInfo {
+                database: None,
                 columns,
                 col_metas,
                 column_offset,
@@ -6767,12 +7350,24 @@ impl Scope {
         alias: &str,
         columns: &[(String, DataType, bool, crate::collation::CollationId)],
     ) {
+        self.add_derived_table_with_db(alias, None, columns);
+    }
+
+    /// Add a derived table, view, or virtual `INFORMATION_SCHEMA` table to scope,
+    /// optionally recording its owning database for 3-part `db.table.col` lookups.
+    fn add_derived_table_with_db(
+        &mut self,
+        alias: &str,
+        database: Option<&str>,
+        columns: &[(String, DataType, bool, crate::collation::CollationId)],
+    ) {
         let column_offset = self.total_columns;
         let num_columns = columns.len();
 
         self.tables.insert(
             alias.to_lowercase(),
             TableInfo {
+                database: database.map(str::to_string),
                 columns: columns.to_vec(),
                 col_metas: vec![Default::default(); columns.len()],
                 column_offset,
@@ -6936,8 +7531,11 @@ fn convert_column_def_with_default(
         }
     }
     let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill)?;
+    let enum_set = extract_enum_set_def(&col.data_type, &name)?;
 
-    let mut col_def = ColumnDef::new(name, data_type.clone()).type_meta(type_meta);
+    let mut col_def = ColumnDef::new(name, data_type.clone())
+        .type_meta(type_meta)
+        .enum_set(enum_set);
     let mut col_charset: Option<String> = None;
     let mut col_collation: Option<String> = None;
 
@@ -7024,6 +7622,44 @@ pub fn convert_data_type_with_meta(
 
 fn opt_u64_to_width(w: &Option<u64>) -> Option<u8> {
     w.map(|n| n.min(255) as u8)
+}
+
+/// Extract typed `ENUM(...)` / `SET(...)` member lists from a parsed SQL column type,
+/// enforcing MySQL's 64-element limit on `SET` and 65,535-element limit on `ENUM` (error 1097).
+fn extract_enum_set_def(
+    dt: &sp::DataType,
+    col_name: &str,
+) -> SqlResult<Option<crate::catalog::EnumSetDef>> {
+    match dt {
+        sp::DataType::Enum(values, _) => {
+            if values.len() > 65_535 {
+                return Err(SqlError::mysql(
+                    1097,
+                    "HY000",
+                    format!("Too many strings for column {col_name} and ENUM"),
+                ));
+            }
+            let members = values
+                .iter()
+                .map(|m| match m {
+                    sp::EnumMember::Name(s) => s.clone(),
+                    sp::EnumMember::NamedValue(s, _) => s.clone(),
+                })
+                .collect();
+            Ok(Some(crate::catalog::EnumSetDef::Enum(members)))
+        }
+        sp::DataType::Set(values) => {
+            if values.len() > 64 {
+                return Err(SqlError::mysql(
+                    1097,
+                    "HY000",
+                    format!("Too many strings for column {col_name} and SET"),
+                ));
+            }
+            Ok(Some(crate::catalog::EnumSetDef::Set(values.clone())))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
@@ -7633,9 +8269,19 @@ fn validate_index_spec_with_binary_bounds(
                     }
                 }
             }
-            DataType::Json | DataType::Geometry => {
+            DataType::Json => {
+                return Err(SqlError::mysql(
+                    3152,
+                    "42000",
+                    format!(
+                        "JSON column '{}' cannot be used in key specification.",
+                        col_def.name
+                    ),
+                ));
+            }
+            DataType::Geometry => {
                 return Err(SqlError::NotSupportedYet(
-                    "indexing JSON or GEOMETRY columns".to_string(),
+                    "indexing GEOMETRY columns".to_string(),
                 ));
             }
             _ => {
@@ -8210,6 +8856,7 @@ fn expr_has_aggregate_or_window(expr: &ResolvedExpr) -> bool {
                     | "VARIANCE"
                     | "JSON_ARRAYAGG"
                     | "JSON_OBJECTAGG"
+                    | "GROUPING"
             ) || args.iter().any(expr_has_aggregate_or_window)
         }
         ResolvedExpr::BinaryOp { left, right, .. } => {
@@ -9073,12 +9720,16 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "PERIOD_ADD"
         | "PERIOD_DIFF"
         | "POSITION"
+        | "POINT"
         | "REGEXP"
         | "JSON_OBJECTAGG"
         | "JSON_OVERLAPS"
         | "JSON_SCHEMA_VALID"
         | "JSON_SCHEMA_VALIDATION_REPORT"
         | "NTH_VALUE" => (2, 2),
+
+        // 1..=64 arguments
+        "GROUPING" => (1, 64),
 
         // 2..=3 arguments
         "SUBSTR" | "SUBSTRING" | "MID" | "LOCATE" | "FORMAT" | "AES_ENCRYPT" | "AES_DECRYPT"
@@ -9228,6 +9879,7 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
         "STRCMP" => Ok(DataType::BigInt),
         "GROUP_CONCAT" => Ok(DataType::Text),
+        "GROUPING" => Ok(DataType::BigIntUnsigned),
         "MOD" | "_ROODB_MOD" => {
             if args.is_empty() {
                 Ok(DataType::BigInt)
@@ -9256,7 +9908,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
             Ok(DataType::Double)
         }
         // Spatial functions — not supported, but need type info for error path
-        "ST_GEOMFROMTEXT"
+        "POINT"
+        | "ST_GEOMFROMTEXT"
         | "ST_GEOMETRYFROMTEXT"
         | "ST_GEOMFROMWKB"
         | "ST_GEOMETRYFROMWKB"

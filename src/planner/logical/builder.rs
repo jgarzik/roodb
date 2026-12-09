@@ -34,6 +34,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                ..
             } => Ok(LogicalPlan::Insert {
                 table,
                 columns,
@@ -50,6 +51,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                ..
             } => {
                 let source_plan = Self::build(*source)?;
                 Ok(LogicalPlan::InsertSelect {
@@ -315,7 +317,7 @@ impl LogicalPlanBuilder {
                 Ok(LogicalPlan::ShowCreateTable { table, is_view })
             }
 
-            ResolvedStatement::AnalyzeTable { table } => Ok(LogicalPlan::AnalyzeTable { table }),
+            ResolvedStatement::AnalyzeTable { tables } => Ok(LogicalPlan::AnalyzeTable { tables }),
             ResolvedStatement::CheckTable { tables } => Ok(LogicalPlan::CheckTable { tables }),
 
             ResolvedStatement::Explain { inner, format } => {
@@ -398,10 +400,12 @@ impl LogicalPlanBuilder {
                 &select.columns,
                 select.having.as_ref(),
             );
-            if has_windows {
+            let sort_agg_before_project = !select.distinct && !select.order_by.is_empty();
+            if has_windows || sort_agg_before_project {
                 let next_idx = select.columns.len() + 1;
                 for item in &select.order_by {
                     Self::collect_aggregates(&item.expr, next_idx, None, &mut all_aggs);
+                    Self::collect_implicit_first_rows(&item.expr, &select.group_by, &mut all_aggs);
                 }
             }
 
@@ -409,6 +413,7 @@ impl LogicalPlanBuilder {
                 input: Box::new(plan),
                 group_by: select.group_by.clone(),
                 aggregates: all_aggs.clone(),
+                with_rollup: select.with_rollup,
             };
 
             if let Some(ref having) = select.having {
@@ -453,6 +458,27 @@ impl LogicalPlanBuilder {
                     }
                 }
             } else {
+                // Sort over [group_by..., all_aggs...] before post-aggregate projection
+                // when DISTINCT is absent so ORDER BY expressions such as `GROUPING(...)`
+                // or aggregates omitted from the SELECT list are evaluated directly.
+                if sort_agg_before_project {
+                    let order_by: Vec<_> = select
+                        .order_by
+                        .iter()
+                        .map(|item| {
+                            (
+                                Self::rewrite_agg_refs(&item.expr, &select.group_by, &all_aggs),
+                                item.ascending,
+                            )
+                        })
+                        .collect();
+                    plan = LogicalPlan::Sort {
+                        input: Box::new(plan),
+                        order_by,
+                    };
+                    agg_sorted_before_project = true;
+                }
+
                 // After aggregation, apply LIMIT/OFFSET before post-aggregate projection
                 // when there are no window functions, DISTINCT, or ORDER BY, so projection
                 // expressions are not evaluated past LIMIT.
@@ -477,6 +503,13 @@ impl LogicalPlanBuilder {
                     return Ok(plan);
                 }
             }
+        } else if let Some(ref having) = select.having {
+            // Non-aggregate SELECT with HAVING: aliases were already expanded by
+            // `Resolver::resolve_expr_with_aliases`, so apply directly as a Filter.
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate: having.clone(),
+            };
         }
 
         // 4. Detect and apply window functions AFTER aggregation
@@ -837,6 +870,7 @@ impl LogicalPlanBuilder {
                 is_outer_ref: false,
                 collation: col,
                 type_meta: Default::default(),
+                enum_set: None,
             });
             return;
         }
@@ -1023,6 +1057,7 @@ impl LogicalPlanBuilder {
                 | "GROUP_CONCAT"
                 | "JSON_ARRAYAGG"
                 | "JSON_OBJECTAGG"
+                | "GROUPING"
         )
     }
 
@@ -1456,6 +1491,7 @@ impl LogicalPlanBuilder {
                     is_outer_ref: false,
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                     type_meta: Default::default(),
+                    enum_set: None,
                 });
             }
         }
@@ -1478,6 +1514,7 @@ impl LogicalPlanBuilder {
                 is_outer_ref: false,
                 collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 type_meta,
+                enum_set: None,
             });
         }
 
@@ -1500,6 +1537,7 @@ impl LogicalPlanBuilder {
                         is_outer_ref: false,
                         collation: col.collation,
                         type_meta: col.type_meta,
+                        enum_set: None,
                     });
                 }
             }
@@ -2233,6 +2271,7 @@ impl LogicalPlanBuilder {
                                 collation: expr
                                     .expr_collation(crate::collation::CollationId::DEFAULT),
                                 type_meta: Default::default(),
+                                enum_set: None,
                             });
                         }
                         output_idx += 1;
@@ -2268,6 +2307,7 @@ impl LogicalPlanBuilder {
                                         is_outer_ref: false,
                                         collation: col.collation,
                                         type_meta: Default::default(),
+                                        enum_set: None,
                                     });
                                 }
                             }
@@ -2291,6 +2331,7 @@ impl LogicalPlanBuilder {
                                         is_outer_ref: false,
                                         collation: col.collation,
                                         type_meta: Default::default(),
+                                        enum_set: None,
                                     });
                                 }
                                 output_idx += 1;

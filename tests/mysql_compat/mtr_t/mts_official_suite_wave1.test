@@ -1,0 +1,148 @@
+# Tier 50: Official mysql-testsuite-8.0 wave 1 coverage
+# Exercises honest capability/compat SysVars, 0b binary literals, BINARY <expr>,
+# POSITION(a IN b), ODBC { oj ... }, multi-table ANALYZE TABLE, ALTER TABLE
+# parenthesized ADD COLUMN / COMMENT / ORDER BY, HAVING alias LIKE, bounded
+# RPAD/LPAD/REPEAT/SPACE, GROUP BY ... WITH ROLLUP + GROUPING(), typed ENUM/SET
+# (schema v11) index/bitmask/canonical coercion, updatable-view INSERT,
+# EXPLAIN FORMAT=JSON, 3-part db.table.col, POINT(x,y), and typed MySQL error codes.
+
+# 1. Honest capability probes and typed compat SysVars
+SELECT @@global.have_dynamic_loading, @@global.have_profiling, @@global.log_bin, @@global.have_geometry;
+SELECT LENGTH(@@global.version_compile_os) > 0, LENGTH(@@global.version_compile_machine) > 0, LENGTH(@@global.datadir) > 0;
+SELECT @@global.innodb_stats_transient_sample_pages;
+SET @save_pages = @@global.innodb_stats_transient_sample_pages;
+SET GLOBAL innodb_stats_transient_sample_pages = 16;
+SELECT @@global.innodb_stats_transient_sample_pages;
+SET GLOBAL innodb_stats_transient_sample_pages = @save_pages;
+SET SESSION low_priority_updates = 1;
+SELECT @@session.low_priority_updates;
+SET SESSION low_priority_updates = DEFAULT;
+
+# 2. 0b binary literals, BINARY <expr>, POSITION(a IN b), ODBC { oj ... }
+SELECT 0b10101 + 0, 0b0 + 0, 0b11111111 + 0, '0b101';
+SELECT POSITION(BINARY 'll' IN 'hello'), POSITION('A' IN BINARY 'a');
+SELECT BINARY 'a' = 'A', BINARY 'a' = 'a';
+
+CREATE TABLE w1_a (id INT PRIMARY KEY, name VARCHAR(20));
+CREATE TABLE w1_b (id INT PRIMARY KEY, score INT);
+INSERT INTO w1_a VALUES (1, 'Alpha'), (2, 'Beta');
+INSERT INTO w1_b VALUES (1, 100);
+SELECT w1_a.id, w1_b.score FROM { oj w1_a LEFT OUTER JOIN w1_b ON (w1_a.id = w1_b.id) } ORDER BY w1_a.id;
+
+# 3. Multi-table ANALYZE TABLE, ALTER TABLE extensions, HAVING alias LIKE, bounded RPAD/LPAD
+ANALYZE TABLE w1_a, w1_b;
+ANALYZE NO_WRITE_TO_BINLOG TABLE w1_a, w1_missing;
+ALTER TABLE w1_a ADD COLUMN (extra INT DEFAULT 7, tag VARCHAR(10));
+ALTER TABLE w1_a COMMENT 'wave1 table';
+ALTER TABLE w1_a ORDER BY id DESC;
+SELECT id, extra FROM w1_a ORDER BY id;
+SELECT DISTINCT SUBSTRING(name, 1, 3) AS prefix FROM w1_a HAVING prefix LIKE 'A%';
+SELECT REPEAT('x', '-5'), SPACE('-5'), REPEAT('x', '999999999999999999999999999999');
+CREATE TABLE w1_bin_cs (a VARCHAR(10) CHARACTER SET binary CHECK (a <> '')) CHARACTER SET binary ENGINE=InnoDB;
+DROP TABLE w1_bin_cs;
+SELECT RPAD('a', 9223372036854775807, 'x'), LPAD('a', 9223372036854775807, 'x'), RPAD('a', 5, ''), REPEAT('x', 999999999999);
+
+# 4. GROUP BY ... WITH ROLLUP and GROUPING()
+CREATE TABLE w1_sales (yr INT, region VARCHAR(16), prod VARCHAR(16), amt INT);
+INSERT INTO w1_sales VALUES
+  (2024, 'East', 'Pen', 10),
+  (2024, 'East', 'Pad', 20),
+  (2024, 'West', 'Pen', 30),
+  (2025, 'West', 'Pen', 40),
+  (2025, 'West', 'Pad', 50);
+SELECT yr, region, prod, SUM(amt) AS total, GROUPING(yr, region, prod) AS gmask
+FROM w1_sales GROUP BY yr, region, prod WITH ROLLUP;
+SELECT IF(GROUPING(yr), 'ALL', CAST(yr AS CHAR)) AS y, COUNT(DISTINCT prod) AS prods, SUM(amt) AS total
+FROM w1_sales GROUP BY yr WITH ROLLUP HAVING SUM(amt) >= 60;
+SELECT yr, SUM(amt) FROM w1_sales WHERE yr = 1900 GROUP BY yr WITH ROLLUP;
+SELECT yr, SUM(amt) FROM w1_sales GROUP BY yr WITH ROLLUP ORDER BY GROUPING(yr), yr;
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2024 GROUP BY yr WITH ROLLUP)
+UNION ALL
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2025 GROUP BY yr WITH ROLLUP);
+--error 3580
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP;
+--error 3580
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP
+UNION ALL
+SELECT yr, 0 FROM w1_sales GROUP BY yr;
+
+# 5. Typed ENUM / SET (schema v11) index, bitmask, canonical ordering, strict vs non-strict 1265
+CREATE TABLE w1_es (id INT PRIMARY KEY, e ENUM('small','medium','large'), s SET('a','b','c'));
+INSERT INTO w1_es VALUES (1, 1, 7), (2, 2, 5), (3, 'LARGE', 'c,a,c'), (4, '3', 0), (5, NULL, NULL);
+SELECT id, e, s FROM w1_es ORDER BY id;
+UPDATE w1_es SET e = 3, s = 6 WHERE id = 1;
+SELECT id, e, s FROM w1_es WHERE id = 1;
+DESCRIBE w1_es;
+SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w1_es' ORDER BY ORDINAL_POSITION;
+--error 1265
+INSERT INTO w1_es VALUES (6, 18446744073709551616, 'a');
+--error 1265
+INSERT INTO w1_es VALUES (6, 'huge', 'a');
+--error 1265
+INSERT INTO w1_es VALUES (6, 4, 'a');
+--error 1265
+INSERT INTO w1_es VALUES (6, 'small', 8);
+--error 1265
+INSERT INTO w1_es VALUES (6, 'small', 'a,z');
+SET @save_mode = @@session.sql_mode;
+SET sql_mode = '';
+INSERT INTO w1_es VALUES (6, 'huge', 9);
+SHOW WARNINGS;
+INSERT INTO w1_es VALUES (7, 0, -1);
+SHOW WARNINGS;
+SELECT id, e, s FROM w1_es WHERE id IN (6, 7) ORDER BY id;
+SET sql_mode = @save_mode;
+
+# 6. Updatable-view INSERT and EXPLAIN FORMAT=JSON
+CREATE TABLE w1_base (id INT PRIMARY KEY, name VARCHAR(20), val INT DEFAULT 99);
+CREATE VIEW w1_v_reord AS SELECT name AS n, id AS k FROM w1_base;
+CREATE VIEW w1_v_expr AS SELECT id, id + 1 AS plus1 FROM w1_base;
+CREATE VIEW w1_v_agg AS SELECT COUNT(*) AS cnt FROM w1_base;
+INSERT INTO w1_v_reord VALUES ('one', 1);
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two');
+INSERT INTO w1_v_reord SET k = 3, n = 'three';
+INSERT INTO w1_v_reord SELECT 'four', 4;
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two_upd') ON DUPLICATE KEY UPDATE n = VALUES(n);
+SELECT id, name, val FROM w1_base ORDER BY id;
+--error 1110
+INSERT INTO w1_v_reord (k, k) VALUES (5, 6);
+--error 1348
+INSERT INTO w1_v_expr (id, plus1) VALUES (5, 6);
+--error 1471
+INSERT INTO w1_v_expr VALUES (5, 6);
+--error 1471
+INSERT INTO w1_v_agg VALUES (1);
+EXPLAIN FORMAT=JSON SELECT 1;
+EXPLAIN FORMAT=JSON SELECT id, name FROM w1_base WHERE id = 1;
+EXPLAIN FORMAT=JSON SELECT id FROM w1_base WHERE id = 1 UNION ALL SELECT id FROM w1_base WHERE id = 2;
+
+# 7. 3-part db.table.col, POINT(x,y), and typed error codes (1111/1235/1241/1381/1690/3141/3146/3152)
+SELECT COUNT(test.w1_base.name) FROM w1_base;
+SELECT COUNT(test.w1_v_reord.n) FROM test.w1_v_reord;
+--error 1054
+SELECT wrong_db.w1_base.name FROM test.w1_base;
+SELECT ST_X(POINT(3.5, 4.5)), ST_Y(POINT(3.5, 4.5));
+--error 1111
+SELECT 1 FROM (SELECT 1) AS a GROUP BY SUM(1);
+--error 1111
+SELECT id FROM w1_base WHERE SUM(val) > 0;
+--error 1241
+SELECT BENCHMARK(10, (SELECT 1, 2));
+--error 1690
+SELECT RANDOM_BYTES(0);
+--error 1690
+SELECT RANDOM_BYTES(1025);
+--error 3141
+SELECT CAST('abc' AS JSON);
+--error 3146
+SELECT JSON_SCHEMA_VALIDATION_REPORT(POINT(1, 1), '{}');
+--error 3152
+CREATE TABLE w1_bad_json (i INT, j JSON NOT NULL PRIMARY KEY);
+--error 1235
+SELECT GROUP_CONCAT('3') OVER ();
+--error 1381
+SHOW BINARY LOGS;
+
+DROP VIEW w1_v_agg, w1_v_expr, w1_v_reord;
+DROP TABLE w1_base, w1_es, w1_sales, w1_b, w1_a;

@@ -181,6 +181,7 @@ async fn test_table_scan_with_filter() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -251,6 +252,7 @@ async fn test_project_single_column() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             "name".to_string(),
         )],
@@ -309,6 +311,7 @@ async fn test_sort_descending() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             false, // descending
         )],
@@ -407,6 +410,7 @@ async fn test_count_aggregate() {
             },
             "count".to_string(),
         )],
+        with_rollup: false,
     };
 
     let mut exec = engine.build(plan).unwrap();
@@ -438,6 +442,7 @@ async fn test_insert() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
             ResolvedColumn {
                 table: "users".to_string(),
@@ -449,6 +454,7 @@ async fn test_insert() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
         ],
         values: vec![vec![
@@ -501,6 +507,7 @@ async fn test_delete_with_filter() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(2))),
@@ -690,6 +697,7 @@ async fn test_full_query_pipeline() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -713,6 +721,7 @@ async fn test_full_query_pipeline() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             "name".to_string(),
         )],
@@ -731,6 +740,7 @@ async fn test_full_query_pipeline() {
                 is_outer_ref: false,
                 collation: roodb::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             }),
             false, // descending
         )],

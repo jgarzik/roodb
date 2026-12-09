@@ -337,10 +337,9 @@ impl Executor for Insert {
                 };
                 // Unified strict/non-strict column coercion & validation.
                 let datum = if let Some(col) = self.columns.get(col_idx) {
-                    let outcome = super::coerce::coerce_for_column(
+                    let outcome = super::coerce::coerce_for_column_def(
                         datum,
-                        &col.data_type,
-                        &col.type_meta,
+                        col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
                             row_num,
@@ -593,6 +592,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
             ResolvedColumn {
                 table: "users".to_string(),
@@ -604,6 +604,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
         ];
 
@@ -660,6 +661,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         }];
         let values = vec![vec![ResolvedExpr::Literal(Literal::String(
             "hello".to_string(),

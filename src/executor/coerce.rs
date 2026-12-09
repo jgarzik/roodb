@@ -6,7 +6,9 @@
 //! padding, `BIT(m)` bounds, and strict vs non-strict/`IGNORE` warnings are
 //! enforced identically everywhere.
 
-use crate::catalog::{ColumnTypeMeta, DataType};
+use crate::catalog::{ColumnDef, ColumnTypeMeta, DataType, EnumSetDef};
+use crate::collation::CollationId;
+use crate::planner::logical::ResolvedColumn;
 use crate::server::session::UserVariables;
 use crate::sql::{DiagnosticCondition, DiagnosticLevel, SqlMode};
 
@@ -98,6 +100,202 @@ impl CoercionOutcome {
                 sqlstate: "01000".to_string(),
                 message,
             }],
+        }
+    }
+}
+
+/// Column descriptor providing type, metadata, collation, and optional
+/// `ENUM(...)` / `SET(...)` member list for [`coerce_for_column_def`].
+pub trait CoerceTarget {
+    fn coerce_data_type(&self) -> &DataType;
+    fn coerce_type_meta(&self) -> &ColumnTypeMeta;
+    fn coerce_collation(&self) -> CollationId;
+    fn coerce_enum_set(&self) -> Option<&EnumSetDef>;
+}
+
+impl CoerceTarget for ColumnDef {
+    fn coerce_data_type(&self) -> &DataType {
+        &self.data_type
+    }
+    fn coerce_type_meta(&self) -> &ColumnTypeMeta {
+        &self.type_meta
+    }
+    fn coerce_collation(&self) -> CollationId {
+        self.effective_collation()
+    }
+    fn coerce_enum_set(&self) -> Option<&EnumSetDef> {
+        self.enum_set.as_ref()
+    }
+}
+
+impl CoerceTarget for ResolvedColumn {
+    fn coerce_data_type(&self) -> &DataType {
+        &self.data_type
+    }
+    fn coerce_type_meta(&self) -> &ColumnTypeMeta {
+        &self.type_meta
+    }
+    fn coerce_collation(&self) -> CollationId {
+        self.collation
+    }
+    fn coerce_enum_set(&self) -> Option<&EnumSetDef> {
+        self.enum_set.as_deref()
+    }
+}
+
+/// Coerce and validate `datum` for storage in `col`, applying `ENUM(...)` /
+/// `SET(...)` member index and bitmask coercion when present and otherwise
+/// delegating to [`coerce_for_column`].
+pub fn coerce_for_column_def(
+    datum: Datum,
+    col: &impl CoerceTarget,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    if datum.is_null() {
+        return Ok(CoercionOutcome::clean(Datum::Null));
+    }
+    if let Some(enum_set) = col.coerce_enum_set() {
+        return coerce_enum_set(datum, enum_set, col.coerce_collation(), ctx);
+    }
+    coerce_for_column(datum, col.coerce_data_type(), col.coerce_type_meta(), ctx)
+}
+
+fn enum_set_member_eq(candidate: &str, member: &str, collation: CollationId) -> bool {
+    let a = candidate.trim_end_matches(' ');
+    let b = member.trim_end_matches(' ');
+    collation.cmp_str(a, b) == std::cmp::Ordering::Equal
+}
+
+fn enum_set_truncated(ctx: CoerceContext<'_>, fallback: String) -> ExecutorResult<CoercionOutcome> {
+    let msg = format!(
+        "Data truncated for column '{}' at row {}",
+        ctx.col_name, ctx.row_num
+    );
+    if ctx.is_strict() {
+        return Err(ExecutorError::mysql(1265, "01000", msg));
+    }
+    Ok(CoercionOutcome::with_diag(
+        Datum::String(fallback),
+        DiagnosticLevel::Warning,
+        1265,
+        msg,
+    ))
+}
+
+fn datum_to_exact_i128_opt(datum: &Datum) -> Option<i128> {
+    match datum {
+        Datum::Int(v) => Some(i128::from(*v)),
+        Datum::UnsignedInt(v) => Some(i128::from(*v)),
+        Datum::Bool(b) => Some(i128::from(*b)),
+        Datum::Decimal { value, scale } => {
+            let Some(div) = 10_i128.checked_pow(u32::from(*scale)) else {
+                return Some(0);
+            };
+            let q = *value / div;
+            let r = *value % div;
+            if r.abs().saturating_mul(2) >= div {
+                Some(if *value >= 0 { q + 1 } else { q - 1 })
+            } else {
+                Some(q)
+            }
+        }
+        Datum::Float(f) if f.is_finite() => Some(f.round() as i128),
+        _ => None,
+    }
+}
+
+fn coerce_enum_set(
+    datum: Datum,
+    def: &EnumSetDef,
+    collation: CollationId,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    match def {
+        EnumSetDef::Enum(members) => {
+            if let Some(n) = datum_to_exact_i128_opt(&datum) {
+                if let Ok(idx) = usize::try_from(n) {
+                    if (1..=members.len()).contains(&idx) {
+                        return Ok(CoercionOutcome::clean(Datum::String(
+                            members[idx - 1].clone(),
+                        )));
+                    }
+                }
+                return enum_set_truncated(ctx, String::new());
+            }
+            let s = match &datum {
+                Datum::String(s) => s.as_str(),
+                Datum::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
+                _ => return enum_set_truncated(ctx, String::new()),
+            };
+            if let Some(m) = members.iter().find(|m| enum_set_member_eq(s, m, collation)) {
+                return Ok(CoercionOutcome::clean(Datum::String(m.clone())));
+            }
+            // MySQL also accepts a stringified 1-based index when no member matches literally.
+            if let Ok(idx) = s.trim().parse::<usize>() {
+                if idx >= 1 && idx <= members.len() {
+                    return Ok(CoercionOutcome::clean(Datum::String(
+                        members[idx - 1].clone(),
+                    )));
+                }
+            }
+            enum_set_truncated(ctx, String::new())
+        }
+        EnumSetDef::Set(members) => {
+            let max_mask: u64 = if members.len() >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << members.len()) - 1
+            };
+            let format_mask = |bits: u64| -> String {
+                let mut out = String::new();
+                for (i, m) in members.iter().enumerate() {
+                    if i < 64 && (bits & (1u64 << i)) != 0 {
+                        if !out.is_empty() {
+                            out.push(',');
+                        }
+                        out.push_str(m);
+                    }
+                }
+                out
+            };
+
+            if let Some(n) = datum_to_exact_i128_opt(&datum) {
+                if n < 0 || n > i128::from(max_mask) {
+                    let masked = if n < 0 { 0 } else { (n as u64) & max_mask };
+                    return enum_set_truncated(ctx, format_mask(masked));
+                }
+                return Ok(CoercionOutcome::clean(Datum::String(format_mask(n as u64))));
+            }
+
+            let s = match &datum {
+                Datum::String(s) => s.as_str(),
+                Datum::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
+                _ => return enum_set_truncated(ctx, String::new()),
+            };
+            if s.is_empty() {
+                return Ok(CoercionOutcome::clean(Datum::String(String::new())));
+            }
+            let mut bits: u64 = 0;
+            let mut had_invalid = false;
+            for part in s.split(',') {
+                if let Some((idx, _)) = members
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| enum_set_member_eq(part, m, collation))
+                {
+                    if idx < 64 {
+                        bits |= 1u64 << idx;
+                    }
+                } else {
+                    had_invalid = true;
+                }
+            }
+            let formatted = format_mask(bits);
+            if had_invalid {
+                enum_set_truncated(ctx, formatted)
+            } else {
+                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+            }
         }
     }
 }
@@ -1526,5 +1724,103 @@ mod tests {
         assert_eq!(t.value, Datum::Int(1));
         let f = coerce_for_column(Datum::Bool(false), &DataType::Int, &meta, strict_ctx()).unwrap();
         assert_eq!(f.value, Datum::Int(0));
+    }
+
+    #[test]
+    fn enum_and_set_coercion_index_bitmask_and_strict() {
+        let enum_col = ColumnDef::new("e", DataType::Text).enum_set(Some(EnumSetDef::Enum(vec![
+            "small".into(),
+            "medium".into(),
+            "large".into(),
+        ])));
+        // 1-based index mapping
+        assert_eq!(
+            coerce_for_column_def(Datum::Int(2), &enum_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String("medium".into())
+        );
+        // Case-insensitive match returns canonical member spelling
+        assert_eq!(
+            coerce_for_column_def(Datum::String("LARGE  ".into()), &enum_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String("large".into())
+        );
+        // Out-of-range fails in strict mode (1265), falls back to "" with warning in non-strict
+        let err = coerce_for_column_def(Datum::Int(4), &enum_col, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        let ns = coerce_for_column_def(Datum::Int(4), &enum_col, non_strict_ctx()).unwrap();
+        assert_eq!(ns.value, Datum::String(String::new()));
+        assert_eq!(ns.diagnostics[0].code, 1265);
+
+        // SET bitmask and canonical declaration order
+        let set_col = ColumnDef::new("s", DataType::Text).enum_set(Some(EnumSetDef::Set(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+        ])));
+        assert_eq!(
+            coerce_for_column_def(Datum::Int(7), &set_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String("a,b,c".into())
+        );
+        assert_eq!(
+            coerce_for_column_def(Datum::Int(5), &set_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String("a,c".into())
+        );
+        assert_eq!(
+            coerce_for_column_def(Datum::Int(0), &set_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String(String::new())
+        );
+        assert_eq!(
+            coerce_for_column_def(Datum::String("c,a,c".into()), &set_col, strict_ctx())
+                .unwrap()
+                .value,
+            Datum::String("a,c".into())
+        );
+        // Out-of-range bitmask (8 > 7) -> strict 1265, non-strict masked
+        let err = coerce_for_column_def(Datum::Int(8), &set_col, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        let ns = coerce_for_column_def(Datum::Int(9), &set_col, non_strict_ctx()).unwrap();
+        assert_eq!(ns.value, Datum::String("a".into()));
+        assert_eq!(ns.diagnostics[0].code, 1265);
+
+        // Huge i128 DECIMAL values must not wrap or panic on usize conversion
+        for huge in [1_i128 << 64, (1_i128 << 64) + 1] {
+            let err = coerce_for_column_def(
+                Datum::Decimal {
+                    value: huge,
+                    scale: 0,
+                },
+                &enum_col,
+                strict_ctx(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        }
+        // Scale > 38 rounds cleanly to 0 (not raw unscaled value)
+        let err = coerce_for_column_def(
+            Datum::Decimal {
+                value: 2,
+                scale: 40,
+            },
+            &enum_col,
+            strict_ctx(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+
+        // Negative integer into SET in non-strict mode yields "" (not all members)
+        let err = coerce_for_column_def(Datum::Int(-1), &set_col, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        let ns = coerce_for_column_def(Datum::Int(-1), &set_col, non_strict_ctx()).unwrap();
+        assert_eq!(ns.value, Datum::String(String::new()));
+        assert_eq!(ns.diagnostics[0].code, 1265);
     }
 }

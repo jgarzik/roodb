@@ -931,6 +931,15 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
     for def in sorted_tables(catalog) {
         for (pos, col) in def.columns.iter().enumerate() {
             let meta = column_type_metadata(&col.data_type, col.effective_collation());
+            let data_type_str = col
+                .enum_set
+                .as_ref()
+                .map_or(meta.data_type, |es| es.data_type_name());
+            let col_type_str = col
+                .enum_set
+                .as_ref()
+                .map(|es| es.format_sql_type())
+                .unwrap_or(meta.column_type);
             let key_flag = column_key_flag(def, col);
             let extra = if col.auto_increment {
                 "auto_increment"
@@ -945,7 +954,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 Datum::Int((pos + 1) as i64),
                 col.default.as_deref().map_or(Datum::Null, s),
                 s(if col.nullable { "YES" } else { "NO" }),
-                s(meta.data_type),
+                s(data_type_str),
                 opt_int(meta.char_max_len),
                 opt_int(meta.char_octet_len),
                 opt_int(meta.num_prec),
@@ -953,7 +962,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 Datum::Null,
                 opt_str(meta.charset),
                 opt_str(meta.collation),
-                s(meta.column_type),
+                s(&col_type_str),
                 s(key_flag),
                 s(extra),
                 s("select,insert,update,references"),

@@ -1044,6 +1044,7 @@ impl FkRuntimeHost {
                 is_outer_ref: false,
                 collation: c.effective_collation(),
                 type_meta: c.type_meta,
+                enum_set: c.enum_set.clone().map(std::sync::Arc::new),
             })
             .collect();
         let pk_indices: Vec<usize> = child_def
@@ -1516,6 +1517,7 @@ fn validate_check_ast(
                 "VARIANCE",
                 "JSON_ARRAYAGG",
                 "JSON_OBJECTAGG",
+                "GROUPING",
                 "ANY_VALUE",
             ];
             if DISALLOWED_AGGREGATE_FUNCTIONS.contains(&fn_upper.as_str()) {

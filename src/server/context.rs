@@ -40,6 +40,10 @@ pub struct ServerContext {
     /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290,
     /// `Some("")` = unrestricted, `Some(dir)` = confined to `dir`).
     pub secure_file_priv: Option<String>,
+    /// Data directory path reported by `@@datadir` (with trailing path separator).
+    pub data_dir: String,
+    /// Client listener TCP port reported by `@@port`.
+    pub port: u16,
     /// Primary-driven online DDL and table-rebuild job runner.
     pub ddl_jobs: Arc<DdlJobRunner>,
 }
@@ -71,6 +75,8 @@ impl ServerContext {
             next_conn_id: Arc::new(AtomicU32::new(1)),
             connections: Arc::new(Connections::default()),
             secure_file_priv: None,
+            data_dir: format!("./data{}", std::path::MAIN_SEPARATOR),
+            port: 3307,
             ddl_jobs,
         }
     }

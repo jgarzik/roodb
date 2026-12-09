@@ -217,9 +217,14 @@ impl ExplainOutput {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
                 let agg_names: Vec<_> = aggregates.iter().map(|(a, _)| a.name.as_str()).collect();
-                writeln!(out, "{}HashAggregate", prefix).unwrap();
+                if *with_rollup {
+                    writeln!(out, "{}HashAggregate (WITH ROLLUP)", prefix).unwrap();
+                } else {
+                    writeln!(out, "{}HashAggregate", prefix).unwrap();
+                }
                 if !group_by.is_empty() {
                     writeln!(out, "{}  group by: {} expressions", prefix, group_by.len()).unwrap();
                 }
@@ -481,8 +486,13 @@ impl ExplainOutput {
                 .unwrap();
             }
 
-            PhysicalPlan::AnalyzeTable { table } => {
-                writeln!(out, "{}AnalyzeTable: {}", prefix, table).unwrap();
+            PhysicalPlan::AnalyzeTable { tables } => {
+                let list = tables
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(out, "{}AnalyzeTable: {}", prefix, list).unwrap();
             }
             PhysicalPlan::CheckTable { tables } => {
                 let list = tables

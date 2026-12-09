@@ -126,6 +126,10 @@ pub struct QueryEngine {
     registration: Registration,
     /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290)
     secure_file_priv: Option<String>,
+    /// Data directory path reported by `@@datadir`
+    pub(crate) data_dir: String,
+    /// Client listener TCP port reported by `@@port`
+    pub(crate) server_port: u16,
     /// Replicated primary-driven online DDL / rebuild job runner
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
     /// Active stored-routine local variables/parameters for native `Resolver`
@@ -564,6 +568,8 @@ impl QueryEngine {
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
+            data_dir: ctx.data_dir.clone(),
+            server_port: ctx.port,
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
         }
@@ -9996,7 +10002,10 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
     td.columns
         .iter()
         .map(|col| {
-            let type_str = data_type_to_string(&col.data_type);
+            let type_str = col.enum_set.as_ref().map_or_else(
+                || data_type_to_string(&col.data_type),
+                |es| es.format_sql_type(),
+            );
             let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
                 Datum::String(col.effective_collation().sql_name().to_string())
             } else {
@@ -10111,7 +10120,10 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
         .iter()
         .map(|col| {
             let field = col.name.clone();
-            let type_str = data_type_to_string(&col.data_type);
+            let type_str = col.enum_set.as_ref().map_or_else(
+                || data_type_to_string(&col.data_type),
+                |es| es.format_sql_type(),
+            );
             let null_str = if col.nullable { "YES" } else { "NO" };
             let key = if pk_col_ids.contains(&col.id) {
                 "PRI"
@@ -10195,10 +10207,41 @@ pub(super) fn required_privileges_for_stmt(
             replace,
             on_duplicate,
             values,
+            view_security,
             ..
         } => {
             let mut privs: Vec<PR> = Vec::new();
-            if !temp.is_temp_table(table) {
+            if let Some(vs) = view_security {
+                privs.push(RequiredPrivilege::insert(&vs.view.database, &vs.view.table).into());
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&vs.view.database, &vs.view.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&vs.view.database, &vs.view.table).into());
+                }
+                let mut base_reqs: Vec<PR> =
+                    vec![RequiredPrivilege::insert(&table.database, &table.table).into()];
+                if *replace {
+                    base_reqs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    base_reqs.push(RequiredPrivilege::update(&table.database, &table.table).into());
+                }
+                let wrapped = match vs.sql_security {
+                    crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        definer: vs.definer.clone(),
+                        requirements: base_reqs,
+                    },
+                    crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        requirements: base_reqs,
+                    },
+                };
+                privs.push(wrapped);
+            } else if !temp.is_temp_table(table) {
                 privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
                 if *replace {
                     privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
@@ -10221,10 +10264,41 @@ pub(super) fn required_privileges_for_stmt(
             source,
             replace,
             on_duplicate,
+            view_security,
             ..
         } => {
             let mut privs: Vec<PR> = Vec::new();
-            if !temp.is_temp_table(table) {
+            if let Some(vs) = view_security {
+                privs.push(RequiredPrivilege::insert(&vs.view.database, &vs.view.table).into());
+                if *replace {
+                    privs.push(RequiredPrivilege::delete(&vs.view.database, &vs.view.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    privs.push(RequiredPrivilege::update(&vs.view.database, &vs.view.table).into());
+                }
+                let mut base_reqs: Vec<PR> =
+                    vec![RequiredPrivilege::insert(&table.database, &table.table).into()];
+                if *replace {
+                    base_reqs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+                }
+                if !on_duplicate.is_empty() {
+                    base_reqs.push(RequiredPrivilege::update(&table.database, &table.table).into());
+                }
+                let wrapped = match vs.sql_security {
+                    crate::sql::SqlSecurity::Definer => PR::AsViewDefiner {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        definer: vs.definer.clone(),
+                        requirements: base_reqs,
+                    },
+                    crate::sql::SqlSecurity::Invoker => PR::AsViewInvoker {
+                        database: vs.view.database.clone(),
+                        view: vs.view.table.clone(),
+                        requirements: base_reqs,
+                    },
+                };
+                privs.push(wrapped);
+            } else if !temp.is_temp_table(table) {
                 privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
                 if *replace {
                     privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
@@ -10621,16 +10695,16 @@ pub(super) fn required_privileges_for_stmt(
                     .into(),
             ]
         }
-        ResolvedStatement::AnalyzeTable { table } => {
-            if temp.is_temp_table(table) {
-                vec![]
-            } else {
-                vec![
+        ResolvedStatement::AnalyzeTable { tables } => tables
+            .iter()
+            .filter(|table| !temp.is_temp_table(table))
+            .flat_map(|table| {
+                [
                     RequiredPrivilege::select(&table.database, &table.table).into(),
                     RequiredPrivilege::insert(&table.database, &table.table).into(),
                 ]
-            }
-        }
+            })
+            .collect(),
         ResolvedStatement::CheckTable { tables } => tables
             .iter()
             .filter(|table| !temp.is_temp_table(table))

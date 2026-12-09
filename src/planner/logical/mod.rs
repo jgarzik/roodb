@@ -15,6 +15,7 @@ pub enum ExplainFormat {
     #[default]
     Traditional,
     Tree,
+    Json,
 }
 
 use crate::catalog::TableName;
@@ -163,6 +164,8 @@ pub struct ResolvedColumn {
     pub collation: crate::collation::CollationId,
     /// Fine-grained MySQL type metadata (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
     pub type_meta: crate::catalog::ColumnTypeMeta,
+    /// Declared member list for `ENUM(...)` or `SET(...)` columns.
+    pub enum_set: Option<std::sync::Arc<crate::catalog::EnumSetDef>>,
 }
 
 /// Resolved expression with type information
@@ -995,6 +998,8 @@ pub struct ResolvedSelect {
     pub joins: Vec<ResolvedJoin>,
     pub filter: Option<ResolvedExpr>,
     pub group_by: Vec<ResolvedExpr>,
+    /// Whether `GROUP BY ... WITH ROLLUP` was requested.
+    pub with_rollup: bool,
     pub having: Option<ResolvedExpr>,
     pub order_by: Vec<ResolvedOrderByItem>,
     pub limit: Option<u64>,
@@ -1071,6 +1076,7 @@ pub enum AlterTableOp {
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
+        enum_set: Option<crate::catalog::EnumSetDef>,
     },
     ChangeColumn {
         old_name: String,
@@ -1084,6 +1090,7 @@ pub enum AlterTableOp {
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
+        enum_set: Option<crate::catalog::EnumSetDef>,
     },
     RenameColumn {
         old_name: String,
@@ -1218,6 +1225,8 @@ pub enum ResolvedStatement {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// Optional view security boundary when inserting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
@@ -1231,6 +1240,8 @@ pub enum ResolvedStatement {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// Optional view security boundary when inserting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -1350,8 +1361,8 @@ pub enum ResolvedStatement {
     ShowIndex { table: TableName },
     /// SHOW CREATE TABLE [db.]table
     ShowCreateTable { table: TableName, is_view: bool },
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
     /// EXPLAIN statement
@@ -1415,6 +1426,8 @@ pub enum LogicalPlan {
         group_by: Vec<ResolvedExpr>,
         /// (aggregate function, output alias)
         aggregates: Vec<(AggregateFunc, String)>,
+        /// Emit MySQL `WITH ROLLUP` super-aggregate rows
+        with_rollup: bool,
     },
 
     /// Sort rows
@@ -1671,8 +1684,8 @@ pub enum LogicalPlan {
     /// SHOW CREATE TABLE
     ShowCreateTable { table: TableName, is_view: bool },
 
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
 

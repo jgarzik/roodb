@@ -283,10 +283,28 @@ impl TypeChecker {
             }
         }
 
-        // Check filter is boolean & check its subqueries
+        // Check filter is boolean & check its subqueries (and forbid direct aggregates -> 1111)
         if let Some(filter) = &select.filter {
+            if Self::expr_has_aggregate(filter) {
+                return Err(SqlError::mysql(
+                    1111,
+                    "HY000",
+                    "Invalid use of group function",
+                ));
+            }
             Self::check_is_boolean(filter)?;
             Self::check_expr_subqueries(filter, sql_mode)?;
+        }
+
+        // Forbid aggregate functions directly inside GROUP BY (MySQL 1111)
+        for g in &select.group_by {
+            if Self::expr_has_aggregate(g) {
+                return Err(SqlError::mysql(
+                    1111,
+                    "HY000",
+                    "Invalid use of group function",
+                ));
+            }
         }
 
         // Check HAVING is boolean & check its subqueries
@@ -652,6 +670,7 @@ impl TypeChecker {
                 | "GROUP_CONCAT"
                 | "JSON_ARRAYAGG"
                 | "JSON_OBJECTAGG"
+                | "GROUPING"
         )
     }
 

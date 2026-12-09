@@ -197,7 +197,7 @@ lpad_zero
 
 SELECT LPAD('hi', 5, '') AS lpad_empty_pad;
 lpad_empty_pad
-hi
+
 SELECT RPAD('hi', 5, '-') AS rpad_normal;
 rpad_normal
 hi---

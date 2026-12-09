@@ -84,31 +84,31 @@ impl PrefixCardinalityCounter {
 
 /// ANALYZE TABLE executor
 pub struct AnalyzeTable {
-    table: crate::catalog::TableName,
+    tables: Vec<crate::catalog::TableName>,
     mvcc: Arc<MvccStorage>,
     catalog: Arc<RwLock<Catalog>>,
     temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     raft_node: Arc<RaftNode>,
     done: bool,
-    result_row: Option<Row>,
+    result_rows: Vec<Row>,
 }
 
 impl AnalyzeTable {
     pub fn new(
-        table: crate::catalog::TableName,
+        tables: Vec<crate::catalog::TableName>,
         mvcc: Arc<MvccStorage>,
         catalog: Arc<RwLock<Catalog>>,
         temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
         AnalyzeTable {
-            table,
+            tables,
             mvcc,
             catalog,
             temp,
             raft_node,
             done: false,
-            result_row: None,
+            result_rows: Vec::new(),
         }
     }
 }
@@ -117,165 +117,180 @@ impl AnalyzeTable {
 impl Executor for AnalyzeTable {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.done = false;
+        self.result_rows.clear();
 
-        // Temporary tables live solely in session storage: return MySQL-format
-        // status OK without mutating the shared catalog or Raft log.
-        if self
-            .temp
-            .as_ref()
-            .and_then(|t| t.get_table(&self.table))
-            .is_some()
-        {
-            self.result_row = Some(Row::new(vec![
-                Datum::String(self.table.to_string()),
-                Datum::String("analyze".to_string()),
-                Datum::String("status".to_string()),
-                Datum::String("OK".to_string()),
-            ]));
-            return Ok(());
-        }
+        let mut changeset = ChangeSet::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
 
-        let table_def = self
-            .catalog
-            .read()
-            .get_table(&self.table)
-            .cloned()
-            .ok_or_else(|| ExecutorError::TableNotFound(self.table.to_string()))?;
-        let table_id = table_def.id;
-
-        // 1. Scan clustered rows to count live rows, logical data size, and
-        //    (when a PRIMARY KEY is defined) distinct-prefix cardinality of PRIMARY.
-        let primary_index = table_def.primary_index().cloned();
-        let mut pk_counter = primary_index
-            .as_ref()
-            .filter(|pk| pk.parts.len() > 1)
-            .map(|pk| PrefixCardinalityCounter::new(pk.parts.len()));
-
-        let mut scan = self
-            .mvcc
-            .open_scan_raw(table_key_prefix(table_id), table_key_end(table_id))
-            .await
-            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-
-        let mut row_count: i64 = 0;
-        let mut data_size: i64 = 0;
-        let mut chunks = 0usize;
-        loop {
-            if chunks > 0 {
-                super::cancel::yield_checkpoint().await?;
-            }
-            let chunk = scan
-                .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
-                .await
-                .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            if chunk.is_empty() {
-                break;
-            }
-            chunks += 1;
-            for (key, value) in &chunk {
-                row_count += 1;
-                data_size += key.len() as i64 + value.len() as i64;
-                if let (Some(counter), Some(pk)) = (pk_counter.as_mut(), primary_index.as_ref()) {
-                    counter.observe(&table_def, pk, key);
-                }
-            }
-        }
-        drop(scan);
-
-        // Collect per-index distinct-prefix cardinalities: (index_id, Vec<n_diff>).
-        let mut per_index_stats: Vec<(super::encoding::IndexId, Vec<u64>)> = Vec::new();
-        if let Some(pk) = primary_index {
-            let counts = match pk_counter {
-                Some(counter) => counter.into_counts(),
-                None => vec![row_count as u64],
-            };
-            per_index_stats.push((pk.id, counts));
-        }
-
-        // 2. Scan each public secondary index in sorted key order (O(1) memory).
-        for idx in table_def
-            .indexes
-            .iter()
-            .filter(|idx| idx.is_public() && !idx.is_primary())
-        {
-            if idx.parts.is_empty() {
+        for table in &self.tables {
+            // Temporary tables live solely in session storage: return MySQL-format
+            // status OK without mutating the shared catalog or Raft log.
+            if self
+                .temp
+                .as_ref()
+                .and_then(|t| t.get_table(table))
+                .is_some()
+            {
+                self.result_rows.push(Row::new(vec![
+                    Datum::String(table.to_string()),
+                    Datum::String("analyze".to_string()),
+                    Datum::String("status".to_string()),
+                    Datum::String("OK".to_string()),
+                ]));
                 continue;
             }
-            let mut counter = PrefixCardinalityCounter::new(idx.parts.len());
-            let mut idx_scan = self
+
+            let Some(table_def) = self.catalog.read().get_table(table).cloned() else {
+                self.result_rows.push(Row::new(vec![
+                    Datum::String(table.to_string()),
+                    Datum::String("analyze".to_string()),
+                    Datum::String("Error".to_string()),
+                    Datum::String(format!("Table '{table}' doesn't exist")),
+                ]));
+                self.result_rows.push(Row::new(vec![
+                    Datum::String(table.to_string()),
+                    Datum::String("analyze".to_string()),
+                    Datum::String("status".to_string()),
+                    Datum::String("Operation failed".to_string()),
+                ]));
+                continue;
+            };
+            let table_id = table_def.id;
+
+            // 1. Scan clustered rows to count live rows, logical data size, and
+            //    (when a PRIMARY KEY is defined) distinct-prefix cardinality of PRIMARY.
+            let primary_index = table_def.primary_index().cloned();
+            let mut pk_counter = primary_index
+                .as_ref()
+                .filter(|pk| pk.parts.len() > 1)
+                .map(|pk| PrefixCardinalityCounter::new(pk.parts.len()));
+
+            let mut scan = self
                 .mvcc
-                .open_scan_raw(
-                    index_key_prefix(table_id, idx.id),
-                    index_key_end(table_id, idx.id),
-                )
+                .open_scan_raw(table_key_prefix(table_id), table_key_end(table_id))
                 .await
                 .map_err(|e| ExecutorError::Internal(e.to_string()))?;
-            let mut idx_chunks = 0usize;
+
+            let mut row_count: i64 = 0;
+            let mut data_size: i64 = 0;
+            let mut chunks = 0usize;
             loop {
-                if idx_chunks > 0 {
+                if chunks > 0 {
                     super::cancel::yield_checkpoint().await?;
                 }
-                let chunk = idx_scan
+                let chunk = scan
                     .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
                     .await
                     .map_err(|e| ExecutorError::Internal(e.to_string()))?;
                 if chunk.is_empty() {
                     break;
                 }
-                idx_chunks += 1;
-                for (key, _) in &chunk {
-                    counter.observe(&table_def, idx, key);
+                chunks += 1;
+                for (key, value) in &chunk {
+                    row_count += 1;
+                    data_size += key.len() as i64 + value.len() as i64;
+                    if let (Some(counter), Some(pk)) = (pk_counter.as_mut(), primary_index.as_ref())
+                    {
+                        counter.observe(&table_def, pk, key);
+                    }
                 }
             }
-            per_index_stats.push((idx.id, counter.into_counts()));
-        }
+            drop(scan);
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        let stats_row = Row::new(vec![
-            Datum::String(self.table.database.clone()),
-            Datum::String(self.table.table.clone()),
-            Datum::Int(row_count),
-            Datum::Int(data_size),
-            Datum::Timestamp(now),
-        ]);
-        let mut changeset = ChangeSet::new();
-        changeset.push(crate::catalog::store::put_row(
-            SYSTEM_TABLE_STATISTICS,
-            &stats_row,
-        ));
-        for (idx_id, counts) in &per_index_stats {
-            for (prefix_idx, &n_diff) in counts.iter().enumerate() {
-                let row = index_stats_to_row(
-                    table_id,
-                    *idx_id,
-                    prefix_idx + 1,
-                    n_diff,
-                    row_count as u64,
-                    now,
-                );
-                changeset.push(crate::catalog::store::put_row(
-                    SYSTEM_INDEX_STATISTICS,
-                    &row,
-                ));
+            // Collect per-index distinct-prefix cardinalities: (index_id, Vec<n_diff>).
+            let mut per_index_stats: Vec<(super::encoding::IndexId, Vec<u64>)> = Vec::new();
+            if let Some(pk) = primary_index {
+                let counts = match pk_counter {
+                    Some(counter) => counter.into_counts(),
+                    None => vec![row_count as u64],
+                };
+                per_index_stats.push((pk.id, counts));
             }
+
+            // 2. Scan each public secondary index in sorted key order (O(1) memory).
+            for idx in table_def
+                .indexes
+                .iter()
+                .filter(|idx| idx.is_public() && !idx.is_primary())
+            {
+                if idx.parts.is_empty() {
+                    continue;
+                }
+                let mut counter = PrefixCardinalityCounter::new(idx.parts.len());
+                let mut idx_scan = self
+                    .mvcc
+                    .open_scan_raw(
+                        index_key_prefix(table_id, idx.id),
+                        index_key_end(table_id, idx.id),
+                    )
+                    .await
+                    .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                let mut idx_chunks = 0usize;
+                loop {
+                    if idx_chunks > 0 {
+                        super::cancel::yield_checkpoint().await?;
+                    }
+                    let chunk = idx_scan
+                        .next_chunk(DEFAULT_SCAN_CHUNK_BYTES)
+                        .await
+                        .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    idx_chunks += 1;
+                    for (key, _) in &chunk {
+                        counter.observe(&table_def, idx, key);
+                    }
+                }
+                per_index_stats.push((idx.id, counter.into_counts()));
+            }
+
+            let stats_row = Row::new(vec![
+                Datum::String(table.database.clone()),
+                Datum::String(table.table.clone()),
+                Datum::Int(row_count),
+                Datum::Int(data_size),
+                Datum::Timestamp(now),
+            ]);
+            changeset.push(crate::catalog::store::put_row(
+                SYSTEM_TABLE_STATISTICS,
+                &stats_row,
+            ));
+            for (idx_id, counts) in &per_index_stats {
+                for (prefix_idx, &n_diff) in counts.iter().enumerate() {
+                    let row = index_stats_to_row(
+                        table_id,
+                        *idx_id,
+                        prefix_idx + 1,
+                        n_diff,
+                        row_count as u64,
+                        now,
+                    );
+                    changeset.push(crate::catalog::store::put_row(
+                        SYSTEM_INDEX_STATISTICS,
+                        &row,
+                    ));
+                }
+            }
+
+            self.result_rows.push(Row::new(vec![
+                Datum::String(table.to_string()),
+                Datum::String("analyze".to_string()),
+                Datum::String("status".to_string()),
+                Datum::String("OK".to_string()),
+            ]));
         }
 
-        // Propose changes via Raft (replicates to all nodes and updates Catalog cache).
-        self.raft_node
-            .propose_changes(changeset)
-            .await
-            .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
-
-        self.result_row = Some(Row::new(vec![
-            Datum::String(self.table.to_string()),
-            Datum::String("analyze".to_string()),
-            Datum::String("status".to_string()),
-            Datum::String("OK".to_string()),
-        ]));
+        // Propose all statistics changes via Raft in one batch.
+        if !changeset.is_empty() {
+            self.raft_node
+                .propose_changes(changeset)
+                .await
+                .map_err(|e| ExecutorError::Internal(format!("Raft error: {}", e)))?;
+        }
 
         Ok(())
     }
@@ -285,9 +300,7 @@ impl Executor for AnalyzeTable {
             return Ok(());
         }
         self.done = true;
-        if let Some(row) = self.result_row.take() {
-            out.push(row);
-        }
+        out.append(&mut self.result_rows);
         Ok(())
     }
 

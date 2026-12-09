@@ -81,6 +81,199 @@ fn replace_zerofill_outside_quotes(sql: &str) -> Cow<'_, str> {
     }
 }
 
+/// Replace standalone MySQL `0b[01]+` binary literals (strictly lowercase `0b`,
+/// matching MySQL's lexer) outside quotes and comments with `b'<bits>'`.
+fn replace_0b_literals_outside_quotes(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        // Skip SQL line comments (`#...` and `-- ...`) and block comments (`/* ... */`)
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'0' && i + 2 < bytes.len() && bytes[i + 1] == b'b' {
+            let prev_ok = i == 0
+                || (bytes[i - 1] < 0x80
+                    && !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$'
+                        || bytes[i - 1] == b'.'));
+            if prev_ok && matches!(bytes[i + 2], b'0' | b'1') {
+                let mut j = i + 2;
+                while j < bytes.len() && matches!(bytes[j], b'0' | b'1') {
+                    j += 1;
+                }
+                let next_ok = j == bytes.len()
+                    || (bytes[j] < 0x80
+                        && !(bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'$'));
+                if next_ok {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
+                    buf.push_str(&sql[last..i]);
+                    buf.push_str("b'");
+                    buf.push_str(&sql[i + 2..j]);
+                    buf.push('\'');
+                    i = j;
+                    last = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Unwrap ODBC outer join escape syntax `{ oj <join_expr> }` -> `(<join_expr>)`
+/// outside quotes and comments, supporting nested `{ oj ... }` escapes.
+fn unwrap_odbc_oj_outside_quotes(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut brace_stack: Vec<bool> = Vec::new(); // true = opened by `{ oj`
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 2 <= bytes.len()
+                && bytes[j..j + 2].eq_ignore_ascii_case(b"OJ")
+                && (j + 2 == bytes.len()
+                    || bytes[j + 2].is_ascii_whitespace()
+                    || bytes[j + 2] == b'(')
+            {
+                let buf = out.get_or_insert_with(|| String::with_capacity(sql.len()));
+                buf.push_str(&sql[last..i]);
+                buf.push('(');
+                brace_stack.push(true);
+                i = j + 2;
+                last = i;
+                continue;
+            }
+            brace_stack.push(false);
+        } else if b == b'}' {
+            if let Some(is_oj) = brace_stack.pop() {
+                if is_oj {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(sql.len()));
+                    buf.push_str(&sql[last..i]);
+                    buf.push(')');
+                    i += 1;
+                    last = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
 /// Sentinel comment payload emitted by the SQL preprocessor to preserve
 /// MySQL's `ZEROFILL` column attribute through `sqlparser`.
 pub const ZEROFILL_SENTINEL: &str = "__roodb_zerofill__";
@@ -111,6 +304,9 @@ pub const SHOW_INDEX_SENTINEL: &str = "__roodb_show_index__";
 /// Sentinel first table name used to carry `CHECK TABLE t1 [, t2 ...]` through
 /// `sqlparser` 0.61's `Statement::Drop { object_type: Table, names, .. }`.
 pub const CHECK_TABLE_SENTINEL: &str = "__roodb_check_table__";
+/// Sentinel first table name used to carry `ANALYZE [NO_WRITE_TO_BINLOG|LOCAL] TABLE t1 [, t2 ...]`
+/// through `sqlparser` 0.61's `Statement::Drop { object_type: Table, names, .. }`.
+pub const ANALYZE_TABLE_SENTINEL: &str = "__roodb_analyze_table__";
 /// Sentinel aliases used to carry `UPDATE ... ORDER BY ...` through
 /// `sqlparser` 0.61's `Statement::Update { returning, .. }`.
 pub const UPDATE_ORDER_ASC_SENTINEL: &str = "__roodb_upd_ord_asc__";
@@ -125,6 +321,9 @@ pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
 /// and `ALTER TABLE ... CONVERT TO CHARACTER SET` through `AlterColumn`.
 pub const ALTER_TBL_CHARSET_SENTINEL: &str = "__roodb_tbl_charset__";
 pub const ALTER_TBL_CONVERT_SENTINEL: &str = "__roodb_tbl_convert__";
+/// Sentinel column name used to carry accepted no-op table options in `ALTER TABLE`
+/// (e.g. `ALTER TABLE t COMMENT 'text'`, `ALTER TABLE t ORDER BY a, b`).
+pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
 /// Sentinel collation name emitted for MySQL's column-level `BINARY` attribute
 /// (e.g. `VARCHAR(10) BINARY`), resolved to the column charset's binary collation.
 pub const BINARY_COLLATE_SENTINEL: &str = "__roodb_binary__";
@@ -571,15 +770,48 @@ impl Parser {
                 || contains_ascii_ci(&cur, "CHARSET")
                 || contains_ascii_ci(&cur, "COLLATE")
                 || contains_ascii_ci(&cur, "CONVERT")
-                || contains_ascii_ci(&cur, "BINARY")))
+                || contains_ascii_ci(&cur, "BINARY")
+                || contains_ascii_ci(&cur, "ADD")
+                || contains_ascii_ci(&cur, "COMMENT")
+                || contains_ascii_ci(&cur, "ORDER")))
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
             || (contains_ascii_ci(&cur, "CHECK") && contains_ascii_ci(&cur, "TABLE"))
+            || (contains_ascii_ci(&cur, "ANALYZE") && contains_ascii_ci(&cur, "TABLE"))
             || contains_ascii_ci(&cur, "UPDATE")
             || contains_ascii_ci(&cur, "DELETE")
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `0b...` binary literals (strictly lowercase `0b` followed by `[01]+`) -> `b'...'`
+        if cur.contains("0b") {
+            if let Cow::Owned(s) = replace_0b_literals_outside_quotes(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // ODBC outer join escape syntax `{ oj <join_expr> }` -> `(<join_expr>)`
+        if cur.contains('{') && contains_ascii_ci(&cur, "OJ") {
+            if let Cow::Owned(s) = unwrap_odbc_oj_outside_quotes(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL unary `BINARY <expr>` operator -> `CAST(<expr> AS BINARY)`
+        if contains_ascii_ci(&cur, "BINARY") {
+            if let Cow::Owned(s) = Self::replace_binary_prefix_expr(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `GROUP BY expr1, expr2 WITH ROLLUP` -> `GROUP BY ROLLUP(expr1, expr2)`
+        // (`sqlparser` 0.61 MySqlDialect disables `WITH ROLLUP` modifier but parses `ROLLUP(...)`).
+        if contains_ascii_ci(&cur, "ROLLUP") {
+            if let Cow::Owned(s) = Self::rewrite_group_by_with_rollup(&cur) {
                 cur = Cow::Owned(s);
             }
         }
@@ -1157,6 +1389,54 @@ impl Parser {
             }
         }
 
+        // Top-level `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE [db.]t1 [, [db.]t2 ...]`
+        // (excludes `UPDATE HISTOGRAM` / `DROP HISTOGRAM` which stay unhandled/rejected).
+        if word_eq(0, "ANALYZE") {
+            let mut p = 1;
+            if word_eq(p, "NO_WRITE_TO_BINLOG") || word_eq(p, "LOCAL") {
+                p += 1;
+            }
+            if word_eq(p, "TABLE") && is_ident_tok(p + 1) {
+                p += 1;
+                let mut tables: Vec<String> = Vec::new();
+                let mut trailing_comma = false;
+                loop {
+                    if !is_ident_tok(p) {
+                        break;
+                    }
+                    trailing_comma = false;
+                    let first = quote_backtick(&unquote_ident(&toks[p]));
+                    p += 1;
+                    if toks
+                        .get(p)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == ".")
+                        && is_ident_tok(p + 1)
+                    {
+                        let second = quote_backtick(&unquote_ident(&toks[p + 1]));
+                        p += 2;
+                        tables.push(format!("{first}.{second}"));
+                    } else {
+                        tables.push(first);
+                    }
+                    if toks.get(p).is_some_and(|t| t.kind == TokKind::Comma) {
+                        trailing_comma = true;
+                        p += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let at_end = p == toks.len()
+                    || (p + 1 == toks.len() && &sql[toks[p].start..toks[p].end] == ";");
+                if at_end && !tables.is_empty() && !trailing_comma {
+                    return Cow::Owned(format!(
+                        "DROP TABLE {}, {}",
+                        ANALYZE_TABLE_SENTINEL,
+                        tables.join(", ")
+                    ));
+                }
+            }
+        }
+
         // Top-level `SHOW [EXTENDED] {INDEX | INDEXES | KEYS} {FROM | IN} [db.]tbl [{FROM | IN} db]`
         if word_eq(0, "SHOW") {
             let mut k = 1;
@@ -1490,6 +1770,138 @@ impl Parser {
                         && &sql[toks[3].start..toks[3].end] == "."
                         && idx == 5)
                     || toks.get(idx - 1).is_some_and(|t| t.kind == TokKind::Comma);
+                if at_alter_clause_start && text.eq_ignore_ascii_case("ADD") {
+                    // `ALTER TABLE t ADD [COLUMN] (col1 def1, col2 def2, ...)`
+                    let mut k = idx + 1;
+                    if word_eq(k, "COLUMN") {
+                        k += 1;
+                    }
+                    if toks.get(k).is_some_and(|t| t.kind == TokKind::LParen) {
+                        let open_idx = k;
+                        let mut p = k + 1;
+                        let mut d = 1usize;
+                        let mut item_spans: Vec<(usize, usize)> = Vec::new();
+                        let mut item_start = p;
+                        while p < toks.len() && d > 0 {
+                            match toks[p].kind {
+                                TokKind::LParen => d += 1,
+                                TokKind::RParen => {
+                                    d -= 1;
+                                    if d == 0 {
+                                        if item_start < p {
+                                            item_spans.push((item_start, p - 1));
+                                        }
+                                        break;
+                                    }
+                                }
+                                TokKind::Comma if d == 1 => {
+                                    if item_start < p {
+                                        item_spans.push((item_start, p - 1));
+                                    }
+                                    item_start = p + 1;
+                                }
+                                _ => {}
+                            }
+                            p += 1;
+                        }
+                        if d == 0 && p < toks.len() && !item_spans.is_empty() && open_idx < p {
+                            let mut parts: Vec<String> = Vec::with_capacity(item_spans.len());
+                            for (s_i, e_i) in item_spans {
+                                let is_constraint = word_eq(s_i, "CONSTRAINT")
+                                    || word_eq(s_i, "PRIMARY")
+                                    || word_eq(s_i, "UNIQUE")
+                                    || word_eq(s_i, "INDEX")
+                                    || word_eq(s_i, "KEY")
+                                    || word_eq(s_i, "FOREIGN")
+                                    || word_eq(s_i, "CHECK")
+                                    || word_eq(s_i, "FULLTEXT")
+                                    || word_eq(s_i, "SPATIAL");
+                                let chunk = sql[toks[s_i].start..toks[e_i].end].trim();
+                                if is_constraint {
+                                    parts.push(format!("ADD {chunk}"));
+                                } else {
+                                    parts.push(format!("ADD COLUMN {chunk}"));
+                                }
+                            }
+                            edits.push((toks[idx].start, toks[p].end, parts.join(", ")));
+                            idx = p + 1;
+                            continue;
+                        }
+                    }
+                }
+                if at_alter_clause_start && text.eq_ignore_ascii_case("COMMENT") {
+                    let mut k = idx + 1;
+                    if toks
+                        .get(k)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == "=")
+                    {
+                        k += 1;
+                    }
+                    if toks.get(k).is_some_and(|t| {
+                        t.kind == TokKind::SingleQuote
+                            || (t.kind == TokKind::Other
+                                && sql.as_bytes().get(t.start) == Some(&b'"'))
+                    }) {
+                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        edits.push((
+                            toks[idx].start,
+                            toks[k].end,
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                        ));
+                        idx = k + 1;
+                        continue;
+                    }
+                }
+                if at_alter_clause_start
+                    && text.eq_ignore_ascii_case("ORDER")
+                    && word_eq(idx + 1, "BY")
+                {
+                    let mut k = idx + 2;
+                    let mut end_tok = None;
+                    while k < toks.len() {
+                        if is_ident_tok(k) {
+                            end_tok = Some(k);
+                            k += 1;
+                            if word_eq(k, "ASC") || word_eq(k, "DESC") {
+                                end_tok = Some(k);
+                                k += 1;
+                            }
+                            if toks.get(k).is_some_and(|t| t.kind == TokKind::Comma)
+                                && is_ident_tok(k + 1)
+                                && !(word_eq(k + 1, "ADD")
+                                    || word_eq(k + 1, "DROP")
+                                    || word_eq(k + 1, "MODIFY")
+                                    || word_eq(k + 1, "CHANGE")
+                                    || word_eq(k + 1, "ALTER")
+                                    || word_eq(k + 1, "RENAME")
+                                    || word_eq(k + 1, "COMMENT")
+                                    || word_eq(k + 1, "CONVERT")
+                                    || word_eq(k + 1, "DEFAULT")
+                                    || word_eq(k + 1, "CHARACTER")
+                                    || word_eq(k + 1, "CHARSET")
+                                    || word_eq(k + 1, "COLLATE")
+                                    || word_eq(k + 1, "ALGORITHM")
+                                    || word_eq(k + 1, "LOCK")
+                                    || word_eq(k + 1, "FORCE")
+                                    || word_eq(k + 1, "ENGINE"))
+                            {
+                                k += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if let Some(et) = end_tok {
+                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        edits.push((
+                            toks[idx].start,
+                            toks[et].end,
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                        ));
+                        idx = k;
+                        continue;
+                    }
+                }
                 if at_alter_clause_start
                     && (text.eq_ignore_ascii_case("DEFAULT")
                         || text.eq_ignore_ascii_case("CHARACTER")
@@ -1757,6 +2169,367 @@ impl Parser {
             return Cow::Borrowed(sql);
         }
         out.push_str(&sql[copied..]);
+        Cow::Owned(out)
+    }
+
+    /// Rewrite MySQL unary `BINARY <primary_expr>` operator (e.g.
+    /// `POSITION(BINARY 'll' IN 'hello')`, `SELECT BINARY col = 'A'`,
+    /// `SELECT BINARY ('a')`) to `CAST(<primary_expr> AS BINARY)` so
+    /// `sqlparser` 0.61 parses it cleanly.
+    fn replace_binary_prefix_expr(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let sig: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        if sig.len() < 2 {
+            return Cow::Borrowed(sql);
+        }
+        let is_expr_prefix_prev = |tok: &Token| -> bool {
+            match tok {
+                Token::LParen
+                | Token::Comma
+                | Token::Eq
+                | Token::Neq
+                | Token::Lt
+                | Token::LtEq
+                | Token::Gt
+                | Token::GtEq
+                | Token::Spaceship
+                | Token::Plus
+                | Token::Minus
+                | Token::Mul
+                | Token::Div
+                | Token::Mod
+                | Token::Pipe
+                | Token::Ampersand
+                | Token::Caret
+                | Token::Tilde
+                | Token::ShiftLeft
+                | Token::ShiftRight
+                | Token::Assignment
+                | Token::Overlap
+                | Token::StringConcat => true,
+                Token::Word(w) if w.quote_style.is_none() => matches!(
+                    w.value.to_ascii_uppercase().as_str(),
+                    "SELECT"
+                        | "DISTINCT"
+                        | "ALL"
+                        | "WHERE"
+                        | "AND"
+                        | "OR"
+                        | "XOR"
+                        | "NOT"
+                        | "HAVING"
+                        | "ON"
+                        | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "CASE"
+                        | "SET"
+                        | "VALUES"
+                        | "IN"
+                        | "LIKE"
+                        | "REGEXP"
+                        | "RLIKE"
+                        | "BETWEEN"
+                        | "IS"
+                        | "DIV"
+                        | "MOD"
+                        | "RETURN"
+                        | "DO"
+                        | "BY"
+                ),
+                _ => false,
+            }
+        };
+        let is_valid_operand_start = |tok: &Token| -> bool {
+            match tok {
+                Token::SingleQuotedString(_)
+                | Token::DoubleQuotedString(_)
+                | Token::SingleQuotedByteStringLiteral(_)
+                | Token::HexStringLiteral(_)
+                | Token::NationalStringLiteral(_)
+                | Token::Number(_, _)
+                | Token::LParen
+                | Token::AtSign
+                | Token::Placeholder(_) => true,
+                Token::Word(w) => {
+                    if w.quote_style.is_some() {
+                        return true;
+                    }
+                    !matches!(
+                        w.value.to_ascii_uppercase().as_str(),
+                        "AS" | "FROM"
+                            | "WHERE"
+                            | "ORDER"
+                            | "GROUP"
+                            | "HAVING"
+                            | "LIMIT"
+                            | "UNION"
+                            | "INTO"
+                            | "SET"
+                            | "VALUES"
+                            | "DEFAULT"
+                            | "NOT"
+                            | "NULL"
+                            | "PRIMARY"
+                            | "UNIQUE"
+                            | "KEY"
+                            | "COMMENT"
+                            | "COLLATE"
+                            | "CHARACTER"
+                            | "CHARSET"
+                            | "BINARY"
+                    )
+                }
+                _ => false,
+            }
+        };
+        let is_unquoted_word = |idx: usize, kw: &str| -> bool {
+            matches!(
+                sig.get(idx).map(|t| &t.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+            )
+        };
+
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0;
+        while i + 1 < sig.len() {
+            let is_binary_kw = is_unquoted_word(i, "BINARY");
+            if !is_binary_kw {
+                i += 1;
+                continue;
+            }
+            if i == 0 || !is_expr_prefix_prev(&sig[i - 1].token) {
+                i += 1;
+                continue;
+            }
+            // Do not rewrite charset/collation clauses such as
+            // `CHARACTER SET [=] binary`, `CHARSET = binary`, or `COLLATE = binary`.
+            let is_charset_or_collate = (is_unquoted_word(i - 1, "SET")
+                && i >= 2
+                && (is_unquoted_word(i - 2, "CHARACTER") || is_unquoted_word(i - 2, "CHAR")))
+                || (matches!(sig[i - 1].token, Token::Eq)
+                    && i >= 2
+                    && (is_unquoted_word(i - 2, "CHARSET")
+                        || is_unquoted_word(i - 2, "COLLATE")
+                        || (is_unquoted_word(i - 2, "SET")
+                            && i >= 3
+                            && (is_unquoted_word(i - 3, "CHARACTER")
+                                || is_unquoted_word(i - 3, "CHAR")))));
+            if is_charset_or_collate {
+                i += 1;
+                continue;
+            }
+            // Skip any chained `BINARY BINARY ...` prefixes, then consume optional
+            // leading unary signs (`+`, `-`, `~`) before the primary operand.
+            let mut op_start_idx = i + 1;
+            while op_start_idx + 1 < sig.len() && is_unquoted_word(op_start_idx, "BINARY") {
+                op_start_idx += 1;
+            }
+            let mut primary_idx = op_start_idx;
+            while primary_idx + 1 < sig.len()
+                && matches!(
+                    sig[primary_idx].token,
+                    Token::Plus | Token::Minus | Token::Tilde
+                )
+            {
+                primary_idx += 1;
+            }
+            if !is_valid_operand_start(&sig[primary_idx].token) {
+                i += 1;
+                continue;
+            }
+            // Consume one primary operand:
+            // - `( ... )` balanced parens
+            // - `ident(.ident)*` optionally followed by `( ... )` function call
+            // - literal / placeholder
+            let mut end_idx = primary_idx;
+            if matches!(sig[primary_idx].token, Token::LParen) {
+                let mut depth = 1usize;
+                let mut p = primary_idx + 1;
+                while p < sig.len() && depth > 0 {
+                    match sig[p].token {
+                        Token::LParen => depth += 1,
+                        Token::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        end_idx = p;
+                        break;
+                    }
+                    p += 1;
+                }
+                if depth != 0 {
+                    i += 1;
+                    continue;
+                }
+            } else {
+                // Handle qualified names `a.b.c` or `@@var` or `@var`
+                if matches!(sig[end_idx].token, Token::AtSign) && end_idx + 1 < sig.len() {
+                    end_idx += 1;
+                }
+                while end_idx + 2 < sig.len() && matches!(sig[end_idx + 1].token, Token::Period) {
+                    end_idx += 2;
+                }
+                // Optional function call `fn(...)`
+                if end_idx + 1 < sig.len() && matches!(sig[end_idx + 1].token, Token::LParen) {
+                    let mut depth = 1usize;
+                    let mut p = end_idx + 2;
+                    while p < sig.len() && depth > 0 {
+                        match sig[p].token {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            end_idx = p;
+                            break;
+                        }
+                        p += 1;
+                    }
+                    if depth != 0 {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            let bin_start = offset(sig[i].span.start.line, sig[i].span.start.column);
+            let op_start = offset(
+                sig[op_start_idx].span.start.line,
+                sig[op_start_idx].span.start.column,
+            );
+            let op_end = offset(sig[end_idx].span.end.line, sig[end_idx].span.end.column);
+            if let (Some(bin_start), Some(op_start), Some(op_end)) = (bin_start, op_start, op_end) {
+                if bin_start < op_start && op_start < op_end && op_end <= sql.len() {
+                    let operand_sql = &sql[op_start..op_end];
+                    edits.push((bin_start, op_end, format!("CAST({operand_sql} AS BINARY)")));
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + edits.len() * 12);
+        let mut cursor = 0usize;
+        for (s, e, rep) in edits {
+            out.push_str(&sql[cursor..s]);
+            out.push_str(&rep);
+            cursor = e;
+        }
+        out.push_str(&sql[cursor..]);
+        Cow::Owned(out)
+    }
+
+    /// Rewrite MySQL `GROUP BY e1, e2 WITH ROLLUP` (at any nesting depth,
+    /// including subqueries, derived tables, and UNION branches) into
+    /// `GROUP BY ROLLUP(e1, e2)` so `sqlparser` 0.61's `MySqlDialect` parses
+    /// it into `sp::Expr::Rollup`.
+    fn rewrite_group_by_with_rollup(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let sig: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let word_eq = |i: usize, kw: &str| {
+            matches!(
+                sig.get(i).map(|t| &t.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+            )
+        };
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        while i + 3 < sig.len() {
+            if word_eq(i, "GROUP") && word_eq(i + 1, "BY") {
+                let exprs_start_idx = i + 2;
+                let mut p = exprs_start_idx;
+                let mut depth = 0usize;
+                let mut found_with_rollup = None;
+                while p < sig.len() {
+                    match &sig[p].token {
+                        Token::LParen => depth += 1,
+                        Token::RParen => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        Token::SemiColon if depth == 0 => break,
+                        _ if depth == 0 => {
+                            if word_eq(p, "WITH") && word_eq(p + 1, "ROLLUP") {
+                                found_with_rollup = Some(p);
+                                break;
+                            }
+                            if word_eq(p, "HAVING")
+                                || word_eq(p, "ORDER")
+                                || word_eq(p, "LIMIT")
+                                || word_eq(p, "UNION")
+                                || word_eq(p, "INTO")
+                                || word_eq(p, "FOR")
+                                || word_eq(p, "LOCK")
+                                || word_eq(p, "WINDOW")
+                            {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    p += 1;
+                }
+                if let Some(with_idx) = found_with_rollup {
+                    if with_idx > exprs_start_idx {
+                        let start_off = offset(
+                            sig[exprs_start_idx].span.start.line,
+                            sig[exprs_start_idx].span.start.column,
+                        );
+                        let exprs_end_off = offset(
+                            sig[with_idx - 1].span.end.line,
+                            sig[with_idx - 1].span.end.column,
+                        );
+                        let rollup_end_off = offset(
+                            sig[with_idx + 1].span.end.line,
+                            sig[with_idx + 1].span.end.column,
+                        );
+                        if let (Some(s), Some(ee), Some(re)) =
+                            (start_off, exprs_end_off, rollup_end_off)
+                        {
+                            if s < ee && ee < re && re <= sql.len() {
+                                let inner = Self::rewrite_group_by_with_rollup(sql[s..ee].trim());
+                                edits.push((s, re, format!("ROLLUP({inner})")));
+                                i = with_idx + 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + edits.len() * 8);
+        let mut cursor = 0usize;
+        for (s, e, rep) in edits {
+            out.push_str(&sql[cursor..s]);
+            out.push_str(&rep);
+            cursor = e;
+        }
+        out.push_str(&sql[cursor..]);
         Cow::Owned(out)
     }
 
@@ -2451,5 +3224,47 @@ mod tests {
         assert!(result.is_ok(), "Parse error: {:?}", result.err());
         let result = Parser::parse_one("SELECT 1e199 + 0e0");
         assert!(result.is_ok(), "Parse error: {:?}", result.err());
+    }
+
+    #[test]
+    fn phase3_mysql_syntax_normalizations() {
+        // 0b binary literals (lowercase only, outside quotes)
+        assert!(Parser::parse_one("SELECT 0b10101 + 0, '0b101'").is_ok());
+        // Unary BINARY expr operator and POSITION(a IN b)
+        assert!(Parser::parse_one("SELECT POSITION(BINARY 'll' IN 'hello')").is_ok());
+        assert!(Parser::parse_one("SELECT BINARY 'a' = 'A'").is_ok());
+        // ODBC { oj ... } outer join escape
+        assert!(
+            Parser::parse_one("SELECT * FROM { oj t1 LEFT OUTER JOIN t2 ON (t1.a = t2.a) }")
+                .is_ok()
+        );
+        // Multi-table ANALYZE TABLE with optional NO_WRITE_TO_BINLOG
+        assert!(Parser::parse_one("ANALYZE TABLE t1, t2, db1.t3").is_ok());
+        assert!(Parser::parse_one("ANALYZE NO_WRITE_TO_BINLOG TABLE t1, t2").is_ok());
+        // ALTER TABLE parenthesized ADD COLUMN, COMMENT, and ORDER BY
+        assert!(Parser::parse_one("ALTER TABLE t1 ADD COLUMN (a INT, b VARCHAR(10))").is_ok());
+        assert!(Parser::parse_one("ALTER TABLE t1 COMMENT 'hello'").is_ok());
+        assert!(Parser::parse_one("ALTER TABLE t1 COMMENT \"hello\"").is_ok());
+        assert!(Parser::parse_one("ALTER TABLE t1 ADD COLUMN c INT, ORDER BY a DESC, b").is_ok());
+        // DDL CHARACTER SET binary must NOT be corrupted by unary BINARY rewrite
+        assert!(
+            Parser::parse_one("CREATE TABLE t (a INT) CHARACTER SET binary ENGINE=InnoDB").is_ok()
+        );
+        assert!(
+            Parser::parse_one("CREATE TABLE t (a INT) CHARACTER SET = binary ENGINE=InnoDB")
+                .is_ok()
+        );
+        assert!(Parser::parse_one(
+            "CREATE TABLE t (a VARCHAR(10) CHARACTER SET binary CHECK (a <> ''))"
+        )
+        .is_ok());
+        // Unary BINARY with byte string literal, negative number, and chained BINARY
+        assert!(Parser::parse_one("SELECT BINARY b'101', BINARY -1, BINARY BINARY 'a'").is_ok());
+        // ODBC { oj(...) } without space before paren
+        assert!(
+            Parser::parse_one("SELECT * FROM { oj(t1 LEFT OUTER JOIN t2 ON t1.a = t2.a) }").is_ok()
+        );
+        // Trailing comma in ANALYZE TABLE must fail cleanly
+        assert!(Parser::parse_one("ANALYZE TABLE t1,").is_err());
     }
 }

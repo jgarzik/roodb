@@ -87,6 +87,10 @@ impl Executor for ExplainExecutor {
                 }
                 self.rows = vec![Row::new(vec![Datum::String(tree)])];
             }
+            ExplainFormat::Json => {
+                let json = format_explain_json(&self.inner, view);
+                self.rows = vec![Row::new(vec![Datum::String(json)])];
+            }
         }
         self.cursor = 0;
         Ok(())
@@ -1140,11 +1144,13 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             input,
             group_by,
             aggregates,
+            with_rollup,
         } => {
             let agg_names: Vec<&str> = aggregates.iter().map(|(a, _)| a.name.as_str()).collect();
+            let rollup_tag = if *with_rollup { " [rollup]" } else { "" };
             let _ = writeln!(
                 out,
-                "{pad}-> Hash aggregate (group_by={}, aggs=[{}]) (cost={:.2} rows={:.0})",
+                "{pad}-> Hash aggregate{rollup_tag} (group_by={}, aggs=[{}]) (cost={:.2} rows={:.0})",
                 group_by.len(),
                 agg_names.join(", "),
                 cost.total(),
@@ -1302,4 +1308,312 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             );
         }
     }
+}
+
+/// Build a `query_block` JSON object for a single physical plan subtree.
+fn format_explain_json_block(
+    plan: &PhysicalPlan,
+    view: SchemaView<'_>,
+    select_id: usize,
+) -> serde_json::Value {
+    let root_cost = CostEstimator::estimate(plan, view.catalog);
+
+    let mut has_sort = false;
+    let mut has_agg = false;
+    let mut has_distinct = false;
+    let mut has_window = false;
+    let mut union_root: Option<&PhysicalPlan> = None;
+    fn scan_wrappers<'a>(
+        p: &'a PhysicalPlan,
+        has_sort: &mut bool,
+        has_agg: &mut bool,
+        has_distinct: &mut bool,
+        has_window: &mut bool,
+        union_root: &mut Option<&'a PhysicalPlan>,
+    ) {
+        match p {
+            PhysicalPlan::Union { .. } => {
+                *union_root = Some(p);
+            }
+            PhysicalPlan::Sort { input, .. } => {
+                *has_sort = true;
+                scan_wrappers(
+                    input,
+                    has_sort,
+                    has_agg,
+                    has_distinct,
+                    has_window,
+                    union_root,
+                );
+            }
+            PhysicalPlan::HashAggregate { input, .. } => {
+                *has_agg = true;
+                scan_wrappers(
+                    input,
+                    has_sort,
+                    has_agg,
+                    has_distinct,
+                    has_window,
+                    union_root,
+                );
+            }
+            PhysicalPlan::HashDistinct { input } => {
+                *has_distinct = true;
+                scan_wrappers(
+                    input,
+                    has_sort,
+                    has_agg,
+                    has_distinct,
+                    has_window,
+                    union_root,
+                );
+            }
+            PhysicalPlan::Window { input, .. } => {
+                *has_window = true;
+                scan_wrappers(
+                    input,
+                    has_sort,
+                    has_agg,
+                    has_distinct,
+                    has_window,
+                    union_root,
+                );
+            }
+            PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::Materialize { input, .. } => {
+                scan_wrappers(
+                    input,
+                    has_sort,
+                    has_agg,
+                    has_distinct,
+                    has_window,
+                    union_root,
+                );
+            }
+            _ => {}
+        }
+    }
+    scan_wrappers(
+        plan,
+        &mut has_sort,
+        &mut has_agg,
+        &mut has_distinct,
+        &mut has_window,
+        &mut union_root,
+    );
+
+    let wrap = |inner: serde_json::Map<String, serde_json::Value>,
+                key: &str,
+                extra_fields: &[(&str, serde_json::Value)]|
+     -> serde_json::Map<String, serde_json::Value> {
+        let mut op = serde_json::Map::new();
+        for (k, v) in extra_fields {
+            op.insert((*k).to_string(), v.clone());
+        }
+        for (k, v) in inner {
+            op.insert(k, v);
+        }
+        let mut outer = serde_json::Map::new();
+        outer.insert(key.to_string(), serde_json::Value::Object(op));
+        outer
+    };
+
+    let mut body = serde_json::Map::new();
+    if let Some(uplan) = union_root {
+        fn collect_union_branches<'a>(
+            p: &'a PhysicalPlan,
+            out: &mut Vec<&'a PhysicalPlan>,
+            any_distinct: &mut bool,
+        ) {
+            if let PhysicalPlan::Union { left, right, all } = p {
+                if !*all {
+                    *any_distinct = true;
+                }
+                collect_union_branches(left, out, any_distinct);
+                collect_union_branches(right, out, any_distinct);
+            } else {
+                out.push(p);
+            }
+        }
+        let mut branches = Vec::new();
+        let mut any_distinct = false;
+        collect_union_branches(uplan, &mut branches, &mut any_distinct);
+        let mut specs = Vec::with_capacity(branches.len());
+        let mut ids = Vec::with_capacity(branches.len());
+        for (i, branch) in branches.iter().enumerate() {
+            let bid = select_id + i;
+            ids.push(bid.to_string());
+            specs.push(serde_json::json!({
+                "dependent": false,
+                "cacheable": true,
+                "query_block": format_explain_json_block(branch, view, bid),
+            }));
+        }
+        body.insert(
+            "union_result".to_string(),
+            serde_json::json!({
+                "using_temporary_table": any_distinct,
+                "table_name": format!("<union{}>", ids.join(",")),
+                "access_type": "ALL",
+                "query_specifications": specs,
+            }),
+        );
+    } else {
+        let rows = walk_plan(plan, view);
+        let datum_str = |row: &Row, idx: usize| -> Option<String> {
+            match row.get(idx).ok() {
+                Some(Datum::Null) | None => None,
+                Some(d) => Some(d.to_display_string()),
+            }
+        };
+
+        let mut tables: Vec<serde_json::Value> = Vec::new();
+        let mut block_message: Option<String> = None;
+
+        for row in &rows {
+            let tbl_name = datum_str(row, 2);
+            let access_type = datum_str(row, 4);
+            let possible_keys = datum_str(row, 5);
+            let key = datum_str(row, 6);
+            let key_len = datum_str(row, 7);
+            let ref_col = datum_str(row, 8);
+            let est_rows = datum_str(row, 9).and_then(|s| s.parse::<u64>().ok());
+            let filtered = datum_str(row, 10);
+            let extra = datum_str(row, 11);
+
+            if tbl_name.is_none() {
+                if let Some(msg) = extra {
+                    block_message = Some(msg);
+                }
+                continue;
+            }
+
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "table_name".to_string(),
+                serde_json::Value::String(tbl_name.unwrap_or_default()),
+            );
+            if let Some(at) = access_type {
+                obj.insert("access_type".to_string(), serde_json::Value::String(at));
+            }
+            if let Some(pk) = possible_keys {
+                let arr: Vec<serde_json::Value> = pk
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| serde_json::Value::String(s.to_string()))
+                    .collect();
+                if !arr.is_empty() {
+                    obj.insert("possible_keys".to_string(), serde_json::Value::Array(arr));
+                }
+            }
+            if let Some(k) = key {
+                obj.insert("key".to_string(), serde_json::Value::String(k));
+            }
+            if let Some(kl) = key_len {
+                obj.insert("key_length".to_string(), serde_json::Value::String(kl));
+            }
+            if let Some(r) = ref_col {
+                let arr: Vec<serde_json::Value> = r
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| serde_json::Value::String(s.to_string()))
+                    .collect();
+                if !arr.is_empty() {
+                    obj.insert("ref".to_string(), serde_json::Value::Array(arr));
+                }
+            }
+            if let Some(r) = est_rows {
+                obj.insert(
+                    "rows_examined_per_scan".to_string(),
+                    serde_json::Value::Number(r.into()),
+                );
+                obj.insert(
+                    "rows_produced_per_join".to_string(),
+                    serde_json::Value::Number(r.into()),
+                );
+            }
+            if let Some(f) = filtered {
+                obj.insert("filtered".to_string(), serde_json::Value::String(f));
+            }
+            if let Some(ex) = extra {
+                if ex.contains("Using index") {
+                    obj.insert("using_index".to_string(), serde_json::Value::Bool(true));
+                }
+                if ex.contains("Using where") {
+                    obj.insert("using_where".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+            tables.push(serde_json::Value::Object(obj));
+        }
+
+        if tables.is_empty() {
+            body.insert(
+                "message".to_string(),
+                serde_json::Value::String(
+                    block_message.unwrap_or_else(|| "No tables used".to_string()),
+                ),
+            );
+        } else if tables.len() == 1 {
+            body.insert("table".to_string(), tables.pop().unwrap());
+        } else {
+            let nested: Vec<serde_json::Value> = tables
+                .into_iter()
+                .map(|t| serde_json::json!({ "table": t }))
+                .collect();
+            body.insert("nested_loop".to_string(), serde_json::Value::Array(nested));
+        }
+    }
+
+    if has_distinct {
+        body = wrap(
+            body,
+            "duplicates_removal",
+            &[("using_temporary_table", serde_json::Value::Bool(true))],
+        );
+    }
+    if has_agg {
+        body = wrap(
+            body,
+            "grouping_operation",
+            &[
+                ("using_temporary_table", serde_json::Value::Bool(true)),
+                ("using_filesort", serde_json::Value::Bool(false)),
+            ],
+        );
+    }
+    if has_window {
+        body = wrap(
+            body,
+            "windowing",
+            &[("windows", serde_json::Value::Array(Vec::new()))],
+        );
+    }
+    if has_sort {
+        body = wrap(
+            body,
+            "ordering_operation",
+            &[("using_filesort", serde_json::Value::Bool(true))],
+        );
+    }
+
+    let mut qb = serde_json::Map::new();
+    qb.insert("select_id".to_string(), serde_json::json!(select_id));
+    qb.insert(
+        "cost_info".to_string(),
+        serde_json::json!({ "query_cost": format!("{:.2}", root_cost.total()) }),
+    );
+    for (k, v) in body {
+        qb.insert(k, v);
+    }
+    serde_json::Value::Object(qb)
+}
+
+/// Format a physical plan as MySQL 8.0-compatible `EXPLAIN FORMAT=JSON`.
+fn format_explain_json(plan: &PhysicalPlan, view: SchemaView<'_>) -> String {
+    let root = serde_json::json!({ "query_block": format_explain_json_block(plan, view, 1) });
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
 }

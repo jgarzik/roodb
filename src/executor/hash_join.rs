@@ -630,6 +630,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Gt,
             right: Box::new(ResolvedExpr::Column(ResolvedColumn {
@@ -642,6 +643,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             result_type: DataType::Boolean,
         };

@@ -43,15 +43,14 @@ Every declared type is stored as one of the following.
 | `DOUBLE` | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT(p)` with 25 ≤ p ≤ 53, `FIXED` | |
 | `DECIMAL(p,s)` | `DECIMAL`, `NUMERIC`, `DEC` (and `UNSIGNED` forms) | Default `(10,0)`; p capped at 65, s at 30 |
 | `VARCHAR(n)` | `VARCHAR(n)`, `CHAR(n)`, `CHARACTER VARYING(n)`, `NVARCHAR(n)` | `CHAR` defaults to 1 and may not exceed 255; `VARCHAR` without a length is 255; `VARCHAR(n)` with n > 65535 becomes `TEXT` |
-| `TEXT` | `TEXT`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, `TEXT(n)`, `LONG`, `CLOB`, `NCHAR`, `ENUM(...)`, `SET(...)`, `TIME` | `ENUM`, `SET` and `TIME` values are kept as plain text; the value list is not checked |
+| `TEXT` | `TEXT`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, `TEXT(n)`, `LONG`, `CLOB`, `NCHAR`, `ENUM(...)`, `SET(...)`, `TIME` | `ENUM(...)` and `SET(...)` persist typed member lists (`EnumSetDef`, schema v11) with full 1-based index, 64-bit bitmask, canonical ordering, deduplication, and strict/non-strict error 1265 coercion (`I_S.COLUMNS` and `SHOW CREATE TABLE` report `enum(...)`/`set(...)`); `TIME` is stored as text |
 | `BLOB` | `BLOB`, `TINYBLOB`, `MEDIUMBLOB`, `LONGBLOB`, `BLOB(n)`, `BINARY(n)`, `VARBINARY(n)`, `LONG BYTE` | |
 | `BIT(m)` | `BIT`, `BIT(m)` | m = 1..64 (default 1; larger widths become 64); returned as bytes |
 | `TIMESTAMP` | `TIMESTAMP`, `DATETIME`, `DATE` | One date-and-time type; fractional seconds are kept |
 | `JSON` | `JSON` | |
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
-`DESCRIBE` and `SHOW CREATE TABLE` show the stored type, not the type as
-declared. `ColumnTypeMeta` (catalog schema v10) records signed/unsigned,
+`DESCRIBE` and `SHOW CREATE TABLE` show the stored type (except `ENUM(...)` and `SET(...)`, which format their declared member lists). `ColumnTypeMeta` (catalog schema v10) and `EnumSetDef` (catalog schema v11) record signed/unsigned,
 `MEDIUMINT` 24-bit bounds, `YEAR` bounds, `BINARY(n)`/`VARBINARY(n)` byte
 lengths, integer display widths, and `ZEROFILL` (which left-pads displayed
 integers with `'0'`); declaring integer display widths or `ZEROFILL` emits
@@ -280,10 +279,13 @@ DROP VIEW [IF EXISTS] name [, name ...]
 A view stores its query text (`mysql.views`) and is expanded when used in
 `FROM`; it survives restarts. Views can be queried, joined, and defined on
 other views. Simple single-table views (no `DISTINCT`, `GROUP BY`, `HAVING`,
-aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `UPDATE`
-and `DELETE` (preserving the view's `WHERE` predicate and `DEFINER`/`INVOKER`
-security); updating or deleting through a non-updatable view or derived table
-returns error 1288. `INSERT` on a view is not yet supported. The query is only
+aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `INSERT`,
+`UPDATE`, and `DELETE` (preserving the view's column order/aliases and
+`DEFINER`/`INVOKER` security, plus the view's `WHERE` predicate on `UPDATE`
+and `DELETE`); updating or deleting through a
+non-updatable view or derived table returns error 1288, inserting into a
+non-insertable view returns error 1471, and writing to a computed view column
+returns error 1348. The query is only
 checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
 temporary table (error 1352). A column list
@@ -515,8 +517,7 @@ return error 1222. `INTERSECT` and `EXCEPT` are not supported.
 several, a later one may refer to an earlier one. `WITH RECURSIVE` and CTE
 column lists (`WITH c (a, b) AS`) are not supported.
 
-**Grouping:** `GROUP BY` expressions or select-list positions; `HAVING` may
-use aggregates or select-list aliases. `WITH ROLLUP` is not supported.
+**Grouping:** `GROUP BY` expressions or select-list positions; `GROUP BY ... WITH ROLLUP` (with exact multi-level `DISTINCT` aggregates and `GROUPING(expr, ...)` bitmasks, error 3580 for non-grouped arguments); `HAVING` may use aggregates or select-list aliases (including non-aggregate `HAVING` filters). Aggregates directly inside `WHERE` or `GROUP BY` are refused with MySQL error 1111.
 `ONLY_FULL_GROUP_BY` is enforced by default (MySQL errors 1140 for ungrouped
 mixed aggregates and 1055 for non-grouped columns not functionally dependent on
 a `PRIMARY KEY`, `UNIQUE NOT NULL` index, or top-level `WHERE col = literal`
@@ -703,7 +704,7 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | Statement | Behaviour |
 |-----------|-----------|
 | `DO expr` | Evaluates and discards |
-| `ANALYZE TABLE t` | Computes table row/data size and per-index distinct-prefix cardinalities in `mysql.table_statistics` and `mysql.index_statistics` (used by `SHOW INDEX` and cost-based planning); returns a status row |
+| `ANALYZE [NO_WRITE_TO_BINLOG \| LOCAL] TABLE t1 [, t2, ...]` | Computes table row/data size and per-index distinct-prefix cardinalities in `mysql.table_statistics` and `mysql.index_statistics` (used by `SHOW INDEX` and cost-based planning) for one or more tables in a single Raft batch; returns MySQL status rows (or `Error`/`Operation failed` rows for missing tables) |
 | `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
 | `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
 | `FLUSH ...` | Commits implicitly, enforces `LOCK TABLES` rules (1099/1100/1192), and requires `RELOAD` / `SUPER` (or the matching `FLUSH_TABLES` / `FLUSH_STATUS` / `FLUSH_OPTIMIZER_COSTS` / `FLUSH_USER_RESOURCES` dynamic privilege). `FLUSH PRIVILEGES` reloads `AclStore`. `FLUSH TABLE[S] WITH READ LOCK` acquires the global read lock (blocking concurrent writes, DDL, `LOCK TABLES ... WRITE`, and write commits in `"Waiting for global read lock"`, refusing self-writes/DDL with 1223 and calls under `LOCK TABLES` with 1192) until `UNLOCK TABLES` or disconnect |
@@ -863,10 +864,10 @@ units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
 | Decimal / float | `1.5` `.5` `1e10` `1.5e-2` |
 | String | `'text'` `"text"`; `''` or `\'` for a quote; adjacent literals concatenate |
 | Hexadecimal | `X'41'` `0x41` (a byte string; a number in arithmetic) |
-| Bit | `b'101'` |
+| Bit | `b'101'`, `0b101` |
 | Date and time | `DATE '2024-01-02'`, `TIME '03:04:05'`, `TIMESTAMP '2024-01-02 03:04:05'`, or plain strings in those formats |
 
-`N'text'` and `0b101` are not accepted.
+`N'text'` is not accepted.
 
 ## Functions
 
@@ -944,7 +945,7 @@ last two check only the schema's `type`)
 `ST_GeomFromText` / `ST_GeometryFromText`, `ST_GeometryFromWKB`,
 `ST_PointFromWKB`, `ST_LineStringFromWKB`, `ST_PolyFromWKB` /
 `ST_PolygonFromWKB`, `ST_X`, `ST_Y`, `ST_NumPoints`, `ST_Length`,
-`ST_Area`. There is no `ST_AsText`, `ST_Distance` or `POINT()`.
+`ST_Area`, `POINT(x, y)`. There is no `ST_AsText` or `ST_Distance`.
 
 ### Session and information
 
@@ -972,6 +973,7 @@ last two check only the schema's `type`)
 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | |
 | `STD` / `STDDEV` / `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE` / `VAR_POP`, `VAR_SAMP` | `STD` and `STDDEV` compute the sample deviation |
 | `ANY_VALUE(expr)` | |
+| `GROUPING(expr [, expr ...])` | Returns a bitmask identifying super-aggregate `NULL`s produced by `GROUP BY ... WITH ROLLUP`; arguments not in `GROUP BY` fail with MySQL error 3580 |
 | `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key, value)` | Returns `NULL` on empty input; `JSON_OBJECTAGG` rejects `NULL` keys with MySQL error 3158 (`SQLSTATE 22032`) |
 
 ### Window
@@ -1282,7 +1284,7 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
 | `SHOW GRANTS [FOR 'u'@'h' [USING role [, ...]]]` | Effective `GRANT` statements for the current or named account |
 | `SHOW PRIVILEGES` | Supported privileges, contexts, and descriptions |
-| `EXPLAIN [FORMAT={TRADITIONAL \| TREE}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`) or single-column `FORMAT=TREE` operator tree with costs and row estimates |
+| `EXPLAIN [FORMAT={TRADITIONAL \| TREE \| JSON}] statement` | MySQL 12-column traditional plan (`id`, `select_type`, `table`, `partitions`, `type`, `possible_keys`, `key`, `key_len`, `ref`, `rows`, `filtered`, `Extra`), single-column `FORMAT=TREE` operator tree with costs and row estimates, or pretty-printed `FORMAT=JSON` (`query_block`) |
 
 `SHOW DATABASES`, `SHOW [FULL] TABLES`, `SHOW TABLE STATUS`, `DESCRIBE` /
 `SHOW COLUMNS`, `SHOW PROCEDURE/FUNCTION STATUS`, and
@@ -1547,8 +1549,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
   `1822`–`1830`, `3730`, `3734`, `3780`, `3812`–`3823`, `3940`, `3959`).
 - Strict and non-strict type coercion enforces signed/unsigned integer bounds,
   `MEDIUMINT`, `DECIMAL(p,s)` precision/scale, `VARCHAR`/`CHAR`/`BINARY`/
-  `VARBINARY` lengths, `YEAR`, `BIT(m)`, and temporal validation; `ENUM` and
-  `SET` remain plain text without member-list validation.
+  `VARBINARY` lengths, `YEAR`, `BIT(m)`, `ENUM`/`SET` member lists (1-based
+  index, 64-bit bitmask, canonical order, error `1265`), and temporal validation.
 - Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
   enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
   point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and
@@ -1568,7 +1570,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- No `INTERSECT`, `EXCEPT`, recursive CTEs, `WITH ROLLUP`, `ANY` / `ALL`,
+- No `INTERSECT`, `EXCEPT`, recursive CTEs, `ANY` / `ALL`,
   row constructors, or named windows (`WINDOW w AS`).
 - `NULLS FIRST/LAST` is parsed and ignored. `ONLY_FULL_GROUP_BY` is enforced
   by default (1055/1140). Optimizer comment hints (`/*+ ... */`) are not yet
@@ -1578,8 +1580,9 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Schema objects and names**
 
-- Simple single-table views are updatable in `UPDATE` / `DELETE` (`INSERT` into
-  a view is not yet supported); view definitions are not validated against the
+- Simple single-table views are updatable in `INSERT` / `UPDATE` / `DELETE`
+  (non-insertable views return 1471, computed columns 1348, non-updatable
+  `UPDATE`/`DELETE` views 1288); view definitions are not validated against the
   catalog when created.
 - No generated columns, `ON UPDATE CURRENT_TIMESTAMP`,
   partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes.

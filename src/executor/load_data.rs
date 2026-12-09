@@ -198,6 +198,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
             is_outer_ref: false,
             collation: c.effective_collation(),
             type_meta: c.type_meta,
+            enum_set: c.enum_set.clone().map(std::sync::Arc::new),
         })
         .collect();
     let mutator = RowMutator::new(
@@ -304,10 +305,9 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                     };
                     let col_def = &table_def.columns[*col_idx];
                     let sql_mode = super::coerce::sql_mode_from_vars(user_variables);
-                    let outcome = super::coerce::coerce_for_column(
+                    let outcome = super::coerce::coerce_for_column_def(
                         raw,
-                        &col_def.data_type,
-                        &col_def.type_meta,
+                        col_def,
                         super::coerce::CoerceContext {
                             col_name: &col_def.name,
                             row_num,
