@@ -582,9 +582,13 @@ impl<'a> Resolver<'a> {
                         sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::TREE)
                         | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::TREE),
                     ) => ExplainFormat::Tree,
+                    Some(
+                        sp::AnalyzeFormatKind::Keyword(sp::AnalyzeFormat::JSON)
+                        | sp::AnalyzeFormatKind::Assignment(sp::AnalyzeFormat::JSON),
+                    ) => ExplainFormat::Json,
                     Some(other) => {
                         return Err(SqlError::NotSupportedYet(format!(
-                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE)"
+                            "EXPLAIN {other} (supported: FORMAT=TRADITIONAL, FORMAT=TREE, FORMAT=JSON)"
                         )));
                     }
                 };
@@ -1412,7 +1416,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let table = match &insert.table {
+        let raw_table = match &insert.table {
             sp::TableObject::TableName(name) => self.canonical(name)?,
             other => {
                 return Err(SqlError::Unsupported(format!(
@@ -1420,16 +1424,61 @@ impl<'a> Resolver<'a> {
                 )))
             }
         };
-        reject_info_schema_write(&table)?;
+        reject_info_schema_write(&raw_table)?;
 
-        let table_def = self
-            .table(&table)
-            .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
+        let (table, table_def, _view_security, _view_filter, view_col_map, view_col_order) =
+            self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
         self.record_temp_open(&table, &table.table)?;
+
+        // Helper to resolve an explicit column name (mapping view aliases -> base column index).
+        let resolve_target_col_idx = |col_name: &str| -> SqlResult<usize> {
+            if let Some(ref map) = view_col_map {
+                let lower = col_name.to_lowercase();
+                match map.get(&lower) {
+                    Some(Some(idx)) => Ok(*idx),
+                    Some(None) => Err(SqlError::mysql(
+                        1348,
+                        "HY000",
+                        format!("Column '{}' is not updatable", col_name),
+                    )),
+                    None => Err(SqlError::ColumnNotFound(col_name.to_string())),
+                }
+            } else {
+                table_def
+                    .get_column_index(col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.to_string()))
+            }
+        };
+
+        // Helper to resolve implicit column order when INSERT omits column list.
+        let implicit_target_indices = || -> SqlResult<Vec<usize>> {
+            if let Some(ref ordered) = view_col_order {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(ordered.len());
+                for (_, mapped) in ordered {
+                    match mapped {
+                        Some(idx) if seen.insert(*idx) => out.push(*idx),
+                        _ => {
+                            return Err(SqlError::mysql(
+                                1471,
+                                "HY000",
+                                format!(
+                                    "The target table {} of the INSERT is not insertable-into",
+                                    raw_table.table
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok((0..table_def.columns.len()).collect())
+            }
+        };
 
         // Handle INSERT ... SET syntax by converting to INSERT ... VALUES
         if !insert.assignments.is_empty() {
-            return self.resolve_insert_set(insert, &table, table_def);
+            return self.resolve_insert_set(insert, &table, table_def, view_col_map.as_ref());
         }
 
         // Build column list (explicit or all columns)
@@ -1461,22 +1510,18 @@ impl<'a> Resolver<'a> {
                     .collect();
 
                 // Build column_map: maps source column index → target column index.
-                // When no explicit column list, source maps 1:1 to all table columns.
-                // When explicit, only the named columns are mapped.
+                // When no explicit column list on a base table, source maps 1:1 to all table columns.
+                // When inserting into a view without explicit columns, map via the view's ordered columns.
                 let column_map = if insert.columns.is_empty() {
-                    None
+                    if view_col_order.is_some() {
+                        Some(implicit_target_indices()?)
+                    } else {
+                        None
+                    }
                 } else {
                     let mut map = Vec::new();
                     for col_ident in &insert.columns {
-                        let col_name = &col_ident.value;
-                        // Validate column exists
-                        let _ = table_def
-                            .get_column(col_name)
-                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-                        let idx = table_def
-                            .get_column_index(col_name)
-                            .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-                        map.push(idx);
+                        map.push(resolve_target_col_idx(&col_ident.value)?);
                     }
                     Some(map)
                 };
@@ -1503,26 +1548,29 @@ impl<'a> Resolver<'a> {
         let is_empty_insert =
             insert.columns.is_empty() && values_rows_ref.first().is_some_and(|row| row.is_empty());
 
-        let specified_columns: Vec<String> = if is_empty_insert {
+        let specified_col_indices: Vec<(usize, String)> = if is_empty_insert {
             // INSERT INTO t1 () VALUES () — no columns specified, use defaults
             Vec::new()
         } else if insert.columns.is_empty() {
-            table_def.columns.iter().map(|c| c.name.clone()).collect()
+            implicit_target_indices()?
+                .into_iter()
+                .map(|idx| (idx, table_def.columns[idx].name.clone()))
+                .collect()
         } else {
-            insert.columns.iter().map(|c| c.value.clone()).collect()
+            let mut v = Vec::with_capacity(insert.columns.len());
+            for col_ident in &insert.columns {
+                let idx = resolve_target_col_idx(&col_ident.value)?;
+                v.push((idx, table_def.columns[idx].name.clone()));
+            }
+            v
         };
 
         // Resolve specified columns and get their indices
         let mut column_indices = Vec::new();
-        for col_name in &specified_columns {
-            let col_def = table_def
-                .get_column(col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
-            let idx = table_def
-                .get_column_index(col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+        for (idx, col_name) in &specified_col_indices {
+            let col_def = &table_def.columns[*idx];
             column_indices.push((
-                idx,
+                *idx,
                 col_def.nullable || col_def.auto_increment,
                 col_name.clone(),
             ));
@@ -1553,10 +1601,10 @@ impl<'a> Resolver<'a> {
         // Resolve values - expand to full rows
         let mut resolved_values = Vec::new();
         for row in values_rows_ref {
-            if row.len() != specified_columns.len() {
+            if row.len() != specified_col_indices.len() {
                 return Err(SqlError::InvalidOperation(format!(
                     "INSERT has {} columns but {} values",
-                    specified_columns.len(),
+                    specified_col_indices.len(),
                     row.len()
                 )));
             }
@@ -1800,6 +1848,7 @@ impl<'a> Resolver<'a> {
         insert: &sp::Insert,
         table: &TableName,
         table_def: &crate::catalog::TableDef,
+        view_col_map: Option<&HashMap<String, Option<usize>>>,
     ) -> SqlResult<ResolvedStatement> {
         let scope = Scope::single_table(&table.table, table_def);
 
@@ -1831,9 +1880,23 @@ impl<'a> Resolver<'a> {
         let mut specified_indices = HashSet::new();
         for assign in &insert.assignments {
             let col_name = extract_assignment_target(&assign.target)?;
-            let idx = table_def
-                .get_column_index(&col_name)
-                .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?;
+            let idx = if let Some(map) = view_col_map {
+                match map.get(&col_name.to_lowercase()) {
+                    Some(Some(i)) => *i,
+                    Some(None) => {
+                        return Err(SqlError::mysql(
+                            1348,
+                            "HY000",
+                            format!("Column '{}' is not updatable", col_name),
+                        ))
+                    }
+                    None => return Err(SqlError::ColumnNotFound(col_name.clone())),
+                }
+            } else {
+                table_def
+                    .get_column_index(&col_name)
+                    .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
+            };
             let resolved_expr = if let sp::Expr::Identifier(ident) = &assign.value {
                 if ident.value == "__ROODB_DEFAULT__" {
                     let col_def = &table_def.columns[idx];
@@ -1928,7 +1991,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve a DML target name to its underlying base table, unwrapping simple
-    /// single-table updatable views and refusing non-updatable views with MySQL 1288.
+    /// single-table updatable views and refusing non-updatable views with MySQL
+    /// error 1288 (UPDATE/DELETE) or 1471 (INSERT).
     #[allow(clippy::type_complexity)]
     fn resolve_updatable_target(
         &self,
@@ -1941,22 +2005,54 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, Option<usize>>>,
     )> {
+        let (base, def, sec, filter, map, _order) =
+            self.resolve_updatable_target_ordered(target_name, verb)?;
+        Ok((base, def, sec, filter, map))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_updatable_target_ordered(
+        &self,
+        target_name: &TableName,
+        verb: &str,
+    ) -> SqlResult<(
+        TableName,
+        &'a crate::catalog::TableDef,
+        Option<ViewSecurity>,
+        Option<ResolvedExpr>,
+        Option<HashMap<String, Option<usize>>>,
+        Option<Vec<(String, Option<usize>)>>,
+    )> {
         if let Some(def) = self.table(target_name) {
-            return Ok((target_name.clone(), def, None, None, None));
+            return Ok((target_name.clone(), def, None, None, None, None));
         }
 
         if let Some(view_def) = self.catalog.get_view(target_name) {
             self.used.borrow_mut().push(target_name.clone());
             let depth = self.view_depth.get();
+            let non_updatable = || {
+                if verb.eq_ignore_ascii_case("INSERT") {
+                    SqlError::mysql(
+                        1471,
+                        "HY000",
+                        format!(
+                            "The target table {} of the INSERT is not insertable-into",
+                            target_name.table
+                        ),
+                    )
+                } else {
+                    SqlError::mysql(
+                        1288,
+                        "HY000",
+                        format!(
+                            "The target table {} of the {} is not updatable",
+                            target_name.table, verb
+                        ),
+                    )
+                }
+            };
             if depth >= 32 {
-                return Err(SqlError::mysql(
-                    1288,
-                    "HY000",
-                    format!(
-                        "The target table {} of the {} is not updatable",
-                        target_name.table, verb
-                    ),
-                ));
+                return Err(non_updatable());
             }
             let view_sql = view_def.query_sql.clone();
             let view_db = view_def.name.database.clone();
@@ -1964,17 +2060,6 @@ impl<'a> Resolver<'a> {
                 view: view_def.name.clone(),
                 definer: view_def.definer.clone(),
                 sql_security: view_def.sql_security,
-            };
-
-            let non_updatable = || {
-                SqlError::mysql(
-                    1288,
-                    "HY000",
-                    format!(
-                        "The target table {} of the {} is not updatable",
-                        target_name.table, verb
-                    ),
-                )
             };
 
             let parsed = crate::sql::Parser::parse_one(&view_sql).map_err(|_| non_updatable())?;
@@ -2022,8 +2107,8 @@ impl<'a> Resolver<'a> {
                 raw_sql: None,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
-            let (base_name, base_def, _inner_sec, inner_filter, inner_map) =
-                view_resolver.resolve_updatable_target(&canonical_inner, verb)?;
+            let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
+                view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
             for u in view_resolver.used.borrow().iter() {
                 self.used.borrow_mut().push(u.clone());
             }
@@ -2039,18 +2124,22 @@ impl<'a> Resolver<'a> {
                 scope.add_table(&inner_table_alias, &base_name.table, base_def);
             }
 
-            // Check projection items: no aggregates/window functions; map column names.
+            // Check projection items: no aggregates/window functions; map column names & order.
             let mut col_map: HashMap<String, Option<usize>> = HashMap::new();
+            let mut col_order: Vec<(String, Option<usize>)> = Vec::new();
             for item in &select.projection {
                 match item {
                     sp::SelectItem::Wildcard(_) | sp::SelectItem::QualifiedWildcard(_, _) => {
-                        if let Some(ref m) = inner_map {
-                            for (k, v) in m {
+                        if let Some(ref ord) = inner_order {
+                            for (k, v) in ord {
                                 col_map.insert(k.clone(), *v);
+                                col_order.push((k.clone(), *v));
                             }
                         } else {
                             for (idx, col) in base_def.columns.iter().enumerate() {
-                                col_map.insert(col.name.to_lowercase(), Some(idx));
+                                let k = col.name.to_lowercase();
+                                col_map.insert(k.clone(), Some(idx));
+                                col_order.push((k, Some(idx)));
                             }
                         }
                     }
@@ -2060,7 +2149,11 @@ impl<'a> Resolver<'a> {
                             return Err(non_updatable());
                         }
                         if let ResolvedExpr::Column(c) = resolved {
-                            col_map.insert(c.name.to_lowercase(), Some(c.index));
+                            let k = c.name.to_lowercase();
+                            col_map.insert(k.clone(), Some(c.index));
+                            col_order.push((k, Some(c.index)));
+                        } else {
+                            col_order.push((expr.to_string().to_lowercase(), None));
                         }
                     }
                     sp::SelectItem::ExprWithAlias { expr, alias } => {
@@ -2073,7 +2166,9 @@ impl<'a> Resolver<'a> {
                         } else {
                             None
                         };
-                        col_map.insert(alias.value.to_lowercase(), mapped);
+                        let k = alias.value.to_lowercase();
+                        col_map.insert(k.clone(), mapped);
+                        col_order.push((k, mapped));
                     }
                 }
             }
@@ -2100,6 +2195,7 @@ impl<'a> Resolver<'a> {
                 Some(view_security),
                 combined_filter,
                 Some(col_map),
+                Some(col_order),
             ));
         }
 

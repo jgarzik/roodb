@@ -15,6 +15,7 @@ pub enum ExplainFormat {
     #[default]
     Traditional,
     Tree,
+    Json,
 }
 
 use crate::catalog::TableName;

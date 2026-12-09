@@ -863,7 +863,8 @@ impl PhysicalPlan {
             // EXPLAIN returns MySQL-format 12-column result set (TRADITIONAL)
             // or single-column EXPLAIN text (FORMAT=TREE).
             PhysicalPlan::Explain { format, .. } => match format {
-                crate::planner::logical::ExplainFormat::Tree => vec![OutputColumn {
+                crate::planner::logical::ExplainFormat::Tree
+                | crate::planner::logical::ExplainFormat::Json => vec![OutputColumn {
                     id: 0,
                     name: "EXPLAIN".to_string(),
                     data_type: DataType::Text,
