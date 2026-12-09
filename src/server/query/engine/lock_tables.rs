@@ -391,7 +391,7 @@ impl QueryEngine {
                 ProtocolError::Executor(e) => executor_error_code_and_state(&e),
                 other => (
                     codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
+                    std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
                     other.to_string(),
                 ),
             };

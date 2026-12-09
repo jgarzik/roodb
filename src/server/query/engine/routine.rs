@@ -41,7 +41,7 @@ use crate::sql::{RequiredPrivilege, RoutineKind};
 use super::{lock_tables, protocol_error_to_query_error, QueryEngine};
 
 /// Maximum loop iterations inside a single routine execution (guards infinite loops).
-const MAX_LOOP_ITERATIONS: usize = 100_000;
+pub(super) const MAX_LOOP_ITERATIONS: usize = 100_000;
 
 /// Maximum nested CALL / function recursion depth.
 const MAX_ROUTINE_DEPTH: u32 = 64;
@@ -99,23 +99,22 @@ pub(super) enum RoutineFlow {
     Continue,
     Leave(String),
     Iterate(String),
-    #[allow(dead_code)]
     Return(Option<Datum>),
     /// Unwind to the `BEGIN ... END` block with `block_id` after an `EXIT` handler.
     ExitBlock(usize),
 }
 
-struct RoutineScopeFrame {
-    block_id: usize,
+pub(super) struct RoutineScopeFrame {
+    pub block_id: usize,
     /// `(var_name, prev_value, prev_type)` saved for restoration when exiting this block.
-    saved_vars: Vec<(String, Option<Datum>, Option<String>)>,
+    pub saved_vars: Vec<(String, Option<Datum>, Option<String>)>,
     /// Named `DECLARE cond CONDITION FOR ...` entries in this block.
-    conditions: HashMap<String, ConditionValue>,
+    pub conditions: HashMap<String, ConditionValue>,
     /// `(cursor_name, prev_cursor)` saved for restoration when exiting this block.
-    saved_cursors: Vec<(String, Option<CursorState>)>,
+    pub saved_cursors: Vec<(String, Option<CursorState>)>,
     /// Handlers declared in this block (temporarily masked when running inside one).
-    handlers: Vec<HandlerDecl>,
-    handlers_active: bool,
+    pub handlers: Vec<HandlerDecl>,
+    pub handlers_active: bool,
 }
 
 /// Per-invocation runtime state for a stored procedure, stored function, or
@@ -127,11 +126,11 @@ pub(super) struct RoutineRuntime {
     pub locals: HashMap<String, Datum>,
     pub local_types: HashMap<String, String>,
     pub cursors: HashMap<String, CursorState>,
-    scopes: Vec<RoutineScopeFrame>,
-    active_conditions: Vec<ConditionInfo>,
+    pub scopes: Vec<RoutineScopeFrame>,
+    pub active_conditions: Vec<ConditionInfo>,
     pub rows_affected: u64,
-    next_block_id: usize,
-    iteration_count: usize,
+    pub next_block_id: usize,
+    pub iteration_count: usize,
 }
 
 impl RoutineRuntime {
@@ -151,7 +150,7 @@ impl RoutineRuntime {
         }
     }
 
-    fn resolve_named_condition(&self, name: &str) -> Option<&ConditionValue> {
+    pub(super) fn resolve_named_condition(&self, name: &str) -> Option<&ConditionValue> {
         for frame in self.scopes.iter().rev() {
             if let Some(cv) = frame.conditions.get(name) {
                 return Some(cv);
@@ -162,7 +161,7 @@ impl RoutineRuntime {
 
     /// Find the highest-precedence matching handler across active scope frames
     /// (innermost scope first; within a scope: MySQL error code > SQLSTATE > class).
-    fn find_handler(&self, cond: &ConditionInfo) -> Option<(usize, usize, HandlerDecl)> {
+    pub(super) fn find_handler(&self, cond: &ConditionInfo) -> Option<(usize, usize, HandlerDecl)> {
         let class = cond.class();
         for (frame_idx, frame) in self.scopes.iter().enumerate().rev() {
             if !frame.handlers_active {
@@ -423,7 +422,7 @@ pub(super) fn parse_call_statement(sql: &str) -> Option<Result<(String, Vec<Stri
 }
 
 /// Extract an OUT/INOUT target reference from a CALL argument expression text.
-fn extract_out_target(arg_sql: &str) -> Option<IntoTarget> {
+pub(super) fn extract_out_target(arg_sql: &str) -> Option<IntoTarget> {
     let trimmed = arg_sql.trim();
     if let Some(uvar) = crate::sql::parser::user_variable_ref(trimmed) {
         return Some(IntoTarget::UserVar(uvar));
@@ -447,7 +446,7 @@ fn extract_out_target(arg_sql: &str) -> Option<IntoTarget> {
 /// `(target_text, expr_sql)` pairs if it assigns to local or user variables
 /// (returning `None` for `SET TRANSACTION`, `SET NAMES`, `SET CHARACTER SET`,
 /// `SET GLOBAL/SESSION/LOCAL ...`, `SET @@...`, or `SET ROLE/PASSWORD`).
-fn parse_routine_var_set(sql: &str) -> Option<Vec<(String, String)>> {
+pub(super) fn parse_routine_var_set(sql: &str) -> Option<Vec<(String, String)>> {
     let dialect = MySqlDialect {};
     let raw = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
@@ -674,10 +673,7 @@ impl QueryEngine {
             crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
         let changeset = ChangeSet::new_with_changes(vec![change]);
         match self.raft_node.propose_changes(changeset).await {
-            Ok(()) => {
-                self.sync_functions();
-                self.send_ok().await
-            }
+            Ok(()) => self.send_ok().await,
             Err(e) => {
                 self.send_error(
                     codes::ER_UNKNOWN_ERROR,
@@ -869,108 +865,6 @@ impl QueryEngine {
 
             Ok(rt.rows_affected)
         })
-    }
-
-    /// Execute a stored function body in the engine and coerce its return value
-    /// to the declared `RETURNS` type.
-    #[allow(dead_code)]
-    pub(super) async fn invoke_stored_function(
-        &mut self,
-        proc_def: &ProcedureDef,
-        arg_vals: Vec<Datum>,
-    ) -> Result<Datum, QueryError> {
-        if self.routine_depth >= MAX_ROUTINE_DEPTH {
-            return Err(QueryError::new(
-                1456,
-                "HY000",
-                format!(
-                    "Recursive limit {MAX_ROUTINE_DEPTH} exceeded for function {}.{}",
-                    proc_def.database, proc_def.name
-                ),
-            ));
-        }
-        if arg_vals.len() != proc_def.params.len() {
-            return Err(QueryError::new(
-                1318,
-                "42000",
-                format!(
-                    "Incorrect number of arguments for FUNCTION {}.{}; expected {}, got {}",
-                    proc_def.database,
-                    proc_def.name,
-                    proc_def.params.len(),
-                    arg_vals.len()
-                ),
-            ));
-        }
-
-        let body = parse_routine_body(&proc_def.body_sql)
-            .map_err(|e| QueryError::new(e.code, e.sqlstate, e.message))?;
-
-        let pushed_definer = if proc_def.sql_security == crate::sql::SqlSecurity::Definer {
-            if let Err(err) = self
-                .session
-                .push_definer_context(&self.acl_store, &proc_def.definer)
-            {
-                return Err(QueryError::new(err.code, err.sql_state, err.message));
-            }
-            true
-        } else {
-            false
-        };
-
-        let prev_db = self.session.database.clone();
-        let prev_locals = self.routine_locals.take();
-        self.session.set_database(Some(proc_def.database.clone()));
-        self.routine_depth += 1;
-        self.trigger_depth += 1; // Enforce 1422 (no explicit/implicit commit in function)
-
-        let mut rt = RoutineRuntime::new(
-            RoutineKind::Function,
-            proc_def.database.clone(),
-            proc_def.name.clone(),
-        );
-        for (param, val) in proc_def.params.iter().zip(arg_vals) {
-            let pname = param.name.to_ascii_lowercase();
-            let coerced = coerce_routine_datum(
-                val,
-                &pname,
-                &param.data_type,
-                self.session.sql_mode(),
-                self.session.diagnostics_mut(),
-            )?;
-            rt.locals.insert(pname.clone(), coerced);
-            rt.local_types.insert(pname, param.data_type.clone());
-        }
-
-        let exec_res = self.exec_routine_stmt(&body, &mut rt).await;
-
-        self.trigger_depth -= 1;
-        self.routine_depth -= 1;
-        self.session.set_database(prev_db);
-        self.routine_locals = prev_locals;
-        if pushed_definer {
-            self.session.pop_security_context();
-        }
-
-        let raw_ret = match exec_res? {
-            RoutineFlow::Return(Some(v)) => v,
-            RoutineFlow::Return(None) | RoutineFlow::Continue | RoutineFlow::ExitBlock(_) => {
-                Datum::Null
-            }
-            RoutineFlow::Leave(_) | RoutineFlow::Iterate(_) => Datum::Null,
-        };
-
-        if let Some(ref returns_type) = proc_def.returns_type {
-            coerce_routine_datum(
-                raw_ret,
-                &proc_def.name,
-                returns_type,
-                self.session.sql_mode(),
-                self.session.diagnostics_mut(),
-            )
-        } else {
-            Ok(raw_ret)
-        }
     }
 
     /// Evaluate a SQL expression string inside the current routine scope
@@ -1944,7 +1838,7 @@ impl QueryEngine {
     }
 }
 
-fn restore_local(
+pub(super) fn restore_local(
     locals: &mut HashMap<String, Datum>,
     local_types: &mut HashMap<String, String>,
     name: String,

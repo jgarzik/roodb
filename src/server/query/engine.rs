@@ -72,9 +72,6 @@ pub struct QueryEngine {
     /// This session's view of storage: its temporary tables' rows are kept
     /// here in memory, everything else is the shared engine.
     temp: Arc<SessionStorage>,
-    /// Catalog version the session's copy of the stored functions was taken
-    /// at (see `sync_functions`).
-    functions_seen: Option<(u64, Option<String>)>,
     /// Whether BEGIN inside a transaction commits it and starts another
     /// (MySQL), or opens a nested level (the TDS front-end: in T-SQL only
     /// the outermost COMMIT commits).
@@ -547,7 +544,6 @@ impl QueryEngine {
             prepared_stmts: PreparedStatementManager::new(),
             mvcc,
             temp,
-            functions_seen: None,
             begin_commits_open: true,
             nested_begins: 0,
             rows_as_ok: false,
@@ -758,7 +754,6 @@ impl QueryEngine {
         statement_id: u32,
         params: &[Datum],
     ) -> ProtocolResult<()> {
-        self.sync_functions();
         let Some(ps) = self.prepared_stmts.get(statement_id) else {
             return self
                 .send_error(
@@ -1198,8 +1193,6 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
-        self.sync_functions();
-
         // Handle MySQL account, role, grant, revoke, SET PASSWORD/ROLE, and
         // SHOW GRANTS/PRIVILEGES BEFORE transaction/SET variable parsing so
         // `SET ROLE`, `SET DEFAULT ROLE`, and `SET PASSWORD` are never eaten
@@ -1749,11 +1742,13 @@ impl QueryEngine {
         required_privileges_for_stmt(stmt, &self.temp, catalog, db)
     }
 
-    /// Build a runtime [`TriggerHost`] for a DML statement whose tables are `active_tables`.
+    /// Build a runtime [`EngineTriggerHost`] (implementing both [`TriggerHost`]
+    /// and [`StoredFunctionHost`]) for a statement whose tables are `active_tables`.
     fn make_trigger_host(
-        &self,
+        &mut self,
         active_tables: std::collections::HashSet<TableName>,
-    ) -> Arc<dyn crate::executor::trigger::TriggerHost> {
+    ) -> Arc<trigger_host::EngineTriggerHost> {
+        let caller_privs = Arc::new(self.session.effective_privileges(&self.acl_store).clone());
         Arc::new(trigger_host::EngineTriggerHost {
             catalog: Arc::clone(&self.catalog),
             mvcc: Arc::clone(&self.mvcc),
@@ -1770,10 +1765,39 @@ impl QueryEngine {
             trigger_depth: self.trigger_depth + 1,
             active_tables: Arc::new(active_tables),
             read_only_txn: self.session.active.read_only,
+            read_only_server: self.read_only(),
+            session_db: self.session.database.clone(),
+            caller_privs,
             activity: self
                 .connections
                 .get(u64::from(self.connection_id))
                 .map(|e| e.activity),
+        })
+    }
+
+    /// Check whether `compiled` invokes any catalog stored function (O(1) fast
+    /// path when no stored functions exist).
+    fn compiled_calls_stored_function(
+        &self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+    ) -> bool {
+        let catalog = self.catalog.read();
+        if !catalog.has_stored_functions() {
+            return false;
+        }
+        let session_db = self.session.database.as_deref();
+        compiled.has_stored_function_call(&|raw_name| {
+            if let Some((db, func)) = raw_name.rsplit_once('.') {
+                catalog
+                    .get_stored_function(db.trim().trim_matches('`'), func.trim().trim_matches('`'))
+                    .is_some()
+            } else if let Some(db) = session_db {
+                catalog
+                    .get_stored_function(db, raw_name.trim().trim_matches('`'))
+                    .is_some()
+            } else {
+                false
+            }
         })
     }
 
@@ -1826,7 +1850,7 @@ impl QueryEngine {
                 TempDrop::Done => return self.send_ok().await,
                 TempDrop::Error(err) => {
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await;
+                    return self.send_error(code, &state, &msg).await;
                 }
             }
         } else {
@@ -1868,11 +1892,15 @@ impl QueryEngine {
         // A schema change runs outside any transaction; anything else in
         // the transaction `begin_statement` gives it.
         let start = self.statement_start();
+        let calls_stored_fn = !is_ddl && self.compiled_calls_stored_function(compiled);
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
             self.autocommit_statement = commits.is_some();
-            let begun = self.begin_statement(!returns_rows, locking_read);
+            let begun = self.begin_statement(
+                !returns_rows || (calls_stored_fn && !self.read_only()),
+                locking_read,
+            );
             self.autocommit_statement = false;
             let (context, implicit) = begun?;
             (Some(context), implicit)
@@ -2009,6 +2037,9 @@ impl QueryEngine {
         }
 
         if returns_rows {
+            let active_tables: std::collections::HashSet<TableName> =
+                plan_use.used.iter().map(|(name, _)| name.clone()).collect();
+            let host = self.make_trigger_host(active_tables);
             // Build and execute (with Raft for DDL replication)
             let engine = ExecutorEngine::with_raft(
                 mvcc,
@@ -2020,7 +2051,9 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
-            .with_collation(self.session.collation_connection);
+            .with_collation(self.session.collation_connection)
+            .with_trigger_host(host.clone())
+            .with_stored_fn_host(host);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor, start)
@@ -2056,7 +2089,8 @@ impl QueryEngine {
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection)
-            .with_trigger_host(trigger_host)
+            .with_trigger_host(trigger_host.clone())
+            .with_stored_fn_host(trigger_host)
             .with_foreign_key_checks(self.session.foreign_key_checks);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
@@ -3765,56 +3799,6 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Bring this session's copy of the stored functions up to date.
-    ///
-    /// Expression evaluation finds a stored function through the session's
-    /// variables (`__udf_<name>` holds the body, `__udf_<name>_params` the
-    /// parameter names). The functions themselves live in the catalog, which
-    /// follows the system tables; this copies them over whenever the catalog
-    /// has changed, so a function is callable from every session and after a
-    /// restart, not only where and when it was created.
-    fn sync_functions(&mut self) {
-        let (seen, functions) = {
-            let catalog = self.catalog.read();
-            let version = catalog.schema_version();
-            let seen = (version, self.session.database.clone());
-            if self.functions_seen.as_ref() == Some(&seen) {
-                return;
-            }
-            // Each function under `database.name`, and those of the
-            // session's database under their own names as well.
-            let current = self.session.database.as_deref();
-            let functions: Vec<(String, String, String)> = catalog
-                .functions()
-                .flat_map(|f| {
-                    let params = f
-                        .params
-                        .iter()
-                        .map(|p| p.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let qualified = (
-                        format!("{}.{}", f.database, f.name),
-                        f.body_sql.clone(),
-                        params.clone(),
-                    );
-                    let own = (current == Some(f.database.as_str()))
-                        .then(|| (f.name.clone(), f.body_sql.clone(), params));
-                    std::iter::once(qualified).chain(own)
-                })
-                .collect();
-            (seen, functions)
-        };
-        let vars = self.session.user_variables();
-        let mut vars = vars.write();
-        vars.retain(|name, _| !name.starts_with("__udf_"));
-        for (name, body, params) in functions {
-            vars.insert(format!("__udf_{name}_params"), Datum::String(params));
-            vars.insert(format!("__udf_{name}"), Datum::String(body));
-        }
-        self.functions_seen = Some(seen);
-    }
-
     /// Handle DDL statements targeting this session's temporary tables.
     /// Temporary tables live only in `self.temp`: altering, indexing,
     /// truncating, or dropping them touches neither the shared catalog, the
@@ -4218,11 +4202,7 @@ impl QueryEngine {
                                 code,
                                 state,
                                 message,
-                            } => crate::executor::ExecutorError::Mysql {
-                                code,
-                                state,
-                                message,
-                            },
+                            } => crate::executor::ExecutorError::mysql(code, state, message),
                             other => crate::executor::ExecutorError::Internal(other.to_string()),
                         };
                         return TempDrop::Error(err);
@@ -6018,6 +5998,9 @@ impl QueryEngine {
                 implicit_txn_id.is_none(),
                 "a plain read opens no transaction"
             );
+            let active_tables: std::collections::HashSet<TableName> =
+                plan_use.used.iter().map(|(n, _)| n.clone()).collect();
+            let host = self.make_trigger_host(active_tables);
             let engine = ExecutorEngine::with_raft(
                 self.mvcc.clone(),
                 self.catalog.clone(),
@@ -6028,7 +6011,9 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
-            .with_collation(self.session.collation_connection);
+            .with_collation(self.session.collation_connection)
+            .with_trigger_host(host.clone())
+            .with_stored_fn_host(host);
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
                 let mut exec = engine
@@ -8088,7 +8073,8 @@ impl QueryEngine {
         let user_vars = self.session.user_variables();
         let mut active = std::collections::HashSet::new();
         active.insert(table.clone());
-        let trigger_host = self.make_trigger_host(active);
+        let trigger_host: Arc<dyn crate::executor::trigger::TriggerHost> =
+            self.make_trigger_host(active);
         let load_constraints = {
             let fk_host = Arc::new(crate::executor::constraints::FkRuntimeHost::new(
                 Arc::clone(&self.catalog),
@@ -8384,20 +8370,29 @@ impl QueryEngine {
             .await
             .map_err(|e| protocol_error_to_query_error(&e))?;
 
+        let columns = plan.output_columns_with_collation(self.session.collation_connection);
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
+        self.populate_plan_sysvars(&compiled);
+        let calls_stored_fn = self.compiled_calls_stored_function(&compiled);
+
         let start = self.statement_start();
         let (mut txn_context, implicit_txn_id) = self
-            .begin_statement(false, locking_read)
+            .begin_statement(calls_stored_fn && !self.read_only(), locking_read)
             .map_err(|e| protocol_error_to_query_error(&e))?;
-        if !locking_read || plan.has_unlocked_scan() {
+        if !locking_read || compiled.physical.has_unlocked_scan() {
             self.consistent_read(&mut txn_context, &plan_use)
                 .await
                 .map_err(|e| protocol_error_to_query_error(&e))?;
         }
-        let columns = plan.output_columns_with_collation(self.session.collation_connection);
         let privs = self.info_schema_privileges(&plan_use);
         let procs = self.process_list_for(&plan_use);
+        let active_tables: std::collections::HashSet<TableName> =
+            plan_use.used.iter().map(|(n, _)| n.clone()).collect();
         let result = self
-            .run_select_buffered_typed(plan, txn_context, privs, procs)
+            .run_select_buffered_typed(compiled, txn_context, privs, procs, active_tables)
             .await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
@@ -8417,17 +8412,14 @@ impl QueryEngine {
 
     async fn run_select_buffered_typed(
         &mut self,
-        plan: PhysicalPlan,
+        compiled: crate::executor::exec_expr::CompiledPlan,
         txn_context: TransactionContext,
         privs: Option<Arc<crate::sql::EffectivePrivileges>>,
         procs: Option<crate::server::connections::ProcessList>,
+        active_tables: std::collections::HashSet<TableName>,
     ) -> Result<Vec<crate::executor::row::Row>, QueryError> {
         let mvcc = self.mvcc.clone();
-        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-            plan,
-            self.session.collation_connection,
-        );
-        self.populate_plan_sysvars(&compiled);
+        let host = self.make_trigger_host(active_tables);
         let engine = ExecutorEngine::with_raft(
             mvcc,
             self.catalog.clone(),
@@ -8438,7 +8430,9 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(procs)
         .with_privileges(privs)
-        .with_collation(self.session.collation_connection);
+        .with_collation(self.session.collation_connection)
+        .with_trigger_host(host.clone())
+        .with_stored_fn_host(host);
         let exec_err = |e: crate::executor::ExecutorError| {
             let (code, state, msg) = executor_error_code_and_state(&e);
             QueryError::new(code, state, msg)
@@ -8722,7 +8716,8 @@ impl QueryEngine {
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection)
-        .with_trigger_host(trigger_host)
+        .with_trigger_host(trigger_host.clone())
+        .with_stored_fn_host(trigger_host)
         .with_foreign_key_checks(self.session.foreign_key_checks);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
@@ -8804,8 +8799,6 @@ impl QueryEngine {
                 .unwrap_or_default();
             self.session.set_active_roles(default_roles);
         }
-        // The reset cleared the session's copy of the stored functions.
-        self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();
         self.session.metadata_lock_wait = self.txn_manager.metadata_locks().default_wait();
         self.session.apply_defaults(self.txn_manager.defaults());
@@ -8975,7 +8968,9 @@ pub(super) fn protocol_error_to_query_error(e: &ProtocolError) -> QueryError {
 /// and mid-stream failures (`stream_rows`).
 fn executor_error_code_and_state(
     exec_err: &crate::executor::ExecutorError,
-) -> (u16, &'static str, String) {
+) -> (u16, std::borrow::Cow<'static, str>, String) {
+    use std::borrow::Cow;
+
     use crate::executor::ExecutorError;
 
     match exec_err {
@@ -8983,57 +8978,81 @@ fn executor_error_code_and_state(
             code,
             state,
             message,
-        } => (*code, *state, message.clone()),
+        } => (*code, state.clone(), message.clone()),
         ExecutorError::TableNotFound(_) => (
             codes::ER_BAD_TABLE_ERROR,
-            states::NO_SUCH_TABLE,
+            Cow::Borrowed(states::NO_SUCH_TABLE),
             exec_err.to_string(),
         ),
-        ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        ExecutorError::LockDeadlock => (
+            codes::ER_LOCK_DEADLOCK,
+            Cow::Borrowed("40001"),
+            exec_err.to_string(),
+        ),
         // The statement's snapshot is older than a DROP, TRUNCATE or
         // snapshot install that wiped what it reads: MySQL's answer to a
         // consistent read of a table changed under it.
         ExecutorError::Storage(crate::storage::StorageError::SnapshotInvalidated { .. }) => (
             1412,
-            states::GENERAL_ERROR,
+            Cow::Borrowed(states::GENERAL_ERROR),
             "Table definition has changed, please retry transaction".to_string(),
         ),
-        ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
-        ExecutorError::CantDropKey(_) => (1091, "42000", exec_err.to_string()),
-        ExecutorError::LockNoWait => (3572, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::QueryInterrupted => (1317, "70100", exec_err.to_string()),
-        ExecutorError::LockWaitTimeout => (
-            codes::ER_LOCK_WAIT_TIMEOUT,
-            states::GENERAL_ERROR,
+        ExecutorError::DatabaseExists(_) => (
+            1007,
+            Cow::Borrowed(states::GENERAL_ERROR),
             exec_err.to_string(),
         ),
-        ExecutorError::NullValue(_) => (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string()),
+        ExecutorError::DatabaseNotFound(_) => (
+            1008,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::DuplicateKeyName(_) => (1061, Cow::Borrowed("42000"), exec_err.to_string()),
+        ExecutorError::CantDropKey(_) => (1091, Cow::Borrowed("42000"), exec_err.to_string()),
+        ExecutorError::LockNoWait => (
+            3572,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::QueryInterrupted => (1317, Cow::Borrowed("70100"), exec_err.to_string()),
+        ExecutorError::LockWaitTimeout => (
+            codes::ER_LOCK_WAIT_TIMEOUT,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::NullValue(_) => (
+            codes::ER_BAD_NULL_ERROR,
+            Cow::Borrowed("23000"),
+            exec_err.to_string(),
+        ),
         ExecutorError::DataOutOfRange(msg) => {
             let code = if msg.starts_with("Out of range value for column") {
                 codes::ER_WARN_DATA_OUT_OF_RANGE
             } else {
                 codes::ER_DATA_OUT_OF_RANGE
             };
-            (code, "22003", exec_err.to_string())
+            (code, Cow::Borrowed("22003"), exec_err.to_string())
         }
         ExecutorError::InvalidArgumentForLogarithm(_) => (
             codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
-            "2201E",
+            Cow::Borrowed("2201E"),
             exec_err.to_string(),
         ),
         ExecutorError::TruncatedWrongValue(_) => (
             codes::ER_TRUNCATED_WRONG_VALUE,
-            "22007",
+            Cow::Borrowed("22007"),
             exec_err.to_string(),
         ),
         ExecutorError::NoSystemTableAccess(_) => (
             codes::ER_NO_SYSTEM_TABLE_ACCESS,
-            states::GENERAL_ERROR,
+            Cow::Borrowed(states::GENERAL_ERROR),
             exec_err.to_string(),
         ),
-        ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),
+        ExecutorError::DuplicateKey(_) => (
+            codes::ER_DUP_ENTRY,
+            Cow::Borrowed("23000"),
+            exec_err.to_string(),
+        ),
         ExecutorError::InvalidOperation(msg) => {
             let code = if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
                 codes::ER_WRONG_ARGUMENTS
@@ -9042,19 +9061,27 @@ fn executor_error_code_and_state(
             } else {
                 codes::ER_UNKNOWN_ERROR
             };
-            (code, states::GENERAL_ERROR, exec_err.to_string())
+            (
+                code,
+                Cow::Borrowed(states::GENERAL_ERROR),
+                exec_err.to_string(),
+            )
         }
         _ => {
             let msg = exec_err.to_string();
             if msg.contains("already exists") {
-                (1050, "42S01", msg)
+                (1050, Cow::Borrowed("42S01"), msg)
             } else if msg.contains("Duplicate key")
                 || msg.contains("duplicate key")
                 || msg.contains("Duplicate entry")
             {
-                (codes::ER_DUP_ENTRY, "23000", msg)
+                (codes::ER_DUP_ENTRY, Cow::Borrowed("23000"), msg)
             } else {
-                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+                (
+                    codes::ER_UNKNOWN_ERROR,
+                    Cow::Borrowed(states::GENERAL_ERROR),
+                    msg,
+                )
             }
         }
     }

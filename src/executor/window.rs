@@ -795,14 +795,14 @@ impl Executor for Window {
                                 } else {
                                     let raw = off_d.as_int().unwrap_or(0);
                                     if raw < 0 {
-                                        return Err(super::error::ExecutorError::Mysql {
-                                            code: 3586,
-                                            state: "HY000",
-                                            message: format!(
+                                        return Err(super::error::ExecutorError::mysql(
+                                            3586,
+                                            "HY000",
+                                            format!(
                                                 "Arguments of {} must be non-negative.",
                                                 name_upper.to_ascii_lowercase()
                                             ),
-                                        });
+                                        ));
                                     }
                                     Some(usize::try_from(raw).unwrap_or(usize::MAX))
                                 }

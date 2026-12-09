@@ -47,11 +47,7 @@ pub(crate) fn sql_to_exec_error(e: crate::sql::SqlError) -> ExecutorError {
             code,
             state,
             message,
-        } => ExecutorError::Mysql {
-            code,
-            state,
-            message,
-        },
+        } => ExecutorError::mysql(code, state, message),
         crate::sql::SqlError::NotSupportedYet(change) => needs_rebuild(change),
         other => ExecutorError::Internal(other.to_string()),
     }

@@ -1399,7 +1399,7 @@ fn materialize_triggers(catalog: &Catalog) -> Vec<Row> {
                 s(&t.table_name.table),
                 Datum::Int(action_order),
                 Datum::Null,
-                s(t.body.to_string()),
+                s(&t.body_sql),
                 s("ROW"),
                 s(timing),
                 Datum::Null,

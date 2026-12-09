@@ -112,6 +112,20 @@ impl StatementEnv {
         let bound = Self::for_row(query, row);
         self.engine.execute_in_subquery(&bound, &self.params).await
     }
+
+    /// Execute a MySQL stored function via the statement's [`StoredFunctionHost`].
+    pub(crate) async fn call_stored_function(
+        &self,
+        database: &str,
+        name: &str,
+        args: Vec<Datum>,
+    ) -> ExecutorResult<Datum> {
+        let host = self.engine.stored_fn_host.as_ref().ok_or_else(|| {
+            ExecutorError::InvalidOperation(format!("unknown function: {database}.{name}"))
+        })?;
+        host.call_stored_function(database, name, args, self.engine.txn_context.as_ref())
+            .await
+    }
 }
 
 /// Executor engine - builds executors from physical plans
@@ -137,6 +151,8 @@ pub struct ExecutorEngine {
     connection_collation: crate::collation::CollationId,
     /// Optional runtime trigger host for row-level BEFORE/AFTER DML triggers
     trigger_host: Option<Arc<dyn super::trigger::TriggerHost>>,
+    /// Optional runtime host for MySQL stored function calls
+    stored_fn_host: Option<Arc<dyn super::procedure::StoredFunctionHost>>,
     /// Whether `foreign_key_checks` is enabled for this session.
     foreign_key_checks: bool,
 }
@@ -160,6 +176,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            stored_fn_host: None,
             foreign_key_checks: true,
         }
     }
@@ -183,6 +200,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            stored_fn_host: None,
             foreign_key_checks: true,
         }
     }
@@ -205,6 +223,7 @@ impl ExecutorEngine {
             user_variables,
             connection_collation: crate::collation::CollationId::DEFAULT,
             trigger_host: None,
+            stored_fn_host: None,
             foreign_key_checks: true,
         }
     }
@@ -213,6 +232,16 @@ impl ExecutorEngine {
     #[must_use]
     pub fn with_trigger_host(mut self, host: Arc<dyn super::trigger::TriggerHost>) -> Self {
         self.trigger_host = Some(host);
+        self
+    }
+
+    /// Attach a runtime stored-function host for executing MySQL stored functions.
+    #[must_use]
+    pub fn with_stored_fn_host(
+        mut self,
+        host: Arc<dyn super::procedure::StoredFunctionHost>,
+    ) -> Self {
+        self.stored_fn_host = Some(host);
         self
     }
 
@@ -308,7 +337,10 @@ impl ExecutorEngine {
         compiled: &CompiledPlan,
         params: Arc<[Datum]>,
     ) -> ExecutorResult<Box<dyn Executor>> {
-        if !compiled.has_subqueries {
+        let has_sf = self.stored_fn_host.as_ref().is_some_and(|h| {
+            compiled.has_stored_function_call(&|name| h.resolve_stored_function(name).is_some())
+        });
+        if !compiled.has_subqueries && !has_sf {
             return self.build_compiled(compiled, params);
         }
         let env = Arc::new(StatementEnv {
@@ -317,7 +349,14 @@ impl ExecutorEngine {
         });
         let mut exprs = Vec::with_capacity(compiled.exprs.len());
         for expr in &compiled.exprs {
-            let mat = if expr.contains_subquery() {
+            let needs_mat = expr.contains_subquery()
+                || (has_sf
+                    && self.stored_fn_host.as_ref().is_some_and(|h| {
+                        expr.contains_stored_function(&|name| {
+                            h.resolve_stored_function(name).is_some()
+                        })
+                    }));
+            let mat = if needs_mat {
                 Arc::new(Self::materialize_exec_expr_box(expr, &env).await?)
             } else {
                 Arc::clone(expr)
@@ -360,7 +399,10 @@ impl ExecutorEngine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecutorResult<ExecExpr>> + Send + 'a>>
     {
         Box::pin(async move {
-            if !expr.contains_subquery() {
+            let has_sf = env.engine.stored_fn_host.as_ref().is_some_and(|h| {
+                expr.contains_stored_function(&|name| h.resolve_stored_function(name).is_some())
+            });
+            if !expr.contains_subquery() && !has_sf {
                 return Ok(expr.clone());
             }
             match expr {
@@ -592,6 +634,16 @@ impl ExecutorEngine {
                     for a in args {
                         out.push(Self::materialize_exec_expr_box(a, env).await?);
                     }
+                    if let Some(ref host) = env.engine.stored_fn_host {
+                        if let Some((database, fn_name)) = host.resolve_stored_function(name) {
+                            return Ok(ExecExpr::StoredFunction {
+                                database,
+                                name: fn_name,
+                                args: out,
+                                env: Arc::clone(env),
+                            });
+                        }
+                    }
                     Ok(ExecExpr::Function {
                         name: name.clone(),
                         name_upper: name_upper.clone(),
@@ -656,11 +708,11 @@ impl ExecutorEngine {
         }
         if too_many {
             executor.close().await?;
-            return Err(ExecutorError::Mysql {
-                code: 1242,
-                state: "21000",
-                message: "Subquery returns more than 1 row".to_string(),
-            });
+            return Err(ExecutorError::mysql(
+                1242,
+                "21000",
+                "Subquery returns more than 1 row",
+            ));
         }
         let result = match &first_row {
             Some(row) => {

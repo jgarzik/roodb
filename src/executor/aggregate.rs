@@ -432,11 +432,11 @@ impl DistinctAccumulator {
 
     fn accumulate_json_object(&mut self, key: &Datum, value: &Datum) -> ExecutorResult<()> {
         if key.is_null() {
-            return Err(super::error::ExecutorError::Mysql {
-                code: 3158,
-                state: "22032",
-                message: "JSON documents may not contain NULL member names.".to_string(),
-            });
+            return Err(super::error::ExecutorError::mysql(
+                3158,
+                "22032",
+                "JSON documents may not contain NULL member names.",
+            ));
         }
         if let Accumulator::JsonObjectAgg(map) = &mut self.inner {
             map.insert(

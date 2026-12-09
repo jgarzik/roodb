@@ -89,7 +89,7 @@ pub enum ExecutorError {
     /// A specific MySQL error code, SQLSTATE, and message.
     Mysql {
         code: u16,
-        state: &'static str,
+        state: std::borrow::Cow<'static, str>,
         message: String,
     },
 
@@ -99,10 +99,14 @@ pub enum ExecutorError {
 
 impl ExecutorError {
     /// Construct a typed MySQL executor error with exact code, SQLSTATE, and message.
-    pub fn mysql(code: u16, state: &'static str, message: impl Into<String>) -> Self {
+    pub fn mysql(
+        code: u16,
+        state: impl Into<std::borrow::Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
         Self::Mysql {
             code,
-            state,
+            state: state.into(),
             message: message.into(),
         }
     }
