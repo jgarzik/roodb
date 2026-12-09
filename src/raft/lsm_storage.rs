@@ -369,6 +369,24 @@ impl LsmRaftStorage {
                 .iter()
                 .filter_map(|stored| row_to_trigger_def(&stored.row))
                 .collect();
+        let event_defs: Vec<crate::catalog::EventDef> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_EVENTS,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_event_def(&stored.row))
+        .collect();
+        let tablespace_defs: Vec<crate::catalog::TablespaceDef> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_TABLESPACES,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_tablespace_def(&stored.row))
+        .collect();
         let index_stat_rows: Vec<_> = scan_rows(
             self.storage.as_ref(),
             crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS,
@@ -467,6 +485,16 @@ impl LsmRaftStorage {
         for view_def in view_defs {
             tracing::debug!(view = %view_def.name, "Rebuilding view from snapshot");
             catalog.register_view(view_def);
+        }
+
+        // Rebuild events & tablespaces
+        catalog.clear_events();
+        for ev in event_defs {
+            catalog.replace_event(ev);
+        }
+        catalog.clear_tablespaces();
+        for ts in tablespace_defs {
+            catalog.replace_tablespace(ts);
         }
 
         // Apply loaded per-table live statistics (`stats:<tid>`)
@@ -1408,6 +1436,29 @@ impl LsmRaftStorage {
                     } else {
                         catalog.replace_view(view_def);
                     }
+                }
+            }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_EVENTS) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if is_delete {
+                    if let [crate::executor::Datum::String(db), crate::executor::Datum::String(name), ..] =
+                        row.values()
+                    {
+                        let _ = self.catalog.write().drop_event(db, name);
+                    }
+                } else if let Some(ev) = crate::catalog::system_tables::row_to_event_def(&row) {
+                    self.catalog.write().replace_event(ev);
+                }
+            }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_TABLESPACES) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if is_delete {
+                    if let [crate::executor::Datum::String(name), ..] = row.values() {
+                        let _ = self.catalog.write().drop_tablespace(name);
+                    }
+                } else if let Some(ts) = crate::catalog::system_tables::row_to_tablespace_def(&row)
+                {
+                    self.catalog.write().replace_tablespace(ts);
                 }
             }
         } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS) {

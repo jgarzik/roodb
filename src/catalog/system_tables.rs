@@ -47,6 +47,8 @@ pub const SYSTEM_TIME_ZONE_NAME: &str = "time_zone_name";
 pub const SYSTEM_TIME_ZONE_TRANSITION: &str = "time_zone_transition";
 pub const SYSTEM_TIME_ZONE_TRANSITION_TYPE: &str = "time_zone_transition_type";
 pub const SYSTEM_TIME_ZONE_LEAP_SECOND: &str = "time_zone_leap_second";
+pub const SYSTEM_EVENTS: &str = "events";
+pub const SYSTEM_TABLESPACES: &str = "tablespaces";
 
 /// Check if a table ID belongs to one of the 4 auth system tables
 /// (`mysql.users`, `mysql.grants`, `mysql.roles`, `mysql.role_grants`).
@@ -436,6 +438,84 @@ pub fn time_zone_leap_second_table_def() -> TableDef {
         .constraint(Constraint::PrimaryKey(vec!["Transition_time".to_string()]))
 }
 
+pub fn events_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_EVENTS))
+        .column(ColumnDef::new("database_name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("definer", DataType::Varchar(288)).nullable(false))
+        .column(ColumnDef::new("schedule_sql", DataType::Text).nullable(false))
+        .column(ColumnDef::new("body_sql", DataType::Text).nullable(false))
+        .column(ColumnDef::new("status", DataType::Varchar(32)).nullable(false))
+        .column(ColumnDef::new("comment", DataType::Text).nullable(false))
+        .column(ColumnDef::new("create_sql", DataType::Text).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec![
+            "database_name".to_string(),
+            "name".to_string(),
+        ]))
+}
+
+pub fn event_def_to_row(def: &super::EventDef) -> Row {
+    Row::new(vec![
+        Datum::String(def.database.clone()),
+        Datum::String(def.name.clone()),
+        Datum::String(format!("{}@{}", def.definer.user, def.definer.host)),
+        Datum::String(def.schedule_sql.clone()),
+        Datum::String(def.body_sql.clone()),
+        Datum::String(def.status.clone()),
+        Datum::String(def.comment.clone()),
+        Datum::String(def.create_sql.clone()),
+    ])
+}
+
+pub fn row_to_event_def(row: &Row) -> Option<super::EventDef> {
+    let [Datum::String(database), Datum::String(name), Datum::String(definer_str), Datum::String(schedule_sql), Datum::String(body_sql), Datum::String(status), Datum::String(comment), Datum::String(create_sql)] =
+        row.values()
+    else {
+        return None;
+    };
+    let definer = definer_str
+        .rsplit_once('@')
+        .map(|(u, h)| crate::sql::AccountId::new(u, h))
+        .unwrap_or_else(|| crate::sql::AccountId::new("root", "%"));
+    Some(super::EventDef {
+        database: database.clone(),
+        name: name.clone(),
+        definer,
+        schedule_sql: schedule_sql.clone(),
+        body_sql: body_sql.clone(),
+        status: status.clone(),
+        comment: comment.clone(),
+        create_sql: create_sql.clone(),
+    })
+}
+
+pub fn tablespaces_table_def() -> TableDef {
+    TableDef::new(system_name(SYSTEM_TABLESPACES))
+        .column(ColumnDef::new("name", DataType::Varchar(255)).nullable(false))
+        .column(ColumnDef::new("datafile", DataType::Text).nullable(false))
+        .column(ColumnDef::new("engine", DataType::Varchar(64)).nullable(false))
+        .constraint(Constraint::PrimaryKey(vec!["name".to_string()]))
+}
+
+pub fn tablespace_def_to_row(def: &super::TablespaceDef) -> Row {
+    Row::new(vec![
+        Datum::String(def.name.clone()),
+        Datum::String(def.datafile.clone()),
+        Datum::String(def.engine.clone()),
+    ])
+}
+
+pub fn row_to_tablespace_def(row: &Row) -> Option<super::TablespaceDef> {
+    let [Datum::String(name), Datum::String(datafile), Datum::String(engine)] = row.values() else {
+        return None;
+    };
+    Some(super::TablespaceDef {
+        name: name.clone(),
+        datafile: datafile.clone(),
+        engine: engine.clone(),
+    })
+}
+
 pub fn bootstrap_system_tables() -> Vec<TableDef> {
     // Each has a fixed table ID, by its place here: new tables go at the
     // end, and none is ever removed from the middle.
@@ -457,6 +537,8 @@ pub fn bootstrap_system_tables() -> Vec<TableDef> {
         time_zone_transition_table_def(),
         time_zone_transition_type_table_def(),
         time_zone_leap_second_table_def(),
+        events_table_def(),
+        tablespaces_table_def(),
     ]
     .into_iter()
     .zip(1..)
@@ -615,7 +697,7 @@ mod tests {
     #[test]
     fn test_bootstrap_system_tables() {
         let tables = bootstrap_system_tables();
-        assert_eq!(tables.len(), 17);
+        assert_eq!(tables.len(), 19);
 
         let names: Vec<&str> = tables.iter().map(|t| t.name.table.as_str()).collect();
         assert!(names.contains(&SYSTEM_TABLES));
@@ -635,5 +717,7 @@ mod tests {
         assert!(names.contains(&SYSTEM_TIME_ZONE_TRANSITION));
         assert!(names.contains(&SYSTEM_TIME_ZONE_TRANSITION_TYPE));
         assert!(names.contains(&SYSTEM_TIME_ZONE_LEAP_SECOND));
+        assert!(names.contains(&SYSTEM_EVENTS));
+        assert!(names.contains(&SYSTEM_TABLESPACES));
     }
 }

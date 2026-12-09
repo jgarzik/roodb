@@ -1829,6 +1829,27 @@ impl<'a> SchemaView<'a> {
     }
 }
 
+/// A scheduled event definition persisted in `mysql.events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventDef {
+    pub database: String,
+    pub name: String,
+    pub definer: crate::sql::AccountId,
+    pub schedule_sql: String,
+    pub body_sql: String,
+    pub status: String,
+    pub comment: String,
+    pub create_sql: String,
+}
+
+/// A tablespace definition persisted in `mysql.tablespaces`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablespaceDef {
+    pub name: String,
+    pub datafile: String,
+    pub engine: String,
+}
+
 /// Database catalog - stores schema metadata
 #[derive(Debug, Default)]
 pub struct Catalog {
@@ -1851,6 +1872,10 @@ pub struct Catalog {
     views: HashMap<TableName, ViewDef>,
     /// Triggers by name
     triggers: HashMap<(String, String), TriggerDef>,
+    /// Events by `(database, lower_name)`
+    events: HashMap<(String, String), EventDef>,
+    /// Tablespaces by `lower_name`
+    tablespaces: HashMap<String, TablespaceDef>,
     /// Live per-table row count and storage byte counts, keyed by TableId.
     table_stats: HashMap<crate::executor::encoding::TableId, TableStats>,
     /// Per-index distinct-prefix cardinality (`ANALYZE TABLE`), keyed by
@@ -1895,6 +1920,8 @@ impl Catalog {
             procedures: HashMap::new(),
             views: HashMap::new(),
             triggers: HashMap::new(),
+            events: HashMap::new(),
+            tablespaces: HashMap::new(),
             table_stats: HashMap::new(),
             index_stats: HashMap::new(),
             referencing_fks: HashMap::new(),
@@ -2797,6 +2824,76 @@ impl Catalog {
     pub fn has_trigger(&self, database: &str, name: &str) -> bool {
         self.triggers
             .contains_key(&(database.to_string(), name.to_string()))
+    }
+
+    /// Look up a trigger by `(database, name)` (case-insensitive on trigger name).
+    pub fn get_trigger(&self, database: &str, name: &str) -> Option<&TriggerDef> {
+        self.triggers
+            .get(&(database.to_string(), name.to_string()))
+            .or_else(|| {
+                self.triggers
+                    .iter()
+                    .find(|((db, tn), _)| db == database && tn.eq_ignore_ascii_case(name))
+                    .map(|(_, td)| td)
+            })
+    }
+
+    // ============ Event & Tablespace operations ============
+
+    pub fn replace_event(&mut self, def: EventDef) {
+        self.events
+            .insert((def.database.clone(), def.name.to_ascii_lowercase()), def);
+        self.bump_version();
+    }
+
+    pub fn drop_event(&mut self, database: &str, name: &str) -> Option<EventDef> {
+        let removed = self
+            .events
+            .remove(&(database.to_string(), name.to_ascii_lowercase()));
+        if removed.is_some() {
+            self.bump_version();
+        }
+        removed
+    }
+
+    pub fn get_event(&self, database: &str, name: &str) -> Option<&EventDef> {
+        self.events
+            .get(&(database.to_string(), name.to_ascii_lowercase()))
+    }
+
+    pub fn get_events_in_database(&self, database: &str) -> Vec<&EventDef> {
+        let mut out: Vec<&EventDef> = self
+            .events
+            .values()
+            .filter(|e| e.database.eq_ignore_ascii_case(database))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    pub fn replace_tablespace(&mut self, def: TablespaceDef) {
+        self.tablespaces.insert(def.name.to_ascii_lowercase(), def);
+        self.bump_version();
+    }
+
+    pub fn drop_tablespace(&mut self, name: &str) -> Option<TablespaceDef> {
+        let removed = self.tablespaces.remove(&name.to_ascii_lowercase());
+        if removed.is_some() {
+            self.bump_version();
+        }
+        removed
+    }
+
+    pub fn get_tablespace(&self, name: &str) -> Option<&TablespaceDef> {
+        self.tablespaces.get(&name.to_ascii_lowercase())
+    }
+
+    pub fn clear_tablespaces(&mut self) {
+        self.tablespaces.clear();
     }
 
     /// Forget every trigger (before rebuilding them from the system tables).

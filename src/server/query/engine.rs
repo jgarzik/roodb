@@ -255,6 +255,7 @@ const COMMIT_CONFLICT: &str = "Deadlock found when trying to get lock; try resta
 use crate::raft::NOT_PRIMARY;
 
 mod acl;
+mod admin_ddl;
 mod lock_tables;
 mod routine;
 mod sysvar;
@@ -415,7 +416,7 @@ fn ends_transaction(sql: &str) -> bool {
         Some(Ok(TxnStmt::Start { .. }
             | TxnStmt::Commit(_)
             | TxnStmt::Rollback(_)))
-    )
+    ) || admin_ddl::is_admin_implicit_commit(sql)
 }
 
 /// Whether `stmt` changes the schema of something lasting, which commits
@@ -643,6 +644,9 @@ impl QueryEngine {
     pub(crate) fn check_prepare_read_only(&self, sql_text: &str) -> Result<(), QueryError> {
         if !self.statement_read_only() {
             return Ok(());
+        }
+        if admin_ddl::is_admin_implicit_commit(sql_text) {
+            return Err(read_only_transaction_error());
         }
         let Ok(stmt) = crate::sql::Parser::parse_one(sql_text) else {
             return Ok(());
@@ -1450,6 +1454,15 @@ impl QueryEngine {
         // Handle SQL-level PREPARE/EXECUTE/DEALLOCATE (text protocol prepared statements)
         if let Some(()) = self.try_handle_sql_prepare(sql).await? {
             return Ok(());
+        }
+
+        // Handle REPAIR/OPTIMIZE TABLE, ALTER VIEW/PROCEDURE/FUNCTION,
+        // CREATE/ALTER/DROP EVENT, CREATE/DROP TABLESPACE, CACHE/LOAD INDEX, HELP.
+        if let Some(res) = self.try_handle_admin_ddl(trimmed, false).await? {
+            return match res {
+                Ok(()) => Ok(()),
+                Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+            };
         }
 
         // Handle CREATE FUNCTION and DROP FUNCTION via text intercept
@@ -6721,6 +6734,13 @@ impl QueryEngine {
         }
         let sql_upper = sql_trimmed.to_uppercase();
 
+        // Extended SHOW commands (SHOW TRIGGERS, SHOW CREATE TRIGGER,
+        // SHOW OPEN TABLES, SHOW ENGINE, SHOW PROFILE[S], SHOW EVENTS,
+        // SHOW CREATE EVENT, SHOW MASTER/SLAVE/REPLICA/BINLOG ...).
+        if let Some(()) = self.try_handle_extra_show(sql_trimmed).await? {
+            return Ok(Some(()));
+        }
+
         // SHOW CREATE DATABASE / SCHEMA [IF NOT EXISTS] db
         if sql_upper.starts_with("SHOW CREATE DATABASE ")
             || sql_upper.starts_with("SHOW CREATE SCHEMA ")
@@ -8849,6 +8869,16 @@ impl QueryEngine {
         // KILL [CONNECTION | QUERY] <expr> inside a routine body
         if let Some((query_only, expr_sql)) = parse_kill_statement(sql) {
             self.execute_kill_expr(query_only, &expr_sql).await?;
+            return Ok(0);
+        }
+
+        // Admin / Event / Tablespace / ALTER VIEW|PROCEDURE|FUNCTION inside a routine body
+        if let Some(res) = self
+            .try_handle_admin_ddl(sql, true)
+            .await
+            .map_err(|e| protocol_error_to_query_error(&e))?
+        {
+            res?;
             return Ok(0);
         }
 
