@@ -113,6 +113,18 @@ impl StatementEnv {
         self.engine.execute_in_subquery(&bound, &self.params).await
     }
 
+    /// Multi-column rows of `query` for the outer row `row` (correlated tuple `IN`).
+    pub(crate) async fn tuple_rows(
+        &self,
+        query: &crate::planner::logical::ResolvedQuery,
+        row: &super::row::Row,
+    ) -> ExecutorResult<Vec<Vec<Datum>>> {
+        let bound = Self::for_row(query, row);
+        self.engine
+            .execute_tuple_in_subquery(&bound, &self.params)
+            .await
+    }
+
     /// Execute a MySQL stored function via the statement's [`StoredFunctionHost`].
     pub(crate) async fn call_stored_function(
         &self,
@@ -463,53 +475,24 @@ impl ExecutorEngine {
                     collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
-                    if let ExecExpr::Function {
-                        ref name_upper,
-                        ref args,
-                        ..
-                    } = mat_inner
-                    {
-                        if name_upper == "__ROW" {
-                            let rows = env
-                                .engine
-                                .execute_tuple_in_subquery(query, &env.params)
-                                .await?;
-                            if rows.is_empty() {
-                                return Ok(ExecExpr::Literal(Datum::Bool(*negated)));
-                            }
-                            let mut or_terms = Vec::with_capacity(rows.len());
-                            for r in rows {
-                                let mut and_terms = Vec::with_capacity(args.len());
-                                for (lhs_el, rhs_val) in args.iter().zip(r) {
-                                    and_terms.push(ExecExpr::BinaryOp {
-                                        left: Box::new(lhs_el.clone()),
-                                        op: crate::planner::logical::BinaryOp::Eq,
-                                        right: Box::new(ExecExpr::Literal(rhs_val)),
+                    let is_tuple_lhs = matches!(
+                        &mat_inner,
+                        ExecExpr::Function { name_upper, .. } if name_upper == "__ROW"
+                    );
+                    if query_has_outer_refs(query) {
+                        if is_tuple_lhs {
+                            if let ExecExpr::Function { args, .. } = mat_inner {
+                                return Ok(ExecExpr::Correlated {
+                                    test: SubqueryTest::TupleIn {
+                                        exprs: args,
+                                        negated: *negated,
                                         collation: *collation,
-                                    });
-                                }
-                                or_terms.push(if and_terms.len() == 1 {
-                                    and_terms.pop().unwrap()
-                                } else {
-                                    ExecExpr::And(and_terms)
+                                    },
+                                    query: query.clone(),
+                                    env: Arc::clone(env),
                                 });
                             }
-                            let disj = if or_terms.len() == 1 {
-                                or_terms.pop().unwrap()
-                            } else {
-                                ExecExpr::Or(or_terms)
-                            };
-                            return Ok(if *negated {
-                                ExecExpr::UnaryOp {
-                                    op: crate::planner::logical::UnaryOp::Not,
-                                    expr: Box::new(disj),
-                                }
-                            } else {
-                                disj
-                            });
                         }
-                    }
-                    if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
@@ -519,6 +502,20 @@ impl ExecutorEngine {
                             query: query.clone(),
                             env: Arc::clone(env),
                         });
+                    }
+                    if is_tuple_lhs {
+                        if let ExecExpr::Function { args, .. } = mat_inner {
+                            let rows = env
+                                .engine
+                                .execute_tuple_in_subquery(query, &env.params)
+                                .await?;
+                            return Ok(ExecExpr::TupleInPrepared {
+                                exprs: args,
+                                rows: Arc::new(rows),
+                                negated: *negated,
+                                collation: *collation,
+                            });
+                        }
                     }
                     let values = env.engine.execute_in_subquery(query, &env.params).await?;
                     Ok(ExecExpr::InPrepared {
@@ -644,6 +641,23 @@ impl ExecutorEngine {
                     set: Arc::clone(set),
                     negated: *negated,
                 }),
+                ExecExpr::TupleInPrepared {
+                    exprs,
+                    rows,
+                    negated,
+                    collation,
+                } => {
+                    let mut out = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        out.push(Self::materialize_exec_expr_box(e, env).await?);
+                    }
+                    Ok(ExecExpr::TupleInPrepared {
+                        exprs: out,
+                        rows: Arc::clone(rows),
+                        negated: *negated,
+                        collation: *collation,
+                    })
+                }
                 ExecExpr::InParameterized {
                     expr: inner,
                     items,

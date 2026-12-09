@@ -10029,7 +10029,6 @@ fn executor_error_code_and_state(
 /// Generate `SHOW FULL COLUMNS` rows from a `TableDef` (9 columns, preserving SQL NULLs).
 fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::row::Row> {
     use crate::catalog::system_tables::column_type_to_string;
-    use crate::catalog::DataType;
 
     let pk_col_ids: std::collections::HashSet<u32> = td
         .primary_index()
@@ -10047,7 +10046,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
         .iter()
         .map(|col| {
             let type_str = column_type_to_string(col);
-            let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+            let collation = if col.has_charset_collation() {
                 Datum::String(col.effective_collation().sql_name().to_string())
             } else {
                 Datum::Null

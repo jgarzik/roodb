@@ -261,3 +261,51 @@ TRUNCATE TABLE mysql.tables_priv;
 
 DROP USER 'w3_u'@'localhost';
 DROP TABLE w3_priv_t;
+
+# ----------------------------------------------------------------------------
+# 10. Edge-case regression checks (correlated tuple IN, REGEXP anchors/3686,
+#     multi-digit ALTER options, TIME collation, nested CREATE TABLE event)
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_corr1 (a INT, b INT, k INT);
+CREATE TABLE w3_corr2 (a INT, b INT, k INT);
+INSERT INTO w3_corr1 VALUES (1, 10, 100), (2, 20, 200), (3, 30, 100);
+INSERT INTO w3_corr2 VALUES (1, 10, 100), (2, 20, 999), (3, NULL, 100);
+SELECT a, b, (a, b) IN (SELECT a, b FROM w3_corr2 WHERE w3_corr2.k = w3_corr1.k) AS hit
+FROM w3_corr1
+ORDER BY a;
+DROP TABLE w3_corr1, w3_corr2;
+
+SELECT REGEXP_INSTR('abc', '^b', 2) AS anchor_no_match,
+       REGEXP_SUBSTR('foobar', '\\bbar', 4) AS boundary_no_match,
+       REGEXP_INSTR('cat dog cat', 'cat', '1', '2') AS str_int_args,
+       TIMESTAMP('2024.01.15') AS dot_date_ts;
+--error 3686
+SELECT REGEXP_INSTR('abc', 'a', 4);
+--error 1210
+SELECT REGEXP_INSTR('abc', 'a', '0');
+
+CREATE TABLE w3_md (id INT PRIMARY KEY, t TIME, z INT(5) UNSIGNED ZEROFILL);
+ALTER TABLE w3_md MAX_ROWS = 100, KEY_BLOCK_SIZE = 16, STATS_SAMPLE_PAGES = 20;
+SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w3_md'
+ORDER BY ORDINAL_POSITION;
+SHOW FULL COLUMNS FROM w3_md;
+DROP TABLE w3_md;
+
+CREATE TABLE w3_u1 (id INT);
+CREATE TABLE w3_u2 (id INT);
+--error 1250
+SELECT id FROM w3_u1 UNION SELECT id FROM w3_u2 ORDER BY ABS(w3_u1.id);
+DROP TABLE w3_u1, w3_u2;
+
+--delimiter //
+CREATE PROCEDURE w3_ok_ddl()
+BEGIN
+  CREATE TABLE w3_ev_tbl (event INT);
+  DROP TABLE w3_ev_tbl;
+END//
+--delimiter ;
+CALL w3_ok_ddl();
+DROP PROCEDURE w3_ok_ddl;
+

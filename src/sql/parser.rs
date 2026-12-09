@@ -2043,13 +2043,32 @@ impl Parser {
                         k += 1;
                     }
                     if let Some(val_tok) = toks.get(k) {
+                        let mut end_byte = val_tok.end;
+                        let mut next_idx = k + 1;
+                        // Numeric literals are emitted as 1-byte `Other` tokens; consume
+                        // contiguous ASCII digits (e.g., `MAX_ROWS = 100`, `KEY_BLOCK_SIZE = 16`).
+                        if val_tok.kind == TokKind::Other
+                            && sql.as_bytes()[val_tok.start].is_ascii_digit()
+                        {
+                            while let Some(nt) = toks.get(next_idx) {
+                                if nt.kind == TokKind::Other
+                                    && nt.start == end_byte
+                                    && sql.as_bytes()[nt.start].is_ascii_digit()
+                                {
+                                    end_byte = nt.end;
+                                    next_idx += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
                         let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
                         edits.push((
                             toks[idx].start,
-                            val_tok.end,
+                            end_byte,
                             format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
                         ));
-                        idx = k + 1;
+                        idx = next_idx;
                         continue;
                     }
                 }

@@ -1657,7 +1657,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             AlterTableOp::ConvertToCollation(collation) => {
                 def.default_collation = *collation;
                 for col in &mut def.columns {
-                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+                    if col.has_charset_collation() {
                         col.collation = *collation;
                     }
                 }
@@ -1754,8 +1754,13 @@ pub(crate) fn convert_datum_for_rebuild(
         if !col.nullable {
             if !strict {
                 if let Some(ref def_s) = col.default {
+                    let unquoted = def_s
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .map(|s| s.replace("''", "'"))
+                        .unwrap_or_else(|| def_s.clone());
                     if let Ok(outcome) = super::coerce::coerce_for_column_def(
-                        Datum::String(def_s.trim_matches('\'').to_string()),
+                        Datum::String(unquoted),
                         col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
@@ -3231,7 +3236,7 @@ pub fn reconstruct_create_table(
     for col in &td.columns {
         let type_str = column_type_to_string(col);
         let mut col_str = format!("`{}` {}", col.name, type_str);
-        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+        if col.has_charset_collation() {
             let col_coll = col.effective_collation();
             if col_coll != td.default_collation {
                 if col_coll.charset() != tbl_cs {

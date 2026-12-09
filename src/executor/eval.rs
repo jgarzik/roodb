@@ -4140,7 +4140,10 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let tz_offset = session_time_zone_offset_secs(vars);
-            let p = DateTimeParts::from_unix_seconds(ts + tz_offset);
+            let Some(adj) = ts.checked_add(tz_offset) else {
+                return Ok(Datum::Null);
+            };
+            let p = DateTimeParts::from_unix_seconds(adj);
             if args.len() == 2 {
                 if args[1].is_null() {
                     return Ok(Datum::Null);
@@ -4677,9 +4680,13 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(Datum::is_null) {
                 return Ok(Datum::Null);
             }
-            let Some(mut base) = parse_to_parts(&args[0].to_display_string()) else {
+            let a0_str = args[0].to_display_string();
+            let Some(mut base) = parse_to_parts(&a0_str) else {
                 return Ok(Datum::Null);
             };
+            let base_has_frac = split_date_time_str(a0_str.trim())
+                .and_then(|(_, t)| t)
+                .is_some_and(|t| t.contains('.'));
             if args.len() == 2 {
                 let time_s = args[1].to_display_string();
                 let time_trimmed = time_s.trim();
@@ -4691,19 +4698,26 @@ pub(crate) fn eval_function_upper(
                 let Some(tp) = parse_time_parts(rest) else {
                     return Ok(Datum::Null);
                 };
-                let delta_us: i64 =
-                    (tp.hour as i64 * 3600 + tp.minute as i64 * 60 + tp.second as i64) * 1_000_000
-                        + tp.microsecond as i64;
+                let delta_us: i128 = (i128::from(tp.hour) * 3600
+                    + i128::from(tp.minute) * 60
+                    + i128::from(tp.second))
+                    * 1_000_000
+                    + i128::from(tp.microsecond);
                 let signed_delta = if neg { -delta_us } else { delta_us };
-                let base_us = base.to_unix_seconds() * 1_000_000 + base.microsecond as i64;
-                let total_us = base_us + signed_delta;
-                let secs = total_us.div_euclid(1_000_000);
+                let base_us: i128 =
+                    i128::from(base.to_unix_seconds()) * 1_000_000 + i128::from(base.microsecond);
+                let Some(total_us) = base_us.checked_add(signed_delta) else {
+                    return Ok(Datum::Null);
+                };
+                let secs_128 = total_us.div_euclid(1_000_000);
+                let Ok(secs) = i64::try_from(secs_128) else {
+                    return Ok(Datum::Null);
+                };
                 let micros = total_us.rem_euclid(1_000_000) as u32;
                 base = DateTimeParts::from_unix_seconds(secs);
                 base.microsecond = micros;
-                let want_frac = args[0].to_display_string().contains('.')
-                    || time_trimmed.contains('.')
-                    || base.microsecond != 0;
+                let want_frac =
+                    base_has_frac || time_trimmed.contains('.') || base.microsecond != 0;
                 if want_frac {
                     return Ok(Datum::String(format!(
                         "{}.{:06}",
@@ -4711,7 +4725,7 @@ pub(crate) fn eval_function_upper(
                         base.microsecond
                     )));
                 }
-            } else if base.microsecond != 0 || args[0].to_display_string().contains('.') {
+            } else if base.microsecond != 0 || base_has_frac {
                 return Ok(Datum::String(format!(
                     "{}.{:06}",
                     base.format_datetime(),
@@ -4768,9 +4782,18 @@ pub(crate) fn eval_function_upper(
             }
             let s = args[0].to_display_string();
             let pat = args[1].to_display_string();
-            let pos = args.get(2).and_then(Datum::as_int).unwrap_or(1);
-            let occ = args.get(3).and_then(Datum::as_int).unwrap_or(1);
-            let ret_opt = args.get(4).and_then(Datum::as_int).unwrap_or(0);
+            let pos = match args.get(2) {
+                Some(d) => parse_regex_int_arg(d, "regexp_instr")?,
+                None => 1,
+            };
+            let occ = match args.get(3) {
+                Some(d) => parse_regex_int_arg(d, "regexp_instr")?,
+                None => 1,
+            };
+            let ret_opt = match args.get(4) {
+                Some(d) => parse_regex_int_arg(d, "regexp_instr")?,
+                None => 0,
+            };
             let match_type = args.get(5).map(Datum::to_display_string);
             if pos < 1 || occ < 1 || !(0..=1).contains(&ret_opt) {
                 return Err(ExecutorError::mysql(
@@ -4783,14 +4806,15 @@ pub(crate) fn eval_function_upper(
                 && !collation.sql_name().ends_with("_bin")
                 && !collation.sql_name().ends_with("_cs");
             let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_instr")?;
-            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
-                return Ok(Datum::Int(0));
-            };
+            let start_byte = char_pos_to_byte_index_checked(&s, pos)?;
             let target_idx = (occ - 1) as usize;
-            let hit = re
-                .find_iter(&s[start_byte..])
-                .nth(target_idx)
-                .map(|m| start_byte + if ret_opt == 0 { m.start() } else { m.end() });
+            let hit = regex_find_nth_at(&re, &s, start_byte, target_idx).map(|m| {
+                if ret_opt == 0 {
+                    m.start()
+                } else {
+                    m.end()
+                }
+            });
             if let Some(abs_byte) = hit {
                 let char_idx = s[..abs_byte].chars().count() as i64 + 1;
                 Ok(Datum::Int(char_idx))
@@ -4810,8 +4834,14 @@ pub(crate) fn eval_function_upper(
             }
             let s = args[0].to_display_string();
             let pat = args[1].to_display_string();
-            let pos = args.get(2).and_then(Datum::as_int).unwrap_or(1);
-            let occ = args.get(3).and_then(Datum::as_int).unwrap_or(1);
+            let pos = match args.get(2) {
+                Some(d) => parse_regex_int_arg(d, "regexp_substr")?,
+                None => 1,
+            };
+            let occ = match args.get(3) {
+                Some(d) => parse_regex_int_arg(d, "regexp_substr")?,
+                None => 1,
+            };
             let match_type = args.get(4).map(Datum::to_display_string);
             if pos < 1 || occ < 1 {
                 return Err(ExecutorError::mysql(
@@ -4824,14 +4854,10 @@ pub(crate) fn eval_function_upper(
                 && !collation.sql_name().ends_with("_bin")
                 && !collation.sql_name().ends_with("_cs");
             let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_substr")?;
-            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
-                return Ok(Datum::Null);
-            };
+            let start_byte = char_pos_to_byte_index_checked(&s, pos)?;
             let target_idx = (occ - 1) as usize;
-            let found = re
-                .find_iter(&s[start_byte..])
-                .nth(target_idx)
-                .map(|m| m.as_str().to_string());
+            let found =
+                regex_find_nth_at(&re, &s, start_byte, target_idx).map(|m| m.as_str().to_string());
             match found {
                 Some(matched) => Ok(Datum::String(matched)),
                 None => Ok(Datum::Null),
@@ -4850,8 +4876,14 @@ pub(crate) fn eval_function_upper(
             let s = args[0].to_display_string();
             let pat = args[1].to_display_string();
             let repl_raw = args[2].to_display_string();
-            let pos = args.get(3).and_then(Datum::as_int).unwrap_or(1);
-            let occ = args.get(4).and_then(Datum::as_int).unwrap_or(0);
+            let pos = match args.get(3) {
+                Some(d) => parse_regex_int_arg(d, "regexp_replace")?,
+                None => 1,
+            };
+            let occ = match args.get(4) {
+                Some(d) => parse_regex_int_arg(d, "regexp_replace")?,
+                None => 0,
+            };
             let match_type = args.get(5).map(Datum::to_display_string);
             if pos < 1 || occ < 0 {
                 return Err(ExecutorError::mysql(
@@ -4864,32 +4896,60 @@ pub(crate) fn eval_function_upper(
                 && !collation.sql_name().ends_with("_bin")
                 && !collation.sql_name().ends_with("_cs");
             let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_replace")?;
-            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
-                return Ok(Datum::String(s));
-            };
+            let start_byte = char_pos_to_byte_index_checked(&s, pos)?;
             let repl = translate_mysql_regex_replacement(&repl_raw);
-            let prefix = &s[..start_byte];
-            let tail = &s[start_byte..];
-            if occ == 0 {
-                let replaced = re.replace_all(tail, repl.as_str());
-                Ok(Datum::String(format!("{prefix}{replaced}")))
+            let mut out = String::with_capacity(s.len().min(MAX_STRING_ALLOC_BYTES));
+            out.push_str(&s[..start_byte]);
+            let mut cursor = start_byte;
+            let mut copy_from = start_byte;
+            let mut match_idx = 0usize;
+            let target_idx = if occ > 0 {
+                Some((occ - 1) as usize)
             } else {
-                let target_idx = (occ - 1) as usize;
-                let mut out = String::with_capacity(s.len());
-                out.push_str(prefix);
-                let mut last = 0usize;
-                for (i, caps) in re.captures_iter(tail).enumerate() {
-                    if i == target_idx {
-                        let m = caps.get(0).unwrap();
-                        out.push_str(&tail[last..m.start()]);
-                        caps.expand(&repl, &mut out);
-                        last = m.end();
+                None
+            };
+            let mut expanded = String::new();
+            while cursor <= s.len() {
+                let Some(caps) = re.captures_at(&s, cursor) else {
+                    break;
+                };
+                let m = caps.get(0).unwrap();
+                let should_replace = target_idx.is_none_or(|t| t == match_idx);
+                if should_replace {
+                    let gap = &s[copy_from..m.start()];
+                    expanded.clear();
+                    caps.expand(&repl, &mut expanded);
+                    if out
+                        .len()
+                        .saturating_add(gap.len())
+                        .saturating_add(expanded.len())
+                        > MAX_STRING_ALLOC_BYTES
+                    {
+                        return Ok(Datum::Null);
+                    }
+                    out.push_str(gap);
+                    out.push_str(&expanded);
+                    copy_from = m.end();
+                    if target_idx.is_some() {
                         break;
                     }
                 }
-                out.push_str(&tail[last..]);
-                Ok(Datum::String(out))
+                match_idx += 1;
+                if m.end() > cursor {
+                    cursor = m.end();
+                } else if cursor < s.len() {
+                    let ch_len = s[cursor..].chars().next().map_or(1, char::len_utf8);
+                    cursor += ch_len;
+                } else {
+                    break;
+                }
             }
+            let tail = &s[copy_from..];
+            if out.len().saturating_add(tail.len()) > MAX_STRING_ALLOC_BYTES {
+                return Ok(Datum::Null);
+            }
+            out.push_str(tail);
+            Ok(Datum::String(out))
         }
 
         "BIT_COUNT" => {
@@ -6779,23 +6839,68 @@ fn build_mysql_regex(
         })
 }
 
-/// Convert a 0-based Unicode character offset to a byte offset in `s`.
-fn char_pos_to_byte_index(s: &str, char_pos: usize) -> Option<usize> {
-    if char_pos == 0 {
-        return Some(0);
+/// Parse an integer argument (`pos`, `occurrence`, `return_option`) for `REGEXP_*`
+/// functions, accepting numeric or string-encoded integers and raising MySQL 1210 on failure.
+fn parse_regex_int_arg(d: &Datum, fn_name: &str) -> ExecutorResult<i64> {
+    if let Some(i) = d.as_int() {
+        return Ok(i);
     }
-    let mut count = 0usize;
-    for (byte_idx, _) in s.char_indices() {
-        if count == char_pos {
-            return Some(byte_idx);
+    if let Some(f) = d.as_float() {
+        if f.is_finite() {
+            return Ok(f.round() as i64);
         }
-        count += 1;
     }
-    if count == char_pos {
-        Some(s.len())
-    } else {
-        None
+    let s = d.to_display_string();
+    s.trim().parse::<i64>().map_err(|_| {
+        ExecutorError::mysql(1210, "HY000", format!("Incorrect arguments to {fn_name}"))
+    })
+}
+
+/// Convert a 1-based Unicode character position to a byte offset in `s`, raising
+/// MySQL error 3686 when `pos` exceeds `CHAR_LENGTH(s)` (except `pos == 1` on `""`).
+fn char_pos_to_byte_index_checked(s: &str, pos: i64) -> ExecutorResult<usize> {
+    let char_pos = (pos - 1) as usize;
+    if char_pos == 0 {
+        return Ok(0);
     }
+    for (count, (byte_idx, _)) in s.char_indices().enumerate() {
+        if count == char_pos {
+            return Ok(byte_idx);
+        }
+    }
+    Err(ExecutorError::mysql(
+        3686,
+        "HY000",
+        "Index out of bounds in regular expression search.",
+    ))
+}
+
+/// Find the `target_idx`-th (0-based) match of `re` in full string `s` starting at
+/// byte offset `start_byte`, preserving `^`/`\A`/`\b` anchors relative to `s`.
+fn regex_find_nth_at<'a>(
+    re: &regex::Regex,
+    s: &'a str,
+    start_byte: usize,
+    target_idx: usize,
+) -> Option<regex::Match<'a>> {
+    let mut cursor = start_byte;
+    let mut seen = 0usize;
+    while cursor <= s.len() {
+        let m = re.find_at(s, cursor)?;
+        if seen == target_idx {
+            return Some(m);
+        }
+        seen += 1;
+        if m.end() > cursor {
+            cursor = m.end();
+        } else if cursor < s.len() {
+            let ch_len = s[cursor..].chars().next().map_or(1, char::len_utf8);
+            cursor += ch_len;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 /// Translate MySQL `REGEXP_REPLACE` backreferences (`\1`..`\9`, `\\`) into Rust `regex`
@@ -6870,11 +6975,16 @@ fn parse_flexible_date(s: &str) -> Option<(i64, u32, u32)> {
     if d_str.is_empty() || d_str.len() > 2 || !d_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let year: i64 = y_str.parse().ok()?;
+    let mut year: i64 = y_str.parse().ok()?;
     let month: u32 = m_str.parse().ok()?;
     let day: u32 = d_str.parse().ok()?;
     if month > 12 || day > 31 {
         return None;
+    }
+    // MySQL 2-digit year expansion: 00..=69 -> 2000..=2069, 70..=99 -> 1970..=1999
+    // (preserving zero date 00-00-00 as year 0).
+    if y_str.len() <= 2 && !(year == 0 && month == 0 && day == 0) {
+        year += if year < 70 { 2000 } else { 1900 };
     }
     Some((year, month, day))
 }

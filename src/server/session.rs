@@ -377,6 +377,7 @@ impl Session {
         self.compat_sysvars = global.compat.clone();
         self.sync_sql_mode_flags();
         self.sync_auto_inc_vars();
+        self.set_user_variable("__sys_time_zone", Datum::String(self.time_zone.clone()));
     }
 
     /// Return the session to its state at login: variables, SQL modes,
@@ -402,6 +403,7 @@ impl Session {
         self.compat_sysvars.clear();
         self.user_variables.write().clear();
         self.init_eval_flags();
+        self.set_user_variable("__sys_time_zone", Datum::String(self.time_zone.clone()));
     }
 
     /// Create a new session for a replica (read-only)

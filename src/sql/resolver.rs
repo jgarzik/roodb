@@ -10585,11 +10585,56 @@ fn first_compound_table_qualifier(expr: &sp::Expr) -> Option<String> {
                 Some(parts[parts.len() - 2].value.clone())
             }
         }
-        sp::Expr::Nested(inner) | sp::Expr::UnaryOp { expr: inner, .. } => {
-            first_compound_table_qualifier(inner)
-        }
+        sp::Expr::Nested(inner)
+        | sp::Expr::UnaryOp { expr: inner, .. }
+        | sp::Expr::Cast { expr: inner, .. }
+        | sp::Expr::IsNull(inner)
+        | sp::Expr::IsNotNull(inner) => first_compound_table_qualifier(inner),
         sp::Expr::BinaryOp { left, right, .. } => {
             first_compound_table_qualifier(left).or_else(|| first_compound_table_qualifier(right))
+        }
+        sp::Expr::Between {
+            expr, low, high, ..
+        } => first_compound_table_qualifier(expr)
+            .or_else(|| first_compound_table_qualifier(low))
+            .or_else(|| first_compound_table_qualifier(high)),
+        sp::Expr::InList { expr, list, .. } => first_compound_table_qualifier(expr)
+            .or_else(|| list.iter().find_map(first_compound_table_qualifier)),
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => operand
+            .as_deref()
+            .and_then(first_compound_table_qualifier)
+            .or_else(|| {
+                conditions.iter().find_map(|c| {
+                    first_compound_table_qualifier(&c.condition)
+                        .or_else(|| first_compound_table_qualifier(&c.result))
+                })
+            })
+            .or_else(|| {
+                else_result
+                    .as_deref()
+                    .and_then(first_compound_table_qualifier)
+            }),
+        sp::Expr::Function(f) => {
+            if let sp::FunctionArguments::List(ref arg_list) = f.args {
+                for arg in &arg_list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                    | sp::FunctionArg::Named {
+                        arg: sp::FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        if let Some(tbl) = first_compound_table_qualifier(e) {
+                            return Some(tbl);
+                        }
+                    }
+                }
+            }
+            None
         }
         _ => None,
     }

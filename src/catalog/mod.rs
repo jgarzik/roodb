@@ -551,6 +551,15 @@ impl ColumnDef {
         }
     }
 
+    /// Return `true` if this column is a character string type that carries a
+    /// SQL `CHARACTER SET` and `COLLATE` (excluding `TIME`, which is stored as
+    /// `DataType::Text` with `TextKind::Time`).
+    pub fn has_charset_collation(&self) -> bool {
+        matches!(self.data_type, DataType::Varchar(_))
+            || (matches!(self.data_type, DataType::Text)
+                && self.type_meta.text_kind != TextKind::Time)
+    }
+
     /// Set nullable
     #[must_use]
     pub fn nullable(mut self, nullable: bool) -> Self {

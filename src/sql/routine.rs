@@ -2018,6 +2018,24 @@ pub fn contains_nested_routine_create(stmt: &RoutineStmt) -> Option<&'static str
                                 if kw.value.eq_ignore_ascii_case("EVENT") {
                                     return Some("EVENT");
                                 }
+                                if matches!(
+                                    kw.value.to_ascii_uppercase().as_str(),
+                                    "TABLE"
+                                        | "TEMPORARY"
+                                        | "VIEW"
+                                        | "DATABASE"
+                                        | "SCHEMA"
+                                        | "INDEX"
+                                        | "UNIQUE"
+                                        | "FULLTEXT"
+                                        | "SPATIAL"
+                                        | "USER"
+                                        | "ROLE"
+                                        | "TABLESPACE"
+                                        | "SERVER"
+                                ) {
+                                    return None;
+                                }
                             }
                         }
                     }

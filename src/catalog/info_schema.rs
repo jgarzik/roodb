@@ -1219,6 +1219,7 @@ fn materialize_mysql_tables_priv(acl: Option<&crate::sql::AclSnapshot>) -> Vec<R
         (Privilege::Delete, "Delete"),
         (Privilege::Create, "Create"),
         (Privilege::Drop, "Drop"),
+        (Privilege::GrantOption, "Grant"),
         (Privilege::References, "References"),
         (Privilege::Index, "Index"),
         (Privilege::Alter, "Alter"),
@@ -1230,15 +1231,18 @@ fn materialize_mysql_tables_priv(acl: Option<&crate::sql::AclSnapshot>) -> Vec<R
     for ((host, db, user, table), grants) in grouped {
         let mut priv_names = Vec::new();
         for &(p, label) in TABLE_PRIV_ORDER {
-            if grants
-                .iter()
-                .any(|g| g.privilege == Privilege::All || g.privilege == p)
-            {
+            let matched = if p == Privilege::GrantOption {
+                grants
+                    .iter()
+                    .any(|g| g.privilege == Privilege::GrantOption || g.with_grant_option)
+            } else {
+                grants
+                    .iter()
+                    .any(|g| g.privilege == Privilege::All || g.privilege == p)
+            };
+            if matched {
                 priv_names.push(label);
             }
-        }
-        if grants.iter().any(|g| g.with_grant_option) {
-            priv_names.push("Grant");
         }
         rows.push(Row::new(vec![
             s(host),
@@ -1887,11 +1891,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 .enum_set
                 .as_ref()
                 .map_or(meta.data_type, |es| es.data_type_name());
-            let col_type_str = col
-                .enum_set
-                .as_ref()
-                .map(|es| es.format_sql_type())
-                .unwrap_or(meta.column_type);
+            let col_type_str = crate::catalog::system_tables::column_type_to_string(col);
             let key_flag = column_key_flag(def, col);
             let extra = if col.auto_increment {
                 "auto_increment"
