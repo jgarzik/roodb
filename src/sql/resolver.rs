@@ -2811,6 +2811,7 @@ impl<'a> Resolver<'a> {
             joins: resolved_joins,
             filter: resolved_filter,
             group_by: Vec::new(),
+            with_rollup: false,
             having: None,
             order_by: Vec::new(),
             limit: None,
@@ -3362,6 +3363,7 @@ impl<'a> Resolver<'a> {
             joins: resolved_joins,
             filter: resolved_filter,
             group_by: Vec::new(),
+            with_rollup: false,
             having: None,
             order_by: Vec::new(),
             limit: None,
@@ -3466,6 +3468,7 @@ impl<'a> Resolver<'a> {
                 joins: Vec::new(),
                 filter: None,
                 group_by: Vec::new(),
+                with_rollup: false,
                 having: None,
                 order_by: Vec::new(),
                 limit: None,
@@ -3809,7 +3812,109 @@ impl<'a> Resolver<'a> {
         }
 
         Self::apply_select_locks(result, &query.locks)?;
+        Self::validate_and_rewrite_grouping(result)?;
 
+        Ok(())
+    }
+
+    /// Validate and rewrite `GROUPING(e1, e2, ...)` calls in SELECT, HAVING, and ORDER BY:
+    /// each argument must match an expression in `GROUP BY` (else MySQL error 3580), and
+    /// is rewritten to `Literal::Int(group_by_index)` for O(1) bitmask evaluation in
+    /// `HashAggregate`.
+    fn validate_and_rewrite_grouping(select: &mut ResolvedSelect) -> SqlResult<()> {
+        fn expr_matches_group(a: &ResolvedExpr, b: &ResolvedExpr) -> bool {
+            match (a, b) {
+                (ResolvedExpr::Column(ca), ResolvedExpr::Column(cb)) => {
+                    ca.index == cb.index && ca.name.eq_ignore_ascii_case(&cb.name)
+                }
+                _ => format!("{a:?}") == format!("{b:?}"),
+            }
+        }
+        fn rewrite_expr(expr: &mut ResolvedExpr, group_by: &[ResolvedExpr]) -> SqlResult<()> {
+            match expr {
+                ResolvedExpr::Function { name, args, .. }
+                    if name.eq_ignore_ascii_case("GROUPING") =>
+                {
+                    let mut indices = Vec::with_capacity(args.len());
+                    for (pos, arg) in args.iter().enumerate() {
+                        let Some(idx) = group_by.iter().position(|g| expr_matches_group(arg, g))
+                        else {
+                            return Err(SqlError::mysql(
+                                3580,
+                                "HY000",
+                                format!(
+                                    "Argument {} of GROUPING function is not in GROUP BY",
+                                    pos + 1
+                                ),
+                            ));
+                        };
+                        indices.push(ResolvedExpr::Literal(Literal::Integer(idx as i64)));
+                    }
+                    *args = indices;
+                    Ok(())
+                }
+                ResolvedExpr::Function { args, order_by, .. } => {
+                    for a in args {
+                        rewrite_expr(a, group_by)?;
+                    }
+                    for (ob, _) in order_by {
+                        rewrite_expr(ob, group_by)?;
+                    }
+                    Ok(())
+                }
+                ResolvedExpr::BinaryOp { left, right, .. } => {
+                    rewrite_expr(left, group_by)?;
+                    rewrite_expr(right, group_by)
+                }
+                ResolvedExpr::UnaryOp { expr: inner, .. }
+                | ResolvedExpr::Cast { expr: inner, .. }
+                | ResolvedExpr::IsNull { expr: inner, .. }
+                | ResolvedExpr::BooleanTest { expr: inner, .. }
+                | ResolvedExpr::Collate { expr: inner, .. } => rewrite_expr(inner, group_by),
+                ResolvedExpr::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                    ..
+                } => {
+                    if let Some(op) = operand {
+                        rewrite_expr(op, group_by)?;
+                    }
+                    for c in conditions {
+                        rewrite_expr(c, group_by)?;
+                    }
+                    for r in results {
+                        rewrite_expr(r, group_by)?;
+                    }
+                    if let Some(e) = else_result {
+                        rewrite_expr(e, group_by)?;
+                    }
+                    Ok(())
+                }
+                ResolvedExpr::InList {
+                    expr: target, list, ..
+                } => {
+                    rewrite_expr(target, group_by)?;
+                    for item in list {
+                        rewrite_expr(item, group_by)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        for item in &mut select.columns {
+            if let ResolvedSelectItem::Expr { expr, .. } = item {
+                rewrite_expr(expr, &select.group_by)?;
+            }
+        }
+        if let Some(ref mut having) = select.having {
+            rewrite_expr(having, &select.group_by)?;
+        }
+        for ob in &mut select.order_by {
+            rewrite_expr(&mut ob.expr, &select.group_by)?;
+        }
         Ok(())
     }
 
@@ -4208,9 +4313,41 @@ impl<'a> Resolver<'a> {
                 // MySQL uses the alias and emits warning 1052 (ambiguous column).
                 let mut resolved_group_by = Vec::new();
                 let select_col_count = Self::select_column_count(&resolved_columns);
-                match &select.group_by {
-                    sp::GroupByExpr::Expressions(exprs, _) => {
+                let with_rollup = match &select.group_by {
+                    sp::GroupByExpr::Expressions(exprs, modifiers) => {
+                        let mut rollup = modifiers
+                            .iter()
+                            .any(|m| matches!(m, sp::GroupByWithModifier::Rollup));
+                        let mut flat_exprs: Vec<&sp::Expr> = Vec::with_capacity(exprs.len());
                         for expr in exprs {
+                            match expr {
+                                sp::Expr::Rollup(groups) => {
+                                    rollup = true;
+                                    for g in groups {
+                                        for item in g {
+                                            flat_exprs.push(item);
+                                        }
+                                    }
+                                }
+                                sp::Expr::Function(func)
+                                    if func.name.to_string().eq_ignore_ascii_case("ROLLUP") =>
+                                {
+                                    rollup = true;
+                                    if let sp::FunctionArguments::List(arg_list) = &func.args {
+                                        for arg in &arg_list.args {
+                                            if let sp::FunctionArg::Unnamed(
+                                                sp::FunctionArgExpr::Expr(e),
+                                            ) = arg
+                                            {
+                                                flat_exprs.push(e);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => flat_exprs.push(expr),
+                            }
+                        }
+                        for expr in flat_exprs {
                             // Check for ordinal (numeric literal) — GROUP BY 1
                             if let sp::Expr::Value(val_with_span) = expr {
                                 if let sp::Value::Number(n, _) = &val_with_span.value {
@@ -4273,11 +4410,12 @@ impl<'a> Resolver<'a> {
                                 Err(e) => return Err(e),
                             }
                         }
+                        rollup
                     }
                     sp::GroupByExpr::All(_) => {
                         return Err(SqlError::Unsupported("GROUP BY ALL".to_string()));
                     }
-                }
+                };
 
                 // Resolve HAVING — aliases from SELECT list are valid here
                 let resolved_having = if let Some(h) = &select.having {
@@ -4293,6 +4431,7 @@ impl<'a> Resolver<'a> {
                     joins: resolved_joins,
                     filter: resolved_filter,
                     group_by: resolved_group_by,
+                    with_rollup,
                     having: resolved_having,
                     order_by: Vec::new(), // Filled in by resolve_query
                     limit: None,
@@ -8362,6 +8501,7 @@ fn expr_has_aggregate_or_window(expr: &ResolvedExpr) -> bool {
                     | "VARIANCE"
                     | "JSON_ARRAYAGG"
                     | "JSON_OBJECTAGG"
+                    | "GROUPING"
             ) || args.iter().any(expr_has_aggregate_or_window)
         }
         ResolvedExpr::BinaryOp { left, right, .. } => {
@@ -9232,6 +9372,9 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "JSON_SCHEMA_VALIDATION_REPORT"
         | "NTH_VALUE" => (2, 2),
 
+        // 1..=64 arguments
+        "GROUPING" => (1, 64),
+
         // 2..=3 arguments
         "SUBSTR" | "SUBSTRING" | "MID" | "LOCATE" | "FORMAT" | "AES_ENCRYPT" | "AES_DECRYPT"
         | "JSON_CONTAINS" | "REGEXP_LIKE" => (2, 3),
@@ -9380,6 +9523,7 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
         "STRCMP" => Ok(DataType::BigInt),
         "GROUP_CONCAT" => Ok(DataType::Text),
+        "GROUPING" => Ok(DataType::BigIntUnsigned),
         "MOD" | "_ROODB_MOD" => {
             if args.is_empty() {
                 Ok(DataType::BigInt)

@@ -802,6 +802,14 @@ impl Parser {
             }
         }
 
+        // MySQL `GROUP BY expr1, expr2 WITH ROLLUP` -> `GROUP BY ROLLUP(expr1, expr2)`
+        // (`sqlparser` 0.61 MySqlDialect disables `WITH ROLLUP` modifier but parses `ROLLUP(...)`).
+        if contains_ascii_ci(&cur, "ROLLUP") {
+            if let Cow::Owned(s) = Self::rewrite_group_by_with_rollup(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
         if contains_ascii_ci(&cur, "TRANSACTION") {
             if let Cow::Owned(s) = Self::quote_set_transaction_name(&cur) {
                 cur = Cow::Owned(s);
@@ -2369,6 +2377,109 @@ impl Parser {
             return Cow::Borrowed(sql);
         }
         let mut out = String::with_capacity(sql.len() + edits.len() * 12);
+        let mut cursor = 0usize;
+        for (s, e, rep) in edits {
+            out.push_str(&sql[cursor..s]);
+            out.push_str(&rep);
+            cursor = e;
+        }
+        out.push_str(&sql[cursor..]);
+        Cow::Owned(out)
+    }
+
+    /// Rewrite MySQL `GROUP BY e1, e2 WITH ROLLUP` (at any nesting depth,
+    /// including subqueries, derived tables, and UNION branches) into
+    /// `GROUP BY ROLLUP(e1, e2)` so `sqlparser` 0.61's `MySqlDialect` parses
+    /// it into `sp::Expr::Rollup`.
+    fn rewrite_group_by_with_rollup(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let sig: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let word_eq = |i: usize, kw: &str| {
+            matches!(
+                sig.get(i).map(|t| &t.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+            )
+        };
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        while i + 3 < sig.len() {
+            if word_eq(i, "GROUP") && word_eq(i + 1, "BY") {
+                let exprs_start_idx = i + 2;
+                let mut p = exprs_start_idx;
+                let mut depth = 0usize;
+                let mut found_with_rollup = None;
+                while p < sig.len() {
+                    match &sig[p].token {
+                        Token::LParen => depth += 1,
+                        Token::RParen => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        Token::SemiColon if depth == 0 => break,
+                        _ if depth == 0 => {
+                            if word_eq(p, "WITH") && word_eq(p + 1, "ROLLUP") {
+                                found_with_rollup = Some(p);
+                                break;
+                            }
+                            if word_eq(p, "HAVING")
+                                || word_eq(p, "ORDER")
+                                || word_eq(p, "LIMIT")
+                                || word_eq(p, "UNION")
+                                || word_eq(p, "INTO")
+                                || word_eq(p, "FOR")
+                                || word_eq(p, "LOCK")
+                                || word_eq(p, "WINDOW")
+                            {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    p += 1;
+                }
+                if let Some(with_idx) = found_with_rollup {
+                    if with_idx > exprs_start_idx {
+                        let start_off = offset(
+                            sig[exprs_start_idx].span.start.line,
+                            sig[exprs_start_idx].span.start.column,
+                        );
+                        let exprs_end_off = offset(
+                            sig[with_idx - 1].span.end.line,
+                            sig[with_idx - 1].span.end.column,
+                        );
+                        let rollup_end_off = offset(
+                            sig[with_idx + 1].span.end.line,
+                            sig[with_idx + 1].span.end.column,
+                        );
+                        if let (Some(s), Some(ee), Some(re)) =
+                            (start_off, exprs_end_off, rollup_end_off)
+                        {
+                            if s < ee && ee < re && re <= sql.len() {
+                                let inner = sql[s..ee].trim();
+                                edits.push((s, re, format!("ROLLUP({inner})")));
+                                i = with_idx + 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if edits.is_empty() {
+            return Cow::Borrowed(sql);
+        }
+        let mut out = String::with_capacity(sql.len() + edits.len() * 8);
         let mut cursor = 0usize;
         for (s, e, rep) in edits {
             out.push_str(&sql[cursor..s]);

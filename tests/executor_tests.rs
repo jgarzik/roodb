@@ -407,6 +407,7 @@ async fn test_count_aggregate() {
             },
             "count".to_string(),
         )],
+        with_rollup: false,
     };
 
     let mut exec = engine.build(plan).unwrap();

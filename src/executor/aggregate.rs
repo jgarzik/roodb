@@ -518,6 +518,8 @@ pub struct HashAggregate {
     position: usize,
     /// User variables
     user_variables: UserVariables,
+    /// Emit MySQL `GROUP BY ... WITH ROLLUP` super-aggregate rows
+    with_rollup: bool,
 }
 
 impl HashAggregate {
@@ -584,12 +586,113 @@ impl HashAggregate {
             output: Vec::new(),
             position: 0,
             user_variables,
+            with_rollup: false,
         }
+    }
+
+    /// Enable MySQL `GROUP BY ... WITH ROLLUP` super-aggregate emission.
+    pub fn with_rollup(mut self, with_rollup: bool) -> Self {
+        self.with_rollup = with_rollup;
+        self
     }
 
     /// Create a canonical collation-aware key from group values
     fn make_group_key(&self, values: &[Datum]) -> Vec<CanonicalKey> {
         CanonicalKey::from_row_collated(values, &self.group_collations)
+    }
+
+    /// Evaluate a single aggregate's finalized value at rollup `level`
+    /// (columns `level..group_by.len()` are rolled up to `NULL`).
+    async fn finalize_agg(
+        agg: &CompiledAggregate,
+        acc: &DistinctAccumulator,
+        rollup_level: usize,
+        params: &[Datum],
+        user_variables: &UserVariables,
+        strict: StrictFlags,
+    ) -> ExecutorResult<Datum> {
+        if agg.name.eq_ignore_ascii_case("GROUPING") {
+            let empty_row = Row::new(Vec::new());
+            let ctx = EvalCtx::with_strict(&empty_row, params, user_variables, strict);
+            let mut mask: u64 = 0;
+            for arg in &agg.args {
+                let idx = eval!(arg, &ctx)?.as_int().unwrap_or(0).max(0) as usize;
+                mask = (mask << 1) | u64::from(idx >= rollup_level);
+            }
+            return Ok(Datum::UnsignedInt(mask));
+        }
+        Ok(acc.finalize())
+    }
+
+    fn make_accumulators(aggregates: &[CompiledAggregate]) -> Vec<DistinctAccumulator> {
+        aggregates
+            .iter()
+            .map(|agg| {
+                DistinctAccumulator::new(
+                    &agg.name,
+                    agg.distinct,
+                    agg.separator.as_deref(),
+                    agg.collation,
+                    agg.order_spec(),
+                )
+            })
+            .collect()
+    }
+
+    async fn accumulate_row(
+        aggregates: &[CompiledAggregate],
+        accumulators: &mut [DistinctAccumulator],
+        ctx: &EvalCtx<'_>,
+    ) -> ExecutorResult<()> {
+        for (i, agg) in aggregates.iter().enumerate() {
+            if agg.name.eq_ignore_ascii_case("GROUPING") {
+                continue;
+            }
+            if agg.name.eq_ignore_ascii_case("JSON_OBJECTAGG") {
+                if agg.args.len() < 2 {
+                    return Err(super::error::ExecutorError::InvalidOperation(
+                        "JSON_OBJECTAGG requires 2 arguments".to_string(),
+                    ));
+                }
+                let k = eval!(&agg.args[0], ctx)?;
+                let v = eval!(&agg.args[1], ctx)?;
+                accumulators[i].accumulate_json_object(&k, &v)?;
+            } else if agg.name.eq_ignore_ascii_case("GROUP_CONCAT") {
+                let mut rendered = String::new();
+                let mut distinct_keys = if agg.distinct {
+                    Vec::with_capacity(agg.args.len())
+                } else {
+                    Vec::new()
+                };
+                let mut any_null = false;
+                for arg_expr in &agg.args {
+                    let val = eval!(arg_expr, ctx)?;
+                    if val.is_null() {
+                        any_null = true;
+                        break;
+                    }
+                    if agg.distinct {
+                        distinct_keys.push(CanonicalKey::from_datum(&val, agg.collation));
+                    }
+                    rendered.push_str(&val.to_display_string());
+                }
+                if !any_null {
+                    let mut sort_keys = Vec::with_capacity(agg.order_by.len());
+                    for (ob_expr, _, _) in &agg.order_by {
+                        sort_keys.push(eval!(ob_expr, ctx)?);
+                    }
+                    accumulators[i].accumulate_group_concat(rendered, distinct_keys, sort_keys);
+                }
+            } else {
+                let value = if agg.args.is_empty() || agg.is_count_star {
+                    Datum::Int(1)
+                } else {
+                    eval!(&agg.args[0], ctx)?
+                };
+                accumulators[i].accumulate(&value);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -607,6 +710,111 @@ impl Executor for HashAggregate {
         // Process all input rows in batches with cooperative yielding
         let mut buf = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
+
+        if self.with_rollup && !self.group_by.is_empty() {
+            let k = self.group_by.len();
+            // levels[L] aggregates by prefix `group_values[0..L]` with `L..k` rolled up to NULL.
+            let mut levels: Vec<
+                HashMap<Vec<CanonicalKey>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
+            > = (0..=k).map(|_| HashMap::new()).collect();
+
+            loop {
+                if batches > 0 {
+                    super::cancel::yield_checkpoint().await?;
+                }
+                buf.clear();
+                self.input.next_batch(&mut buf).await?;
+                if buf.is_empty() {
+                    break;
+                }
+                for row in &buf {
+                    let ctx = EvalCtx::with_strict(row, &self.params, &self.user_variables, strict);
+                    let mut group_values = Vec::with_capacity(k);
+                    for expr in &self.group_by {
+                        group_values.push(eval!(expr, &ctx)?);
+                    }
+                    let full_key = self.make_group_key(&group_values);
+                    for level in 0..=k {
+                        let prefix_key = full_key[..level].to_vec();
+                        let (_, accumulators) =
+                            levels[level].entry(prefix_key).or_insert_with(|| {
+                                let mut vals = Vec::with_capacity(k);
+                                vals.extend_from_slice(&group_values[..level]);
+                                vals.resize(k, Datum::Null);
+                                (vals, Self::make_accumulators(&self.aggregates))
+                            });
+                        Self::accumulate_row(&self.aggregates, accumulators, &ctx).await?;
+                    }
+                }
+                batches += 1;
+            }
+
+            if !levels[k].is_empty() {
+                let mut detail: Vec<(Vec<CanonicalKey>, Vec<Datum>, Vec<DistinctAccumulator>)> =
+                    levels[k]
+                        .drain()
+                        .map(|(key, (vals, accs))| (key, vals, accs))
+                        .collect();
+                let collations = &self.group_collations;
+                detail.sort_by(|a, b| {
+                    for i in 0..k {
+                        let ord = a.1[i].cmp_collated(&b.1[i], collations[i]);
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+
+                for i in 0..detail.len() {
+                    let mut row_values = detail[i].1.clone();
+                    for (agg, acc) in self.aggregates.iter().zip(detail[i].2.iter()) {
+                        row_values.push(
+                            Self::finalize_agg(
+                                agg,
+                                acc,
+                                k,
+                                &self.params,
+                                &self.user_variables,
+                                strict,
+                            )
+                            .await?,
+                        );
+                    }
+                    self.output.push(Row::new(row_values));
+
+                    let emit_start = if i + 1 < detail.len() {
+                        let diff = (0..k)
+                            .find(|&j| detail[i].0[j] != detail[i + 1].0[j])
+                            .unwrap_or(k);
+                        diff + 1
+                    } else {
+                        0
+                    };
+                    for level in (emit_start..k).rev() {
+                        if let Some((vals, accs)) = levels[level].get(&detail[i].0[..level]) {
+                            let mut sub_row = vals.clone();
+                            for (agg, acc) in self.aggregates.iter().zip(accs.iter()) {
+                                sub_row.push(
+                                    Self::finalize_agg(
+                                        agg,
+                                        acc,
+                                        level,
+                                        &self.params,
+                                        &self.user_variables,
+                                        strict,
+                                    )
+                                    .await?,
+                                );
+                            }
+                            self.output.push(Row::new(sub_row));
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         loop {
             if batches > 0 {
                 super::cancel::yield_checkpoint().await?;
@@ -628,83 +836,33 @@ impl Executor for HashAggregate {
 
                 // Get or create group entry
                 let (_, accumulators) = self.groups.entry(group_key).or_insert_with(|| {
-                    let accs: Vec<_> = self
-                        .aggregates
-                        .iter()
-                        .map(|agg| {
-                            DistinctAccumulator::new(
-                                &agg.name,
-                                agg.distinct,
-                                agg.separator.as_deref(),
-                                agg.collation,
-                                agg.order_spec(),
-                            )
-                        })
-                        .collect();
-                    (group_values.clone(), accs)
+                    (
+                        group_values.clone(),
+                        Self::make_accumulators(&self.aggregates),
+                    )
                 });
 
-                // Accumulate values for each aggregate
-                for (i, agg) in self.aggregates.iter().enumerate() {
-                    if agg.name.eq_ignore_ascii_case("JSON_OBJECTAGG") {
-                        if agg.args.len() < 2 {
-                            return Err(super::error::ExecutorError::InvalidOperation(
-                                "JSON_OBJECTAGG requires 2 arguments".to_string(),
-                            ));
-                        }
-                        let k = eval!(&agg.args[0], &ctx)?;
-                        let v = eval!(&agg.args[1], &ctx)?;
-                        accumulators[i].accumulate_json_object(&k, &v)?;
-                    } else if agg.name.eq_ignore_ascii_case("GROUP_CONCAT") {
-                        let mut rendered = String::new();
-                        let mut distinct_keys = if agg.distinct {
-                            Vec::with_capacity(agg.args.len())
-                        } else {
-                            Vec::new()
-                        };
-                        let mut any_null = false;
-                        for arg_expr in &agg.args {
-                            let val = eval!(arg_expr, &ctx)?;
-                            if val.is_null() {
-                                any_null = true;
-                                break;
-                            }
-                            if agg.distinct {
-                                distinct_keys.push(CanonicalKey::from_datum(&val, agg.collation));
-                            }
-                            rendered.push_str(&val.to_display_string());
-                        }
-                        if !any_null {
-                            let mut sort_keys = Vec::with_capacity(agg.order_by.len());
-                            for (ob_expr, _, _) in &agg.order_by {
-                                sort_keys.push(eval!(ob_expr, &ctx)?);
-                            }
-                            accumulators[i].accumulate_group_concat(
-                                rendered,
-                                distinct_keys,
-                                sort_keys,
-                            );
-                        }
-                    } else {
-                        // Evaluate aggregate argument
-                        let value = if agg.args.is_empty() || agg.is_count_star {
-                            // COUNT(*) case - count every row
-                            Datum::Int(1)
-                        } else {
-                            eval!(&agg.args[0], &ctx)?
-                        };
-                        accumulators[i].accumulate(&value);
-                    }
-                }
+                Self::accumulate_row(&self.aggregates, accumulators, &ctx).await?;
             }
             batches += 1;
         }
 
         // Build output rows
+        let detail_level = self.group_by.len();
         for (group_values, accumulators) in self.groups.values() {
             let mut row_values = group_values.clone();
-            for acc in accumulators {
-                row_values.push(acc.finalize());
+            for (agg, acc) in self.aggregates.iter().zip(accumulators.iter()) {
+                row_values.push(
+                    Self::finalize_agg(
+                        agg,
+                        acc,
+                        detail_level,
+                        &self.params,
+                        &self.user_variables,
+                        strict,
+                    )
+                    .await?,
+                );
             }
             self.output.push(Row::new(row_values));
         }
@@ -720,7 +878,10 @@ impl Executor for HashAggregate {
                     agg.collation,
                     agg.order_spec(),
                 );
-                row_values.push(acc.finalize());
+                row_values.push(
+                    Self::finalize_agg(agg, &acc, 0, &self.params, &self.user_variables, strict)
+                        .await?,
+                );
             }
             self.output.push(Row::new(row_values));
         }

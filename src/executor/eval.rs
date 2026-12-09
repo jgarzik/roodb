@@ -5840,6 +5840,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "GET_LOCK",
     "GREATEST",
     "GROUP_CONCAT",
+    "GROUPING",
     "HEX",
     "HOUR",
     "IF",

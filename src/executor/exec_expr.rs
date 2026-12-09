@@ -2999,6 +2999,7 @@ fn compile_plan_exprs(
             input,
             group_by,
             aggregates,
+            ..
         } => {
             compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for g in group_by {

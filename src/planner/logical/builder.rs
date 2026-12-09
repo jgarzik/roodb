@@ -409,6 +409,7 @@ impl LogicalPlanBuilder {
                 input: Box::new(plan),
                 group_by: select.group_by.clone(),
                 aggregates: all_aggs.clone(),
+                with_rollup: select.with_rollup,
             };
 
             if let Some(ref having) = select.having {
@@ -1023,6 +1024,7 @@ impl LogicalPlanBuilder {
                 | "GROUP_CONCAT"
                 | "JSON_ARRAYAGG"
                 | "JSON_OBJECTAGG"
+                | "GROUPING"
         )
     }
 

@@ -995,6 +995,8 @@ pub struct ResolvedSelect {
     pub joins: Vec<ResolvedJoin>,
     pub filter: Option<ResolvedExpr>,
     pub group_by: Vec<ResolvedExpr>,
+    /// Whether `GROUP BY ... WITH ROLLUP` was requested.
+    pub with_rollup: bool,
     pub having: Option<ResolvedExpr>,
     pub order_by: Vec<ResolvedOrderByItem>,
     pub limit: Option<u64>,
@@ -1415,6 +1417,8 @@ pub enum LogicalPlan {
         group_by: Vec<ResolvedExpr>,
         /// (aggregate function, output alias)
         aggregates: Vec<(AggregateFunc, String)>,
+        /// Emit MySQL `WITH ROLLUP` super-aggregate rows
+        with_rollup: bool,
     },
 
     /// Sort rows

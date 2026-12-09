@@ -117,10 +117,12 @@ impl PredicatePushdown {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => LogicalPlan::Aggregate {
                 input: Box::new(self.transform(*input)),
                 group_by,
                 aggregates,
+                with_rollup,
             },
 
             LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {
@@ -304,10 +306,12 @@ impl FilterMerge {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => LogicalPlan::Aggregate {
                 input: Box::new(self.transform(*input)),
                 group_by,
                 aggregates,
+                with_rollup,
             },
 
             LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {
@@ -521,10 +525,12 @@ impl PredicateNormalize {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => LogicalPlan::Aggregate {
                 input: Box::new(self.transform(*input)),
                 group_by,
                 aggregates,
+                with_rollup,
             },
 
             LogicalPlan::Sort { input, order_by } => LogicalPlan::Sort {

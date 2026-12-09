@@ -1140,11 +1140,13 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             input,
             group_by,
             aggregates,
+            with_rollup,
         } => {
             let agg_names: Vec<&str> = aggregates.iter().map(|(a, _)| a.name.as_str()).collect();
+            let rollup_tag = if *with_rollup { " [rollup]" } else { "" };
             let _ = writeln!(
                 out,
-                "{pad}-> Hash aggregate (group_by={}, aggs=[{}]) (cost={:.2} rows={:.0})",
+                "{pad}-> Hash aggregate{rollup_tag} (group_by={}, aggs=[{}]) (cost={:.2} rows={:.0})",
                 group_by.len(),
                 agg_names.join(", "),
                 cost.total(),

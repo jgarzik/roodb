@@ -253,6 +253,8 @@ pub enum PhysicalPlan {
         group_by: Vec<ResolvedExpr>,
         /// (aggregate function, output alias)
         aggregates: Vec<(AggregateFunc, String)>,
+        /// Emit MySQL `WITH ROLLUP` super-aggregate rows
+        with_rollup: bool,
     },
 
     /// In-memory sort (optionally bounded to a top-K heap when `limit` is pushed down)
@@ -1172,6 +1174,7 @@ impl PhysicalPlan {
                 input,
                 group_by,
                 aggregates,
+                ..
             } => {
                 let mut acc = input.max_scan_lock_mode();
                 for g in group_by {
@@ -3429,8 +3432,9 @@ impl PhysicalPlanner {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
-                if group_by.is_empty() {
+                if group_by.is_empty() && !with_rollup {
                     if let Some(min_max_input) =
                         Self::try_plan_min_max_from_index(&input, &aggregates, catalog)
                     {
@@ -3438,6 +3442,7 @@ impl PhysicalPlanner {
                             input: Box::new(min_max_input),
                             group_by,
                             aggregates,
+                            with_rollup: false,
                         });
                     }
                 }
@@ -3457,6 +3462,7 @@ impl PhysicalPlanner {
                     input: Box::new(Self::plan_node(*input, catalog, Some(child_needed), None)?),
                     group_by,
                     aggregates,
+                    with_rollup,
                 })
             }
 

@@ -217,9 +217,14 @@ impl ExplainOutput {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
                 let agg_names: Vec<_> = aggregates.iter().map(|(a, _)| a.name.as_str()).collect();
-                writeln!(out, "{}HashAggregate", prefix).unwrap();
+                if *with_rollup {
+                    writeln!(out, "{}HashAggregate (WITH ROLLUP)", prefix).unwrap();
+                } else {
+                    writeln!(out, "{}HashAggregate", prefix).unwrap();
+                }
                 if !group_by.is_empty() {
                     writeln!(out, "{}  group by: {} expressions", prefix, group_by.len()).unwrap();
                 }

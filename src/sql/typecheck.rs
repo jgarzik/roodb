@@ -652,6 +652,7 @@ impl TypeChecker {
                 | "GROUP_CONCAT"
                 | "JSON_ARRAYAGG"
                 | "JSON_OBJECTAGG"
+                | "GROUPING"
         )
     }
 

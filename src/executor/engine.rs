@@ -1332,6 +1332,7 @@ impl ExecutorEngine {
                 input,
                 group_by,
                 aggregates,
+                with_rollup,
             } => {
                 let input_exec = self.build_compiled_node(input, exprs, cursor, params)?;
                 let mut compiled_group = Vec::with_capacity(group_by.len());
@@ -1368,14 +1369,17 @@ impl ExecutorEngine {
                         .with_order_by(order_by),
                     );
                 }
-                Ok(Box::new(HashAggregate::from_compiled(
-                    input_exec,
-                    compiled_group,
-                    group_collations,
-                    compiled_aggs,
-                    Arc::clone(params),
-                    self.user_variables.clone(),
-                )))
+                Ok(Box::new(
+                    HashAggregate::from_compiled(
+                        input_exec,
+                        compiled_group,
+                        group_collations,
+                        compiled_aggs,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                    )
+                    .with_rollup(*with_rollup),
+                ))
             }
 
             PhysicalPlan::Sort {

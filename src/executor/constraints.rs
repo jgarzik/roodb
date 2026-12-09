@@ -1516,6 +1516,7 @@ fn validate_check_ast(
                 "VARIANCE",
                 "JSON_ARRAYAGG",
                 "JSON_OBJECTAGG",
+                "GROUPING",
                 "ANY_VALUE",
             ];
             if DISALLOWED_AGGREGATE_FUNCTIONS.contains(&fn_upper.as_str()) {
