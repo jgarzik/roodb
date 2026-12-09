@@ -974,10 +974,15 @@ impl DdlJobRunner {
         let mut max_auto_inc: u64 = 0;
         let mut row_num: u64 = 0;
         let mut cursor: Option<Vec<u8>> = None;
-        let compiled_checks = {
+        let (compiled_checks, compiled_generated) = {
             let cat = self.catalog.read();
-            crate::executor::constraints::compile_enforced_checks(&new_def, &cat)
-                .map_err(DdlJobError::Executor)?
+            let checks = crate::executor::constraints::compile_enforced_checks(&new_def, &cat)
+                .map_err(DdlJobError::Executor)?;
+            let gen_cols = crate::executor::constraints::validate_and_compile_generated_columns(
+                &new_def, &cat,
+            )
+            .map_err(DdlJobError::Executor)?;
+            (checks, gen_cols)
         };
         let empty_user_vars = crate::server::session::UserVariables::default();
 
@@ -1089,7 +1094,23 @@ impl DdlJobRunner {
                     datums.push(datum);
                 }
 
-                let new_row = Row::new(datums);
+                let mut new_row = Row::new(datums);
+                if !compiled_generated.is_empty() {
+                    let sql_mode = if strict {
+                        crate::sql::SqlMode::STRICT_TRANS_TABLES
+                    } else {
+                        crate::sql::SqlMode::from_bits_truncate(0)
+                    };
+                    crate::executor::constraints::eval_compiled_generated_columns(
+                        &compiled_generated,
+                        &mut new_row,
+                        &empty_user_vars,
+                        sql_mode,
+                        false,
+                        row_num,
+                    )
+                    .map_err(DdlJobError::Executor)?;
+                }
                 for chk in &compiled_checks {
                     crate::executor::constraints::eval_check_constraint(
                         chk,

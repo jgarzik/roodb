@@ -276,6 +276,12 @@ pub fn apply_alter_table_ops(
                         column.name
                     )));
                 }
+                if column.generated.is_some() {
+                    return Err(needs_rebuild(format!(
+                        "adding generated column '{}'",
+                        column.name
+                    )));
+                }
                 let table_name = def.name.clone();
                 def.alter_add_column(column.clone(), place)
                     .map_err(|e| alter_error(e, &table_name, false))?;
@@ -346,6 +352,15 @@ pub fn apply_alter_table_ops(
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(name))
                 {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
                     if existing.type_meta.unsigned != type_meta.unsigned
                         || existing.type_meta.medium_int != type_meta.medium_int
                         || existing.type_meta.is_year != type_meta.is_year
@@ -473,6 +488,15 @@ pub fn apply_alter_table_ops(
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(old_name))
                 {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
                     if existing.type_meta.unsigned != type_meta.unsigned
                         || existing.type_meta.medium_int != type_meta.medium_int
                         || existing.type_meta.is_year != type_meta.is_year
@@ -922,6 +946,8 @@ pub fn apply_alter_table_ops(
         }
     }
 
+    super::constraints::validate_and_compile_generated_columns(def, catalog)?;
+
     Ok(AlterOpsOutcome {
         requested_auto_inc,
         checks_to_validate,
@@ -1152,6 +1178,21 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 generated,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
+                }
                 def.alter_column_type_rebuild(name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let col = def
@@ -1262,6 +1303,21 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 generated,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
+                }
                 def.alter_column_type_rebuild(old_name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let col_id = def
@@ -1733,6 +1789,8 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
         crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
             .map_err(sql_to_exec_error)?;
     }
+
+    super::constraints::validate_and_compile_generated_columns(def, catalog)?;
 
     Ok(AlterOpsOutcome {
         requested_auto_inc,
@@ -2236,6 +2294,7 @@ impl CreateTable {
             let mut table_def = table_def.with_id(id);
             let rebound_children = {
                 let catalog = self.catalog.read();
+                super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
                 for spec in &self.check_constraints {
                     let (chk, _) = super::constraints::validate_and_compile_check(
                         &table_def, spec, &catalog, None,
@@ -2288,6 +2347,7 @@ impl CreateTable {
             // No Raft - update catalog directly (for tests without Raft)
             let mut table_def = table_def.with_id(super::encoding::local_table_id());
             let mut catalog = self.catalog.write();
+            super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
             for spec in &self.check_constraints {
                 let (chk, _) = super::constraints::validate_and_compile_check(
                     &table_def, spec, &catalog, None,
@@ -4768,6 +4828,7 @@ impl CreateTableAs {
             let mut table_def = table_def.with_id(id);
             let rebound_children = {
                 let catalog = self.catalog.read();
+                super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
                 for spec in &self.check_constraints {
                     let (chk, _) = super::constraints::validate_and_compile_check(
                         &table_def, spec, &catalog, None,
@@ -4820,6 +4881,7 @@ impl CreateTableAs {
             // No Raft: update catalog directly
             let mut table_def = table_def.with_id(super::encoding::local_table_id());
             let mut catalog = self.catalog.write();
+            super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
             for spec in &self.check_constraints {
                 let (chk, _) = super::constraints::validate_and_compile_check(
                     &table_def, spec, &catalog, None,

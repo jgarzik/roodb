@@ -473,7 +473,7 @@ impl Executor for Insert {
             // When BEFORE INSERT triggers exist, RowMutator checks NOT NULL *after* the
             // trigger has had a chance to populate `NEW.col`.
             let is_multi_row = self.values.len() > 1;
-            if !mutator.has_before_insert() {
+            if !mutator.defers_not_null() {
                 for (col_idx, datum) in datums.iter_mut().enumerate() {
                     if col_idx < self.columns.len()
                         && !self.columns[col_idx].nullable

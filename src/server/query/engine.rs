@@ -6382,6 +6382,12 @@ impl QueryEngine {
         }
         {
             let catalog = self.catalog.read();
+            if let Err(e) = crate::executor::constraints::validate_and_compile_generated_columns(
+                &table_def, &catalog,
+            ) {
+                let (code, state, msg) = executor_error_code_and_state(&e);
+                return Ok(Some(Err(QueryError::new(code, state, msg))));
+            }
             for spec in &check_constraints {
                 match crate::executor::constraints::validate_and_compile_check(
                     &table_def, spec, &catalog, None,
